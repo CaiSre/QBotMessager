@@ -32,6 +32,7 @@
 
 ## 功能特性
 
+- **入站插件**：钉钉、企业微信、飞书、GitHub 四个接收入口以内置插件提供，首次启动自动安装；超级管理员可在「插件管理」页单独启停。全局停用只阻止新请求，不删除通道与历史日志。
 - **多钩子类型入站**：`POST /webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu` 直接接受三个钩子类型的原始消息参数；GitHub 使用 `POST /webhook/github/{token}`，并校验 `X-Hub-Signature-256` 签名。
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
@@ -267,6 +268,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | | `GET /api/admin/logs`、`/stats` | 推送日志与统计 |
 | | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
 | 超管 | `/api/admin/users`、`/invites`、`/oauth-providers`、`/settings` | 用户、邀请码、OAuth2 与系统设置 |
+| | `GET /api/admin/plugins`、`PATCH /api/admin/plugins/{id}` | 入站插件列表与启停（列表任意登录用户可读，启停仅超管） |
 
 > 管理接口均需登录会话；普通用户只能访问本人资源，超管专属接口对其他角色返回 403。
 
@@ -322,12 +324,13 @@ bun run build
 │   ├── src/api/            路由：auth / admin / webhook / health
 │   ├── src/auth/           会话、密码、OAuth2、WebAuthn
 │   ├── src/adapters/       钉钉 / 企业微信 / 飞书 / GitHub 消息解析
+│   ├── src/plugins/        入站插件契约、注册表与四个内置插件
 │   ├── src/services/       QQ 客户端、邮件、频控、推送队列与执行
 │   ├── src/worker.rs       apalis 推送 worker 与定时任务
 │   ├── migrations/         sqlx 迁移（编译期内嵌，启动时执行）
 │   └── tests/              认证 / 管理 / Webhook / 启动引导 / 数据保留集成测试
 ├── web/                    Next.js 控制台（静态导出）
-│   ├── app/(console)/      概览 / 机器人 / 日志 / 系统设置 / 用户 / 安全
+│   ├── app/(console)/      概览 / 机器人 / 插件 / 日志 / 系统设置 / 用户 / 安全
 │   └── lib/                类型、请求封装、通行密钥
 ├── Dockerfile              Bun 构建 → Rust musl 静态二进制 → Alpine 运行时
 └── docker-compose.yml

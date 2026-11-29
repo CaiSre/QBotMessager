@@ -25,10 +25,6 @@ impl WeComAdapter {
 }
 
 impl Adapter for WeComAdapter {
-    fn hook_type(&self) -> &'static str {
-        "wecom"
-    }
-
     fn parse(&self, payload: &Value, _event: &str) -> Result<UnifiedMessage, AdapterError> {
         let Some(payload) = payload.as_object() else {
             return Err(AdapterError::payload("负载必须是 JSON 对象"));

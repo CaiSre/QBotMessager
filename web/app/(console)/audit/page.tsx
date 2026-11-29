@@ -191,13 +191,13 @@ export default function AuditPage() {
                         </Badge>
                       </TableCell>
                       <TableCell>
-                        <span className="text-xs">
+                        <span className="text-sm">
                           {row.target_type ?? "—"}
                           {row.target_id ? ` / ${truncate(row.target_id, 28)}` : ""}
                         </span>
                       </TableCell>
                       <TableCell>
-                        <span className="text-xs">{row.ip ?? "—"}</span>
+                        <span className="text-sm">{row.ip ?? "—"}</span>
                       </TableCell>
                       <TableCell>
                         <Button
@@ -300,7 +300,7 @@ export default function AuditPage() {
               </dl>
               <Field className="min-w-0 gap-2">
                 <FieldLabel>详情</FieldLabel>
-                <div className="max-h-64 overflow-y-auto rounded-2xl border bg-muted/20 p-3 text-xs whitespace-pre-wrap wrap-anywhere">
+                <div className="max-h-64 overflow-y-auto rounded-2xl border bg-muted/20 p-3 text-sm whitespace-pre-wrap wrap-anywhere">
                   {detailText(detail.detail)}
                 </div>
               </Field>

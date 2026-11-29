@@ -8,6 +8,7 @@ import {
   FlaskConicalIcon,
   HistoryIcon,
   LayoutDashboardIcon,
+  PuzzleIcon,
   ScrollTextIcon,
   Settings2Icon,
   ShieldCheckIcon,
@@ -32,6 +33,7 @@ const NAV = [
 ];
 
 const ADMIN_NAV = [
+  { href: "/plugins", label: "插件管理", icon: PuzzleIcon },
   { href: "/users", label: "用户管理", icon: UsersIcon },
   { href: "/audit", label: "审计日志", icon: HistoryIcon },
   { href: "/settings", label: "系统设置", icon: Settings2Icon },
@@ -96,7 +98,7 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
             <div className="min-w-0">
               <p className="font-heading text-base leading-snug font-medium tracking-tight">QBotMessager</p>
               <div className="mt-2 flex items-center gap-2">
-                <span className="truncate text-xs text-muted-foreground">{me.email}</span>
+                <span className="truncate text-sm text-muted-foreground">{me.email}</span>
                 <Badge variant="secondary">{ROLE_LABELS[me.role]}</Badge>
               </div>
             </div>
@@ -128,7 +130,7 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
           <div className="mt-auto hidden flex-col gap-3 border-t pt-4 lg:flex">
             <div className="px-2">
               <p className="truncate text-sm font-medium">{me.name || me.email}</p>
-              <p className="truncate text-xs text-muted-foreground">{me.email}</p>
+              <p className="truncate text-sm text-muted-foreground">{me.email}</p>
             </div>
             <Button variant="outline" onClick={logout}>
               退出登录

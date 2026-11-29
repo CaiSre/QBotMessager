@@ -15,7 +15,7 @@ use sqlx::{Executor, FromRow, MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::db::models::{
     AdminAuditLog, AuthIdentity, BotProfile, Channel, EmailVerificationCode, InviteCode,
-    OAuthProvider, PushLog, Session, SystemSetting, User,
+    OAuthProvider, PluginRow, PushLog, Session, SystemSetting, User,
 };
 
 /// 默认分页大小（与管理端日志接口一致）。
@@ -799,23 +799,6 @@ pub mod channels {
         Ok(result.last_insert_id() as i64)
     }
 
-    /// 轮换 webhook token（写入新哈希）。
-    pub async fn update_webhook_token_hash<'e, E>(
-        executor: E,
-        id: i64,
-        webhook_token_hash: &str,
-    ) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query("UPDATE channels SET webhook_token_hash = ? WHERE id = ?")
-            .bind(webhook_token_hash)
-            .bind(id)
-            .execute(executor)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
     /// 启停用通道。
     pub async fn set_enabled<'e, E>(executor: E, id: i64, enabled: bool) -> Result<u64, sqlx::Error>
     where
@@ -839,6 +822,106 @@ pub mod channels {
             .execute(executor)
             .await?;
         Ok(result.rows_affected())
+    }
+}
+
+/// 入站插件安装状态。
+pub mod plugins {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// 按 ID 查询安装状态。
+    pub async fn find<'e, E>(executor: E, id: &str) -> Result<Option<PluginRow>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, PluginRow>(
+            "SELECT id, source, enabled, installed_at, updated_at FROM plugins WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 全部安装记录。
+    pub async fn list<'e, E>(executor: E) -> Result<Vec<PluginRow>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, PluginRow>(
+            "SELECT id, source, enabled, installed_at, updated_at FROM plugins ORDER BY id",
+        )
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 安装内置插件；已存在时不覆盖启停状态。返回新增行数。
+    pub async fn insert_if_missing<'e, E>(
+        executor: E,
+        id: &str,
+        enabled: bool,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "INSERT IGNORE INTO plugins (id, source, enabled, installed_at, updated_at) \
+             VALUES (?, 'builtin', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(enabled)
+        .bind(now)
+        .bind(now)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 插件是否已安装且启用。
+    pub async fn is_enabled<'e, E>(executor: E, id: &str) -> Result<bool, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let enabled: Option<bool> =
+            sqlx::query_scalar("SELECT enabled FROM plugins WHERE id = ?")
+                .bind(id)
+                .fetch_optional(executor)
+                .await?;
+        Ok(enabled.unwrap_or(false))
+    }
+
+    /// 启停插件；返回是否命中安装记录。
+    pub async fn set_enabled<'e, E>(
+        executor: E,
+        id: &str,
+        enabled: bool,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query("UPDATE plugins SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(now)
+            .bind(id)
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 每个钩子类型的通道数量。
+    pub async fn channel_counts<'e, E>(executor: E) -> Result<HashMap<String, i64>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT hook_type, COUNT(*) FROM channels GROUP BY hook_type",
+        )
+        .fetch_all(executor)
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 }
 

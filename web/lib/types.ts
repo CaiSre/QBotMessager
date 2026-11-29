@@ -62,7 +62,34 @@ export interface Channel {
   bot_profile_id: number;
   webhook_url: string;
   has_secret: boolean;
+  plugin_available: boolean;
   enabled: boolean;
+}
+
+export type PluginFieldKind = "text" | "secret" | "textarea";
+
+export interface PluginChannelField {
+  key: string;
+  label: string;
+  kind: PluginFieldKind;
+  required: boolean;
+  help: string;
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  source: "builtin" | "third_party";
+  available: boolean;
+  installed: boolean;
+  enabled: boolean;
+  channel_count: number;
+  webhook_url: string;
+  channel_fields: PluginChannelField[];
+  installed_at: string | null;
+  updated_at: string | null;
 }
 
 export interface PushLog {

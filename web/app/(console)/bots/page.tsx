@@ -47,10 +47,8 @@ import {
   HOOK_TYPE_LABELS,
   type BotProfile,
   type Channel,
-  type HookType,
+  type PluginInfo,
 } from "@/lib/types";
-
-const HOOK_TYPES: HookType[] = ["dingtalk", "wecom", "feishu", "github"];
 
 interface BotForm {
   name: string;
@@ -91,6 +89,7 @@ export default function BotsPage() {
   const superAdmin = isSuperAdmin(me.role);
   const bots = useApi<BotProfile[]>("/api/admin/bot-profiles");
   const channels = useApi<Channel[]>("/api/admin/channels");
+  const plugins = useApi<PluginInfo[]>("/api/admin/plugins");
 
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -101,16 +100,16 @@ export default function BotsPage() {
   const [botErrors, setBotErrors] = useState<{ name?: string; appid?: string; secret?: string }>({});
 
   const [channelOpen, setChannelOpen] = useState(false);
-  const [channelHookType, setChannelHookType] = useState<HookType>("dingtalk");
+  const [channelHookType, setChannelHookType] = useState<string>("dingtalk");
   const [channelPushSource, setChannelPushSource] = useState("");
   const [channelBotId, setChannelBotId] = useState<string>("");
   const [channelEnabled, setChannelEnabled] = useState(true);
-  const [channelSecret, setChannelSecret] = useState("");
+  const [channelFieldValues, setChannelFieldValues] = useState<Record<string, string>>({});
   const [channelResult, setChannelResult] = useState<{
     webhookUrl: string;
     token: string;
     secret?: string | undefined;
-    hookType: HookType;
+    hookType: string;
     rotated: boolean;
   } | null>(null);
 
@@ -122,6 +121,20 @@ export default function BotsPage() {
   } | null>(null);
 
   const botList = bots.data ?? [];
+  const pluginList = plugins.data ?? [];
+  const availablePlugins = pluginList.filter(
+    (plugin) => plugin.available && plugin.installed && plugin.enabled,
+  );
+  const selectedPlugin = pluginList.find((plugin) => plugin.id === channelHookType);
+  const channelFields = selectedPlugin?.channel_fields ?? [];
+
+  function hookLabel(id: string): string {
+    return (
+      pluginList.find((plugin) => plugin.id === id)?.name ??
+      (HOOK_TYPE_LABELS as Record<string, string>)[id] ??
+      id
+    );
+  }
 
   function openCreateBot() {
     setEditingBot(null);
@@ -206,6 +219,11 @@ export default function BotsPage() {
     setSaving(true);
     setError(null);
     try {
+      const extraFields: Record<string, string> = {};
+      for (const field of selectedPlugin?.channel_fields ?? []) {
+        const value = (channelFieldValues[field.key] ?? "").trim();
+        if (value) extraFields[field.key] = value;
+      }
       const result = await api<{
         webhook_url?: string;
         webhook_token?: string;
@@ -217,13 +235,11 @@ export default function BotsPage() {
           push_source: channelPushSource.trim(),
           bot_profile_id: Number(channelBotId),
           enabled: channelEnabled,
-          ...(channelHookType === "github" && channelSecret.trim()
-            ? { secret: channelSecret.trim() }
-            : {}),
+          ...extraFields,
         },
       });
       setChannelOpen(false);
-      setChannelSecret("");
+      setChannelFieldValues({});
       await channels.reload();
       // 令牌只在创建时返回一次，关闭后无法再取回。
       setChannelResult({
@@ -278,16 +294,16 @@ export default function BotsPage() {
     return botList.find((item) => item.id === id)?.name ?? `#${id}`;
   }
 
-  const hookTypeItems = HOOK_TYPES.map((hookType) => ({
-    label: HOOK_TYPE_LABELS[hookType],
-    value: hookType,
+  const hookTypeItems = availablePlugins.map((plugin) => ({
+    label: plugin.name,
+    value: plugin.id,
   }));
   const botItems = botList.map((bot) => ({ label: bot.name, value: String(bot.id) }));
 
   return (
     <div>
       <PageHeader title="机器人" description="配置 QQ 机器人凭据与对外 Webhook 通道" />
-      <ErrorAlert message={error ?? bots.error ?? channels.error} />
+      <ErrorAlert message={error ?? bots.error ?? channels.error ?? plugins.error} />
 
       <div className="flex flex-col gap-6">
         <Card>
@@ -324,18 +340,18 @@ export default function BotsPage() {
                     <TableRow key={bot.id}>
                       <TableCell>{bot.name}</TableCell>
                       <TableCell>
-                        <span className="block max-w-32 truncate text-xs">{bot.qq_appid}</span>
+                        <span className="block max-w-32 truncate text-sm">{bot.qq_appid}</span>
                       </TableCell>
                       <TableCell>
-                        <span className="block max-w-32 truncate text-xs">
+                        <span className="block max-w-32 truncate text-sm">
                           {bot.has_secret ? bot.qq_app_secret_masked : "未设置"}
                         </span>
                       </TableCell>
                       <TableCell>
-                        <span className="block max-w-44 truncate text-xs">{bot.qq_host}</span>
+                        <span className="block max-w-44 truncate text-sm">{bot.qq_host}</span>
                       </TableCell>
                       <TableCell>
-                        <span className="text-xs">
+                        <span className="text-sm">
                           {bot.default_group_openid
                             ? `群 ${bot.default_group_openid}`
                             : Array.isArray(bot.default_openids) && bot.default_openids.length > 0
@@ -354,7 +370,7 @@ export default function BotsPage() {
                       </TableCell>
                       {superAdmin ? (
                         <TableCell>
-                          <span className="text-xs">{bot.owner_email}</span>
+                          <span className="text-sm">{bot.owner_email}</span>
                         </TableCell>
                       ) : null}
                       <TableCell>
@@ -397,20 +413,20 @@ export default function BotsPage() {
           <CardHeader>
             <CardTitle>Webhook 通道</CardTitle>
             <CardDescription>
-              按钩子类型接入：钉钉 /webhook/dingtalk、企业微信 /webhook/wecom、飞书
+              接入地址由插件决定：例如钉钉 /webhook/dingtalk、企业微信 /webhook/wecom、飞书
               /webhook/feishu；GitHub 使用 /webhook/github/{"{token}"}，token 已包含在 Payload URL
               中，并需在 GitHub 侧配置 Secret。令牌只在创建/轮换时展示一次，请及时保存。
             </CardDescription>
             <CardAction>
               <Button
-                disabled={botList.length === 0}
+                disabled={botList.length === 0 || availablePlugins.length === 0}
                 size="sm"
                 onClick={() => {
-                  setChannelHookType("dingtalk");
+                  setChannelHookType(availablePlugins[0]?.id ?? "");
                   setChannelPushSource("");
                   setChannelBotId(botList[0] ? String(botList[0].id) : "");
                   setChannelEnabled(true);
-                  setChannelSecret("");
+                  setChannelFieldValues({});
                   setError(null);
                   setChannelOpen(true);
                 }}
@@ -441,23 +457,23 @@ export default function BotsPage() {
                 <TableBody>
                   {(channels.data ?? []).map((channel) => (
                     <TableRow key={channel.id}>
-                      <TableCell>{HOOK_TYPE_LABELS[channel.hook_type]}</TableCell>
+                      <TableCell>{hookLabel(channel.hook_type)}</TableCell>
                       <TableCell>
-                        <span className="text-xs">{channel.push_source || "—"}</span>
+                        <span className="text-sm">{channel.push_source || "—"}</span>
                       </TableCell>
                       <TableCell>{botName(channel.bot_profile_id)}</TableCell>
                       <TableCell>
-                        <span className="text-xs text-muted-foreground">仅创建/轮换时展示一次</span>
+                        <span className="text-sm text-muted-foreground">仅创建/轮换时展示一次</span>
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center gap-1">
                           <span
-                            className="min-w-0 max-w-56 truncate text-xs"
+                            className="min-w-0 max-w-56 truncate text-sm"
                             title={channel.webhook_url}
                           >
                             {channel.webhook_url}
                           </span>
-                          {channel.hook_type === "github" ? null : (
+                          {channel.webhook_url.includes("{token}") ? null : (
                             <CopyButton value={channel.webhook_url} />
                           )}
                         </div>
@@ -473,7 +489,7 @@ export default function BotsPage() {
                       </TableCell>
                       {superAdmin ? (
                         <TableCell>
-                          <span className="text-xs">{channel.owner_email}</span>
+                          <span className="text-sm">{channel.owner_email}</span>
                         </TableCell>
                       ) : null}
                       <TableCell>
@@ -483,10 +499,10 @@ export default function BotsPage() {
                             variant="ghost"
                             onClick={() =>
                               setConfirm({
-                                title: "轮换 GitHub Token",
+                                title: "轮换通道凭据",
                                 confirmLabel: "轮换",
                                 description:
-                                  "轮换会使原 Payload URL 与签名密钥立即失效，需要同步更新 GitHub 仓库的 Webhook 配置。确定继续吗？",
+                                  "轮换会使原 Webhook 地址中的令牌以及该插件的签名密钥立即失效，需要同步更新推送方的配置。确定继续吗？",
                                 action: async () => {
                                   await rotateChannel(channel);
                                 },
@@ -650,7 +666,10 @@ export default function BotsPage() {
                 <Select
                   items={hookTypeItems}
                   value={channelHookType}
-                  onValueChange={(value) => setChannelHookType(String(value) as HookType)}
+                  onValueChange={(value) => {
+                    setChannelHookType(String(value));
+                    setChannelFieldValues({});
+                  }}
                 >
                   <SelectTrigger className="w-full">
                     <SelectValue />
@@ -698,24 +717,38 @@ export default function BotsPage() {
                   </SelectContent>
                 </Select>
               </div>
-              {channelHookType === "github" ? (
-                <Field>
-                  <FieldLabel htmlFor="channel-secret">签名密钥 Secret</FieldLabel>
-                  <Input
-                    autoComplete="new-password"
-                    id="channel-secret"
-                    type="password"
-                    placeholder="留空时自动生成"
-                    value={channelSecret}
-                    onChange={(event) => setChannelSecret(event.target.value)}
-                  />
-                  <FieldDescription>
-                    GitHub 的 Webhook 设置里没有 token 输入框，token 会包含在创建后生成的
-                    Payload URL 中；这里填写或自动生成的密钥用来对应 GitHub 的 Secret，用于校验
-                    X-Hub-Signature-256。
-                  </FieldDescription>
+              {channelFields.map((field) => (
+                <Field key={field.key}>
+                  <FieldLabel htmlFor={`channel-${field.key}`}>{field.label}</FieldLabel>
+                  {field.kind === "textarea" ? (
+                    <Textarea
+                      id={`channel-${field.key}`}
+                      value={channelFieldValues[field.key] ?? ""}
+                      onChange={(event) =>
+                        setChannelFieldValues((previous) => ({
+                          ...previous,
+                          [field.key]: event.target.value,
+                        }))
+                      }
+                    />
+                  ) : (
+                    <Input
+                      autoComplete={field.kind === "secret" ? "new-password" : undefined}
+                      id={`channel-${field.key}`}
+                      type={field.kind === "secret" ? "password" : "text"}
+                      placeholder={field.required ? "" : "留空时自动生成"}
+                      value={channelFieldValues[field.key] ?? ""}
+                      onChange={(event) =>
+                        setChannelFieldValues((previous) => ({
+                          ...previous,
+                          [field.key]: event.target.value,
+                        }))
+                      }
+                    />
+                  )}
+                  {field.help ? <FieldDescription>{field.help}</FieldDescription> : null}
                 </Field>
-              ) : null}
+              ))}
               <div className="flex items-center gap-2">
                 <Switch
                   checked={channelEnabled}
@@ -747,7 +780,7 @@ export default function BotsPage() {
           <DialogHeader>
             <DialogTitle>
               {channelResult?.rotated ? "通道已轮换" : "通道已创建"}（
-              {channelResult ? HOOK_TYPE_LABELS[channelResult.hookType] : ""}）
+              {channelResult ? hookLabel(channelResult.hookType) : ""}）
             </DialogTitle>
           </DialogHeader>
           <div className="flex min-w-0 flex-col gap-4 text-sm">

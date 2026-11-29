@@ -69,6 +69,9 @@ async fn test_pool() -> MySqlPool {
                 .run(&pool)
                 .await
                 .expect("执行数据库迁移失败");
+            qbotmessager::plugins::install_builtins(&pool)
+                .await
+                .expect("播种内置插件失败");
         })
         .await;
     MySqlPoolOptions::new()
@@ -1199,6 +1202,117 @@ async fn channel_crud_rotate_and_secret() {
             .iter()
             .all(|row| row["id"] != json!(dingtalk_id))
     );
+}
+
+// ------------------------------------------------------------------------- 插件
+
+#[actix_web::test]
+async fn plugins_list_and_toggle_are_super_admin_only() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_user, user_token) = make_user(&fixture, "pluguser").await;
+    let (_admin, admin_token) = make_admin(&fixture, "plugadmin").await;
+    sqlx::query("UPDATE plugins SET enabled = TRUE")
+        .execute(&fixture.pool)
+        .await
+        .expect("重置插件状态失败");
+
+    let list = send!(app, get_with("/api/admin/plugins", &cookies(&user_token)));
+    let list = assert_status!(list, StatusCode::OK).json();
+    let rows = list.as_array().expect("插件列表必须是数组");
+    assert_eq!(rows.len(), 4);
+
+    let feishu = rows
+        .iter()
+        .find(|row| row["id"] == json!("feishu"))
+        .expect("缺少飞书插件");
+    assert_eq!(feishu["available"], json!(true));
+    assert_eq!(feishu["installed"], json!(true));
+    assert_eq!(feishu["enabled"], json!(true));
+    assert_eq!(feishu["source"], json!("builtin"));
+    assert!(
+        feishu["webhook_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/webhook/feishu")
+    );
+
+    let github = rows
+        .iter()
+        .find(|row| row["id"] == json!("github"))
+        .expect("缺少 GitHub 插件");
+    assert!(
+        github["webhook_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/webhook/github/{token}")
+    );
+    assert_eq!(github["channel_fields"][0]["key"], json!("secret"));
+
+    let denied = send!(
+        app,
+        patch_json_with(
+            "/api/admin/plugins/feishu",
+            &json!({"enabled": false}),
+            &cookies(&user_token)
+        )
+    );
+    assert_status!(denied, StatusCode::FORBIDDEN);
+
+    let patched = send!(
+        app,
+        patch_json_with(
+            "/api/admin/plugins/feishu",
+            &json!({"enabled": false}),
+            &cookies(&admin_token)
+        )
+    );
+    let patched = assert_status!(patched, StatusCode::OK).json();
+    assert_eq!(patched["enabled"], json!(false));
+
+    let bot = send!(
+        app,
+        post_json_with(
+            "/api/admin/bot-profiles",
+            &json!({"name": "插件机器人", "qq_appid": "1", "qq_app_secret": "s"}),
+            &cookies(&admin_token)
+        )
+    );
+    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
+        .as_i64()
+        .unwrap();
+
+    let blocked = send!(
+        app,
+        post_json_with(
+            "/api/admin/channels",
+            &json!({"hook_type": "feishu", "bot_profile_id": bot_id}),
+            &cookies(&admin_token)
+        )
+    );
+    let blocked = assert_status!(blocked, StatusCode::BAD_REQUEST);
+    assert_eq!(blocked.detail(), "插件未启用");
+
+    let audit: (String,) = sqlx::query_as(
+        "SELECT action FROM admin_audit_logs WHERE action = 'plugin.disable' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("缺少插件停用审计");
+    assert_eq!(audit.0, "plugin.disable");
+
+    let enabled = send!(
+        app,
+        patch_json_with(
+            "/api/admin/plugins/feishu",
+            &json!({"enabled": true}),
+            &cookies(&admin_token)
+        )
+    );
+    let enabled = assert_status!(enabled, StatusCode::OK).json();
+    assert_eq!(enabled["enabled"], json!(true));
 }
 
 // ------------------------------------------------------------------------- 日志

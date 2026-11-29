@@ -154,7 +154,7 @@ export default function ForgotPasswordPage() {
                   onSend={() => void sendCode()}
                 />
                 {sender.notice ? (
-                  <p className="-mt-2 text-xs text-muted-foreground">{sender.notice}</p>
+                  <p className="-mt-2 text-sm text-muted-foreground">{sender.notice}</p>
                 ) : null}
                 <Field data-invalid={Boolean(fieldErrors.password)}>
                   <FieldLabel htmlFor="forgot-password">新密码</FieldLabel>

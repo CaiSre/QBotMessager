@@ -31,7 +31,7 @@ function Metric({ label, value, hint }: { label: string; value: string; hint?: s
       <CardContent className="flex flex-col gap-1">
         <p className="text-sm text-muted-foreground">{label}</p>
         <p className="font-heading text-3xl font-medium tabular-nums tracking-tight">{value}</p>
-        {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
+        {hint ? <p className="text-sm text-muted-foreground">{hint}</p> : null}
       </CardContent>
     </Card>
   );

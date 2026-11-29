@@ -13,6 +13,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  CodeBlock,
+  CodeBlockActions,
+  CodeBlockContent,
+  CodeBlockCopyButton,
+  CodeBlockLine,
+} from "@/components/ui/code-block";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -26,7 +33,8 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { CopyButton, EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
+import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
+import { useHighlightedCode } from "@/hooks/use-highlighted-code";
 import { messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { HOOK_TYPE_LABELS, type Channel, type HookType } from "@/lib/types";
@@ -41,6 +49,29 @@ interface MsgTypeDef {
   contentLabel?: string;
   contentPlaceholder?: string;
   urlLabel?: string;
+}
+
+const CODE_LANGUAGES: Record<string, string> = {
+  curl: "bash",
+  powershell: "powershell",
+  python: "python",
+};
+
+function CodeSample({ code, language }: { code: string; language: string }) {
+  const lines = useHighlightedCode(code, language);
+
+  return (
+    <CodeBlock>
+      <CodeBlockActions>
+        <CodeBlockCopyButton value={code} />
+      </CodeBlockActions>
+      <CodeBlockContent className="max-h-[420px]" wrap>
+        {lines.map((line, index) => (
+          <CodeBlockLine key={index}>{line}</CodeBlockLine>
+        ))}
+      </CodeBlockContent>
+    </CodeBlock>
+  );
 }
 
 const MSG_TYPES: Record<HookType, MsgTypeDef[]> = {
@@ -443,7 +474,7 @@ export default function DebugPage() {
                     </SelectGroup>
                   </SelectContent>
                 </Select>
-                <p className="text-xs text-muted-foreground">
+                <p className="text-sm text-muted-foreground">
                   当前钩子类型还没有通道？先到「机器人」页面新增。
                 </p>
               </div>
@@ -459,7 +490,7 @@ export default function DebugPage() {
                     setResult(null);
                   }}
                 />
-                <p className="text-xs text-muted-foreground">
+                <p className="text-sm text-muted-foreground">
                   令牌只在创建/轮换通道时展示一次，请从当时的窗口复制到这里。
                 </p>
               </div>
@@ -485,7 +516,7 @@ export default function DebugPage() {
                     value={content}
                     onChange={(event) => setContent(event.target.value)}
                   />
-                  <p className="text-xs text-muted-foreground">
+                  <p className="text-sm text-muted-foreground">
                     支持 Markdown；实际渲染取决于钩子适配器与 QQ 消息限制。
                   </p>
                 </div>
@@ -571,9 +602,6 @@ export default function DebugPage() {
             <CardHeader>
               <CardTitle>推送代码</CardTitle>
               <CardDescription>按左侧参数生成，可直接复制到终端执行</CardDescription>
-              <CardAction>
-                <CopyButton value={codeSamples[codeTab] ?? curlCode} />
-              </CardAction>
             </CardHeader>
             <CardContent>
               <Tabs value={codeTab} onValueChange={(value) => setCodeTab(String(value))}>
@@ -584,9 +612,7 @@ export default function DebugPage() {
                 </TabsList>
                 {Object.entries(codeSamples).map(([key, code]) => (
                   <TabsContent key={key} value={key}>
-                    <pre className="max-h-[420px] overflow-auto rounded-2xl bg-muted p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">
-                      <code>{code}</code>
-                    </pre>
+                    <CodeSample code={code} language={CODE_LANGUAGES[key] ?? "text"} />
                   </TabsContent>
                 ))}
               </Tabs>
@@ -610,7 +636,7 @@ export default function DebugPage() {
                     >
                       {result.status === 0 ? "网络异常" : `HTTP ${result.status}`}
                     </Badge>
-                    <span className="text-xs text-muted-foreground">
+                    <span className="text-sm text-muted-foreground">
                       {result.durationMs.toFixed(0)} ms
                     </span>
                   </div>
@@ -619,7 +645,7 @@ export default function DebugPage() {
             </CardHeader>
             <CardContent>
               {result ? (
-                <pre className="max-h-[360px] overflow-auto rounded-2xl bg-muted p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">
+                <pre className="max-h-[360px] overflow-auto rounded-2xl bg-muted p-4 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">
                   <code>{result.body}</code>
                 </pre>
               ) : (
