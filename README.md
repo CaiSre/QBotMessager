@@ -10,7 +10,11 @@
   <a href="https://www.gnu.org/licenses/agpl-3.0"><img alt="License: AGPL v3" src="https://img.shields.io/badge/License-AGPL_v3-blue"></a>
 </p>
 
-<p align="center">面向钉钉、企业微信、飞书与 GitHub 的统一消息接入层：基于 Actix Web 的全 Rust 原生异步架构，单二进制托管静态控制台与 API，Tokio 全异步链路即时完成转换与推送，Access Token 常驻缓存、失效即刷；账号级频控与退避重试保障高峰稳定吞吐，多用户控制台按归属隔离资源，敏感凭据 Fernet 加密入库。</p>
+<p align="center">面向钉钉、企业微信、飞书与 GitHub 的统一消息接入层：可插拔入站插件把各平台的路由、鉴权、验签与响应封装为独立模块；基于 Actix Web 的全 Rust 原生异步架构，单二进制托管静态控制台与 API，Tokio 全异步链路即时完成转换与推送，Access Token 常驻缓存、失效即刷；账号级频控与退避重试保障高峰稳定吞吐，多用户控制台按归属隔离资源，敏感凭据 Fernet 加密入库。</p>
+
+> **核心亮点 · 可插拔式外部接口**
+>
+> 钉钉、企业微信、飞书、GitHub 不再是写死的分支，而是四个独立入站插件。插件自行决定路由形态、请求体上限、凭据提取、签名校验、投递去重与响应体格式；主流程只负责通道鉴权、目标解析、入队与 QQ 推送。所有插件默认安装，可在「插件管理」页独立启停，停用只阻止新请求，不删除通道与历史日志。
 
 ## 目录
 
@@ -32,7 +36,7 @@
 
 ## 功能特性
 
-- **入站插件**：钉钉、企业微信、飞书、GitHub 四个接收入口以内置插件提供，首次启动自动安装；超级管理员可在「插件管理」页单独启停。全局停用只阻止新请求，不删除通道与历史日志。
+- **可插拔式外部接口**：`HookPlugin` 契约把接收入口拆成独立插件，内置钉钉、企业微信、飞书、GitHub 四个插件并随首次启动自动安装；超级管理员可在「插件管理」页独立启停。新增平台只需实现插件契约并注册，无需改 Webhook 主流程、通道 API 或控制台表单。
 - **多钩子类型入站**：`POST /webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu` 直接接受三个钩子类型的原始消息参数；GitHub 使用 `POST /webhook/github/{token}`，并校验 `X-Hub-Signature-256` 签名。
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
@@ -72,7 +76,7 @@
 Rust (Actix Web) :3000
   ├─ /            静态产物（Next.js 静态导出，SPA 回退）
   ├─ /api/*       认证与管理接口
-  ├─ /webhook/*   钩子类型入站
+  ├─ /webhook/*   插件化入站（钉钉 / 企业微信 / 飞书 / GitHub）
   └─ 进程内 worker ──▶ QQ 机器人
       │
       ▼
@@ -82,6 +86,19 @@ MySQL 8.4（业务表 + apalis 队列表）
 - 启动时执行 `sqlx::migrate!` 内嵌迁移（幂等），无需额外迁移容器或命令。
 - Webhook 只做校验与入队，worker 按机器人频控节奏发送并写入推送日志；幂等守卫同样落在 MySQL 表，全链路无外部中间件。
 - 启动时执行幂等引导：超管已存在则跳过；提供 `QQ_APPID` / `QQ_APP_SECRET` 时导入默认机器人，不覆盖已有配置。接入通道需在控制台创建（令牌只在创建时展示一次）。
+
+### 插件模型
+
+插件在编译期注册，`plugins` 表只保存安装与启停状态，元数据始终来自代码，避免双份配置漂移。每个插件自行负责：
+
+- **入口路由**：`/webhook/{plugin_id}` 或带路径凭据的 `/webhook/{plugin_id}/{token}`。
+- **请求处理**：请求体上限、事件头、投递 ID 与防重放策略。
+- **安全校验**：签名/URL 校验，以及通道级密钥的生成、加密存储与轮换。
+- **协议适配**：原始负载 → 统一消息，复用 `adapters` 的解析实现。
+- **响应契约**：返回各平台要求的响应体形状。
+- **队列策略**：队列积压时返回 503 让推送方重试，或同步降级避免事件丢失。
+
+Webhook 主流程只保留与平台无关的步骤：注册表查找、插件启用门禁、通道 token 鉴权、目标解析、入队与 QQ 推送。新增平台时实现 `HookPlugin` 并在注册表登记即可，启动播种会自动安装为默认插件。
 
 ## 快速开始
 
@@ -218,9 +235,10 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 ### 创建机器人与通道
 
-1. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控与 token 按 AppID 共享。
-2. 在同一页新增通道，选择钩子类型并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token 与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；创建时还会生成 Secret，需填到 GitHub 的 Secret 字段。
-3. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置。
+1. 在「插件管理」页确认目标插件已启用。插件停用时，该类型全部通道停止接收新请求；重新启用后立即恢复，通道与历史日志不会丢失。
+2. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控与 token 按 AppID 共享。
+3. 在同一页新增通道，选择插件（钩子类型）并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token 与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；创建时还会生成 Secret，需填到 GitHub 的 Secret 字段。
+4. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置。
 
 ### 发送 Webhook
 
@@ -255,8 +273,8 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | 分组 | 路径 | 说明 |
 |---|---|---|
 | 健康检查 | `GET /healthz`、`GET /readyz` | 存活与就绪探针（含数据库连通性） |
-| 数据面 | `POST /webhook/{hook_type}` | `dingtalk` / `wecom` / `feishu` |
-| | `POST /webhook/github/{token}` | GitHub Webhook，校验 `X-Hub-Signature-256` |
+| 数据面 | `POST /webhook/{plugin_id}` | 插件化入站；内置 `dingtalk` / `wecom` / `feishu` |
+| | `POST /webhook/{plugin_id}/{token}` | 路径凭据插件；内置 GitHub，校验 `X-Hub-Signature-256` |
 | 认证 | `GET /api/auth/providers` | 注册开关、可用登录方式与邮件验证码开关（公开） |
 | | `POST /api/auth/login`、`/logout`、`/register` | 用户名或邮箱密码登录、退出、邀请码注册（配置 SMTP 后需邮箱验证码） |
 | | `POST /api/auth/email-code`、`/password/reset` | 发送注册/找回密码验证码、用验证码重置密码；注册发码需邀请码 |
@@ -330,7 +348,7 @@ bun run build
 │   ├── migrations/         sqlx 迁移（编译期内嵌，启动时执行）
 │   └── tests/              认证 / 管理 / Webhook / 启动引导 / 数据保留集成测试
 ├── web/                    Next.js 控制台（静态导出）
-│   ├── app/(console)/      概览 / 机器人 / 插件 / 日志 / 系统设置 / 用户 / 安全
+│   ├── app/(console)/      概览 / 机器人 / 插件管理 / 日志 / 系统设置 / 用户 / 安全
 │   └── lib/                类型、请求封装、通行密钥
 ├── Dockerfile              Bun 构建 → Rust musl 静态二进制 → Alpine 运行时
 └── docker-compose.yml
@@ -353,6 +371,7 @@ bun run build
 
 ## 已知限制
 
+- 插件为编译期内置，运行期不加载第三方动态库；新增平台需随版本编译并重新部署。
 - 附件（图片 / 文件 / 语音）不会下发到 QQ：需要先调用 QQ 富媒体上传接口，当前未实现。
 - 飞书新版 schema 2.0 卡片的 `card.body.elements` 未解析（旧版 `card.elements` 正常）。
 - 钉钉 `audio` / `file` / `picture` 类型未支持。
