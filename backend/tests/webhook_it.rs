@@ -78,6 +78,9 @@ async fn test_pool() -> MySqlPool {
                 .run(&pool)
                 .await
                 .expect("执行数据库迁移失败");
+            qbotmessager::plugins::install_builtins(&pool)
+                .await
+                .expect("播种内置插件失败");
         })
         .await;
     MySqlPoolOptions::new()
@@ -1093,6 +1096,41 @@ async fn github_without_path_token_is_rejected() {
             .unwrap_or_default()
             .contains("webhook/github/{token}")
     );
+}
+
+#[actix_web::test]
+async fn disabled_plugin_rejects_requests_until_enabled() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "feishu").await;
+
+    sqlx::query("UPDATE plugins SET enabled = FALSE WHERE id = 'feishu'")
+        .execute(&fixture.pool)
+        .await
+        .expect("停用飞书插件失败");
+
+    let body = json!({"msg_type": "text", "content": {"text": "插件停用测试"}});
+    let reply = send!(
+        app,
+        webhook_request("/webhook/feishu", &body, &token)
+    );
+    let reply = assert_status!(reply, StatusCode::NOT_FOUND);
+    assert_eq!(reply.json()["code"], json!(404));
+    assert_eq!(reply.json()["msg"], json!("插件未启用"));
+
+    sqlx::query("UPDATE plugins SET enabled = TRUE WHERE id = 'feishu'")
+        .execute(&fixture.pool)
+        .await
+        .expect("启用飞书插件失败");
+
+    let reply = send!(
+        app,
+        webhook_request("/webhook/feishu", &body, &token)
+    );
+    assert_status!(reply, StatusCode::OK);
 }
 
 #[actix_web::test]

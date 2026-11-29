@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod markdown;
+pub mod plugins;
 pub mod renderer;
 pub mod services;
 pub mod state;

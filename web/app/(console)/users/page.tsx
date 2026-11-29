@@ -226,10 +226,10 @@ export default function UsersPage() {
                           <p className="text-sm font-medium">
                             {user.name || user.email.split("@")[0]}
                             {user.id === me.id ? (
-                              <span className="ml-2 text-xs text-muted-foreground">（我）</span>
+                              <span className="ml-2 text-sm text-muted-foreground">（我）</span>
                             ) : null}
                           </p>
-                          <p className="text-xs text-muted-foreground">{user.email}</p>
+                          <p className="text-sm text-muted-foreground">{user.email}</p>
                         </div>
                       </TableCell>
                       <TableCell>
@@ -308,7 +308,7 @@ export default function UsersPage() {
                       <TableRow key={invite.id}>
                         <TableCell>
                           <div className="flex items-center gap-1">
-                            <code className="text-xs">{invite.code}</code>
+                            <code className="text-sm">{invite.code}</code>
                             <CopyButton value={invite.code} />
                           </div>
                         </TableCell>
@@ -391,7 +391,7 @@ export default function UsersPage() {
                 onChange={(value) => setEditStatus(value)}
               />
               {editing && editing.id === me.id ? (
-                <p className="text-xs text-muted-foreground">不能修改自己的角色与账号状态。</p>
+                <p className="text-sm text-muted-foreground">不能修改自己的角色与账号状态。</p>
               ) : null}
               <div className="flex justify-end gap-2">
                 <Button type="button" variant="outline" onClick={() => setEditing(null)}>

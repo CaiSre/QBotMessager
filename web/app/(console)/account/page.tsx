@@ -305,7 +305,7 @@ export default function AccountPage() {
                       }}
                     />
                     {changeEmailCodeSender.notice ? (
-                      <p className="-mt-2 text-xs text-muted-foreground">
+                      <p className="-mt-2 text-sm text-muted-foreground">
                         {changeEmailCodeSender.notice}
                       </p>
                     ) : null}
@@ -371,7 +371,7 @@ export default function AccountPage() {
                     }
                   />
                   {emailCodeSender.notice ? (
-                    <p className="-mt-2 text-xs text-muted-foreground">
+                    <p className="-mt-2 text-sm text-muted-foreground">
                       {emailCodeSender.notice}
                     </p>
                   ) : null}

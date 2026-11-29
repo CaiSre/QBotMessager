@@ -14,18 +14,6 @@ pub const ROLES: [&str; 2] = [ROLE_SUPER_ADMIN, ROLE_USER];
 pub const STATUS_ACTIVE: &str = "active";
 pub const STATUS_DISABLED: &str = "disabled";
 
-pub const HOOK_TYPE_DINGTALK: &str = "dingtalk";
-pub const HOOK_TYPE_WECOM: &str = "wecom";
-pub const HOOK_TYPE_FEISHU: &str = "feishu";
-pub const HOOK_TYPE_GITHUB: &str = "github";
-/// 全部合法钩子类型。
-pub const HOOK_TYPES: [&str; 4] = [
-    HOOK_TYPE_DINGTALK,
-    HOOK_TYPE_WECOM,
-    HOOK_TYPE_FEISHU,
-    HOOK_TYPE_GITHUB,
-];
-
 /// 账号。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct User {
@@ -189,6 +177,21 @@ pub struct Channel {
     pub created_at: NaiveDateTime,
 }
 
+/// 入站插件安装状态。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PluginRow {
+    /// 插件 ID，与代码注册表一致。
+    pub id: String,
+    /// 来源：目前只有 `builtin`。
+    pub source: String,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 安装时间。
+    pub installed_at: NaiveDateTime,
+    /// 最近更新时间。
+    pub updated_at: NaiveDateTime,
+}
+
 /// 推送日志（审计）。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PushLog {
@@ -330,11 +333,6 @@ mod tests {
         assert_eq!(ROLE_USER, "user");
         assert_eq!(STATUS_ACTIVE, "active");
         assert_eq!(STATUS_DISABLED, "disabled");
-        assert_eq!(HOOK_TYPE_DINGTALK, "dingtalk");
-        assert_eq!(HOOK_TYPE_WECOM, "wecom");
-        assert_eq!(HOOK_TYPE_FEISHU, "feishu");
-        assert_eq!(HOOK_TYPE_GITHUB, "github");
         assert_eq!(ROLES.len(), 2);
-        assert_eq!(HOOK_TYPES.len(), 4);
     }
 }

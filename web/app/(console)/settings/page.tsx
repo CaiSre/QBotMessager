@@ -135,7 +135,7 @@ export default function SettingsPage() {
         >
           <FieldContent>
             <FieldTitle>{item.label}</FieldTitle>
-            <FieldDescription className="text-xs">{item.description}</FieldDescription>
+            <FieldDescription className="text-sm">{item.description}</FieldDescription>
           </FieldContent>
           <Switch
             checked={Boolean(value)}
@@ -213,7 +213,7 @@ export default function SettingsPage() {
             onChange={(event) => update(item.key, event.target.value)}
           />
         )}
-        <FieldDescription className="text-xs">{item.description}</FieldDescription>
+        <FieldDescription className="text-sm">{item.description}</FieldDescription>
       </Field>
     );
   }

@@ -1,0 +1,44 @@
+//! 企业微信入站插件。
+
+use actix_web::HttpResponse;
+use actix_web::http::StatusCode;
+use serde_json::Value;
+
+use super::{
+    HookPlugin, Inbound, PluginMeta, QueueFullPolicy, simple_response, standard_delivery_id,
+};
+use crate::adapters::{Adapter, AdapterError, UnifiedMessage, WeComAdapter};
+
+static META: PluginMeta = PluginMeta {
+    id: "wecom",
+    name: "企业微信",
+    description: "接收企业微信群机器人消息并转换为 QQ 推送。",
+    version: env!("CARGO_PKG_VERSION"),
+    token_in_path: false,
+    replay_guard: false,
+    queue_full: QueueFullPolicy::Reject503,
+    default_enabled: true,
+    channel_fields: &[],
+    path_hint: None,
+};
+
+/// 企业微信入站插件。
+pub struct WeComPlugin;
+
+impl HookPlugin for WeComPlugin {
+    fn meta(&self) -> &'static PluginMeta {
+        &META
+    }
+
+    fn parse(&self, payload: &Value, event: &str) -> Result<UnifiedMessage, AdapterError> {
+        WeComAdapter::new().parse(payload, event)
+    }
+
+    fn delivery_id(&self, _ctx: &Inbound<'_>, payload: &Value) -> Option<String> {
+        standard_delivery_id(payload)
+    }
+
+    fn respond(&self, status: StatusCode, errcode: u16, errmsg: &str) -> HttpResponse {
+        simple_response(status, errcode, errmsg)
+    }
+}

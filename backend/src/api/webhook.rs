@@ -1,11 +1,11 @@
 //! Webhook 接收端点（`/webhook`）。
 //!
 //! 端点清单：
-//! - `POST /webhook/{hook_type}` —— `hook_type ∈ {dingtalk,wecom,feishu,github}`
-//! - `POST /webhook/github/{token}` —— GitHub 专用（token 在路径）
+//! - `POST /webhook/{plugin_id}` —— 路径凭据不在 URL 的插件
+//! - `POST /webhook/{plugin_id}/{token}` —— 路径凭据插件（GitHub）
 //!
-//! 行为要点：请求体上限、token 提取顺序、
-//! GitHub 签名校验、钩子响应体形状、队列优先与同步降级。
+//! 插件注册表决定路由形态、鉴权、验签、响应体与投递 ID；本模块只保留
+//! 通用流程：令牌提取、通道查找、读体、目标解析、入队与同步降级。
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -14,21 +14,16 @@ use actix_web::http::StatusCode;
 use actix_web::http::header::{AUTHORIZATION, CONTENT_LENGTH};
 use actix_web::{HttpRequest, HttpResponse, web};
 use dashmap::DashMap;
-use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
-use sha2::Sha256;
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::adapters::{
-    Adapter, AdapterError, DingTalkAdapter, FeishuAdapter, GitHubAdapter, UnifiedMessage,
-    WeComAdapter,
-};
+use crate::adapters::AdapterError;
 use crate::crypto::{decrypt_secret, hash_token};
-use crate::db::models::{BotProfile, Channel, HOOK_TYPE_GITHUB, HOOK_TYPES};
+use crate::db::models::{BotProfile, Channel};
 use crate::db::queries;
 use crate::error::AppError;
 use crate::markdown::truncate;
+use crate::plugins::{self, Inbound, QueueFullPolicy};
 use crate::renderer::{MSG_TYPE_MARKDOWN, QqPayload, render_qq_with_limits};
 use crate::services::push::{PushJob, execute_push};
 use crate::services::qq::QqTarget;
@@ -37,12 +32,6 @@ use crate::state::AppState;
 
 /// 默认目标数量上限。
 const MAX_FANOUT: usize = 50;
-/// 钩子事件头。
-const GITHUB_EVENT_HEADER: &str = "X-GitHub-Event";
-/// 钩子投递 ID 头。
-const GITHUB_DELIVERY_HEADER: &str = "X-GitHub-Delivery";
-/// GitHub 签名头。
-const GITHUB_SIGNATURE_HEADER: &str = "X-Hub-Signature-256";
 /// Webhook 凭据头。
 const WEBHOOK_TOKEN_HEADER: &str = "X-Webhook-Token";
 /// 推送调试标记头：存在时来源标注固定为「推送调试」。
@@ -54,87 +43,83 @@ const DEBUG_PUSH_SOURCE: &str = "推送调试";
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/webhook")
-            .route("/github/{token}", web::post().to(github_webhook))
-            .route("/{hook_type}", web::post().to(receive_webhook)),
+            .route("/{plugin_id}/{token}", web::post().to(receive_with_token))
+            .route("/{plugin_id}", web::post().to(receive_without_token)),
     );
 }
 
 // --------------------------------------------------------------------- 处理器
 
-/// `POST /webhook/{hook_type}`
-async fn receive_webhook(
+/// `POST /webhook/{plugin_id}`
+async fn receive_without_token(
     path: web::Path<String>,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Payload,
 ) -> Result<HttpResponse, AppError> {
-    let hook_type = path.into_inner();
-    if !HOOK_TYPES.contains(&hook_type.as_str()) {
-        // 路径段来自外部输入，不回显以避免反射型注入。
-        return Ok(hook_type_response(
-            &hook_type,
-            StatusCode::NOT_FOUND,
-            404,
-            "未知钩子类型",
-        ));
-    }
-    if hook_type == HOOK_TYPE_GITHUB {
-        return Ok(hook_type_response(
-            &hook_type,
-            StatusCode::NOT_FOUND,
-            404,
-            "GitHub 通道请使用 /webhook/github/{token}",
-        ));
-    }
-    receive(&req, &state, body, &hook_type, None).await
+    let plugin_id = path.into_inner();
+    receive(&req, &state, body, &plugin_id, None).await
 }
 
-/// `POST /webhook/github/{token}`
-async fn github_webhook(
-    path: web::Path<String>,
+/// `POST /webhook/{plugin_id}/{token}`
+async fn receive_with_token(
+    path: web::Path<(String, String)>,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Payload,
 ) -> Result<HttpResponse, AppError> {
-    let token = path.into_inner();
-    receive(&req, &state, body, HOOK_TYPE_GITHUB, Some(&token)).await
+    let (plugin_id, token) = path.into_inner();
+    receive(&req, &state, body, &plugin_id, Some(&token)).await
 }
 
 // ------------------------------------------------------------------ 核心流程
 
-/// Webhook 主流程；`path_token` 仅 GitHub 路径路由提供。
+/// Webhook 主流程；`path_token` 仅路径凭据插件提供。
 async fn receive(
     req: &HttpRequest,
     state: &AppState,
     body: web::Payload,
-    hook_type: &str,
+    plugin_id: &str,
     path_token: Option<&str>,
 ) -> Result<HttpResponse, AppError> {
-    let settings = state.settings().clone();
-    let limit = if hook_type == HOOK_TYPE_GITHUB {
-        settings.github_max_body_bytes()
-    } else {
-        settings.max_body_bytes()
+    let Some(plugin) = plugins::registry().get(plugin_id) else {
+        return Ok(plugins::unknown_plugin_response());
     };
+    let meta = plugin.meta();
+
+    if meta.token_in_path {
+        let present = path_token
+            .map(str::trim)
+            .is_some_and(|token| !token.is_empty());
+        if !present {
+            return Ok(plugin.respond(
+                StatusCode::NOT_FOUND,
+                404,
+                meta.path_hint.unwrap_or("缺少 webhook token"),
+            ));
+        }
+    } else if path_token.is_some() {
+        return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "该插件不接受路径凭据"));
+    }
+
+    if !queries::plugins::is_enabled(&state.pool, meta.id).await? {
+        return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "插件未启用"));
+    }
+
+    let settings = state.settings().clone();
 
     // 鉴权先于读体：缺乏凭据的请求在消耗内存读体之前就被拒绝；
     // GitHub 的签名校验依赖原始请求体，仍保持在读体之后。
     let token = extract_token(req, path_token, settings.webhook_allow_query_token());
     if token.is_empty() {
-        return Ok(hook_type_response(
-            hook_type,
-            StatusCode::UNAUTHORIZED,
-            401,
-            "缺少 webhook token",
-        ));
+        return Ok(plugin.respond(StatusCode::UNAUTHORIZED, 401, "缺少 webhook token"));
     }
 
     let Some(channel) =
-        queries::channels::find_enabled_for_hook_type(&state.pool, hook_type, &hash_token(&token))
+        queries::channels::find_enabled_for_hook_type(&state.pool, meta.id, &hash_token(&token))
             .await?
     else {
-        return Ok(hook_type_response(
-            hook_type,
+        return Ok(plugin.respond(
             StatusCode::UNAUTHORIZED,
             401,
             "token 无效或通道已停用",
@@ -142,6 +127,7 @@ async fn receive(
     };
 
     // 先看 Content-Length，避免把明显超限的请求体读进内存。
+    let limit = plugin.body_limit(&settings);
     if let Some(declared) = req
         .headers()
         .get(CONTENT_LENGTH)
@@ -151,55 +137,34 @@ async fn receive(
             .parse::<u64>()
             .is_ok_and(|length| length > limit as u64)
     {
-        return Ok(hook_type_response(
-            hook_type,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            413,
-            "请求体过大",
-        ));
+        return Ok(plugin.respond(StatusCode::PAYLOAD_TOO_LARGE, 413, "请求体过大"));
     }
 
     let raw = match body.to_bytes_limited(limit).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => {
-            return Ok(hook_type_response(
-                hook_type,
-                StatusCode::BAD_REQUEST,
-                400,
-                "请求体读取失败",
-            ));
+            return Ok(plugin.respond(StatusCode::BAD_REQUEST, 400, "请求体读取失败"));
         }
         Err(_) => {
-            return Ok(hook_type_response(
-                hook_type,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                413,
-                "请求体过大",
-            ));
+            return Ok(plugin.respond(StatusCode::PAYLOAD_TOO_LARGE, 413, "请求体过大"));
         }
     };
 
-    if hook_type == HOOK_TYPE_GITHUB
-        && let Some((status, message)) =
-            verify_github_signature(&channel, req, &raw, state.config.app_secret_key.as_deref())
-    {
-        return Ok(hook_type_response(
-            hook_type,
-            status,
-            status.as_u16(),
-            message,
-        ));
+    let inbound = Inbound {
+        req,
+        raw: &raw,
+        channel: &channel,
+        settings: &settings,
+        secret_key: state.config.app_secret_key.as_deref(),
+    };
+    if let Err(reject) = plugin.verify(&inbound) {
+        return Ok(plugin.respond(reject.status, reject.errcode, &reject.message));
     }
 
-    if hook_type == HOOK_TYPE_GITHUB
+    if meta.replay_guard
         && let Some((status, message)) = reject_replayed_delivery(&channel, req)
     {
-        return Ok(hook_type_response(
-            hook_type,
-            status,
-            status.as_u16(),
-            message,
-        ));
+        return Ok(plugin.respond(status, status.as_u16(), message));
     }
 
     let payload: Value = if raw.is_empty() {
@@ -208,8 +173,7 @@ async fn receive(
         match serde_json::from_slice(&raw) {
             Ok(payload) => payload,
             Err(_) => {
-                return Ok(hook_type_response(
-                    hook_type,
+                return Ok(plugin.respond(
                     StatusCode::BAD_REQUEST,
                     400,
                     "请求体不是合法 JSON",
@@ -220,47 +184,28 @@ async fn receive(
 
     let Some(bot) = queries::bots::find_enabled_by_id(&state.pool, channel.bot_profile_id).await?
     else {
-        return Ok(hook_type_response(
-            hook_type,
+        return Ok(plugin.respond(
             StatusCode::BAD_GATEWAY,
             502,
             "机器人配置不可用",
         ));
     };
 
-    let event = if hook_type == HOOK_TYPE_GITHUB {
-        req.headers()
-            .get(GITHUB_EVENT_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-    } else {
-        ""
-    };
-    let message = match parse_message(hook_type, &payload, event) {
+    let event = plugin.event(req).unwrap_or_default();
+    let message = match plugin.parse(&payload, &event) {
         Ok(message) => message,
         Err(AdapterError::Ignored(reason)) => {
             // 未订阅的事件按成功确认，避免钩子判定投递失败并重试。
-            return Ok(hook_type_response(
-                hook_type,
-                StatusCode::OK,
-                0,
-                reason.0.as_str(),
-            ));
+            return Ok(plugin.respond(StatusCode::OK, 0, reason.0.as_str()));
         }
         Err(AdapterError::Payload(reason)) => {
-            return Ok(hook_type_response(
-                hook_type,
-                StatusCode::BAD_REQUEST,
-                400,
-                reason.0.as_str(),
-            ));
+            return Ok(plugin.respond(StatusCode::BAD_REQUEST, 400, reason.0.as_str()));
         }
     };
 
     let targets = resolve_targets(&payload, &bot);
     if targets.is_empty() {
-        return Ok(hook_type_response(
-            hook_type,
+        return Ok(plugin.respond(
             StatusCode::BAD_REQUEST,
             400,
             "未指定推送目标且机器人未配置默认目标",
@@ -268,8 +213,7 @@ async fn receive(
     }
 
     if decrypt_secret(&bot.qq_app_secret, state.config.app_secret_key.as_deref()).is_err() {
-        return Ok(hook_type_response(
-            hook_type,
+        return Ok(plugin.respond(
             StatusCode::BAD_GATEWAY,
             502,
             "机器人密钥无法解密，请检查 APP_SECRET_KEY",
@@ -309,29 +253,32 @@ async fn receive(
     };
 
     if let Some(queue) = state.queue.as_ref() {
-        let delivery = delivery_id(hook_type, req, &payload);
+        let delivery = plugin.delivery_id(
+            &Inbound {
+                req,
+                raw: &raw,
+                channel: &channel,
+                settings: &settings,
+                secret_key: state.config.app_secret_key.as_deref(),
+            },
+            &payload,
+        );
         // 通道并入去重键：同一条钩子投递可配置到多个通道，各通道独立计数。
-        let job_id = dedupe_key(hook_type, channel.id, delivery.as_deref(), &request_id);
+        let job_id = dedupe_key(meta.id, channel.id, delivery.as_deref(), &request_id);
         match queue.enqueue(job.clone(), &job_id).await {
             Ok(false) => {
-                return Ok(hook_type_response(
-                    hook_type,
-                    StatusCode::OK,
-                    0,
-                    "重复投递，已忽略",
-                ));
+                return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
             }
-            Ok(true) => return Ok(hook_type_response(hook_type, StatusCode::OK, 0, "ok")),
+            Ok(true) => return Ok(plugin.respond(StatusCode::OK, 0, "ok")),
             Err(QueueError::Full(_) | QueueError::OwnerFull(_)) => {
                 tracing::warn!(
-                    hook_type,
+                    plugin_id,
                     request_id = %request_id,
                     "推送队列积压，拒绝入队"
                 );
-                // 其他钩子类型会重试失败投递；GitHub 不会，改走同步发送避免事件丢失。
-                if hook_type != HOOK_TYPE_GITHUB {
-                    return Ok(hook_type_response(
-                        hook_type,
+                // 不重试的插件改走同步发送，避免事件丢失。
+                if meta.queue_full == QueueFullPolicy::Reject503 {
+                    return Ok(plugin.respond(
                         StatusCode::SERVICE_UNAVAILABLE,
                         503,
                         "推送队列繁忙，请稍后重试",
@@ -341,7 +288,7 @@ async fn receive(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    hook_type,
+                    plugin_id,
                     request_id = %request_id,
                     "推送队列不可用，改为同步发送"
                 );
@@ -363,7 +310,7 @@ async fn receive(
     .await;
     let failures = outcome.failed();
     if failures.is_empty() {
-        return Ok(hook_type_response(hook_type, StatusCode::OK, 0, "ok"));
+        return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
     }
     // 具体失败原因只进日志与 push_logs（execute_push 已落库），对外固定文案。
     tracing::warn!(failures = ?failures, request_id = %request_id, "同步推送存在失败");
@@ -372,12 +319,7 @@ async fn receive(
     } else {
         "部分目标推送失败"
     };
-    Ok(hook_type_response(
-        hook_type,
-        StatusCode::BAD_GATEWAY,
-        502,
-        message,
-    ))
+    Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, message))
 }
 
 // ------------------------------------------------------------------ 辅助函数
@@ -413,31 +355,6 @@ fn with_push_source(
         ),
         ..payload
     }
-}
-
-/// 钩子类型响应体。
-fn hook_type_response(
-    hook_type: &str,
-    status: StatusCode,
-    errcode: u16,
-    errmsg: &str,
-) -> HttpResponse {
-    let body = if hook_type == HOOK_TYPE_GITHUB {
-        if errcode == 0 {
-            json!({"ok": true})
-        } else {
-            json!({"ok": false, "error": errmsg})
-        }
-    } else if hook_type == "feishu" {
-        if errcode == 0 {
-            json!({"code": 0, "msg": "success", "data": {}})
-        } else {
-            json!({"code": errcode, "msg": errmsg, "data": {"error": errmsg}})
-        }
-    } else {
-        json!({"errcode": errcode, "errmsg": errmsg})
-    };
-    HttpResponse::build(status).json(body)
 }
 
 /// 提取 webhook token：路径 > `X-Webhook-Token` > Bearer > （可选）查询参数。
@@ -476,86 +393,6 @@ fn extract_token(req: &HttpRequest, path_token: Option<&str>, allow_query: bool)
         return value.into_owned();
     }
     String::new()
-}
-
-/// 校验 GitHub `X-Hub-Signature-256`；通过时返回 `None`。
-fn verify_github_signature(
-    channel: &Channel,
-    req: &HttpRequest,
-    raw: &[u8],
-    key: Option<&str>,
-) -> Option<(StatusCode, &'static str)> {
-    let stored = channel
-        .extra
-        .as_ref()
-        .and_then(|extra| extra.get("secret_cipher"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if stored.is_empty() {
-        return Some((StatusCode::UNAUTHORIZED, "通道未配置签名密钥"));
-    }
-    let secret = match decrypt_secret(stored, key) {
-        Ok(secret) => secret,
-        Err(_) => {
-            return Some((
-                StatusCode::BAD_GATEWAY,
-                "签名密钥无法解密，请检查 APP_SECRET_KEY",
-            ));
-        }
-    };
-
-    let header = req
-        .headers()
-        .get(GITHUB_SIGNATURE_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim();
-    if !header.starts_with("sha256=") {
-        return Some((StatusCode::UNAUTHORIZED, "缺少 X-Hub-Signature-256 签名"));
-    }
-
-    let mut mac = match Hmac::<Sha256>::new_from_slice(secret.as_bytes()) {
-        Ok(mac) => mac,
-        Err(_) => {
-            return Some((
-                StatusCode::BAD_GATEWAY,
-                "签名密钥无法解密，请检查 APP_SECRET_KEY",
-            ));
-        }
-    };
-    mac.update(raw);
-    let expected = format!("sha256={}", hex_lower(&mac.finalize().into_bytes()));
-    if expected.as_bytes().ct_eq(header.as_bytes()).unwrap_u8() != 1 {
-        return Some((StatusCode::UNAUTHORIZED, "签名不匹配"));
-    }
-    None
-}
-
-/// 小写十六进制编码。
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// 按钩子类型构造适配器并解析负载。
-fn parse_message(
-    hook_type: &str,
-    payload: &Value,
-    event: &str,
-) -> Result<UnifiedMessage, AdapterError> {
-    match hook_type {
-        "dingtalk" => DingTalkAdapter::new().parse(payload, event),
-        "wecom" => WeComAdapter::new().parse(payload, event),
-        "feishu" => FeishuAdapter::new().parse(payload, event),
-        HOOK_TYPE_GITHUB => GitHubAdapter::new().parse(payload, event),
-        _ => Err(AdapterError::payload(format!("未知钩子类型：{hook_type}"))),
-    }
 }
 
 /// 请求体优先，缺省使用机器人的默认目标。
@@ -609,40 +446,12 @@ fn resolve_targets(payload: &Value, bot: &BotProfile) -> Vec<QqTarget> {
         .unwrap_or_default()
 }
 
-/// 钩子投递 ID，用于队列去重与防重放。
-fn delivery_id(hook_type: &str, req: &HttpRequest, payload: &Value) -> Option<String> {
-    if hook_type == HOOK_TYPE_GITHUB {
-        return req
-            .headers()
-            .get(GITHUB_DELIVERY_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-    }
-    if hook_type == "feishu" {
-        return payload
-            .get("header")
-            .and_then(|header| header.get("event_id"))
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-    }
-    for key in ["msgid", "msg_id"] {
-        if let Some(value) = payload.get(key).and_then(Value::as_str)
-            && !value.is_empty()
-        {
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
-/// GitHub 防重放窗口；窗口内同一条投递只会被处理一次。
+/// 防重放窗口；窗口内同一条投递只会被处理一次。
 const REPLAY_WINDOW: Duration = Duration::from_secs(3600);
 /// 防重放表的容量上限，超过后批量清理过期项（参照 AttemptLimiter 的 MAX_KEYS）。
 const MAX_DELIVERIES: usize = 4096;
 
-/// GitHub 投递 GUID 的进程内防重放记录。
+/// 投递 GUID 的进程内防重放记录。
 ///
 /// 记录仅存在于进程内存：重启后失效，是可接受的折衷——GitHub 官方确认
 /// redeliver 才会复用 GUID，重放攻击不得不用同签名重发旧 GUID，
@@ -661,7 +470,7 @@ fn reject_replayed_delivery(
 ) -> Option<(StatusCode, &'static str)> {
     let delivery = req
         .headers()
-        .get(GITHUB_DELIVERY_HEADER)
+        .get("X-GitHub-Delivery")
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .unwrap_or("");

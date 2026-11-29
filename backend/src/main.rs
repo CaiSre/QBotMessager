@@ -51,6 +51,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     qbotmessager::db::migrator().run(&pool).await?;
 
+    let installed = qbotmessager::plugins::install_builtins(&pool).await?;
+    if installed > 0 {
+        tracing::info!(installed, "已安装内置入站插件");
+    }
+
     let mut runtime = RuntimeSettings::new(config.app_secret_key.clone());
     runtime.load(&pool).await?;
 

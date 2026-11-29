@@ -404,18 +404,18 @@ function SecurityPageInner() {
                     {providerList.map((provider) => (
                       <TableRow key={provider.id}>
                         <TableCell>
-                          <code className="text-xs">{provider.key}</code>
+                          <code className="text-sm">{provider.key}</code>
                         </TableCell>
                         <TableCell>{provider.display_name}</TableCell>
                         <TableCell>
-                          <span className="block max-w-56 truncate text-xs">
+                          <span className="block max-w-56 truncate text-sm">
                             {provider.client_id}
                           </span>
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center gap-1">
                             <span
-                              className="min-w-0 max-w-56 truncate text-xs"
+                              className="min-w-0 max-w-56 truncate text-sm"
                               title={`${origin}/api/auth/oauth/${provider.key}/callback`}
                             >
                               {origin}/api/auth/oauth/{provider.key}/callback

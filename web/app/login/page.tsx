@@ -108,7 +108,7 @@ export default function LoginPage() {
                   <div className="flex items-center justify-between">
                     <FieldLabel htmlFor="password">密码</FieldLabel>
                     <Link
-                      className="text-xs text-muted-foreground hover:text-foreground hover:underline"
+                      className="text-sm text-muted-foreground hover:text-foreground hover:underline"
                       href="/forgot-password"
                     >
                       忘记密码？
@@ -149,7 +149,7 @@ export default function LoginPage() {
 
             {meta.data && meta.data.oauth_providers.length > 0 ? (
               <div className="flex flex-col gap-2">
-                <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                <div className="flex items-center gap-3 text-sm text-muted-foreground">
                   <span className="h-px flex-1 bg-border" />
                   第三方登录
                   <span className="h-px flex-1 bg-border" />

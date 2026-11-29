@@ -10,7 +10,7 @@
   <a href="https://www.gnu.org/licenses/agpl-3.0"><img alt="License: AGPL v3" src="https://img.shields.io/badge/License-AGPL_v3-blue"></a>
 </p>
 
-<p align="center">面向钉钉、企业微信、飞书与 GitHub 的统一消息接入层：基于 Actix Web 的全 Rust 原生异步架构，单二进制托管静态控制台与 API，Tokio 全异步链路即时完成转换与推送，Access Token 常驻缓存、失效即刷；账号级频控与退避重试保障高峰稳定吞吐，多用户控制台按归属隔离资源，敏感凭据 Fernet 加密入库。</p>
+<p align="center">统一的插件化消息接入层：外部平台以独立入站插件接入，插件自行定义路由、鉴权、验签、响应与队列策略。全 Rust 原生异步架构（Actix Web + Tokio），单二进制托管 API 与控制台；Access Token 常驻缓存，账号级频控与退避重试，多用户资源隔离，敏感凭据 Fernet 加密入库。</p>
 
 ## 目录
 
@@ -32,21 +32,22 @@
 
 ## 功能特性
 
-- **多钩子类型入站**：`POST /webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu` 直接接受三个钩子类型的原始消息参数；GitHub 使用 `POST /webhook/github/{token}`，并校验 `X-Hub-Signature-256` 签名。
+- **可插拔外部接口**：`HookPlugin` 负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；主流程只做通道鉴权、目标解析、入队与 QQ 推送。新增平台只需实现契约并注册，无需改 Webhook 主流程、通道 API 或控制台表单。
+- **内置插件**：钉钉、企业微信、飞书、GitHub 四个插件随首次启动自动安装，超级管理员可在「插件管理」页独立启停；停用只阻止新请求，不删除通道与历史日志。入口分别为 `/webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu` 与 `/webhook/github/{token}`，GitHub 强制校验 `X-Hub-Signature-256`。
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
   - 企业微信：text / markdown / markdown_v2 / news / image / file / voice / template_card
   - 飞书：text / post / image / share_chat / interactive
   - GitHub：全部事件类型；ping / push / pull_request / issues / release / workflow_run / workflow_job 使用专门格式，其余事件使用通用格式
 - **QQ 推送**：支持 `msg_type=0` 纯文本与 `msg_type=2` Markdown，支持用户与群目标、账号级频控、401 自动刷新、5xx 与超频退避重试。
-- **推送队列**：队列与业务库内嵌在同一 MySQL（apalis），Webhook 入队即确认，进程内 worker 按频控节奏发送，推送方不会因等待 QQ 响应而超时重投；重复投递按钩子类型投递 ID 去重。
-- **轻量单进程**：全 Rust 原生实现，单二进制同时提供 API、Webhook 与 Next.js 静态导出产物；无需 Node、Redis 或 supervisord，Alpine 运行时内存占用低，启动即就绪。
+- **推送队列**：队列与业务库内嵌在同一 MySQL（apalis），Webhook 入队即确认，进程内 worker 按频控节奏发送，推送方不会因等待 QQ 响应而超时重投；重复投递按插件、通道与投递 ID 去重。
+- **轻量单进程**：后端全 Rust 原生实现，单二进制同时托管 API、Webhook 与 Next.js 静态产物；无需 Node、Redis 或 supervisord，Alpine 运行时内存占用低，启动即就绪。
 - **多用户隔离**：每个用户独立管理自己的机器人、通道与推送日志，数据按 `owner_user_id` 隔离。
 - **明暗主题**：默认跟随系统，控制台侧边栏与登录页可手动切换，并记住选择。
 - **超级管理员**：可见并管理全部用户的资源；用户账号、邀请码、注册开关与 OAuth2 提供方仅超管可操作。
 - **多种登录方式**：用户名或邮箱密码、OAuth2 授权码、通行密钥（WebAuthn），服务端会话 Cookie。
 - **邮箱验证码**：配置 SMTP 后，注册、找回密码、修改邮箱与 OAuth 账号首次设置密码需邮箱验证码；验证码邮件与站点风格一致。
-- **推送审计**：记录钩子类型、推送来源、来源类型、目标、状态、错误码、耗时与请求 ID，支持分页与筛选。
+- **推送审计**：记录插件、推送来源、来源类型、目标、状态、错误码、耗时与请求 ID，支持分页与筛选。
 - **敏感数据加密**：QQ AppSecret、OAuth Client Secret 以 Fernet 密文入库。
 
 ## 技术栈
@@ -58,11 +59,11 @@
 | 队列 | apalis + apalis-mysql；进程内 worker，无额外中间件 |
 | 前端 | Next.js 16（App Router、静态导出）、React 19、Tailwind CSS v4、shadcn/ui；Bun 构建 |
 | 部署 | 多阶段构建：Bun 构建前端 → Rust musl 静态二进制 → Alpine 运行时单进程 |
-| 测试 | `cargo test`（单元 + 四组 MySQL 集成测试，含真实 ES256 签名的 Passkey 全路径）、`bun run typecheck` / `bun run build` |
+| 测试 | `cargo test`（单元 + 五组 MySQL 集成测试，含真实 ES256 签名的 Passkey 全路径）、`bun run typecheck` / `bun run build` |
 
 ## 系统架构
 
-单个容器内只有一个进程：静态链接的 Rust 二进制监听 3000 端口，同服托管静态控制台与 API。Actix Web 的类型安全提取器在编译期约束请求负载，worker 线程按 CPU 核数自适应（默认最多 2，控制常驻内存），优雅退出时先把队列任务跑完。
+单容器单进程：静态链接的 Rust 二进制监听 3000 端口，同服托管控制台与 API。Actix Web 在编译期约束请求负载，worker 按 CPU 核数自适应（最多 2），优雅退出前排空队列。
 
 ```text
 浏览器 / 推送方
@@ -71,7 +72,7 @@
 Rust (Actix Web) :3000
   ├─ /            静态产物（Next.js 静态导出，SPA 回退）
   ├─ /api/*       认证与管理接口
-  ├─ /webhook/*   钩子类型入站
+  ├─ /webhook/*   插件化入站（钉钉 / 企业微信 / 飞书 / GitHub）
   └─ 进程内 worker ──▶ QQ 机器人
       │
       ▼
@@ -82,12 +83,17 @@ MySQL 8.4（业务表 + apalis 队列表）
 - Webhook 只做校验与入队，worker 按机器人频控节奏发送并写入推送日志；幂等守卫同样落在 MySQL 表，全链路无外部中间件。
 - 启动时执行幂等引导：超管已存在则跳过；提供 `QQ_APPID` / `QQ_APP_SECRET` 时导入默认机器人，不覆盖已有配置。接入通道需在控制台创建（令牌只在创建时展示一次）。
 
+### 插件模型
+
+插件在编译期注册，`plugins` 表只保存安装与启停状态，元数据始终来自代码。每个插件自行负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；Webhook 主流程只保留注册表查找、启用门禁、通道鉴权、目标解析、入队与 QQ 推送。新增平台实现 `HookPlugin` 并登记即可，启动时自动安装为默认插件。
+
 ## 快速开始
 
 ### 前置条件
 
-- Docker 与 Docker Compose v2（源码构建方式需要 Compose）
-- MySQL 8.4：使用预构建镜像时需自行提供；源码构建方式由 compose 自带
+- Docker
+- MySQL 8.4（预构建镜像需自行提供；源码构建由 compose 自带）
+- Docker Compose v2（仅源码构建方式需要）
 
 ### 1. 准备配置
 
@@ -124,7 +130,7 @@ docker pull ghcr.io/caisre/qbotmessager:latest
 预构建镜像不内置数据库，需在 `.env` 中显式指定连接串（sqlx 的协议前缀是 `mysql://`）：
 
 ```dotenv
-MYSQL_URL=mysql://qbotmessager:<密码>@db:3306/qbotmessager
+MYSQL_URL=mysql://qbotmessager:<密码>@<数据库主机>:3306/qbotmessager
 ```
 
 启动容器：
@@ -162,9 +168,10 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 访问 `http://localhost:3000`，使用 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 登录。首次启动会：
 
 1. 创建超级管理员账号；
-2. 若配置了 `QQ_APPID` / `QQ_APP_SECRET`，导入默认机器人、默认推送目标与钉钉 / 企业微信 / 飞书三条通道（GitHub 通道需在「机器人」页手动创建）；
+2. 若配置了 `QQ_APPID` / `QQ_APP_SECRET`，导入默认机器人与推送目标；接入通道仍需在「机器人」页创建；
 3. 默认关闭注册入口，需要时在「安全设置」中开启，并在「用户管理」中生成邀请码。
-4. 如需邮箱验证码（注册验证、找回密码、修改邮箱），先在「系统设置 → 邮件服务」填写 SMTP 服务器与发件人；注册发码前需先校验邀请码。
+
+如需邮箱验证码（注册验证、找回密码、修改邮箱），先在「系统设置 → 邮件服务」填写 SMTP 服务器与发件人；注册发码前需先校验邀请码。
 
 ## 配置说明
 
@@ -217,13 +224,14 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 ### 创建机器人与通道
 
-1. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控与 token 按 AppID 共享。
-2. 在同一页新增通道，选择钩子类型并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token 与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；创建时还会生成 Secret，需填到 GitHub 的 Secret 字段。
-3. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置。
+1. 在「插件管理」页确认目标插件已启用。插件停用时，该类型全部通道停止接收新请求；重新启用后立即恢复，通道与历史日志不会丢失。
+2. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控与 token 按 AppID 共享。
+3. 在同一页新增通道，选择插件（钩子类型）并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token 与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；创建时还会生成 Secret，需填到 GitHub 的 Secret 字段。
+4. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置。
 
 ### 发送 Webhook
 
-按对应钩子类型的原始格式 POST。钉钉 / 企业微信 / 飞书的鉴权支持两种方式（优先级从高到低）：`X-Webhook-Token` 请求头、`Authorization: Bearer <token>` 请求头。查询参数 `?token=` 默认关闭（凭据会落进访问日志），需要时在「系统设置」中开启：
+按目标插件的原始消息格式 POST。钉钉 / 企业微信 / 飞书的鉴权支持两种方式（优先级从高到低）：`X-Webhook-Token` 请求头、`Authorization: Bearer <token>` 请求头。查询参数 `?token=` 默认关闭（凭据会落进访问日志），需要时在「系统设置」中开启：
 
 ```bash
 curl -X POST http://localhost:3000/webhook/dingtalk \
@@ -254,8 +262,8 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | 分组 | 路径 | 说明 |
 |---|---|---|
 | 健康检查 | `GET /healthz`、`GET /readyz` | 存活与就绪探针（含数据库连通性） |
-| 数据面 | `POST /webhook/{hook_type}` | `dingtalk` / `wecom` / `feishu` |
-| | `POST /webhook/github/{token}` | GitHub Webhook，校验 `X-Hub-Signature-256` |
+| 数据面 | `POST /webhook/{plugin_id}` | 插件化入站；内置 `dingtalk` / `wecom` / `feishu` |
+| | `POST /webhook/{plugin_id}/{token}` | 路径凭据插件；内置 GitHub，校验 `X-Hub-Signature-256` |
 | 认证 | `GET /api/auth/providers` | 注册开关、可用登录方式与邮件验证码开关（公开） |
 | | `POST /api/auth/login`、`/logout`、`/register` | 用户名或邮箱密码登录、退出、邀请码注册（配置 SMTP 后需邮箱验证码） |
 | | `POST /api/auth/email-code`、`/password/reset` | 发送注册/找回密码验证码、用验证码重置密码；注册发码需邀请码 |
@@ -267,6 +275,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | | `GET /api/admin/logs`、`/stats` | 推送日志与统计 |
 | | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
 | 超管 | `/api/admin/users`、`/invites`、`/oauth-providers`、`/settings` | 用户、邀请码、OAuth2 与系统设置 |
+| | `GET /api/admin/plugins`、`PATCH /api/admin/plugins/{id}` | 入站插件列表与启停（列表任意登录用户可读，启停仅超管） |
 
 > 管理接口均需登录会话；普通用户只能访问本人资源，超管专属接口对其他角色返回 403。
 
@@ -305,7 +314,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要四个 MySQL 库（auth / admin / webhook / bootstrap）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串；前端检查：
+集成测试需要五个 MySQL 库（auth / admin / webhook / bootstrap / retention）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串；前端检查：
 
 ```bash
 cd web
@@ -322,13 +331,14 @@ bun run build
 │   ├── src/api/            路由：auth / admin / webhook / health
 │   ├── src/auth/           会话、密码、OAuth2、WebAuthn
 │   ├── src/adapters/       钉钉 / 企业微信 / 飞书 / GitHub 消息解析
+│   ├── src/plugins/        入站插件契约、注册表与四个内置插件
 │   ├── src/services/       QQ 客户端、邮件、频控、推送队列与执行
 │   ├── src/worker.rs       apalis 推送 worker 与定时任务
 │   ├── migrations/         sqlx 迁移（编译期内嵌，启动时执行）
 │   └── tests/              认证 / 管理 / Webhook / 启动引导 / 数据保留集成测试
 ├── web/                    Next.js 控制台（静态导出）
-│   ├── app/(console)/      概览 / 机器人 / 日志 / 系统设置 / 用户 / 安全
-│   └── lib/                类型、请求封装、通行密钥
+│   ├── app/(console)/      概览 / 机器人 / 插件管理 / 推送调试 / 日志 / 系统设置 / 用户 / 安全
+│   └── lib/                类型、请求封装、通行密钥与代码高亮
 ├── Dockerfile              Bun 构建 → Rust musl 静态二进制 → Alpine 运行时
 └── docker-compose.yml
 ```
@@ -344,19 +354,19 @@ bun run build
 - 不要将 MySQL 端口暴露到公网（compose 未映射 3306）。
 - Webhook token 具有推送权限，泄露后请在「机器人 → 通道」中立即轮换。库内只保存 token 的 SHA-256 哈希，明文仅在创建/轮换时展示一次，无法再次查看。GitHub 通道的 URL token 与 Secret 相互独立：token 泄露不足以伪造投递，但仍应同时轮换并同步更新 GitHub 配置。
 - 添加/删除通行密钥、绑定/解绑第三方账号前，需要会话在最近 10 分钟内完成过身份验证；未设置密码的账号请退出后重新登录，再执行这些操作。
-- 邀请码按需签发并限定邮箱与有效期，注册入口用完即关。
-- 登录失败限速按 (来源地址, 账号) 计数：部署在反向代理之后时设置 `TRUST_PROXY=true` 以取得真实客户端地址。
+- 邀请码限定邮箱、次数与有效期，注册入口用完即关。
+- 登录失败限速按 (来源地址, 账号) 计数；反向代理未透传真实地址时，多个用户会共享同一额度。
 - 验证码发码按来源地址限速（默认每小时 30 次）：同一来源超出后返回 429。反代未透传真实客户端地址时所有用户共享同一额度，用户较多时应调高「单来源发码上限」并设置 `TRUST_PROXY=true`。
 
 ## 已知限制
 
+- 插件为编译期内置，运行期不加载第三方动态库；新增平台需随版本编译并重新部署。
 - 附件（图片 / 文件 / 语音）不会下发到 QQ：需要先调用 QQ 富媒体上传接口，当前未实现。
 - 飞书新版 schema 2.0 卡片的 `card.body.elements` 未解析（旧版 `card.elements` 正常）。
 - 钉钉 `audio` / `file` / `picture` 类型未支持。
 - 除 GitHub 外，入站使用自建 token（`X-Webhook-Token` 或 `Authorization: Bearer`），不校验钩子签名（钉钉 sign、飞书 sign / verification token）；适合由用户侧将钩子格式请求转发到本服务。
 - GitHub 通道仅接受 `application/json` 投递，且不支持在「推送调试」页构造事件；调试请直接使用 GitHub 的 Webhook 测试投递。
 - 真实 QQ 推送与 OAuth2 第三方登录需要有效凭据，自动化测试仅覆盖到打桩层。
-- 前端静态导出后，`bun run dev` 仅用于界面调试，接口需由 Rust 服务提供。
 
 ## 社区支持
 

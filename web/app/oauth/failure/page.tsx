@@ -31,12 +31,12 @@ function FailureContent() {
 
         <Card>
           <CardContent className="flex flex-col gap-4">
-            <p className="text-xs text-muted-foreground">以下信息来自登录跳转参数</p>
+            <p className="text-sm text-muted-foreground">以下信息来自登录跳转参数</p>
             <Alert variant="destructive">
               <AlertTitle>授权未完成</AlertTitle>
               <AlertDescription>
                 {message}
-                {detail ? <span className="mt-1 block break-all text-xs opacity-70">{detail}</span> : null}
+                {detail ? <span className="mt-1 block break-all text-sm opacity-70">{detail}</span> : null}
               </AlertDescription>
             </Alert>
 
@@ -51,7 +51,7 @@ function FailureContent() {
               </Link>
             </div>
 
-            <p className="text-center text-xs text-muted-foreground">
+            <p className="text-center text-sm text-muted-foreground">
               如果反复失败，请联系管理员，或先用账户密码登录后在
               「安全设置」中绑定该第三方账号。
             </p>

@@ -239,14 +239,14 @@ export default function LogsPage() {
                       <TableCell>{formatDateTime(row.created_at)}</TableCell>
                       {superAdmin ? (
                         <TableCell>
-                          <span className="text-xs">{row.owner_email ?? "—"}</span>
+                          <span className="text-sm">{row.owner_email ?? "—"}</span>
                         </TableCell>
                       ) : null}
                       <TableCell>
                         {HOOK_TYPE_LABELS[row.hook_type as HookType] ?? row.hook_type}
                       </TableCell>
                       <TableCell>
-                        <span className="text-xs">{row.push_source || "—"}</span>
+                        <span className="text-sm">{row.push_source || "—"}</span>
                       </TableCell>
                       <TableCell>
                         <Badge variant={STATUS_VARIANTS[row.status] ?? "outline"}>
@@ -365,11 +365,11 @@ export default function LogsPage() {
                 <dt className="text-muted-foreground">错误信息</dt>
                 <dd className="break-all">{detail.error_message ?? "—"}</dd>
                 <dt className="text-muted-foreground">请求 ID</dt>
-                <dd className="break-all text-xs">{detail.request_id ?? "—"}</dd>
+                <dd className="break-all text-sm">{detail.request_id ?? "—"}</dd>
               </dl>
               <Field className="min-w-0 gap-2">
                 <FieldLabel>内容预览</FieldLabel>
-                <div className="max-h-64 overflow-y-auto rounded-2xl border bg-muted/20 p-3 text-xs whitespace-pre-wrap wrap-anywhere">
+                <div className="max-h-64 overflow-y-auto rounded-2xl border bg-muted/20 p-3 text-sm whitespace-pre-wrap wrap-anywhere">
                   {detail.content_preview ?? "—"}
                 </div>
               </Field>

@@ -167,7 +167,7 @@ export default function RegisterPage() {
                       }}
                     />
                     {emailCodeSender.notice ? (
-                      <p className="text-xs text-muted-foreground">
+                      <p className="text-sm text-muted-foreground">
                         {emailCodeSender.notice}
                       </p>
                     ) : null}

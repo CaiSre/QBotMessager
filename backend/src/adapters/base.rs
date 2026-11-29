@@ -64,9 +64,6 @@ impl AdapterError {
 /// `parse` 读取钩子原始 webhook JSON，返回统一消息；`event` 为钩子事件类型
 /// （GitHub 用 `X-GitHub-Event`，其余钩子类型传空串）。
 pub trait Adapter: Send + Sync {
-    /// 钩子类型标识（`dingtalk` / `wecom` / `feishu` / `github`）。
-    fn hook_type(&self) -> &'static str;
-
     /// 解析原始负载。
     fn parse(&self, payload: &Value, event: &str) -> Result<UnifiedMessage, AdapterError>;
 }

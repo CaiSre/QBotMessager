@@ -62,6 +62,9 @@ async fn test_pool() -> MySqlPool {
                 .run(&pool)
                 .await
                 .expect("执行数据库迁移失败");
+            qbotmessager::plugins::install_builtins(&pool)
+                .await
+                .expect("播种内置插件失败");
         })
         .await;
     MySqlPoolOptions::new()
@@ -152,6 +155,33 @@ async fn insert_user(pool: &MySqlPool, email: &str, role: &str, status: &str) ->
 }
 
 // --------------------------------------------------------------------------- 用例
+
+/// 内置插件播种幂等，且不覆盖已有启停状态。
+#[tokio::test]
+async fn builtin_plugin_seed_preserves_disabled_state() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    sqlx::query("UPDATE plugins SET enabled = FALSE WHERE id = 'github'")
+        .execute(&pool)
+        .await
+        .expect("停用 GitHub 插件失败");
+
+    let inserted = qbotmessager::plugins::install_builtins(&pool)
+        .await
+        .expect("重复播种失败");
+    assert_eq!(inserted, 0);
+
+    let enabled: bool = sqlx::query_scalar("SELECT enabled FROM plugins WHERE id = 'github'")
+        .fetch_one(&pool)
+        .await
+        .expect("查询插件状态失败");
+    assert!(!enabled, "重复播种不应覆盖停用状态");
+
+    sqlx::query("UPDATE plugins SET enabled = TRUE WHERE id = 'github'")
+        .execute(&pool)
+        .await
+        .expect("恢复 GitHub 插件失败");
+}
 
 /// 凭据齐全：创建超管、写入默认机器人，密文可解密；不创建接入通道。
 #[tokio::test]

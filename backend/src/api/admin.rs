@@ -29,14 +29,13 @@ use sqlx::{MySql, QueryBuilder};
 
 use crate::auth::sessions;
 use crate::crypto::{encrypt_secret, hash_token, mask_secret, random_token};
-use crate::db::models::{
-    BotProfile, Channel, HOOK_TYPE_GITHUB, HOOK_TYPES, PushLog, STATUS_ACTIVE, User,
-};
+use crate::db::models::{BotProfile, Channel, PluginRow, PushLog, STATUS_ACTIVE, User};
 use crate::db::queries;
 use crate::db::queries::bots::NewBotProfile;
 use crate::db::queries::channels::NewChannel;
 use crate::db::queries::invites::NewInviteCode;
 use crate::error::AppError;
+use crate::plugins::{self, HookPlugin};
 use crate::services::audit::{self, AuditEntry};
 use crate::services::qq;
 use crate::services::runtime_settings::{
@@ -91,6 +90,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route(
                 "/channels/{channel_id}/rotate",
                 web::post().to(rotate_channel),
+            )
+            .service(web::resource("/plugins").route(web::get().to(list_plugins)))
+            .service(
+                web::resource("/plugins/{plugin_id}").route(web::patch().to(patch_plugin)),
             )
             .route("/logs", web::get().to(list_logs))
             .route("/logs/{log_id}", web::get().to(get_log))
@@ -179,6 +182,13 @@ struct ChannelPatch {
     enabled: Option<bool>,
     #[serde(default)]
     bot_profile_id: Option<i64>,
+}
+
+/// 启停插件。
+#[derive(Debug, Deserialize)]
+struct PluginPatch {
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 /// 修改账号。
@@ -513,17 +523,52 @@ fn webhook_base(req: &HttpRequest, settings: &RuntimeSettings) -> String {
     format!("{}://{}", info.scheme(), info.host())
 }
 
-/// 通道的对外 Webhook 地址。
-fn webhook_url(base: &str, hook_type: &str, token: &str) -> String {
-    if hook_type == HOOK_TYPE_GITHUB {
-        format!("{base}/webhook/github/{token}")
-    } else {
-        format!("{base}/webhook/{hook_type}")
-    }
-}
-
 /// 通道列表里代替令牌明文的占位符。
 const WEBHOOK_TOKEN_PLACEHOLDER: &str = "{token}";
+
+/// 插件列表项。
+fn plugin_view(
+    plugin: &dyn HookPlugin,
+    row: Option<&PluginRow>,
+    base: &str,
+    channel_count: i64,
+) -> Value {
+    let meta = plugin.meta();
+    json!({
+        "id": meta.id,
+        "name": meta.name,
+        "description": meta.description,
+        "version": meta.version,
+        "source": row.map(|row| row.source.as_str()).unwrap_or("builtin"),
+        "available": true,
+        "installed": row.is_some(),
+        "enabled": row.is_some_and(|row| row.enabled),
+        "channel_count": channel_count,
+        "webhook_url": plugin.webhook_url(base, WEBHOOK_TOKEN_PLACEHOLDER),
+        "channel_fields": meta.channel_fields,
+        "installed_at": row.map(|row| isoformat(row.installed_at)),
+        "updated_at": row.map(|row| isoformat(row.updated_at)),
+    })
+}
+
+/// 安装记录仍存在、但代码注册表已无对应插件的条目。
+fn orphan_plugin_view(row: &PluginRow, base: &str, channel_count: i64) -> Value {
+    json!({
+        "id": row.id,
+        "name": row.id,
+        "description": "插件代码缺失，无法启用。",
+        "version": "",
+        "source": row.source,
+        "available": false,
+        "installed": true,
+        "enabled": row.enabled,
+        "channel_count": channel_count,
+        "webhook_url": format!("{base}/webhook/{}", row.id),
+        "channel_fields": [],
+        "installed_at": isoformat(row.installed_at),
+        "updated_at": isoformat(row.updated_at),
+    })
+}
 
 /// 解析查询参数；同名参数取最后一个（与 Starlette 的 `.get` 一致）。
 fn query_params(req: &HttpRequest) -> HashMap<String, String> {
@@ -830,6 +875,11 @@ async fn list_channels(
                 email
             }
         };
+        let plugin = plugins::registry().get(&channel.hook_type);
+        let webhook_url = match plugin {
+            Some(plugin) => plugin.webhook_url(&base, WEBHOOK_TOKEN_PLACEHOLDER),
+            None => format!("{base}/webhook/{}", channel.hook_type),
+        };
         items.push(json!({
             "id": channel.id,
             "owner_user_id": bot.owner_user_id,
@@ -837,9 +887,10 @@ async fn list_channels(
             "hook_type": channel.hook_type,
             "push_source": channel.push_source,
             "bot_profile_id": channel.bot_profile_id,
-            // 令牌只存哈希，明文无法再取回；GitHub 地址里的令牌位用占位符表示。
-            "webhook_url": webhook_url(&base, &channel.hook_type, WEBHOOK_TOKEN_PLACEHOLDER),
+            // 令牌只存哈希，明文无法再取回；路径凭据地址用占位符表示。
+            "webhook_url": webhook_url,
             "has_secret": channel_has_secret(&channel),
+            "plugin_available": plugin.is_some(),
             "enabled": channel.enabled,
         }));
     }
@@ -854,8 +905,11 @@ async fn create_channel(
 ) -> Result<HttpResponse, AppError> {
     let actor = require_user(&state, &req).await?;
     let data = body.into_inner();
-    if !HOOK_TYPES.contains(&data.hook_type.as_str()) {
+    let Some(plugin) = plugins::registry().get(&data.hook_type) else {
         return Err(AppError::bad_request("钩子类型不受支持"));
+    };
+    if !queries::plugins::is_enabled(&state.pool, plugin.meta().id).await? {
+        return Err(AppError::bad_request("插件未启用"));
     }
     let push_source = data.push_source.trim();
     if push_source.chars().count() > 64 {
@@ -863,21 +917,12 @@ async fn create_channel(
     }
     owned_bot(&state, &actor, data.bot_profile_id).await?;
 
-    let mut secret_plain: Option<String> = None;
-    let mut extra: Option<Value> = None;
-    if data.hook_type == HOOK_TYPE_GITHUB {
-        let secret = data.secret.as_deref().unwrap_or("").trim().to_string();
-        let secret = if secret.is_empty() {
-            random_token(32)
-        } else {
-            ensure_max_length("Secret", &secret, BOT_SECRET_MAX)?;
-            secret
-        };
-        extra = Some(json!({
-            "secret_cipher": encrypt_secret(&secret, state.config.app_secret_key.as_deref()),
-        }));
-        secret_plain = Some(secret);
-    }
+    let prepared = plugin.prepare_channel(
+        data.secret.as_deref(),
+        state.config.app_secret_key.as_deref(),
+    )?;
+    let extra = prepared.extra;
+    let secret_plain = prepared.secret_plain;
 
     let token = random_token(24);
     let now = Utc::now().naive_utc();
@@ -915,7 +960,7 @@ async fn create_channel(
     let mut result = json!({
         "id": channel_id,
         "webhook_token": token.clone(),
-        "webhook_url": webhook_url(&base, &data.hook_type, &token),
+        "webhook_url": plugin.webhook_url(&base, &token),
     });
     if let Some(secret) = secret_plain {
         result["secret"] = Value::String(secret);
@@ -985,41 +1030,22 @@ async fn rotate_channel(
 ) -> Result<HttpResponse, AppError> {
     let actor = require_user(&state, &req).await?;
     let channel = owned_channel(&state, &actor, path.into_inner()).await?;
+    let Some(plugin) = plugins::registry().get(&channel.hook_type) else {
+        return Err(AppError::bad_request("插件不可用，无法轮换凭据"));
+    };
+    let prepared = plugin.rotate_channel(&channel, state.config.app_secret_key.as_deref())?;
     let token = random_token(24);
-
-    let mut secret_plain: Option<String> = None;
-    let mut extra: Option<Value> = channel.extra.clone();
-    if channel.hook_type == HOOK_TYPE_GITHUB {
-        // GitHub 不支持自定义请求头，URL token 与签名密钥需同时轮换。
-        let secret = random_token(32);
-        let mut object = match extra.take() {
-            Some(Value::Object(object)) => object,
-            _ => serde_json::Map::new(),
-        };
-        object.insert(
-            "secret_cipher".to_string(),
-            Value::String(encrypt_secret(
-                &secret,
-                state.config.app_secret_key.as_deref(),
-            )),
-        );
-        extra = Some(Value::Object(object));
-        secret_plain = Some(secret);
-    }
+    let extra = prepared.extra;
+    let secret_plain = prepared.secret_plain;
 
     let ip = state.client_ip(&req);
     let mut tx = state.pool.begin().await?;
-    if channel.hook_type == HOOK_TYPE_GITHUB {
-        sqlx::query("UPDATE channels SET webhook_token_hash = ?, extra = ? WHERE id = ?")
-            .bind(hash_token(&token))
-            .bind(extra.as_ref())
-            .bind(channel.id)
-            .execute(&mut *tx)
-            .await?;
-    } else {
-        queries::channels::update_webhook_token_hash(&mut *tx, channel.id, &hash_token(&token))
-            .await?;
-    }
+    sqlx::query("UPDATE channels SET webhook_token_hash = ?, extra = ? WHERE id = ?")
+        .bind(hash_token(&token))
+        .bind(extra.as_ref())
+        .bind(channel.id)
+        .execute(&mut *tx)
+        .await?;
     audit_tx(
         &mut tx,
         &actor,
@@ -1037,7 +1063,7 @@ async fn rotate_channel(
     let mut result = json!({
         "id": channel.id,
         "webhook_token": token.clone(),
-        "webhook_url": webhook_url(&base, &channel.hook_type, &token),
+        "webhook_url": plugin.webhook_url(&base, &token),
     });
     if let Some(secret) = secret_plain {
         result["secret"] = Value::String(secret);
@@ -1070,6 +1096,92 @@ async fn delete_channel(
     tx.commit().await?;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
+}
+
+// ------------------------------------------------------------------------- 插件
+
+/// `GET /api/admin/plugins`
+async fn list_plugins(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, AppError> {
+    require_user(&state, &req).await?;
+    let settings = state.settings().clone();
+    let base = webhook_base(&req, &settings);
+    let rows = queries::plugins::list(&state.pool).await?;
+    let counts = queries::plugins::channel_counts(&state.pool).await?;
+
+    let mut items = Vec::with_capacity(rows.len().max(plugins::registry().all().len()));
+    for plugin in plugins::registry().all() {
+        let id = plugin.meta().id;
+        let row = rows.iter().find(|row| row.id == id);
+        let channel_count = counts.get(id).copied().unwrap_or(0);
+        items.push(plugin_view(*plugin, row, &base, channel_count));
+    }
+
+    let mut orphans: Vec<&PluginRow> = rows
+        .iter()
+        .filter(|row| plugins::registry().get(&row.id).is_none())
+        .collect();
+    orphans.sort_by(|left, right| left.id.cmp(&right.id));
+    for row in orphans {
+        let channel_count = counts.get(&row.id).copied().unwrap_or(0);
+        items.push(orphan_plugin_view(row, &base, channel_count));
+    }
+
+    Ok(HttpResponse::Ok().json(items))
+}
+
+/// `PATCH /api/admin/plugins/{plugin_id}`
+async fn patch_plugin(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<PluginPatch>,
+) -> Result<HttpResponse, AppError> {
+    let actor = require_user(&state, &req).await?;
+    users::require_super_admin(&actor)?;
+
+    let id = path.into_inner();
+    let Some(plugin) = plugins::registry().get(&id) else {
+        return Err(AppError::not_found("插件不存在"));
+    };
+    let enabled = body
+        .into_inner()
+        .enabled
+        .ok_or_else(|| AppError::bad_request("缺少 enabled"))?;
+    let now = Utc::now().naive_utc();
+    let ip = state.client_ip(&req);
+
+    let mut tx = state.pool.begin().await?;
+    if queries::plugins::set_enabled(&mut *tx, &id, enabled, now).await? == 0 {
+        return Err(AppError::not_found("插件未安装"));
+    }
+    audit_tx(
+        &mut tx,
+        &actor,
+        if enabled {
+            "plugin.enable"
+        } else {
+            "plugin.disable"
+        },
+        "plugin",
+        Some(id.clone()),
+        Some(json!({"enabled": enabled})),
+        ip.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let row = queries::plugins::find(&state.pool, &id).await?;
+    let channel_count = queries::plugins::channel_counts(&state.pool)
+        .await?
+        .get(&id)
+        .copied()
+        .unwrap_or(0);
+    let settings = state.settings().clone();
+    let base = webhook_base(&req, &settings);
+    Ok(HttpResponse::Ok().json(plugin_view(plugin, row.as_ref(), &base, channel_count)))
 }
 
 // ------------------------------------------------------------------------- 日志
