@@ -6,7 +6,9 @@ interface PublicKeyCredentialJSONHelpers {
   parseRequestOptionsFromJSON?: (json: unknown) => PublicKeyCredentialRequestOptions;
 }
 
-type SerializableCredential = PublicKeyCredential & {
+// TS 5.9 的 lib.dom 已内置 PublicKeyCredential.toJSON(): PublicKeyCredentialJSON，
+// 交叉类型会保留该签名，先剔除再声明需要的宽松返回类型。
+type SerializableCredential = Omit<PublicKeyCredential, "toJSON"> & {
   toJSON: () => Record<string, unknown>;
 };
 
