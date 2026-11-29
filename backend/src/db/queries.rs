@@ -884,11 +884,10 @@ pub mod plugins {
     where
         E: Executor<'e, Database = MySql>,
     {
-        let enabled: Option<bool> =
-            sqlx::query_scalar("SELECT enabled FROM plugins WHERE id = ?")
-                .bind(id)
-                .fetch_optional(executor)
-                .await?;
+        let enabled: Option<bool> = sqlx::query_scalar("SELECT enabled FROM plugins WHERE id = ?")
+            .bind(id)
+            .fetch_optional(executor)
+            .await?;
         Ok(enabled.unwrap_or(false))
     }
 
@@ -916,11 +915,10 @@ pub mod plugins {
     where
         E: Executor<'e, Database = MySql>,
     {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT hook_type, COUNT(*) FROM channels GROUP BY hook_type",
-        )
-        .fetch_all(executor)
-        .await?;
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT hook_type, COUNT(*) FROM channels GROUP BY hook_type")
+                .fetch_all(executor)
+                .await?;
         Ok(rows.into_iter().collect())
     }
 }

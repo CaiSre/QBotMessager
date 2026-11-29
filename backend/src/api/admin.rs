@@ -92,9 +92,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                 web::post().to(rotate_channel),
             )
             .service(web::resource("/plugins").route(web::get().to(list_plugins)))
-            .service(
-                web::resource("/plugins/{plugin_id}").route(web::patch().to(patch_plugin)),
-            )
+            .service(web::resource("/plugins/{plugin_id}").route(web::patch().to(patch_plugin)))
             .route("/logs", web::get().to(list_logs))
             .route("/logs/{log_id}", web::get().to(get_log))
             .route("/audit", web::get().to(list_audit_logs))

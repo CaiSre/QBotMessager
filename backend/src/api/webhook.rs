@@ -119,11 +119,7 @@ async fn receive(
         queries::channels::find_enabled_for_hook_type(&state.pool, meta.id, &hash_token(&token))
             .await?
     else {
-        return Ok(plugin.respond(
-            StatusCode::UNAUTHORIZED,
-            401,
-            "token 无效或通道已停用",
-        ));
+        return Ok(plugin.respond(StatusCode::UNAUTHORIZED, 401, "token 无效或通道已停用"));
     };
 
     // 先看 Content-Length，避免把明显超限的请求体读进内存。
@@ -173,22 +169,14 @@ async fn receive(
         match serde_json::from_slice(&raw) {
             Ok(payload) => payload,
             Err(_) => {
-                return Ok(plugin.respond(
-                    StatusCode::BAD_REQUEST,
-                    400,
-                    "请求体不是合法 JSON",
-                ));
+                return Ok(plugin.respond(StatusCode::BAD_REQUEST, 400, "请求体不是合法 JSON"));
             }
         }
     };
 
     let Some(bot) = queries::bots::find_enabled_by_id(&state.pool, channel.bot_profile_id).await?
     else {
-        return Ok(plugin.respond(
-            StatusCode::BAD_GATEWAY,
-            502,
-            "机器人配置不可用",
-        ));
+        return Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, "机器人配置不可用"));
     };
 
     let event = plugin.event(req).unwrap_or_default();

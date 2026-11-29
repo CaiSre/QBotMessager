@@ -1113,10 +1113,7 @@ async fn disabled_plugin_rejects_requests_until_enabled() {
         .expect("停用飞书插件失败");
 
     let body = json!({"msg_type": "text", "content": {"text": "插件停用测试"}});
-    let reply = send!(
-        app,
-        webhook_request("/webhook/feishu", &body, &token)
-    );
+    let reply = send!(app, webhook_request("/webhook/feishu", &body, &token));
     let reply = assert_status!(reply, StatusCode::NOT_FOUND);
     assert_eq!(reply.json()["code"], json!(404));
     assert_eq!(reply.json()["msg"], json!("插件未启用"));
@@ -1126,10 +1123,7 @@ async fn disabled_plugin_rejects_requests_until_enabled() {
         .await
         .expect("启用飞书插件失败");
 
-    let reply = send!(
-        app,
-        webhook_request("/webhook/feishu", &body, &token)
-    );
+    let reply = send!(app, webhook_request("/webhook/feishu", &body, &token));
     assert_status!(reply, StatusCode::OK);
 }
 

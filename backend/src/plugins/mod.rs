@@ -209,10 +209,7 @@ impl PluginRegistry {
         let mut by_id = HashMap::with_capacity(plugins.len());
         for plugin in &plugins {
             let id = plugin.meta().id;
-            assert!(
-                by_id.insert(id, *plugin).is_none(),
-                "重复的插件 ID：{id}"
-            );
+            assert!(by_id.insert(id, *plugin).is_none(), "重复的插件 ID：{id}");
         }
         Self { plugins, by_id }
     }
@@ -247,13 +244,8 @@ pub async fn install_builtins(pool: &MySqlPool) -> Result<u64, AppError> {
     let mut inserted = 0;
     for plugin in registry().all() {
         let meta = plugin.meta();
-        inserted += queries::plugins::insert_if_missing(
-            pool,
-            meta.id,
-            meta.default_enabled,
-            now,
-        )
-        .await?;
+        inserted +=
+            queries::plugins::insert_if_missing(pool, meta.id, meta.default_enabled, now).await?;
     }
     Ok(inserted)
 }
