@@ -702,6 +702,9 @@ async fn patch_bot(
         Some(value) => Some(validate_qq_host(value, &state.config.qq_allowed_hosts)?),
         None => None,
     };
+    // 轮换 AppID/域名/密钥后旧 token 已不属于当前配置，提交后需清缓存。
+    let credential_changed =
+        data.qq_app_secret.is_some() || qq_host.is_some() || data.qq_appid.is_some();
     let openids = match data.default_openids.as_deref() {
         Some(values) => Some(validate_openids(values)?),
         None => None,
@@ -806,6 +809,14 @@ async fn patch_bot(
     )
     .await?;
     tx.commit().await?;
+
+    // 缓存键含 AppSecret 指纹，轮换后旧条目已不会命中；这里仍显式清理，
+    // 避免旧密钥的 token 长期滞留内存。
+    if credential_changed {
+        state
+            .qq
+            .invalidate(&qq::account_key(&bot.qq_host, &bot.qq_appid));
+    }
 
     Ok(HttpResponse::Ok().json(json!({"id": bot.id})))
 }

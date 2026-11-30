@@ -157,10 +157,17 @@ async fn receive(
         return Ok(plugin.respond(reject.status, reject.errcode, &reject.message));
     }
 
-    if meta.replay_guard
-        && let Some((status, message)) = reject_replayed_delivery(&channel, req)
+    // 防重放：并发重投在真正开始处理前就被挡住，但记录只在处理后写入，
+    // 处理失败的投递不占位，提供方 redeliver 不会因此被误判为重复。
+    let delivery_key = meta
+        .replay_guard
+        .then(|| replay_key(&channel, req))
+        .flatten();
+    if let Some(key) = delivery_key.as_ref()
+        && is_replayed_delivery(key, Instant::now())
     {
-        return Ok(plugin.respond(status, status.as_u16(), message));
+        // 重复投递按成功确认：不需要提供方重试，也不应在其配置页显示失败。
+        return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
     }
 
     let payload: Value = if raw.is_empty() {
@@ -184,6 +191,7 @@ async fn receive(
         Ok(message) => message,
         Err(AdapterError::Ignored(reason)) => {
             // 未订阅的事件按成功确认，避免钩子判定投递失败并重试。
+            remember_delivery(delivery_key, Instant::now());
             return Ok(plugin.respond(StatusCode::OK, 0, reason.0.as_str()));
         }
         Err(AdapterError::Payload(reason)) => {
@@ -255,9 +263,13 @@ async fn receive(
         let job_id = dedupe_key(meta.id, channel.id, delivery.as_deref(), &request_id);
         match queue.enqueue(job.clone(), &job_id).await {
             Ok(false) => {
+                remember_delivery(delivery_key, Instant::now());
                 return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
             }
-            Ok(true) => return Ok(plugin.respond(StatusCode::OK, 0, "ok")),
+            Ok(true) => {
+                remember_delivery(delivery_key, Instant::now());
+                return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
+            }
             Err(QueueError::Full(_) | QueueError::OwnerFull(_)) => {
                 tracing::warn!(
                     plugin_id,
@@ -298,6 +310,7 @@ async fn receive(
     .await;
     let failures = outcome.failed();
     if failures.is_empty() {
+        remember_delivery(delivery_key, Instant::now());
         return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
     }
     // 具体失败原因只进日志与 push_logs（execute_push 已落库），对外固定文案。
@@ -436,7 +449,7 @@ fn resolve_targets(payload: &Value, bot: &BotProfile) -> Vec<QqTarget> {
 
 /// 防重放窗口；窗口内同一条投递只会被处理一次。
 const REPLAY_WINDOW: Duration = Duration::from_secs(3600);
-/// 防重放表的容量上限，超过后批量清理过期项（参照 AttemptLimiter 的 MAX_KEYS）。
+/// 防重放表的容量上限；超限时按最早记录淘汰，避免窗口内高流量无限增长。
 const MAX_DELIVERIES: usize = 4096;
 
 /// 投递 GUID 的进程内防重放记录。
@@ -451,11 +464,8 @@ fn deliveries() -> &'static DashMap<(i64, String), Instant> {
     DELIVERIES.get_or_init(DashMap::new)
 }
 
-/// 记录并判断该投递是否在窗口内重复；重复时返回拒绝响应。
-fn reject_replayed_delivery(
-    channel: &Channel,
-    req: &HttpRequest,
-) -> Option<(StatusCode, &'static str)> {
+/// 从请求头取投递 GUID，拼成（通道, GUID）二元组；没有 GUID 时返回 `None`。
+fn replay_key(channel: &Channel, req: &HttpRequest) -> Option<(i64, String)> {
     let delivery = req
         .headers()
         .get("X-GitHub-Delivery")
@@ -465,25 +475,100 @@ fn reject_replayed_delivery(
     if delivery.is_empty() {
         return None;
     }
-    let now = Instant::now();
-    let key = (channel.id, delivery.to_string());
-    if let Some(seen_at) = deliveries().get(&key)
-        && now.duration_since(*seen_at) < REPLAY_WINDOW
-    {
-        // GitHub 对非 2xx 会重投；用 400 让其 webhook 配置页显示失败但不触发重试风暴。
-        return Some((StatusCode::BAD_REQUEST, "重复投递，已拒绝"));
-    }
+    Some((channel.id, delivery.to_string()))
+}
+
+/// 该投递在窗口内是否已经成功处理过；不写入记录。
+///
+/// 判定放在处理之前，记录放在处理成功之后：同时到达的重投由队列去重键与
+/// `sent_guards` 兜住，不会重复推送；处理失败的投递则不占位，提供方
+/// redeliver 时仍会被正常接收。
+fn is_replayed_delivery(key: &(i64, String), now: Instant) -> bool {
+    deliveries()
+        .get(key)
+        .is_some_and(|seen_at| now.duration_since(*seen_at) < REPLAY_WINDOW)
+}
+
+/// 记录一条已成功处理的投递；没有投递 ID 时什么也不做。
+fn remember_delivery(key: Option<(i64, String)>, now: Instant) {
+    let Some(key) = key else {
+        return;
+    };
+    remember_delivery_key(key, now);
+}
+
+/// 记录一条已成功处理的投递；超容量时先清过期项，仍超限则淘汰最早记录。
+fn remember_delivery_key(key: (i64, String), now: Instant) {
     let map = deliveries();
     map.insert(key, now);
-    if map.len() > MAX_DELIVERIES {
-        let expired: Vec<(i64, String)> = map
+    prune_deliveries(map, now);
+}
+
+/// 把记录数压到容量上限内：先清窗口外的过期项，仍超限再按最早记录淘汰。
+fn prune_deliveries(map: &DashMap<(i64, String), Instant>, now: Instant) {
+    if map.len() <= MAX_DELIVERIES {
+        return;
+    }
+    let expired: Vec<(i64, String)> = map
+        .iter()
+        .filter(|entry| now.duration_since(*entry.value()) >= REPLAY_WINDOW)
+        .map(|entry| entry.key().clone())
+        .collect();
+    for key in expired {
+        map.remove(&key);
+    }
+    // 窗口内投递量仍超过容量时按最早记录淘汰，保证内存有硬上限。
+    while map.len() > MAX_DELIVERIES {
+        let oldest = map
             .iter()
-            .filter(|entry| now.duration_since(*entry.value()) >= REPLAY_WINDOW)
-            .map(|entry| entry.key().clone())
-            .collect();
-        for key in expired {
-            map.remove(&key);
+            .min_by_key(|entry| *entry.value())
+            .map(|entry| entry.key().clone());
+        match oldest {
+            Some(key) => {
+                map.remove(&key);
+            }
+            None => break,
         }
     }
-    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 投递表是进程级静态状态，多个用例并发操作会互相淘汰记录，因此合并成一个用例。
+    #[test]
+    fn replay_records_are_scoped_and_capped() {
+        let now = Instant::now();
+        let key = (7_100_i64, "delivery-a".to_string());
+        assert!(!is_replayed_delivery(&key, now));
+        // 没有投递 ID 的请求不写入任何记录。
+        remember_delivery(None, now);
+        assert!(!is_replayed_delivery(&key, now));
+        remember_delivery(Some(key.clone()), now);
+        assert!(is_replayed_delivery(&key, now));
+        // 超出窗口后视为未处理，提供方重投可再次接收。
+        assert!(!is_replayed_delivery(&key, now + REPLAY_WINDOW));
+        // 同一投递 ID 落到不同通道互不影响。
+        assert!(!is_replayed_delivery(&(7_101_i64, key.1.clone()), now));
+
+        // 时间戳递增，保证「按最早记录淘汰」的顺序可预期。
+        let last_index = MAX_DELIVERIES + 15;
+        for index in 0..=last_index {
+            remember_delivery_key(
+                (7_102_i64, format!("d-{index}")),
+                now + Duration::from_millis(index as u64),
+            );
+        }
+        let total = deliveries().len();
+        assert!(total <= MAX_DELIVERIES, "{total}");
+        // 同一时刻查询：全部记录都还在窗口内（窗口 1 小时），能区分「已淘汰」与「已过期」。
+        let probe = now + Duration::from_millis(last_index as u64);
+        assert!(!is_replayed_delivery(
+            &(7_102_i64, "d-0".to_string()),
+            probe
+        ));
+        let latest = (7_102_i64, format!("d-{last_index}"));
+        assert!(is_replayed_delivery(&latest, probe));
+    }
 }

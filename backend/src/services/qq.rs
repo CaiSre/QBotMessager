@@ -1,7 +1,9 @@
 //! QQ 机器人 HTTP 客户端：token 缓存、消息发送、错误分类与重试。
 //!
 //! QQ 机器人 API 客户端：
-//! - token 与频控按 `app:<host>:<appid>` 缓存，提前 60 秒刷新，每个 key 独立锁 + 双检；
+//! - 频控按 `app:<host>:<appid>` 计数；token 缓存在该键上再拼 AppSecret 指纹，
+//!   避免不同密钥共用同一 AppID 时互相复用 token，密钥轮换后也会自然失效；
+//!   提前 60 秒刷新，每个 key 独立锁 + 双检；
 //! - HTTP 401 清缓存并重试一次；
 //! - 错误码提取顺序 `code` → `err_code` → `errcode`，都没有时用 `http_{status}`；
 //! - `40054005`（去重）视为成功，`40034100`（超频）与 5xx 可重试；
@@ -208,6 +210,16 @@ pub fn account_key(host: &str, app_id: &str) -> String {
     )
 }
 
+/// token 缓存键：频控键 + AppSecret 指纹。
+///
+/// QQ 的 access_token 由 AppID 与 AppSecret 共同决定，但频控额度只按 AppID 计。
+/// 只用 AppID 作缓存键会让持有不同密钥的同名 AppID 互相复用 token（推送到别人的
+/// 机器人），密钥轮换后旧 token 也会继续命中。追加密钥指纹后两个问题一起消失。
+pub fn token_cache_key(key: &str, app_secret: &str) -> String {
+    let fingerprint = crate::crypto::hash_token(app_secret);
+    format!("{key}#{}", &fingerprint[..16])
+}
+
 /// 已缓存的 access_token。
 #[derive(Debug, Clone)]
 struct CachedToken {
@@ -246,19 +258,20 @@ impl QqClient {
         app_secret: &str,
         force: bool,
     ) -> Result<String, QqError> {
-        if !force && let Some(token) = self.cached_token(key) {
+        let cache_key = token_cache_key(key, app_secret);
+        if !force && let Some(token) = self.cached_token(&cache_key) {
             return Ok(token);
         }
 
         // 每个 key 独立锁 + 双检：并发请求同一机器人时只刷新一次 token。
         let lock = self
             .locks
-            .entry(key.to_string())
+            .entry(cache_key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
         let _guard = lock.lock().await;
 
-        if !force && let Some(token) = self.cached_token(key) {
+        if !force && let Some(token) = self.cached_token(&cache_key) {
             return Ok(token);
         }
 
@@ -311,7 +324,7 @@ impl QqClient {
 
         let ttl = (token_ttl(&data) - TOKEN_REFRESH_AHEAD).max(1);
         self.tokens.insert(
-            key.to_string(),
+            cache_key,
             CachedToken {
                 token: token.clone(),
                 expires_at: expires_at_from_now(Duration::from_secs(ttl as u64)),
@@ -326,9 +339,14 @@ impl QqClient {
         (cached.expires_at > Instant::now()).then(|| cached.token.clone())
     }
 
-    /// 清除某个机器人的 token 缓存。
+    /// 清除某个 AppID 下所有密钥指纹的 token 缓存。
+    ///
+    /// 缓存键形如 `{key}#{fingerprint}`；401 与管理员轮换密钥后都应清空整个
+    /// AppID 的缓存，不能只清当前指纹，否则换回旧密钥仍会命中过期 token。
     pub fn invalidate(&self, key: &str) {
-        self.tokens.remove(key);
+        let prefix = format!("{key}#");
+        self.tokens
+            .retain(|cache_key, _| !cache_key.starts_with(&prefix));
     }
 
     /// 发送消息；`limiter` 在每次实际请求（含重试）前获取频控许可。
@@ -546,6 +564,18 @@ mod tests {
             account_key("https://api.bot.qq.com", "123"),
             account_key("https://api.bot.qq.com", "456")
         );
+    }
+
+    #[test]
+    fn token_cache_key_separates_secrets_and_tracks_rotation() {
+        let key = account_key("https://api.bot.qq.com", "123");
+        let first = token_cache_key(&key, "secret-a");
+        let second = token_cache_key(&key, "secret-b");
+        // 同一 AppID 不同密钥不能共用 token 缓存。
+        assert_ne!(first, second);
+        // 相同输入稳定，且不影响频控键本身。
+        assert_eq!(first, token_cache_key(&key, "secret-a"));
+        assert!(first.starts_with(&format!("{key}#")));
     }
 
     #[test]

@@ -126,6 +126,10 @@ impl MockQqState {
             },
         );
     }
+
+    fn clear_failures(&self) {
+        self.failures.lock().unwrap().clear();
+    }
 }
 
 /// 本进程内的 QQ 接口替身。
@@ -167,6 +171,10 @@ impl MockQq {
 
     fn fail(&self, target: &str, code: &str, message: &str) {
         self.state.fail(target, code, message);
+    }
+
+    fn clear_failures(&self) {
+        self.state.clear_failures();
     }
 }
 
@@ -418,6 +426,17 @@ fn github_request(
         request = request.insert_header(("X-Hub-Signature-256", signature));
     }
     request
+}
+
+fn github_request_with_delivery(
+    path_token: &str,
+    event: &str,
+    delivery_id: &str,
+    body: &Value,
+    signature: &str,
+) -> TestRequest {
+    github_request(path_token, event, body, Some(signature))
+        .insert_header(("X-GitHub-Delivery", delivery_id))
 }
 
 // --------------------------------------------------------------------------- 数据
@@ -1077,6 +1096,75 @@ async fn github_arbitrary_event_pushes_and_logs() {
     .await
     .expect("查询推送日志失败");
     assert_eq!(source, "deployment.created");
+}
+
+#[actix_web::test]
+async fn github_redelivery_of_succeeded_delivery_is_acked_once() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &[], Some("g-default")).await;
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    let delivery = format!("{}-delivery-ok", fixture.prefix);
+
+    let first = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let first = assert_status!(first, StatusCode::OK);
+    assert_eq!(first.json(), json!({"ok": true}));
+    assert_eq!(fixture.mock.calls().len(), 1);
+
+    // 成功后同一 X-GitHub-Delivery 的重投应被防重放守卫直接确认，不再触达 QQ。
+    let replay = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let replay = assert_status!(replay, StatusCode::OK);
+    assert_eq!(replay.json(), json!({"ok": true}));
+    assert_eq!(fixture.mock.calls().len(), 1, "重复投递不应再次推送到 QQ");
+}
+
+#[actix_web::test]
+async fn github_failed_delivery_can_be_redelivered() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &[], Some("g-default")).await;
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    let delivery = format!("{}-delivery-retry", fixture.prefix);
+
+    fixture
+        .mock
+        .fail("group:g-default", "50012", "机器人已被移除");
+    let failed = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    assert_status!(failed, StatusCode::BAD_GATEWAY);
+    assert_eq!(fixture.mock.calls().len(), 1);
+
+    // 失败投递不占用防重放位，QQ 恢复后同一 delivery 重投必须真正处理。
+    fixture.mock.clear_failures();
+    let retried = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let retried = assert_status!(retried, StatusCode::OK);
+    assert_eq!(retried.json(), json!({"ok": true}));
+    assert_eq!(
+        fixture.mock.calls().len(),
+        2,
+        "失败后重投应重新推送，而不是被判为重复"
+    );
 }
 
 #[actix_web::test]

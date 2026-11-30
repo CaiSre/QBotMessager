@@ -812,6 +812,7 @@ impl RuntimeSettings {
             if item.secret && value.as_str().is_empty() {
                 continue;
             }
+            validate_semantics(item, &value).map_err(AppError::bad_request)?;
             values.insert(key.clone(), value);
         }
         Ok(values)
@@ -1275,6 +1276,85 @@ fn coerce_string(item: &SettingSpec, raw: &str) -> Result<SettingValue, String> 
     Ok(SettingValue::Str(value.to_string()))
 }
 
+/// 语义校验：只拦截管理端新提交的值。
+///
+/// 刻意不放进 `coerce_string`：那个函数同时用于加载库内既有值与环境变量，
+/// 老部署里已经存下的非法值只应告警，不能因为升级就悄悄退回默认值
+/// （退回空地址会让通行密钥与 OAuth 直接不可用）。
+fn validate_semantics(item: &SettingSpec, value: &SettingValue) -> Result<(), String> {
+    let raw = value.as_str();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    match item.key {
+        "public_base_url" => validate_public_base_url(raw),
+        "timezone" if !is_known_timezone(raw) => Err(format!(
+            "「{}」不是可识别的时区，例如 Asia/Shanghai",
+            item.label
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// 对外访问地址只接受 `scheme://host[:port]`。
+///
+/// 该值参与 WebAuthn origin 比对与 OAuth 回调拼接：带上路径会让浏览器断言
+/// 永远无法匹配（origin 不含路径），也让回调地址偏离注册值。尾部单个 `/`
+/// 允许保留（读取处统一去尾斜杠），其余路径、查询串与锚点一律拒绝。
+fn validate_public_base_url(value: &str) -> Result<(), String> {
+    let label = "对外访问地址";
+    let parsed = url::Url::parse(value)
+        .map_err(|_| format!("「{label}」必须是形如 https://example.com 的完整地址"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("「{label}」必须是 http(s) 地址且包含主机名"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("「{label}」不能包含用户信息"));
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(format!("「{label}」不能包含路径，只填协议与主机名"));
+    }
+    if parsed.query().is_some_and(|value| !value.is_empty())
+        || parsed.fragment().is_some_and(|value| !value.is_empty())
+    {
+        return Err(format!("「{label}」不能包含查询参数或锚点"));
+    }
+    Ok(())
+}
+
+/// 时区是否可被统计口径识别。
+///
+/// 与后台统计解析 tzdata 的判断保持一致：空串、UTC 别名由调用方处理，
+/// 其余必须能在系统 zoneinfo 里找到。缺少 tzdata 的开发机不做可用性判断。
+fn is_known_timezone(value: &str) -> bool {
+    if value.eq_ignore_ascii_case("UTC")
+        || value.eq_ignore_ascii_case("Etc/UTC")
+        || value.eq_ignore_ascii_case("GMT")
+        || value == "Z"
+    {
+        return true;
+    }
+    let valid_name = !value.is_empty()
+        && !value.starts_with('/')
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-' | '+' | '.'));
+    if !valid_name {
+        return false;
+    }
+    let roots = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/etc/zoneinfo"];
+    let installed = roots
+        .iter()
+        .any(|root| std::path::Path::new(root).join("UTC").is_file());
+    if !installed {
+        return true;
+    }
+    roots
+        .iter()
+        .any(|root| std::path::Path::new(root).join(value).is_file())
+}
+
 /// 数值上下限校验。
 fn check_number_bounds(item: &SettingSpec, value: f64) -> Result<(), String> {
     if value.is_nan() {
@@ -1309,5 +1389,93 @@ fn serialize_value(item: &SettingSpec, value: &SettingValue, secret_key: Option<
         SettingValue::Int(value) => value.to_string(),
         SettingValue::Float(value) => value.to_string(),
         SettingValue::Str(value) => value.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_base_url_accepts_origin_only() {
+        for value in [
+            "https://example.com",
+            "https://example.com/",
+            "http://localhost:3000",
+            "https://push.example.com:8443/",
+        ] {
+            assert!(validate_public_base_url(value).is_ok(), "{value}");
+        }
+    }
+
+    #[test]
+    fn public_base_url_rejects_path_and_oddities() {
+        for value in [
+            "https://example.com/app",
+            "https://example.com/app/",
+            "https://example.com/?a=1",
+            "https://example.com/#x",
+            "https://user:pw@example.com",
+            "ftp://example.com",
+            "example.com",
+            "https://",
+        ] {
+            assert!(validate_public_base_url(value).is_err(), "{value}");
+        }
+    }
+
+    fn validate_json(
+        settings: &RuntimeSettings,
+        raw: &str,
+    ) -> Result<BTreeMap<String, SettingValue>, AppError> {
+        let value: Value = serde_json::from_str(raw).unwrap();
+        settings.validate(value.as_object().unwrap())
+    }
+
+    #[test]
+    fn admin_writes_reject_bad_values() {
+        let settings = RuntimeSettings::new(None);
+        assert!(
+            validate_json(
+                &settings,
+                r#"{"public_base_url": "https://example.com/app"}"#
+            )
+            .is_err()
+        );
+        assert!(validate_json(&settings, r#"{"timezone": "Mars/Olympus"}"#).is_err());
+        assert!(
+            validate_json(
+                &settings,
+                r#"{"public_base_url": "https://example.com", "timezone": "Asia/Shanghai"}"#
+            )
+            .is_ok()
+        );
+        // 清空是合法操作：留空表示按请求头推导 / 跟随容器时区。
+        assert!(validate_json(&settings, r#"{"public_base_url": "", "timezone": ""}"#).is_ok());
+    }
+
+    #[test]
+    fn stored_values_stay_lenient() {
+        // 老部署库里可能已有带路径的地址；加载只告警，不能因升级被重置成空值。
+        let item = spec("public_base_url").unwrap();
+        assert!(coerce_text(item, "https://example.com/app").is_ok());
+        let item = spec("timezone").unwrap();
+        assert!(coerce_text(item, "Mars/Olympus").is_ok());
+    }
+
+    #[test]
+    fn timezone_aliases_and_unsafe_names() {
+        for value in ["UTC", "Etc/UTC", "GMT", "Z"] {
+            assert!(is_known_timezone(value), "{value}");
+        }
+        for value in [
+            "../etc/passwd",
+            "/etc/passwd",
+            "Asia/Shang hai",
+            "Asia/..",
+            "",
+        ] {
+            assert!(!is_known_timezone(value), "{value}");
+        }
     }
 }
