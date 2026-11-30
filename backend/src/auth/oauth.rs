@@ -22,6 +22,7 @@ use subtle::ConstantTimeEq;
 use url::form_urlencoded;
 
 use crate::auth::cookies;
+use crate::auth::passkey::is_valid_flow;
 use crate::crypto::decrypt_secret;
 use crate::db::models::OAuthProvider;
 use crate::error::AppError;
@@ -85,7 +86,7 @@ pub fn flow_cookie_name(base: &str, flow: &str) -> String {
     cookies::plain_name(base, flow)
 }
 
-/// 读取 OAuth 临时 Cookie；HTTPS 下优先 `__Host-` 版本并兼容旧名。
+/// 读取 OAuth 临时 Cookie；只认当前设置下的规范名，不回退旧名。
 pub fn read_cookie(
     req: &actix_web::HttpRequest,
     base: &str,
@@ -97,11 +98,13 @@ pub fn read_cookie(
 
 /// 从回调 state 参数解析 (flow, state 主体)。
 ///
-/// state 为 "{flow16}.{state32}"；缺失 '.' 时 flow 为空，校验自然失败。
+/// state 为 "{flow16}.{state32}"；缺失 '.' 或 flow 不是 16 位小写 hex 时
+/// flow 置空，后续按无后缀 Cookie 校验自然失败。flow 参与 Cookie 名拼接，
+/// 必须先校验字符集，避免把 state 里的任意字节带进 Set-Cookie 名。
 pub fn split_state_param(state_param: &str) -> (String, &str) {
     match state_param.split_once('.') {
-        Some((flow, body)) => (flow.to_string(), body),
-        None => (String::new(), state_param),
+        Some((flow, body)) if is_valid_flow(flow) => (flow.to_string(), body),
+        _ => (String::new(), state_param),
     }
 }
 

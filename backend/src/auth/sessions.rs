@@ -5,7 +5,7 @@
 //! - 库内 `sessions.token_hash` = `SHA-256(token)` 的 64 位小写十六进制；
 //! - Cookie：`HttpOnly; SameSite=Lax; Path=/; Max-Age=ttl*3600`，
 //!   `Secure` 当 `cookie_secure=true` 或 `public_base_url` 以 `https://` 开头；
-//!   HTTPS 下名称加 `__Host-` 前缀，读取时兼容旧的无前缀 Cookie；
+//!   HTTPS 下名称加 `__Host-` 前缀，读取只认规范名，旧名仅用于清理；
 //! - 撤销：`revoked_at` 非空或 `expires_at <= now` 即失效。
 
 use actix_web::HttpRequest;
@@ -65,9 +65,10 @@ pub fn session_cookie_name(config: &Config, settings: &RuntimeSettings) -> Strin
     }
 }
 
-/// 可能存在的会话 Cookie 名，按优先级排列。
+/// 需要清理的会话 Cookie 名，按优先级排列。
 ///
-/// 同时兼容开启/关闭 HTTPS 前后的旧 Cookie：读取时优先 `__Host-`，再退回原名。
+/// 覆盖开启/关闭 HTTPS 前后的旧 Cookie：登出时两者都清理，避免残留；
+/// 读取只认签发时的规范名（见 [`read_session_token`]）。
 pub fn session_cookie_names(config: &Config, settings: &RuntimeSettings) -> Vec<String> {
     let primary = session_cookie_name(config, settings);
     if primary == config.cookie_name {
@@ -83,9 +84,10 @@ pub fn read_session_token(
     config: &Config,
     settings: &RuntimeSettings,
 ) -> String {
-    session_cookie_names(config, settings)
-        .into_iter()
-        .find_map(|name| req.cookie(&name).map(|cookie| cookie.value().to_string()))
+    // 只读规范名：HTTPS 下即 `__Host-` 名。旧无前缀名仍会被清理，但不再参与认证，
+    // 否则同站子域可投毒旧名，绕过 `__Host-` 的 Secure/Path/无 Domain 约束。
+    req.cookie(&session_cookie_name(config, settings))
+        .map(|cookie| cookie.value().to_string())
         .unwrap_or_default()
 }
 

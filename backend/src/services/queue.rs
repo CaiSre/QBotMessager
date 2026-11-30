@@ -171,12 +171,12 @@ impl PushQueue {
             return Err(QueueError::OwnerFull(self.max_pending_per_user));
         }
 
-        // 幂等键只约束「排队中/执行中」的任务：推送完成后的重复投递会重新入队，
-        // 再由 SentGuard 跳过已成功的目标。MySQL 的 (job_type, idempotency_key) 唯一索引
-        // 会把已结束的任务也算进去，所以这里先清掉同一键下已结束的行。
+        // `Done` 行保留到每小时 vacuum：它就是已完成投递的幂等记录，期间同一
+        // delivery 的重投会撞唯一索引并直接确认。只清掉失败终态，让提供方重投
+        // 后重新入队；`Killed` 同样按失败处理，否则该键在 vacuum 前无法重试。
         sqlx::query(
             "DELETE FROM jobs WHERE job_type = ? AND idempotency_key = ? \
-             AND status IN ('Done', 'Failed')",
+             AND status IN ('Failed', 'Killed')",
         )
         .bind(QUEUE_NAME)
         .bind(job_id)
@@ -225,10 +225,9 @@ pub async fn purge_expired_pending(pool: &MySqlPool) -> Result<u64, sqlx::Error>
 /// 清理已终结的任务行，返回删除数量。
 ///
 /// 语义对齐 apalis 的 vacuum：`Done`、`Killed`，以及尝试次数已耗尽的 `Failed`
-/// 行都不再需要；这里限定 `job_type` 只清理本队列。终态行清掉后，
-/// `(job_type, idempotency_key)` 上的唯一索引记录也随之消失，但不影响重复
-/// 投递检测：入队方先删同键终态行再插入，已完成投递的幂等语义由
-/// `sent_guards` 负责，jobs 的去重只约束「排队中/执行中」。
+/// 行都不再需要；这里限定 `job_type` 只清理本队列。`Done` 行同时是已完成
+/// 投递的幂等记录，清理后同一 delivery 的重投会重新入队；因此完成态幂等窗口
+/// 为 `VACUUM_INTERVAL_SECONDS`，窗口内 worker 重试由 `sent_guards` 跳过。
 pub async fn vacuum_finished(pool: &MySqlPool) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "DELETE FROM jobs WHERE job_type = ? AND (status = 'Done' OR status = 'Killed' \

@@ -38,6 +38,12 @@ fn control_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").expect("控制字符正则"))
 }
 
+/// 形如 HTML 标签的片段；只剥离这些，`< 90%` 之类正文原样保留。
+fn tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"</?[A-Za-z][^<>]*>").expect("标签正则"))
+}
+
 fn blank_lines_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\n{3,}").expect("空行正则"))
@@ -261,6 +267,31 @@ pub fn sanitize_title(input: &str, max_chars: usize) -> String {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let cleaned = control_regex().replace_all(&normalized, "");
     cleaned.trim().chars().take(max_chars).collect()
+}
+
+/// 把任意文本压成单行 Markdown 字面量。
+///
+/// 用于外部来源的标题：换行压成空格、剥离 HTML 标签，并对 Markdown 结构字符
+/// 加反斜杠转义，避免借标题行注入链接、图片、标题或引用语法。
+///
+/// 只剥离形如 `<tag …>` 的片段：`< 90%` 这类正文照原样保留（`<` 稍后会被转义）。
+pub fn escape_markdown(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let normalized = text
+        .replace("\r\n", " ")
+        .replace(['\r', '\n', '\u{2028}', '\u{2029}', '\u{0085}'], " ");
+    let cleaned = tag_regex().replace_all(&normalized, "");
+    let cleaned = control_regex().replace_all(&cleaned, "");
+    let mut out = String::with_capacity(cleaned.len() + 8);
+    for ch in cleaned.chars() {
+        if ch.is_ascii() && b"\\`*_{}[]()#!|<>~".contains(&(ch as u8)) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// 超长时截断并追加固定后缀，保证最终输出不超过 `max_len` 字符。

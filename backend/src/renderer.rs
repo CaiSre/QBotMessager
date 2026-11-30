@@ -8,7 +8,9 @@
 
 use serde::Serialize;
 
-use crate::markdown::{sanitize_markdown, sanitize_text, sanitize_title, truncate};
+use crate::markdown::{
+    escape_markdown, sanitize_markdown, sanitize_text, sanitize_title, truncate,
+};
 
 /// 纯文本格式。
 pub const FMT_TEXT: &str = "text";
@@ -187,7 +189,13 @@ pub fn render_qq_with_limits(
     if message.fmt == FMT_MARKDOWN {
         let mut parts: Vec<String> = Vec::new();
         if !title.is_empty() {
-            parts.push(format!("### {title}"));
+            // 标题只作字面量：压成单行并转义 Markdown 结构字符，
+            // 正文的清洗规则不能被标题行绕过。转义可能剥空标题（如仅含标签），
+            // 这时不再输出空标题行。
+            let heading = escape_markdown(&title);
+            if !heading.trim().is_empty() {
+                parts.push(format!("### {heading}"));
+            }
         }
         let cleaned = sanitize_markdown(body, Some(markdown_max_len));
         if !cleaned.is_empty() {

@@ -206,7 +206,7 @@ pub static CATALOG: [SettingSpec; 32] = [
         group: GROUP_SITE,
         kind: SettingKind::Str,
         default: SettingDefault::Str(""),
-        description: "用于生成 Webhook 地址与 OAuth 回调；留空时按请求头推导",
+        description: "用于生成 Webhook 地址、OAuth 回调与通行密钥校验；OAuth 与通行密钥必须填写（留空返回 503），Webhook 地址留空时按请求头推导",
         minimum: None,
         maximum: None,
         options: &[],

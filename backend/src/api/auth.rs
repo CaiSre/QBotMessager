@@ -20,7 +20,7 @@
 //! - `POST /api/auth/passkey/register/begin`、`POST /api/auth/passkey/register/finish`
 //! - `POST /api/auth/passkey/login/begin`、`POST /api/auth/passkey/login/finish`
 
-use actix_web::http::header::{HOST, LOCATION, USER_AGENT};
+use actix_web::http::header::{LOCATION, USER_AGENT};
 use actix_web::web;
 use actix_web::{HttpRequest, HttpResponse};
 use chrono::{NaiveDateTime, Utc};
@@ -214,10 +214,7 @@ fn json_payload_error(err: actix_web::error::JsonPayloadError) -> AppError {
 // --------------------------------------------------------------------- 元信息 / 会话
 
 /// `GET /api/auth/providers`
-async fn list_providers(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, AppError> {
+async fn list_providers(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
     let providers = queries::oauth::list_enabled(&state.pool).await?;
     let oauth_providers: Vec<Value> = providers
@@ -229,14 +226,18 @@ async fn list_providers(
             })
         })
         .collect();
-    let rp_id = request_rp_id(&settings, &req);
+    // Passkey 需要站点地址与 RP ID 同时可用；任一缺失时 begin/login 都会 503，
+    // 因此这里不能只凭 rp_id 上报已启用。
+    let rp_id = passkey::resolve_rp_id(settings.rp_id(), settings.public_base_url());
+    let passkey_enabled =
+        rp_id.is_some() && passkey::resolve_origin(settings.public_base_url()).is_some();
 
     Ok(HttpResponse::Ok().json(json!({
         "registration_enabled": settings.register_enabled(),
         "password_enabled": true,
-        "passkey_enabled": true,
+        "passkey_enabled": passkey_enabled,
         "email_code_enabled": mail::is_configured(&settings),
-        "rp_id": rp_id,
+        "rp_id": rp_id.unwrap_or_default(),
         "oauth_providers": oauth_providers,
     })))
 }
@@ -610,6 +611,20 @@ async fn register(
     let ip = state.client_ip(&req);
     let user_agent = user_agent(&req);
 
+    // 注册单独占一个来源桶：与发码共用额度时，任一端点的流量都能把另一个
+    // 锁死一小时。邀请码校验在 users::register 内完成，不限速则这里会成为
+    // 邀请码的在线爆破入口；注册入口关闭时直接跳过，避免关闭的入口白耗额度。
+    if settings.register_enabled() {
+        let source = format!("register:{}", ip.as_deref().unwrap_or("-"));
+        if let Err(wait) = state.issue_limiter.try_acquire(Some(&source)) {
+            let seconds = wait.as_secs().max(1);
+            return Err(AppError::rate_limited(
+                format!("注册请求过于频繁，请 {seconds} 秒后再试"),
+                seconds,
+            ));
+        }
+    }
+
     let session = users::register(
         &state.pool,
         &settings,
@@ -671,7 +686,7 @@ async fn oauth_start(
     }
 
     let settings = (*state.settings()).clone();
-    let origin = request_origin(&state, &settings, &req);
+    let origin = request_origin(&settings)?;
     let redirect_uri = oauth::redirect_uri(&origin, &provider.key);
     // flow 编码进 state 参数与 Cookie 名后缀，同一浏览器的并行流程互不覆盖。
     let flow = oauth::new_flow();
@@ -763,7 +778,7 @@ async fn oauth_callback_inner(
         .ok_or_else(|| AppError::not_found("提供方不存在或未启用"))?;
     let client_secret = oauth::client_secret(&provider, state.config.app_secret_key.as_deref())?;
 
-    let origin = request_origin(state, &settings, req);
+    let origin = request_origin(&settings)?;
     let redirect_uri = oauth::redirect_uri(&origin, &provider.key);
 
     let token_data = oauth::exchange_code(
@@ -1160,8 +1175,8 @@ async fn passkey_register_begin(
     let user = require_user(&state, &req).await?;
     require_step_up(&state, &req).await?;
     let settings = (*state.settings()).clone();
-    let rp_id = request_rp_id(&settings, &req);
-    let origin = request_origin(&state, &settings, &req);
+    let rp_id = request_rp_id(&settings)?;
+    let origin = request_origin(&settings)?;
     let begin = passkey::registration_options(
         &rp_id,
         settings.rp_name(),
@@ -1217,8 +1232,8 @@ async fn passkey_register_finish(
         serde_json::from_value(body.credential.clone())
             .map_err(|err| AppError::bad_request(format!("Passkey 校验失败：{err}")))?;
 
-    let rp_id = request_rp_id(&settings, &req);
-    let origin = request_origin(&state, &settings, &req);
+    let rp_id = request_rp_id(&settings)?;
+    let origin = request_origin(&settings)?;
     let result = passkey::verify_registration(
         &credential,
         &challenge,
@@ -1321,13 +1336,10 @@ async fn delete_passkey(
 }
 
 /// `POST /api/auth/passkey/login/begin`
-async fn passkey_login_begin(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, AppError> {
+async fn passkey_login_begin(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
-    let rp_id = request_rp_id(&settings, &req);
-    let origin = request_origin(&state, &settings, &req);
+    let rp_id = request_rp_id(&settings)?;
+    let origin = request_origin(&settings)?;
     let begin = passkey::authentication_options(
         &rp_id,
         settings.rp_name(),
@@ -1388,8 +1400,8 @@ async fn passkey_login_finish(
     let credential: PublicKeyCredential = serde_json::from_value(body.credential.clone())
         .map_err(|err| AppError::unauthorized(format!("Passkey 校验失败：{err}")))?;
 
-    let rp_id = request_rp_id(&settings, &req);
-    let origin = request_origin(&state, &settings, &req);
+    let rp_id = request_rp_id(&settings)?;
+    let origin = request_origin(&settings)?;
     let result = passkey::verify_authentication(
         &credential,
         &challenge,
@@ -1677,68 +1689,21 @@ fn passkey_transports(credential: &Value) -> Option<Value> {
     if empty { None } else { Some(value.clone()) }
 }
 
-/// 请求 Host（不含转发头）。
-fn request_host(req: &HttpRequest) -> Option<String> {
-    if let Some(value) = req
-        .headers()
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Some(value.to_string());
-    }
-    let connection = req.connection_info();
-    let host = connection.host().trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
-}
-
-/// 取最后一个转发头值（`TRUST_PROXY=true` 时使用）。
-fn last_forwarded(req: &HttpRequest, name: &str) -> Option<String> {
-    req.headers()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|raw| raw.rsplit(',').next())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-/// 站点 origin：`public_base_url` 优先，否则按请求推导。
+/// 站点 origin：只接受配置的 `public_base_url`。
 ///
-/// `public_base_url` 为空时 origin 取自请求 Host（或 `TRUST_PROXY` 下的转发头），
-/// 仅适用于反向代理已强制校验 Host 的部署；转发 proto 只认 http/https，
-/// 其它值按 http 回退。
-fn request_origin(state: &AppState, settings: &RuntimeSettings, req: &HttpRequest) -> String {
-    if !settings.public_base_url().is_empty() {
-        return settings.public_base_url().trim_end_matches('/').to_string();
-    }
-    let mut scheme = "http".to_string();
-    let mut host = request_host(req).unwrap_or_else(|| "localhost".to_string());
-    if state.config.trust_proxy {
-        if let Some(value) = last_forwarded(req, "x-forwarded-proto")
-            && matches!(value.to_ascii_lowercase().as_str(), "http" | "https")
-        {
-            scheme = value;
-        }
-        if let Some(value) = last_forwarded(req, "x-forwarded-host") {
-            host = value;
-        }
-    }
-    passkey::resolve_origin("", &scheme, Some(&host))
+/// 不再从请求 Host / 转发头推导：两者都可伪造，会让 WebAuthn 的 origin
+/// 校验失去意义。未配置时按 503 拒绝，部署需显式设置站点地址。
+fn request_origin(settings: &RuntimeSettings) -> Result<String, AppError> {
+    passkey::resolve_origin(settings.public_base_url())
+        .ok_or_else(|| AppError::database_busy("未配置对外访问地址（PUBLIC_BASE_URL）"))
 }
 
-/// WebAuthn RP ID：`settings.rp_id` → `public_base_url` hostname → 请求 Host → localhost。
-fn request_rp_id(settings: &RuntimeSettings, req: &HttpRequest) -> String {
-    let host = request_host(req);
-    passkey::resolve_rp_id(
-        settings.rp_id(),
-        settings.public_base_url(),
-        host.as_deref(),
-    )
+/// WebAuthn RP ID：`settings.rp_id` → `public_base_url` 的 hostname。
+///
+/// 与 origin 相同，配置缺失时拒绝，不做请求 Host 回退。
+fn request_rp_id(settings: &RuntimeSettings) -> Result<String, AppError> {
+    passkey::resolve_rp_id(settings.rp_id(), settings.public_base_url())
+        .ok_or_else(|| AppError::database_busy("未配置对外访问地址（PUBLIC_BASE_URL）"))
 }
 
 // --------------------------------------------------------------- Passkey 持久化

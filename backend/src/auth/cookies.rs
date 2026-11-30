@@ -1,7 +1,7 @@
 //! 临时认证 Cookie 的命名与读取。
 //!
 //! HTTPS 下优先使用 `__Host-` 前缀：强制 Secure、Path=/、无 Domain，降低
-//! 子域写入或明文覆盖的风险；同时保留旧名读取，兼容升级中的浏览器会话。
+//! 子域写入或明文覆盖的风险；读取只认规范名，旧名仅在清理时覆盖。
 
 use actix_web::HttpRequest;
 
@@ -19,9 +19,10 @@ pub fn plain_name(base: &str, flow: &str) -> String {
     }
 }
 
-/// 当前设置下的 Cookie 名，优先返回 `__Host-` 前缀版本。
+/// 当前设置下的 Cookie 名：首个是签发名，其余是升级前可能残留的旧名。
 ///
-/// 第二个元素是旧名；读取与清理都应覆盖两者。
+/// 只用于清理；读取只用 [`preferred_name`]，避免子域投毒的无前缀 Cookie
+/// 被当作认证凭据。
 pub fn names(base: &str, flow: &str, settings: &RuntimeSettings) -> Vec<String> {
     let plain = plain_name(base, flow);
     if settings.secure_cookies() {
@@ -39,12 +40,11 @@ pub fn preferred_name(base: &str, flow: &str, settings: &RuntimeSettings) -> Str
         .expect("Cookie 名列表至少有一个元素")
 }
 
-/// 依次读取 `__Host-` 版本与旧版 Cookie；均缺失时返回空串。
+/// 读取当前规范名的 Cookie；缺失时返回空串。
+///
+/// 不回退旧名：无前缀 Cookie 可由同站子域写入，参与认证即可被投毒。
 pub fn read(req: &HttpRequest, base: &str, flow: &str, settings: &RuntimeSettings) -> String {
-    for name in names(base, flow, settings) {
-        if let Some(cookie) = req.cookie(&name) {
-            return cookie.value().to_string();
-        }
-    }
-    String::new()
+    req.cookie(&preferred_name(base, flow, settings))
+        .map(|cookie| cookie.value().to_string())
+        .unwrap_or_default()
 }

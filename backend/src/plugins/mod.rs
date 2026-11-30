@@ -260,9 +260,9 @@ pub fn unknown_plugin_response() -> HttpResponse {
     simple_response(StatusCode::NOT_FOUND, 404, "未知插件")
 }
 
-/// 钉钉/企业微信共同使用的 `msgid` 投递 ID。
+/// 钉钉/企业微信共同使用的投递 ID（`msgid` / `msg_id` / `msgId`）。
 pub fn standard_delivery_id(payload: &Value) -> Option<String> {
-    for key in ["msgid", "msg_id"] {
+    for key in ["msgid", "msg_id", "msgId"] {
         if let Some(value) = payload.get(key).and_then(Value::as_str)
             && !value.is_empty()
         {

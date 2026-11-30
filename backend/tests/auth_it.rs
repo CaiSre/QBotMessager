@@ -172,12 +172,16 @@ async fn setup() -> Fixture {
         http,
         None,
     ));
-    Fixture {
+    let fixture = Fixture {
         pool,
         state,
         prefix: format!("t{}", uuid::Uuid::new_v4().simple()),
         fernet_key,
-    }
+    };
+    // OAuth 与 Passkey 的 origin 只取配置值（不再回退请求 Host），
+    // 测试显式给一个 http 站点地址；https 由需要它的用例再覆盖。
+    fixture.apply_settings(json!({"public_base_url": "http://localhost"}));
+    fixture
 }
 
 macro_rules! app {
@@ -677,6 +681,27 @@ async fn secure_cookie_on_https() {
         get_with("/api/auth/me", &[("__Host-sid", sid.as_str())])
     );
     assert_status!(me, StatusCode::OK);
+    // 无前缀旧名不再参与认证：否则同站子域可写入同名 Cookie 绕过 __Host- 约束。
+    let legacy = send!(app, get_with("/api/auth/me", &[("sid", sid.as_str())]));
+    assert_status!(legacy, StatusCode::UNAUTHORIZED);
+}
+
+#[actix_web::test]
+async fn passkey_requires_configured_site_address() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    fixture.apply_settings(json!({"public_base_url": "", "rp_id": ""}));
+    let app = app!(fixture.state.clone());
+
+    // 站点地址缺失时 Passkey 必须整体关闭，而不是回退请求 Host。
+    let providers = send!(app, get("/api/auth/providers"));
+    let providers = assert_status!(providers, StatusCode::OK);
+    let body = providers.json();
+    assert_eq!(body["passkey_enabled"], json!(false));
+    assert_eq!(body["rp_id"], json!(""));
+
+    let begin = send!(app, post_json("/api/auth/passkey/login/begin", &json!({})));
+    assert_status!(begin, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[actix_web::test]
@@ -3810,7 +3835,7 @@ async fn passkey_register_stores_single_device() {
     let (begin_reply, challenge, flow) = passkey_begin_macro!(
         app,
         "/api/auth/passkey/register/begin",
-        &[("sid", token.as_str())]
+        &[("__Host-sid", token.as_str())]
     );
     assert_eq!(
         begin_reply.json()["publicKey"]["rp"]["id"],
@@ -3858,7 +3883,7 @@ async fn passkey_register_stores_single_device() {
             "/api/auth/passkey/register/finish",
             &json!({"credential": credential, "flow": flow}),
             &[
-                ("sid", token.as_str()),
+                ("__Host-sid", token.as_str()),
                 (
                     &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow),
                     challenge_cookie.as_str()
@@ -3902,12 +3927,15 @@ async fn passkey_register_stores_single_device() {
     assert_eq!(row.get::<String, _>("registration_policy"), "required");
     assert_eq!(row.get::<String, _>("label"), "我的手机");
 
-    let me = send!(app, get_with("/api/auth/me", &[("sid", token.as_str())]));
+    let me = send!(
+        app,
+        get_with("/api/auth/me", &[("__Host-sid", token.as_str())])
+    );
     assert_eq!(me.json()["passkey_count"], json!(1));
 
     let list = send!(
         app,
-        get_with("/api/auth/passkey", &[("sid", token.as_str())])
+        get_with("/api/auth/passkey", &[("__Host-sid", token.as_str())])
     );
     let list = assert_status!(list, StatusCode::OK);
     let items = list.json();
@@ -3950,7 +3978,7 @@ async fn passkey_register_duplicate_and_delete() {
         post_json_with(
             "/api/auth/passkey/register/finish",
             &json!({"credential": {"id": "x"}, "flow": "0123456789abcdef"}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     let missing = assert_status!(missing, StatusCode::BAD_REQUEST);
@@ -3962,7 +3990,7 @@ async fn passkey_register_duplicate_and_delete() {
         post_json_with(
             "/api/auth/passkey/register/finish",
             &json!({"credential": {"id": "x"}}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     assert_status!(missing_flow, StatusCode::UNPROCESSABLE_ENTITY);
@@ -3980,7 +4008,7 @@ async fn passkey_register_duplicate_and_delete() {
                 "/api/auth/passkey/register/finish",
                 &json!({"credential": credential, "flow": flow}),
                 &[
-                    ("sid", token.as_str()),
+                    ("__Host-sid", token.as_str()),
                     (
                         &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow),
                         challenge_cookie.as_str(),
@@ -4000,7 +4028,7 @@ async fn passkey_register_duplicate_and_delete() {
     let (first_begin, challenge, first_flow) = passkey_begin_macro!(
         app,
         "/api/auth/passkey/register/begin",
-        &[("sid", token.as_str())]
+        &[("__Host-sid", token.as_str())]
     );
     let first = send!(
         app,
@@ -4020,7 +4048,7 @@ async fn passkey_register_duplicate_and_delete() {
     let (second_begin, challenge, second_flow) = passkey_begin_macro!(
         app,
         "/api/auth/passkey/register/begin",
-        &[("sid", token.as_str())]
+        &[("__Host-sid", token.as_str())]
     );
     let duplicate = send!(
         app,
@@ -4043,7 +4071,7 @@ async fn passkey_register_duplicate_and_delete() {
 
     let list = send!(
         app,
-        get_with("/api/auth/passkey", &[("sid", token.as_str())])
+        get_with("/api/auth/passkey", &[("__Host-sid", token.as_str())])
     );
     let id = list.json()[0]["id"].as_i64().unwrap();
 
@@ -4052,7 +4080,7 @@ async fn passkey_register_duplicate_and_delete() {
         app,
         delete_with(
             &format!("/api/auth/passkey/{id}"),
-            &[("sid", other_token.as_str())]
+            &[("__Host-sid", other_token.as_str())]
         )
     );
     assert_status!(forbidden, StatusCode::NOT_FOUND);
@@ -4061,7 +4089,7 @@ async fn passkey_register_duplicate_and_delete() {
         app,
         delete_with(
             &format!("/api/auth/passkey/{id}"),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     let deleted = assert_status!(deleted, StatusCode::OK);
@@ -4094,11 +4122,17 @@ async fn step_up_verification_refreshes_session() {
     let token = token_for(&fixture, account.id).await;
     fixture.configure_webauthn();
 
-    let fresh = send!(app, get_with("/api/auth/me", &[("sid", token.as_str())]));
+    let fresh = send!(
+        app,
+        get_with("/api/auth/me", &[("__Host-sid", token.as_str())])
+    );
     assert_eq!(fresh.json()["step_up_valid"], json!(true));
 
     expire_step_up(&fixture, &token).await;
-    let stale = send!(app, get_with("/api/auth/me", &[("sid", token.as_str())]));
+    let stale = send!(
+        app,
+        get_with("/api/auth/me", &[("__Host-sid", token.as_str())])
+    );
     assert_eq!(stale.json()["step_up_valid"], json!(false));
 
     let blocked = send!(
@@ -4106,7 +4140,7 @@ async fn step_up_verification_refreshes_session() {
         post_json_with(
             "/api/auth/passkey/register/begin",
             &json!({}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     let blocked = assert_status!(blocked, StatusCode::FORBIDDEN);
@@ -4117,7 +4151,7 @@ async fn step_up_verification_refreshes_session() {
         post_json_with(
             "/api/auth/me/verify",
             &json!({"password": "WrongPassw0rd!"}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     let wrong = assert_status!(wrong, StatusCode::BAD_REQUEST);
@@ -4128,11 +4162,14 @@ async fn step_up_verification_refreshes_session() {
         post_json_with(
             "/api/auth/me/verify",
             &json!({"password": PASSWORD}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     assert_status!(verified, StatusCode::OK);
-    let refreshed = send!(app, get_with("/api/auth/me", &[("sid", token.as_str())]));
+    let refreshed = send!(
+        app,
+        get_with("/api/auth/me", &[("__Host-sid", token.as_str())])
+    );
     assert_eq!(refreshed.json()["step_up_valid"], json!(true));
 
     let begin = send!(
@@ -4140,7 +4177,7 @@ async fn step_up_verification_refreshes_session() {
         post_json_with(
             "/api/auth/passkey/register/begin",
             &json!({}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     assert_status!(begin, StatusCode::OK);
@@ -4632,7 +4669,7 @@ async fn passkey_begin_respects_uv_setting() {
         post_json_with(
             "/api/auth/passkey/register/begin",
             &json!({}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     let required = assert_status!(required, StatusCode::OK);
@@ -4647,7 +4684,7 @@ async fn passkey_begin_respects_uv_setting() {
         post_json_with(
             "/api/auth/passkey/register/begin",
             &json!({}),
-            &[("sid", token.as_str())]
+            &[("__Host-sid", token.as_str())]
         )
     );
     let preferred = assert_status!(preferred, StatusCode::OK);

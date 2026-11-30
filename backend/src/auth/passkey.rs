@@ -397,32 +397,20 @@ pub fn sign_counter_rollback(current: u32, stored: u32) -> bool {
     (current > 0 || stored > 0) && current <= stored
 }
 
-/// 解析 RP ID：设置值 → public_base_url 的 hostname → 请求 Host → localhost。
-pub fn resolve_rp_id(rp_id_setting: &str, public_base_url: &str, host: Option<&str>) -> String {
+/// 解析 RP ID：设置值 → `public_base_url` 的 hostname。
+///
+/// 不回退请求 Host：RP ID 决定 Passkey 绑定的域，Host 头可伪造，
+/// 回退会让凭据绑定到攻击者控制的域名。配置缺失时返回 `None`。
+pub fn resolve_rp_id(rp_id_setting: &str, public_base_url: &str) -> Option<String> {
     if !rp_id_setting.is_empty() {
-        return rp_id_setting.to_string();
+        return Some(rp_id_setting.to_string());
     }
-    if let Ok(url) = Url::parse(public_base_url)
-        && let Some(host) = url.host_str()
-    {
-        let host = strip_ipv6_brackets(host);
-        if !host.is_empty() {
-            return host.to_string();
-        }
+    let url = Url::parse(public_base_url).ok()?;
+    let host = strip_ipv6_brackets(url.host_str()?);
+    if host.is_empty() {
+        return None;
     }
-    if let Some(host) = host.map(str::trim).filter(|host| !host.is_empty()) {
-        // Host 头可能带端口；IPv6 字面量形如 [::1]:3000。
-        if host.starts_with('[')
-            && let Some(inner) = host
-                .strip_prefix('[')
-                .and_then(|rest| rest.split_once(']'))
-                .map(|(inner, _)| inner)
-        {
-            return inner.to_string();
-        }
-        return host.split(':').next().unwrap_or(host).to_string();
-    }
-    "localhost".to_string()
+    Some(host.to_string())
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {
@@ -434,12 +422,17 @@ fn strip_ipv6_brackets(host: &str) -> &str {
     host
 }
 
-/// 解析 origin：public_base_url（去尾部 `/`）或 `{scheme}://{host}`。
-pub fn resolve_origin(public_base_url: &str, scheme: &str, host: Option<&str>) -> String {
-    if !public_base_url.is_empty() {
-        return public_base_url.trim_end_matches('/').to_string();
+/// 解析 origin：只接受配置的 `public_base_url`（去尾部 `/`）。
+///
+/// 不再从请求 scheme/Host 推导：两者都可伪造，会让 WebAuthn 的 origin
+/// 校验失去意义。配置缺失时返回 `None`。
+pub fn resolve_origin(public_base_url: &str) -> Option<String> {
+    let origin = public_base_url.trim_end_matches('/');
+    if origin.is_empty() {
+        None
+    } else {
+        Some(origin.to_string())
     }
-    format!("{scheme}://{}", host.unwrap_or("localhost"))
 }
 
 /// challenge Cookie（名带 flow 后缀，隔离并行流程）。
@@ -487,7 +480,7 @@ pub fn clear_passkey_cookies(settings: &RuntimeSettings, flow: &str) -> Vec<Cook
         .collect()
 }
 
-/// 读取当前 flow 的临时 Cookie；兼容 `__Host-` 前缀与旧名。
+/// 读取当前 flow 的临时 Cookie；只认当前设置下的规范名，不回退旧名。
 pub fn read_cookie(
     req: &actix_web::HttpRequest,
     base: &str,
@@ -781,25 +774,26 @@ mod tests {
 
     #[test]
     fn rp_id_and_origin_resolution_follow_spec() {
-        assert_eq!(resolve_rp_id("id.example.com", "", None), "id.example.com");
         assert_eq!(
-            resolve_rp_id("", "https://app.example.com/", Some("ignored")),
-            "app.example.com"
+            resolve_rp_id("id.example.com", "https://app.example.com/"),
+            Some("id.example.com".to_string())
         );
         assert_eq!(
-            resolve_rp_id("", "", Some("host.example.com:8080")),
-            "host.example.com"
-        );
-        assert_eq!(resolve_rp_id("", "", Some("[::1]:3000")), "::1");
-        assert_eq!(resolve_rp_id("", "", None), "localhost");
-        assert_eq!(
-            resolve_origin("https://app.example.com/", "https", Some("x")),
-            "https://app.example.com"
+            resolve_rp_id("", "https://app.example.com/"),
+            Some("app.example.com".to_string())
         );
         assert_eq!(
-            resolve_origin("", "http", Some("127.0.0.1:3000")),
-            "http://127.0.0.1:3000"
+            resolve_rp_id("", "https://[::1]:3000/"),
+            Some("::1".to_string())
         );
+        // 配置缺失时拒绝，不再回退请求 Host。
+        assert_eq!(resolve_rp_id("", ""), None);
+        assert_eq!(resolve_rp_id("", "not a url"), None);
+        assert_eq!(
+            resolve_origin("https://app.example.com/"),
+            Some("https://app.example.com".to_string())
+        );
+        assert_eq!(resolve_origin(""), None);
     }
 
     #[test]

@@ -69,6 +69,10 @@ pub async fn issue_code(
     ip: Option<&str>,
 ) -> Result<String, AppError> {
     let now = Utc::now().naive_utc();
+    // PBKDF2 放在事务外：单次哈希约百毫秒，若在行锁与连接占用期间执行，
+    // 未登录的发码请求就能拖住连接池。行锁只覆盖计数判定与写入。
+    let code = generate_code();
+    let code_hash = hash_password_async(&code).await?;
     let mut tx = pool.begin().await?;
 
     // 行锁充当互斥量：并发事务在同一行上排队，后到者要等前一个事务提交
@@ -131,8 +135,6 @@ pub async fn issue_code(
     .execute(&mut *tx)
     .await?;
 
-    let code = generate_code();
-    let code_hash = hash_password_async(&code).await?;
     let expires_at = now + Duration::minutes(ttl_minutes);
 
     sqlx::query(
@@ -215,12 +217,16 @@ pub async fn verify_code(
         return Ok(false);
     }
 
-    sqlx::query("UPDATE email_verification_codes SET consumed_at = ? WHERE id = ?")
-        .bind(now)
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(true)
+    // 条件消费：并发校验时只有一个请求能拿到这一行，其余按已使用处理。
+    let result = sqlx::query(
+        "UPDATE email_verification_codes SET consumed_at = ? \
+         WHERE id = ? AND consumed_at IS NULL",
+    )
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// 邮件发送失败时作废刚签发的验证码，允许用户立即重试。

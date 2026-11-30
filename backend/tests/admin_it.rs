@@ -2238,7 +2238,8 @@ async fn settings_public_base_url_applies_immediately() {
     assert_status!(patched, StatusCode::OK);
 
     let (_user, user_token) = make_user(&fixture, "baseuser").await;
-    let user_auth = cookies(&user_token);
+    // 切到 https 后会话 Cookie 名变为 __Host-sid；无前缀旧名不再被接受。
+    let user_auth = vec![("__Host-sid", user_token.as_str())];
     let bot = send!(
         app,
         post_json_with(

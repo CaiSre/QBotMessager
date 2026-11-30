@@ -46,7 +46,7 @@ import {
   SuccessAlert,
 } from "@/components/ui";
 import { api, messageOf } from "@/lib/api";
-import { formatDateTime } from "@/lib/format";
+import { formatDateTime, parseUtcDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
 import { ROLE_LABELS, type Invite, type Role, type UserRow } from "@/lib/types";
@@ -300,8 +300,8 @@ export default function UsersPage() {
                 </TableHeader>
                 <TableBody>
                   {inviteList.map((invite) => {
-                    const expired =
-                      invite.expires_at !== null && new Date(invite.expires_at) < new Date();
+                    const expiresAt = parseUtcDateTime(invite.expires_at);
+                    const expired = expiresAt !== null && expiresAt < new Date();
                     const exhausted = invite.used_count >= invite.max_uses;
                     const disabled = invite.revoked || expired || exhausted;
                     return (

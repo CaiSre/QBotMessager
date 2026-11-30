@@ -135,7 +135,7 @@ export default function LoginPage() {
               </FieldGroup>
             </form>
 
-            {supported ? (
+            {supported && meta.data?.passkey_enabled ? (
               <Button
                 className="w-full"
                 disabled={busy !== null}

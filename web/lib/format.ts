@@ -1,9 +1,14 @@
-export function formatDateTime(value: string | null | undefined): string {
-  if (!value) return "—";
-  // MySQL DATETIME 丢时区，后端返回的是不带偏移的 UTC 时间，按 UTC 解析后再转本地时区
+// MySQL DATETIME 丢时区，后端返回的是不带偏移的 UTC 时间。
+export function parseUtcDateTime(value: string | null | undefined): Date | null {
+  if (!value) return null;
   const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/.test(value);
   const date = new Date(hasZone ? value : `${value}Z`);
-  if (Number.isNaN(date.getTime())) return value;
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+export function formatDateTime(value: string | null | undefined): string {
+  const date = parseUtcDateTime(value);
+  if (!date) return value ? value : "—";
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
     date.getHours(),
