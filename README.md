@@ -6,6 +6,7 @@
   <a href="https://bun.sh/"><img alt="Bun" src="https://img.shields.io/badge/Bun-1.4-000000?logo=bun&logoColor=white"></a>
   <a href="https://nextjs.org/"><img alt="Next.js" src="https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white"></a>
   <a href="https://www.mysql.com/"><img alt="MySQL" src="https://img.shields.io/badge/MySQL-8.4-4479A1?logo=mysql&logoColor=white"></a>
+  <a href="https://mariadb.org/"><img alt="MariaDB" src="https://img.shields.io/badge/MariaDB-11.8%2B-003545?logo=mariadb&logoColor=white"></a>
   <a href="https://docs.docker.com/compose/"><img alt="Docker Compose" src="https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white"></a>
   <a href="https://www.gnu.org/licenses/agpl-3.0"><img alt="License: AGPL v3" src="https://img.shields.io/badge/License-AGPL_v3-blue"></a>
 </p>
@@ -55,7 +56,7 @@
 | 层次 | 选型 |
 |---|---|
 | 后端 | Rust 1.100、Actix Web 4、sqlx 0.9（MySQL、编译期校验 SQL 与内嵌迁移）、reqwest + rustls（ring，无 OpenSSL） |
-| 数据库 | MySQL 8.4；队列表与业务表同库 |
+| 数据库 | MySQL 8.4 或 MariaDB 11.8+；队列表与业务表同库 |
 | 队列 | apalis + apalis-mysql；进程内 worker，无额外中间件 |
 | 前端 | Next.js 16（App Router、静态导出）、React 19、Tailwind CSS v4、shadcn/ui；Bun 构建 |
 | 部署 | 多阶段构建：Bun 构建前端 → Rust musl 静态二进制 → Alpine 运行时单进程 |
@@ -92,7 +93,7 @@ MySQL 8.4（业务表 + apalis 队列表）
 ### 前置条件
 
 - Docker
-- MySQL 8.4（预构建镜像需自行提供；源码构建由 compose 自带）
+- MySQL 8.4 或 MariaDB 11.8+（预构建镜像需自行提供；源码构建由 compose 自带 MySQL）
 - Docker Compose v2（仅源码构建方式需要）
 
 ### 1. 准备配置
@@ -314,7 +315,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要五个 MySQL 库（auth / admin / webhook / bootstrap / retention）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串；前端检查：
+集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串；前端检查：
 
 ```bash
 cd web

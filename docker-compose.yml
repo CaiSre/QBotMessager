@@ -1,5 +1,9 @@
 services:
   db:
+    # 默认 MySQL 8.4，也支持 MariaDB 11.8+：把 image 换成 mariadb:11.8 即可，环境变量名与
+    # 数据目录（/var/lib/mysql）都一致。切换时注意两点：
+    #   1. healthcheck 要改用 mariadb-admin，MariaDB 镜像不保证提供 mysqladmin；
+    #   2. MySQL 与 MariaDB 的数据目录互不兼容，必须先清空 mysql-data 卷（docker compose down -v）。
     image: mysql:8.4
     restart: unless-stopped
     environment:
@@ -14,6 +18,7 @@ services:
     volumes:
       - mysql-data:/var/lib/mysql
     healthcheck:
+      # 换 MariaDB 时改为 mariadb-admin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD"]
       interval: 10s
       timeout: 5s

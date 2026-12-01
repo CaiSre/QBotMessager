@@ -134,8 +134,87 @@ jobs:
         working-directory: web
         run: bun run build
 
+  # 数据库方言兼容矩阵：同一套集成测试在 MariaDB 上也要全绿
+  test-mariadb:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mariadb: ["11.8"]
+    services:
+      db:
+        image: mariadb:${{ matrix.mariadb }}
+        env:
+          MARIADB_ROOT_PASSWORD: rootpw
+          MARIADB_DATABASE: qbot_test_auth
+          MARIADB_USER: qbotmessager
+          MARIADB_PASSWORD: testpw
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mariadb-admin ping -h 127.0.0.1 -uroot -prootpw"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # 与 MySQL job 一致：每个套件一个库，服务端已建 qbot_test_auth，其余在这里补齐。
+      - name: Prepare test databases
+        run: |
+          mysql -h 127.0.0.1 -uroot -prootpw -e "
+            CREATE DATABASE IF NOT EXISTS qbot_test_admin CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE DATABASE IF NOT EXISTS qbot_test_retention CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            GRANT ALL PRIVILEGES ON qbot_test_admin.* TO 'qbotmessager'@'%';
+            GRANT ALL PRIVILEGES ON qbot_test_webhook.* TO 'qbotmessager'@'%';
+            GRANT ALL PRIVILEGES ON qbot_test_bootstrap.* TO 'qbotmessager'@'%';
+            GRANT ALL PRIVILEGES ON qbot_test_retention.* TO 'qbotmessager'@'%';
+            FLUSH PRIVILEGES;"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend
+
+      - name: Rust test (auth)
+        working-directory: backend
+        env:
+          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_auth
+        run: cargo test --test auth_it --all-features
+
+      - name: Rust test (admin)
+        working-directory: backend
+        env:
+          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_admin
+        run: cargo test --test admin_it --all-features
+
+      - name: Rust test (webhook)
+        working-directory: backend
+        env:
+          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_webhook
+        run: cargo test --test webhook_it --all-features
+
+      - name: Rust test (bootstrap)
+        working-directory: backend
+        env:
+          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_bootstrap
+        run: cargo test --test bootstrap_it --all-features
+
+      - name: Rust test (retention)
+        working-directory: backend
+        env:
+          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_retention
+        run: cargo test --test retention_it --all-features
+
   build:
-    needs: test
+    needs: [test, test-mariadb]
     runs-on: ubuntu-latest
     permissions:
       contents: read
