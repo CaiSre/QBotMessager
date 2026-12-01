@@ -719,7 +719,7 @@ enum DuplicateKey {
     Email,
 }
 
-/// 识别 MySQL 1062（唯一索引冲突）。
+/// 识别唯一索引冲突（SQLSTATE 23000）。
 ///
 /// MySQL 8 的错误信息形如
 /// `Duplicate entry 'x' for key 'users.uq_users_name_lower'`；
@@ -728,7 +728,7 @@ fn duplicate_key(err: &sqlx::Error) -> Option<DuplicateKey> {
     let sqlx::Error::Database(db_err) = err else {
         return None;
     };
-    if db_err.code().as_deref() != Some("1062") {
+    if !db_err.is_unique_violation() {
         return None;
     }
     let message = db_err.message().to_ascii_lowercase();
