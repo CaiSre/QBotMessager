@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&config.mysql_url)
         .await?;
 
-    qbotmessager::db::migrator().run(&pool).await?;
+    qbotmessager::db::run_migrations(&pool).await?;
 
     let installed = qbotmessager::plugins::install_builtins(&pool).await?;
     if installed > 0 {

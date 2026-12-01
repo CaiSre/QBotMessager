@@ -33,8 +33,7 @@ async fn test_pool() -> MySqlPool {
                 .connect(&database_url())
                 .await
                 .expect("连接测试 MySQL 失败（请设置 MYSQL_URL）");
-            qbotmessager::db::migrator()
-                .run(&pool)
+            qbotmessager::db::run_migrations(&pool)
                 .await
                 .expect("执行数据库迁移失败");
         })
