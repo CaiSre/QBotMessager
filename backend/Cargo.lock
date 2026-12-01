@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "qbotmessager"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "actix-files",
  "actix-web",
