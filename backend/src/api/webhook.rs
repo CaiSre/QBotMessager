@@ -13,17 +13,18 @@ use std::time::{Duration, Instant};
 use actix_web::http::StatusCode;
 use actix_web::http::header::{AUTHORIZATION, CONTENT_LENGTH};
 use actix_web::{HttpRequest, HttpResponse, web};
+use chrono::Utc;
 use dashmap::DashMap;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::adapters::AdapterError;
 use crate::crypto::{decrypt_secret, hash_token};
-use crate::db::models::{BotProfile, Channel};
+use crate::db::models::BotProfile;
 use crate::db::queries;
 use crate::error::AppError;
 use crate::markdown::truncate;
-use crate::plugins::{self, Inbound, QueueFullPolicy};
+use crate::plugins::{self, HookPlugin, Inbound, QueueFullPolicy};
 use crate::renderer::{MSG_TYPE_MARKDOWN, QqPayload, render_qq_with_limits};
 use crate::services::push::{PushJob, execute_push};
 use crate::services::qq::QqTarget;
@@ -74,6 +75,15 @@ async fn receive_with_token(
 
 // ------------------------------------------------------------------ 核心流程
 
+/// 内部错误统一映射为插件响应形状；固定文案，不泄露数据库等内部细节。
+fn internal_error(plugin: &dyn HookPlugin) -> HttpResponse {
+    plugin.respond(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        500,
+        "服务内部错误，请稍后重试",
+    )
+}
+
 /// Webhook 主流程；`path_token` 仅路径凭据插件提供。
 async fn receive(
     req: &HttpRequest,
@@ -102,7 +112,14 @@ async fn receive(
         return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "该插件不接受路径凭据"));
     }
 
-    if !queries::plugins::is_enabled(&state.pool, meta.id).await? {
+    let enabled = match queries::plugins::is_enabled(&state.pool, meta.id).await {
+        Ok(enabled) => enabled,
+        Err(err) => {
+            tracing::error!(error = %err, plugin_id, "查询插件启停状态失败");
+            return Ok(internal_error(plugin));
+        }
+    };
+    if !enabled {
         return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "插件未启用"));
     }
 
@@ -115,11 +132,21 @@ async fn receive(
         return Ok(plugin.respond(StatusCode::UNAUTHORIZED, 401, "缺少 webhook token"));
     }
 
-    let Some(channel) =
-        queries::channels::find_enabled_for_hook_type(&state.pool, meta.id, &hash_token(&token))
-            .await?
-    else {
-        return Ok(plugin.respond(StatusCode::UNAUTHORIZED, 401, "token 无效或通道已停用"));
+    let channel = match queries::channels::find_enabled_for_hook_type(
+        &state.pool,
+        meta.id,
+        &hash_token(&token),
+    )
+    .await
+    {
+        Ok(Some(channel)) => channel,
+        Ok(None) => {
+            return Ok(plugin.respond(StatusCode::UNAUTHORIZED, 401, "token 无效或通道已停用"));
+        }
+        Err(err) => {
+            tracing::error!(error = %err, plugin_id, "查询 webhook 通道失败");
+            return Ok(internal_error(plugin));
+        }
     };
 
     // 先看 Content-Length，避免把明显超限的请求体读进内存。
@@ -157,19 +184,6 @@ async fn receive(
         return Ok(plugin.respond(reject.status, reject.errcode, &reject.message));
     }
 
-    // 防重放：并发重投在真正开始处理前就被挡住，但记录只在处理后写入，
-    // 处理失败的投递不占位，提供方 redeliver 不会因此被误判为重复。
-    let delivery_key = meta
-        .replay_guard
-        .then(|| replay_key(&channel, req))
-        .flatten();
-    if let Some(key) = delivery_key.as_ref()
-        && is_replayed_delivery(key, Instant::now())
-    {
-        // 重复投递按成功确认：不需要提供方重试，也不应在其配置页显示失败。
-        return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
-    }
-
     let payload: Value = if raw.is_empty() {
         json!({})
     } else {
@@ -181,9 +195,33 @@ async fn receive(
         }
     };
 
-    let Some(bot) = queries::bots::find_enabled_by_id(&state.pool, channel.bot_profile_id).await?
-    else {
-        return Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, "机器人配置不可用"));
+    // 投递 ID 由插件统一给出：GitHub 读请求头，钉钉/企业微信/飞书读消息体。
+    // 同一份 ID 既用于防重放，也用于队列与同步降级的幂等。
+    let delivery = plugin.delivery_id(&inbound, &payload);
+
+    // 防重放：并发重投在真正开始处理前就被挡住，但记录只在处理后写入，
+    // 处理失败的投递不占位，提供方 redeliver 不会因此被误判为重复。
+    let delivery_key = if meta.replay_guard {
+        delivery.as_ref().map(|id| (channel.id, id.clone()))
+    } else {
+        None
+    };
+    if let Some(key) = delivery_key.as_ref()
+        && is_replayed_delivery(key, Instant::now())
+    {
+        // 重复投递按成功确认：不需要提供方重试，也不应在其配置页显示失败。
+        return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
+    }
+
+    let bot = match queries::bots::find_enabled_by_id(&state.pool, channel.bot_profile_id).await {
+        Ok(Some(bot)) => bot,
+        Ok(None) => {
+            return Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, "机器人配置不可用"));
+        }
+        Err(err) => {
+            tracing::error!(error = %err, bot_id = channel.bot_profile_id, "查询机器人配置失败");
+            return Ok(internal_error(plugin));
+        }
     };
 
     let event = plugin.event(req).unwrap_or_default();
@@ -246,19 +284,10 @@ async fn receive(
         content: qq_payload.content,
         markdown: qq_payload.markdown,
         targets,
+        enqueued_at: Utc::now().timestamp(),
     };
 
     if let Some(queue) = state.queue.as_ref() {
-        let delivery = plugin.delivery_id(
-            &Inbound {
-                req,
-                raw: &raw,
-                channel: &channel,
-                settings: &settings,
-                secret_key: state.config.app_secret_key.as_deref(),
-            },
-            &payload,
-        );
         // 通道并入去重键：同一条钩子投递可配置到多个通道，各通道独立计数。
         let job_id = dedupe_key(meta.id, channel.id, delivery.as_deref(), &request_id);
         match queue.enqueue(job.clone(), &job_id).await {
@@ -296,8 +325,34 @@ async fn receive(
         }
     }
 
-    // 未配置队列（或队列不可用）时同步发送；同样启用幂等守卫，
-    // 队列重投与同步回退共用同一套 `request_id:target` 完成标记。
+    // 未配置队列（或队列不可用）时同步发送。同步路径的 request_id 每请求都新生成，
+    // 目标级 `request_id:target` 守卫无法识别同一 delivery 的重投；这里先用
+    // `channel_id + delivery_id` 在数据库抢占投递权，保证并发/重投只发送一次。
+    let delivery_claim = match delivery.as_deref() {
+        Some(delivery_id) => match state
+            .sent_guard
+            .claim_delivery(channel.id, delivery_id)
+            .await
+        {
+            Ok(Some(claim)) => Some(claim),
+            Ok(None) => {
+                remember_delivery(delivery_key, Instant::now());
+                return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
+            }
+            // 数据库不可用时无法保证投递级幂等；降级发送本身已是异常路径，
+            // 记录日志后继续，宁可重发也不丢消息。
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    request_id = %request_id,
+                    "同步降级的投递幂等占位失败"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     let limiter = state.limiters.get(&job.qq_account_key(&settings));
     let outcome = execute_push(
         &state.pool,
@@ -312,6 +367,16 @@ async fn receive(
     if failures.is_empty() {
         remember_delivery(delivery_key, Instant::now());
         return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
+    }
+    // 发送失败时释放占位，让提供方重投后可以再次处理。
+    //
+    // 取舍：重投会拿到新的 request_id，目标级守卫无法识别上一轮已成功的目标，
+    // 因此部分失败后重投可能把已成功目标再发一次；这是同步降级「至少一次」
+    // 的固有边界，优先保证失败目标不丢。
+    if let Some(claim) = delivery_claim.as_ref()
+        && let Err(err) = state.sent_guard.release_delivery(claim).await
+    {
+        tracing::warn!(error = %err, request_id = %request_id, "释放同步投递占位失败");
     }
     // 具体失败原因只进日志与 push_logs（execute_push 已落库），对外固定文案。
     tracing::warn!(failures = ?failures, request_id = %request_id, "同步推送存在失败");
@@ -464,23 +529,10 @@ fn deliveries() -> &'static DashMap<(i64, String), Instant> {
     DELIVERIES.get_or_init(DashMap::new)
 }
 
-/// 从请求头取投递 GUID，拼成（通道, GUID）二元组；没有 GUID 时返回 `None`。
-fn replay_key(channel: &Channel, req: &HttpRequest) -> Option<(i64, String)> {
-    let delivery = req
-        .headers()
-        .get("X-GitHub-Delivery")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("");
-    if delivery.is_empty() {
-        return None;
-    }
-    Some((channel.id, delivery.to_string()))
-}
-
 /// 该投递在窗口内是否已经成功处理过；不写入记录。
 ///
-/// 判定放在处理之前，记录放在处理成功之后：同时到达的重投由队列去重键与
+/// 投递 ID 由插件 [`HookPlugin::delivery_id`] 统一给出。判定放在处理之前、
+/// 记录放在处理成功之后：同时到达的重投由队列去重键、同步降级的投递占位与
 /// `sent_guards` 兜住，不会重复推送；处理失败的投递则不占位，提供方
 /// redeliver 时仍会被正常接收。
 fn is_replayed_delivery(key: &(i64, String), now: Instant) -> bool {

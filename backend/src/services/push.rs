@@ -4,10 +4,17 @@
 //! 因此任务所需字段全部放在 [`PushJob`] 里，不依赖请求上下文。
 //!
 //! 逐目标串行发送，每个目标发送后立即
-//! 用短事务写一条日志；只要有一个目标失败且全部错误都可重试，才允许整体重试。
+//! 用短事务写一条日志。
+//!
+//! 两条调用路径的重试判据不同：
+//! - worker 路径只要存在任一可重试失败就整体重试，重试沿用同一 `request_id`，
+//!   已成功目标由 `sent_guards`（`request_id:target`）跳过；
+//! - 同步回退路径的 `request_id` 每请求都新生成，重试会重复推送，因此不依据
+//!   任何可重试标记重试，只按失败数量返回结果。
 
 use std::time::Instant;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::MySqlPool;
 
@@ -18,7 +25,7 @@ use crate::db::queries::{
 };
 use crate::renderer::QqPayload;
 use crate::services::qq::{DEFAULT_MAX_ATTEMPTS, QqClient, QqTarget};
-use crate::services::queue::SentGuard;
+use crate::services::queue::{JOB_EXPIRES_SECONDS, SentGuard};
 use crate::services::runtime_settings::RuntimeSettings;
 use crate::services::throttle::RateLimiter;
 
@@ -56,6 +63,11 @@ pub struct PushJob {
     pub markdown: Option<String>,
     /// 推送目标。
     pub targets: Vec<QqTarget>,
+    /// 入队时间（Unix 秒）。
+    ///
+    /// 旧版本队列行没有该字段，反序列化为 0；判龄会算出超龄并直接丢弃，不执行。
+    #[serde(default)]
+    pub enqueued_at: i64,
 }
 
 impl PushJob {
@@ -158,11 +170,25 @@ async fn push_block(pool: &MySqlPool, job: &PushJob) -> Result<Option<PushBlock>
 pub struct PushOutcome {
     /// 与 [`PushJob::targets`] 一一对应的错误信息。
     pub errors: Vec<Option<String>>,
-    /// 全部目标失败且错误都标记为可重试时才允许整体重试，避免重复推送已成功的目标。
+    /// 全部目标失败且错误都标记为可重试。
+    ///
+    /// 仅供测试/预留：生产路径没有消费者——worker 用 [`Self::any_retryable`]，
+    /// 同步回退路径按 `failures` 数量返回结果、不据此重试。
     pub retryable: bool,
+    /// 与目标一一对应的可重试标记；成功（含上一轮已发送）的目标为 `false`。
+    retryable_flags: Vec<bool>,
 }
 
 impl PushOutcome {
+    /// 所有目标得到同一条失败结果。
+    fn uniform(targets: usize, message: &str, retryable: bool) -> Self {
+        Self {
+            errors: vec![Some(message.to_string()); targets],
+            retryable,
+            retryable_flags: vec![retryable; targets],
+        }
+    }
+
     /// 是否全部目标成功。
     pub fn is_success(&self) -> bool {
         self.errors.iter().all(Option::is_none)
@@ -180,6 +206,14 @@ impl PushOutcome {
     pub fn failure_count(&self) -> usize {
         self.errors.iter().filter(|error| error.is_some()).count()
     }
+
+    /// 是否存在任一可重试失败。
+    ///
+    /// worker 路径据此整体重试：同一 `request_id` 下已成功的目标由
+    /// `sent_guards` 跳过，不会重复推送。
+    pub fn any_retryable(&self) -> bool {
+        self.retryable_flags.iter().any(|flag| *flag)
+    }
 }
 
 /// 逐个目标串行发送并落推送日志。
@@ -194,6 +228,17 @@ pub async fn execute_push(
     limiter: &RateLimiter,
     sent: Option<&SentGuard>,
 ) -> PushOutcome {
+    // 入队超时的任务直接终结：服务停摆或长时间积压后恢复时不应集中补发旧推送。
+    let age = Utc::now().timestamp().saturating_sub(job.enqueued_at);
+    if age > JOB_EXPIRES_SECONDS as i64 {
+        tracing::warn!(
+            request_id = %job.request_id,
+            age_seconds = age,
+            "推送任务入队超时，已丢弃"
+        );
+        return PushOutcome::uniform(job.targets.len(), "任务已过期", false);
+    }
+
     let payload = QqPayload {
         msg_type: job.msg_type,
         content: job.content.clone(),
@@ -209,10 +254,7 @@ pub async fn execute_push(
         Ok(block) => block,
         Err(err) => {
             tracing::error!(error = %err, bot_id = job.bot_id, "推送前校验机器人状态失败");
-            return PushOutcome {
-                errors: vec![Some("推送上下文校验失败".to_string()); job.targets.len()],
-                retryable: true,
-            };
+            return PushOutcome::uniform(job.targets.len(), "推送上下文校验失败", true);
         }
     };
     if let Some(block) = block {
@@ -251,23 +293,18 @@ pub async fn execute_push(
             reason = block.code(),
             "推送任务上下文已失效，跳过发送"
         );
-        return PushOutcome {
-            errors: vec![Some(block.message().to_string()); job.targets.len()],
-            retryable: false,
-        };
+        return PushOutcome::uniform(job.targets.len(), block.message(), false);
     }
 
     let app_secret = match decrypt_secret(&job.app_secret_cipher, settings.secret_key()) {
         Ok(secret) => secret,
         Err(err) => {
             tracing::error!(error = %err, bot_id = job.bot_id, "机器人密钥无法解密");
-            return PushOutcome {
-                errors: vec![
-                    Some("机器人密钥无法解密，请检查 APP_SECRET_KEY".to_string(),);
-                    job.targets.len()
-                ],
-                retryable: false,
-            };
+            return PushOutcome::uniform(
+                job.targets.len(),
+                "机器人密钥无法解密，请检查 APP_SECRET_KEY",
+                false,
+            );
         }
     };
 
@@ -373,9 +410,100 @@ pub async fn execute_push(
         retryable_flags.push(retryable);
     }
 
+    // retryable 只保留全或无语义供测试/预留：生产同步回退路径只看 failures，
+    // worker 路径用 any_retryable，二者不能共用一个布尔来决定重试。
     let failure_count = errors.iter().filter(|error| error.is_some()).count();
     let retryable = failure_count > 0
         && failure_count == errors.len()
         && retryable_flags.iter().all(|flag| *flag);
-    PushOutcome { errors, retryable }
+    PushOutcome {
+        errors,
+        retryable,
+        retryable_flags,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn partial_retryable_failure_retries_on_worker_but_not_sync() {
+        // A 成功、B 可重试失败：worker 必须整体重试（已成功目标由守卫跳过），
+        // 同步回退路径则保持全或无，不能据此重试。
+        let outcome = PushOutcome {
+            errors: vec![None, Some("暂时失败".to_string())],
+            retryable: false,
+            retryable_flags: vec![false, true],
+        };
+        assert!(!outcome.is_success());
+        assert_eq!(outcome.failure_count(), 1);
+        assert!(outcome.any_retryable());
+        assert!(!outcome.retryable);
+    }
+
+    #[test]
+    fn uniform_retryable_failure_sets_both_flags() {
+        let outcome = PushOutcome::uniform(2, "暂时失败", true);
+        assert!(outcome.retryable);
+        assert!(outcome.any_retryable());
+        let terminal = PushOutcome::uniform(2, "已过期", false);
+        assert!(!terminal.retryable);
+        assert!(!terminal.any_retryable());
+    }
+
+    /// 过期任务只用到 job 的 targets/request_id/enqueued_at，其余字段填占位值。
+    fn job_with_enqueued_at(enqueued_at: i64) -> PushJob {
+        PushJob {
+            request_id: "unit-request".to_string(),
+            hook_type: "dingtalk".to_string(),
+            push_source: "单元测试".to_string(),
+            channel_id: None,
+            bot_id: 1,
+            owner_user_id: 1,
+            bot_host: String::new(),
+            bot_appid: "app".to_string(),
+            app_secret_cipher: String::new(),
+            source_msgtype: "text".to_string(),
+            msg_type: 0,
+            content: "过期任务".to_string(),
+            markdown: None,
+            targets: vec![QqTarget::user("u")],
+            enqueued_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_job_is_dropped_without_sending() {
+        // reqwest（rustls-no-provider）需要进程级 CryptoProvider，否则构造客户端 panic。
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // 惰性连接池不会真正建连：判龄在访问数据库与 QQ 之前就返回。
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://user:password@127.0.0.1:3306/qbot_unit")
+            .expect("构造惰性连接池失败");
+        let settings = RuntimeSettings::new(None);
+        let client = crate::services::qq::QqClient::new(reqwest::Client::new());
+        let limiters =
+            crate::services::throttle::LimiterRegistry::new(10, 60, Duration::from_millis(1));
+        let limiter = limiters.get("unit-account");
+
+        let old = Utc::now().timestamp() - JOB_EXPIRES_SECONDS as i64 - 10;
+        // 旧版本队列行缺失 enqueued_at 时为 0，同样落入过期分支。
+        for enqueued_at in [old, 0] {
+            let outcome = execute_push(
+                &pool,
+                &job_with_enqueued_at(enqueued_at),
+                &settings,
+                &client,
+                &limiter,
+                None,
+            )
+            .await;
+            assert!(!outcome.is_success());
+            assert!(!outcome.any_retryable(), "过期任务不得重试");
+            assert!(!outcome.retryable);
+            assert_eq!(outcome.failed(), vec!["任务已过期"]);
+        }
+    }
 }

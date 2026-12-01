@@ -1560,6 +1560,71 @@ async fn queue_duplicate_delivery_is_acked() {
 }
 
 #[actix_web::test]
+async fn sync_fallback_duplicate_delivery_is_acked_once() {
+    let _guard = TEST_LOCK.lock().await;
+    // 未配置队列 → 同步回退。钉钉不声明 replay_guard，第二次投递不会在进入
+    // 同步路径前被进程内防重放挡住，只能依赖数据库投递占位判重。
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let msgid = format!("{}-sync-dup", fixture.prefix);
+    let body = json!({
+        "msgtype": "text",
+        "text": {"content": "同步降级去重"},
+        "msgid": msgid,
+    });
+
+    let first = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    assert_status!(first, StatusCode::OK);
+    assert_eq!(fixture.mock.calls().len(), 1);
+
+    let duplicate = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    let duplicate = assert_status!(duplicate, StatusCode::OK);
+    assert_eq!(duplicate.json()["errmsg"], json!("重复投递，已忽略"));
+    assert_eq!(
+        fixture.mock.calls().len(),
+        1,
+        "同一 delivery 的重复投递不得再次同步发送"
+    );
+}
+
+#[actix_web::test]
+async fn sync_fallback_failed_delivery_can_be_resent() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let msgid = format!("{}-sync-retry", fixture.prefix);
+    let body = json!({
+        "msgtype": "text",
+        "text": {"content": "同步降级失败重投"},
+        "msgid": msgid,
+    });
+
+    fixture
+        .mock
+        .fail("user:u-default", "50012", "机器人已被移除");
+    let failed = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    assert_status!(failed, StatusCode::BAD_GATEWAY);
+    assert_eq!(fixture.mock.calls().len(), 1);
+
+    // 失败必须释放投递占位，QQ 恢复后同一 delivery 重投应真正重新发送。
+    fixture.mock.clear_failures();
+    let retried = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    let retried = assert_status!(retried, StatusCode::OK);
+    assert_eq!(retried.json()["errmsg"], json!("ok"));
+    assert_eq!(
+        fixture.mock.calls().len(),
+        2,
+        "失败后重投应重新推送，而不是被判为重复"
+    );
+}
+
+#[actix_web::test]
 async fn queue_dedupe_key_is_scoped_per_channel() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup_with_queue(Some(20)).await;
@@ -1691,6 +1756,7 @@ async fn queue_per_user_limit_does_not_block_other_users() {
         content: "队列公平性".to_string(),
         markdown: None,
         targets: vec![QqTarget::user("u")],
+        enqueued_at: Utc::now().timestamp(),
     };
 
     let owner_a = 900_001;
