@@ -4601,7 +4601,7 @@ async fn auth_events_are_audited() {
     assert_status!(failed, StatusCode::UNAUTHORIZED);
     let failures: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
-         WHERE action = 'auth.login_failed' AND detail->>'$.account' = ?",
+         WHERE action = 'auth.login_failed' AND JSON_UNQUOTE(JSON_EXTRACT(detail, '$.account')) = ?",
     )
     .bind(&account.email)
     .fetch_one(&fixture.pool)
