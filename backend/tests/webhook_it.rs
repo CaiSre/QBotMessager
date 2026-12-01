@@ -260,6 +260,9 @@ async fn setup_with_queue_limits(
         db_pool_timeout: 10,
         push_queue_max: 20,
         push_queue_max_per_user: 20,
+        app_mode: Default::default(),
+        worker_shards: 1,
+        worker_shard_indices: vec![0],
         retention: Default::default(),
         trust_proxy: false,
         static_dir: PathBuf::from("./web/out"),
@@ -272,7 +275,7 @@ async fn setup_with_queue_limits(
     let mock = MockQq::start();
     let queue = match max_pending {
         Some(max_pending) => Some(Arc::new(
-            PushQueue::connect(pool.clone(), max_pending, max_pending_per_user)
+            PushQueue::connect(pool.clone(), max_pending, max_pending_per_user, 1)
                 .await
                 .expect("连接推送队列失败"),
         )),

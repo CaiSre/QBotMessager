@@ -1,7 +1,8 @@
 //! 应用共享状态。
 //!
-//! Actix 各 worker 通过 `web::Data<AppState>` 共享同一份状态；其中数据库连接池、
-//! HTTP 客户端与各类限流器都要求单进程、单副本运行（QQ 频控是账号级的）。
+//! Actix 各 worker 通过 `web::Data<AppState>` 共享同一份状态。默认单进程运行；
+//! 可选的分片 worker 模式下每个进程只消费固定分片，进程内限流器仍按机器人账号级
+//! 生效（同一机器人只落在一个分片，故不会跨进程共享频控）。
 
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 

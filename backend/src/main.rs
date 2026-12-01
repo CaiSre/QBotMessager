@@ -2,8 +2,15 @@
 //!
 //! 启动顺序：dotenvy → tracing（读 `RUST_LOG`）→ 安装 rustls ring
 //! provider → `Config::from_env` → MySQL 连接池 → `sqlx::migrate!` → 运行期设置
-//! → `AppState` → Actix 绑定 `0.0.0.0:${PORT:-3000}` → SIGTERM/SIGINT 优雅关停。
-//! worker 退出即进程退出（由容器编排拉起），HTTP 不在无 worker 的状态下独活。
+//! → `AppState` → 按 `APP_MODE` 启动 → SIGTERM/SIGINT 优雅关停。
+//!
+//! 运行模式（`APP_MODE`）：
+//! - `all`（默认）：同进程提供 HTTP 并消费推送队列，行为与旧版一致；
+//! - `web`：仅提供 HTTP，推送由独立 `worker` 进程消费；
+//! - `worker`：仅消费推送队列，不绑定端口。
+//!
+//! HTTP 与 worker 都可按 `WORKER_SHARDS` 分片，同一机器人只由一个 worker 消费。
+//! worker 退出即进程退出（由容器编排拉起），`all` 模式下 HTTP 不会在无 worker 时独活。
 //!
 //! `rustls::crypto::ring::default_provider().install_default()` 必须在创建任何
 //! HTTP 客户端（reqwest / lettre）之前执行：依赖用的是 reqwest 的
@@ -14,7 +21,7 @@ use std::time::Duration;
 
 use actix_web::{App, HttpServer, web};
 use qbotmessager::api;
-use qbotmessager::config::Config;
+use qbotmessager::config::{AppMode, Config};
 use qbotmessager::services::queue::PushQueue;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
@@ -40,6 +47,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
         app = %config.app_name,
         version = env!("CARGO_PKG_VERSION"),
+        mode = ?config.app_mode,
+        shards = config.worker_shards,
         "QBotMessager 后端启动中"
     );
 
@@ -51,26 +60,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     qbotmessager::db::run_migrations(&pool).await?;
 
-    let installed = qbotmessager::plugins::install_builtins(&pool).await?;
-    if installed > 0 {
-        tracing::info!(installed, "已安装内置入站插件");
+    // 插件安装与首次引导只在提供 HTTP 的模式执行：worker 进程只消费队列，
+    // 避免多进程重复执行。
+    if config.app_mode.runs_http() {
+        let installed = qbotmessager::plugins::install_builtins(&pool).await?;
+        if installed > 0 {
+            tracing::info!(installed, "已安装内置入站插件");
+        }
     }
 
     let mut runtime = RuntimeSettings::new(config.app_secret_key.clone());
     runtime.load(&pool).await?;
 
     // 首次启动引导：初始超级管理员与环境变量中的默认机器人（幂等）。
-    let bootstrap = qbotmessager::bootstrap::run(&pool, &config, &runtime).await?;
-    if bootstrap.admin_created.is_some()
-        || bootstrap.admin_promoted.is_some()
-        || bootstrap.bot_created
-    {
-        tracing::info!(
-            admin_created = ?bootstrap.admin_created,
-            admin_promoted = ?bootstrap.admin_promoted,
-            bot_created = bootstrap.bot_created,
-            "启动引导完成"
-        );
+    // 只在 HTTP 模式执行，避免多个 worker 进程重复引导。
+    if config.app_mode.runs_http() {
+        let bootstrap = qbotmessager::bootstrap::run(&pool, &config, &runtime).await?;
+        if bootstrap.admin_created.is_some()
+            || bootstrap.admin_promoted.is_some()
+            || bootstrap.bot_created
+        {
+            tracing::info!(
+                admin_created = ?bootstrap.admin_created,
+                admin_promoted = ?bootstrap.admin_promoted,
+                bot_created = bootstrap.bot_created,
+                "启动引导完成"
+            );
+        }
     }
 
     let http = qbotmessager::services::http::client()?;
@@ -81,9 +97,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pool.clone(),
             config.push_queue_max,
             config.push_queue_max_per_user,
+            config.worker_shards,
         )
         .await?,
     );
+    let mode = config.app_mode;
     let state = Arc::new(AppState::new(
         pool,
         Arc::new(config),
@@ -92,22 +110,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(queue),
     ));
 
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(3000);
+    match mode {
+        AppMode::Worker => run_worker_only(state).await,
+        AppMode::Web => run_http_only(state).await,
+        AppMode::All => run_all(state).await,
+    }
+}
 
-    // Actix worker 数：默认按 CPU 核数但在容器内压到最多 2 个以降低内存占用。
-    let workers = std::env::var("WORKERS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|count| *count > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(2)
-        });
+/// `web` 模式：只提供 HTTP，推送由独立 worker 进程消费。
+async fn run_http_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
+    let port = parse_port();
+    let workers = parse_actix_workers();
+    let shared = web::Data::from(state);
+    let server = HttpServer::new(move || {
+        let shared = shared.clone();
+        App::new()
+            .wrap(site::SecurityHeaders)
+            .app_data(shared)
+            .configure(api::configure)
+            .configure(site::configure)
+    })
+    .workers(workers)
+    .shutdown_timeout(5)
+    .bind(("0.0.0.0", port))?
+    .run();
+
+    tracing::info!(address = %format!("0.0.0.0:{port}"), "HTTP 服务已监听（web 模式）");
+
+    let handle = server.handle();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        handle.stop(true).await;
+    });
+
+    server.await?;
+    tracing::info!("QBotMessager 后端已停止");
+    Ok(())
+}
+
+/// `all` 模式：同进程提供 HTTP 并按分片消费推送队列（默认，行为与旧版一致）。
+async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
+    let port = parse_port();
+    let workers = parse_actix_workers();
 
     // 任何绑定之前拉起 worker；它自行监听关停信号并等待在跑任务完成。
     let worker_handle = tokio::spawn(qbotmessager::worker::run(state.clone()));
@@ -134,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let shared = web::Data::from(state.clone());
+    let shared = web::Data::from(state);
     let server = HttpServer::new(move || {
         let shared = shared.clone();
         App::new()
@@ -171,6 +215,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("QBotMessager 后端已停止");
     Ok(())
+}
+
+/// `worker` 模式：只消费推送队列，不绑定 HTTP 端口。
+async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
+    tracing::info!("worker 模式启动，不绑定 HTTP 端口");
+    let mut worker_handle = tokio::spawn(qbotmessager::worker::run(state));
+
+    let completed = tokio::select! {
+        outcome = &mut worker_handle => Some(outcome),
+        _ = shutdown_signal() => None,
+    };
+    let outcome = match completed {
+        Some(outcome) => outcome,
+        None => {
+            // worker 已收到同一关停信号并停止拉取；限时等待在跑任务收尾。
+            match tokio::time::timeout(Duration::from_secs(25), &mut worker_handle).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    tracing::warn!("等待推送 worker 收尾超时（25s），直接退出");
+                    return Ok(());
+                }
+            }
+        }
+    };
+
+    match outcome {
+        Ok(Ok(())) => tracing::info!("推送 worker 已停止"),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "推送 worker 已退出，进程跟随退出");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "推送 worker 任务终止，进程跟随退出");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+/// 解析 HTTP 端口。
+fn parse_port() -> u16 {
+    std::env::var("PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(3000)
+}
+
+/// Actix worker 数：默认按 CPU 核数但在容器内压到最多 2 个以降低内存占用。
+fn parse_actix_workers() -> usize {
+    std::env::var("WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(2)
+        })
 }
 
 /// 初始化 tracing：`RUST_LOG` 优先，缺省 INFO。

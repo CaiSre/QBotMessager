@@ -8,8 +8,8 @@
 use actix_web::{HttpResponse, web};
 use serde_json::json;
 
+use crate::services::queue::all_worker_names;
 use crate::state::AppState;
-use crate::worker::WORKER_NAME;
 
 /// worker 心跳新鲜窗口（秒）＝ 2 × apalis 默认心跳间隔 30s。
 const WORKER_HEARTBEAT_FRESH_SECONDS: i64 = 60;
@@ -43,18 +43,33 @@ pub async fn readyz(state: web::Data<AppState>) -> HttpResponse {
 
     // worker 注册行心跳过期即视为不可用：半死状态下 HTTP 依然应答，
     // 但队列无人消费，必须让编排层看到 unhealthy 才能触发重建。
-    let worker_alive: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM workers WHERE id = ? \
-         AND last_seen >= NOW() - INTERVAL ? SECOND",
-    )
-    .bind(WORKER_NAME)
-    .bind(WORKER_HEARTBEAT_FRESH_SECONDS)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0);
+    // 多分片时每个分片各有一个 worker 名，必须全部在新鲜窗口内才算就绪。
+    let names = all_worker_names(state.config.worker_shards.max(1));
+    let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM workers WHERE id IN (",
+    );
+    {
+        let mut separated = query.separated(", ");
+        for name in &names {
+            separated.push_bind(name.as_str());
+        }
+    }
+    query
+        .push(") AND last_seen >= NOW() - INTERVAL ")
+        .push_bind(WORKER_HEARTBEAT_FRESH_SECONDS)
+        .push(" SECOND");
+    let worker_alive: i64 = query
+        .build_query_scalar()
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
 
-    if worker_alive == 0 {
-        tracing::warn!(worker = WORKER_NAME, "就绪探针：推送 worker 不可用");
+    if worker_alive < names.len() as i64 {
+        tracing::warn!(
+            alive = worker_alive,
+            expected = names.len(),
+            "就绪探针：推送 worker 不可用"
+        );
         return HttpResponse::ServiceUnavailable().json(json!({
             "status": "error",
             "detail": "push worker unavailable",

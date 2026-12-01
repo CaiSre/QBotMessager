@@ -49,10 +49,51 @@ services:
       - .env
     environment:
       MYSQL_URL: mysql://qbotmessager:${MYSQL_PASSWORD}@db:3306/qbotmessager
+      # 运行模式与分片；默认 all/1/0 与旧版行为一致，无需修改。
+      # 多进程部署示例见文件末尾注释。
+      # APP_MODE: all
+      # WORKER_SHARDS: 1
+      # WORKER_SHARD_INDEX: 0
     ports:
       - "${APP_PORT:-3000}:3000"
     # 与后端关停预算对齐：HTTP 5s + worker 收尾 20s = 25s，留 5s 余量
     stop_grace_period: 30s
+
+  # ---- 可选：HTTP 与 worker 拆分部署示例（默认单进程 all 模式，无需启用）----
+  # 启用时把上面的 app 服务改为 APP_MODE: web，并取消下面 worker 服务的注释；
+  # 多个 worker 进程需分别设置 WORKER_SHARD_INDEX，并共同使用同一 WORKER_SHARDS，
+  # 且分片必须全覆盖、不重叠。APP_MODE=all 必须单副本（同步回退与频控均为进程内状态）。
+  # app-worker:
+  #   image: qbotmessager:alpine
+  #   build:
+  #     context: .
+  #     args:
+  #       ALPINE_VERSION: ${ALPINE_VERSION:-3.24}
+  #       BUN_VERSION: ${BUN_VERSION:-1.4.5}
+  #       RUST_VERSION: ${RUST_VERSION:-1.100}
+  #   restart: unless-stopped
+  #   depends_on:
+  #     db:
+  #       condition: service_healthy
+  #   read_only: true
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   cap_drop:
+  #     - ALL
+  #   tmpfs:
+  #     - /tmp
+  #   env_file:
+  #     - .env
+  #   environment:
+  #     MYSQL_URL: mysql://qbotmessager:${MYSQL_PASSWORD}@db:3306/qbotmessager
+  #     APP_MODE: worker
+  #     WORKER_SHARDS: ${WORKER_SHARDS:-1}
+  #     WORKER_SHARD_INDEX: ${WORKER_SHARD_INDEX:-0}
+  #   # worker 不绑定 HTTP 端口，Dockerfile 中的 /readyz 健康检查会持续失败，
+  #   # 这里必须禁用健康检查。
+  #   healthcheck:
+  #     disable: true
+  #   stop_grace_period: 30s
 
 volumes:
   mysql-data:

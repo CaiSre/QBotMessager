@@ -1,7 +1,8 @@
 //! 推送任务队列：MySQL 队列（apalis + apalis-mysql）与幂等守卫。
 //!
 //! Webhook 只做校验与入队后立即确认，实际发送由 worker 按频控节奏完成；
-//! 队列不可用时上层降级为同步发送（GitHub 不重投，始终走同步回退）。
+//! `APP_MODE=all` 下队列满/不可用时上层降级为同步发送（GitHub 不重投，始终走同步回退）；
+//! 拆分模式（`web`/`worker`）不做同步回退，改为返回 503。
 //!
 //! 幂等守卫落在 MySQL 表 `sent_guards`：
 //! - 目标级 key = `{request_id}:{target_label}`，用于 worker 至少一次语义下跳过已发送目标；
@@ -16,13 +17,17 @@ use apalis::prelude::{TaskBuilder, TaskSink, TaskSinkError};
 use apalis_mysql::MySqlStorage;
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::MySqlPool;
+use sqlx::{MySql, MySqlPool, QueryBuilder};
 
 use crate::error::AppError;
 use crate::services::push::PushJob;
 
-/// 队列任务类型（apalis 的 `job_type`）。
+/// 默认队列任务类型（apalis 的 `job_type`）；单分片时沿用该名称。
 pub const QUEUE_NAME: &str = "push";
+/// 默认 worker 名称；单分片时沿用该名称。
+pub const WORKER_NAME: &str = "push-worker";
+/// 最大 worker 分片数。
+pub const MAX_SHARDS: u32 = 64;
 
 /// 队列积压默认上限。
 pub const DEFAULT_MAX_PENDING: usize = 200;
@@ -61,42 +66,120 @@ pub enum QueueError {
 /// 通知会丢弃，由间隔轮询兜底拾取，不丢任务本身。
 pub const WAKE_CHANNEL_CAPACITY: usize = 64;
 
+/// 分片队列名。
+///
+/// `shards == 1` 时保持 [`QUEUE_NAME`]，保证默认部署与升级前后队列名不变；
+/// 多分片时为 `push-{shards}-{shard}`。
+pub fn queue_name(shards: u32, shard: u32) -> String {
+    if shards <= 1 {
+        QUEUE_NAME.to_string()
+    } else {
+        format!("{}-{}-{}", QUEUE_NAME, shards, shard)
+    }
+}
+
+/// 全部分片队列名，按分片序号升序；单分片时只有 `push`。
+pub fn all_queue_names(shards: u32) -> Vec<String> {
+    (0..shards.max(1))
+        .map(|shard| queue_name(shards, shard))
+        .collect()
+}
+
+/// 分片 worker 名；`shards == 1` 时保持 [`WORKER_NAME`]。
+pub fn worker_name(shards: u32, shard: u32) -> String {
+    if shards <= 1 {
+        WORKER_NAME.to_string()
+    } else {
+        format!("{}-{}-{}", WORKER_NAME, shards, shard)
+    }
+}
+
+/// 全部分片 worker 名，按分片序号升序；单分片时只有 `push-worker`。
+pub fn all_worker_names(shards: u32) -> Vec<String> {
+    (0..shards.max(1))
+        .map(|shard| worker_name(shards, shard))
+        .collect()
+}
+
+/// 机器人所属分片：对 `bot_host + bot_appid` 做 SHA-256，取前 8 字节大端转
+/// `u64` 后对 `shards` 取模。
+///
+/// 使用 SHA-256 而非 `DefaultHasher`，保证跨进程、跨 Rust 版本映射稳定：
+/// Web 进程入队与 worker 消费必须算出同一分片。
+pub fn shard_of(bot_host: &str, bot_appid: &str, shards: u32) -> u32 {
+    if shards <= 1 {
+        return 0;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(bot_host.as_bytes());
+    hasher.update(bot_appid.as_bytes());
+    let digest = hasher.finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    (u64::from_be_bytes(head) % u64::from(shards)) as u32
+}
+
 /// 推送队列。
 pub struct PushQueue {
-    /// apalis 的 MySQL 存储；`push_task` 需要 `&mut`，故用互斥锁保护。
-    storage: tokio::sync::Mutex<MySqlStorage<PushJob>>,
+    /// 每个分片一个 apalis 存储；`push_task` 需要 `&mut`，故用互斥锁保护。
+    /// 单分片时只有下标 0，队列名为 `push`。
+    storages: Vec<tokio::sync::Mutex<MySqlStorage<PushJob>>>,
+    /// 与 `storages` 一一对应的队列名。
+    queue_names: Vec<String>,
+    /// 分片总数。
+    shards: u32,
     pool: MySqlPool,
     max_pending: usize,
     max_pending_per_user: usize,
     /// 入队通知：Webhook 入队成功后立刻唤醒空闲 worker 拾取，
     /// 间隔轮询只作为通知丢失时的兜底。
     wake_tx: tokio::sync::broadcast::Sender<()>,
+    /// 入队检查与写入的串行闸门。
+    ///
+    /// 积压计数跨全部分片队列，多分片下不能只锁目标分片，否则并发入队会
+    /// 同时越过上限；这里保留旧实现的 check-then-act 原子性。
+    enqueue_gate: tokio::sync::Mutex<()>,
 }
 
 impl PushQueue {
-    /// 连接队列：建表并构造后端。
+    /// 连接队列：建表并构造全部分片的后端。
     pub async fn connect(
         pool: MySqlPool,
         max_pending: usize,
         max_pending_per_user: usize,
+        shards: u32,
     ) -> Result<Self, QueueError> {
         MySqlStorage::<()>::setup(&pool)
             .await
             .map_err(|err| QueueError::Backend(err.to_string()))?;
 
-        // 默认队列名取自 `Args` 的类型名，这里统一固定为 `push`，
-        // 保证 Web 进程入队与 worker 消费的是同一个队列。
-        let config = apalis_mysql::Config::default().queue(QUEUE_NAME);
-        let storage = MySqlStorage::<PushJob>::new(&pool).with_config(config);
+        // 队列名固定（单分片为 `push`），保证 Web 进程入队与 worker 消费的是同一个队列。
+        let shards = shards.max(1);
+        let queue_names = all_queue_names(shards);
+        let storages = queue_names
+            .iter()
+            .map(|name| {
+                let config = apalis_mysql::Config::default().queue(name);
+                tokio::sync::Mutex::new(MySqlStorage::<PushJob>::new(&pool).with_config(config))
+            })
+            .collect();
         let (wake_tx, _) = tokio::sync::broadcast::channel(WAKE_CHANNEL_CAPACITY);
 
         Ok(Self {
-            storage: tokio::sync::Mutex::new(storage),
+            storages,
+            queue_names,
+            shards,
             pool,
             max_pending,
             max_pending_per_user,
             wake_tx,
+            enqueue_gate: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// 分片总数。
+    pub fn shards(&self) -> u32 {
+        self.shards
     }
 
     /// 订阅入队通知；worker 用它驱动拾取。
@@ -125,46 +208,64 @@ impl PushQueue {
         self.max_pending_per_user
     }
 
-    /// 当前积压（`status = 'Pending'` 的任务数）。
+    /// 当前积压（全部分片队列中 `status = 'Pending'` 的任务数）。
     pub async fn pending(&self) -> Result<usize, QueueError> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
-             WHERE job_type = ? AND status = 'Pending'",
-        )
-        .bind(QUEUE_NAME)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|err| QueueError::Backend(err.to_string()))?;
+        let mut builder = QueryBuilder::<MySql>::new(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE job_type IN (",
+        );
+        {
+            let mut separated = builder.separated(", ");
+            for name in &self.queue_names {
+                separated.push_bind(name.as_str());
+            }
+        }
+        builder.push(") AND status = 'Pending'");
+        let count: i64 = builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|err| QueueError::Backend(err.to_string()))?;
         Ok(count.max(0) as usize)
     }
 
-    /// 指定用户当前占用的积压（`status = 'Pending'` 的任务数）。
+    /// 指定用户当前占用的积压（全部分片队列中 `status = 'Pending'` 的任务数）。
     ///
     /// apalis 的 `job` 列保存序列化后的 [`PushJob`]，这里按 JSON 字段计数，
     /// 不额外改第三方队列表结构。
     pub async fn pending_for_user(&self, owner_user_id: i64) -> Result<usize, QueueError> {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
-             WHERE job_type = ? AND status = 'Pending' \
-             AND JSON_EXTRACT(CAST(job AS CHAR CHARACTER SET utf8mb4), '$.owner_user_id') = ?",
-        )
-        .bind(QUEUE_NAME)
-        .bind(owner_user_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|err| QueueError::Backend(err.to_string()))?;
+        let mut builder = QueryBuilder::<MySql>::new(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE job_type IN (",
+        );
+        {
+            let mut separated = builder.separated(", ");
+            for name in &self.queue_names {
+                separated.push_bind(name.as_str());
+            }
+        }
+        builder
+            .push(") AND status = 'Pending' AND JSON_EXTRACT(CAST(job AS CHAR CHARACTER SET utf8mb4), '$.owner_user_id') = ")
+            .push_bind(owner_user_id);
+        let count: i64 = builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|err| QueueError::Backend(err.to_string()))?;
         Ok(count.max(0) as usize)
     }
 
     /// 入队；返回 `false` 表示同一投递仍在队列中（重复投递）。
     pub async fn enqueue(&self, job: PushJob, job_id: &str) -> Result<bool, QueueError> {
-        // 入队的检查（过期清理、积压计数、同键结束行清理）与写入全程在
-        // storage 锁内串行，check-then-act 之间无并发窗口：单进程单副本，
-        // 临界区内做数据库查询只延迟本进程的其余入队，低频路径可接受。
-        // 停机后重新拉起时，过旧的推送已无意义，先清掉再计数。
-        let mut storage = self.storage.lock().await;
+        // 机器人只由一个分片消费：入队按 `bot_host + bot_appid` 选队列，
+        // 与 worker 的分片算法一致。
+        let shard = shard_of(&job.bot_host, &job.bot_appid, self.shards);
 
-        purge_expired_pending(&self.pool)
+        // 入队的检查（过期清理、积压计数、同键结束行清理）与写入全程在
+        // 闸门内串行，check-then-act 之间无并发窗口：积压计数跨全部分片，
+        // 必须全局串行。临界区内做数据库查询只延迟本进程的其余入队，
+        // 低频路径可接受。停机后重新拉起时，过旧的推送已无意义，先清掉再计数。
+        let _gate = self.enqueue_gate.lock().await;
+
+        purge_expired_pending(&self.pool, self.shards)
             .await
             .map_err(|err| QueueError::Backend(err.to_string()))?;
 
@@ -178,15 +279,24 @@ impl PushQueue {
         // `Done` 行保留到每小时 vacuum：它就是已完成投递的幂等记录，期间同一
         // delivery 的重投会撞唯一索引并直接确认。只清掉失败终态，让提供方重投
         // 后重新入队；`Killed` 同样按失败处理，否则该键在 vacuum 前无法重试。
-        sqlx::query(
-            "DELETE FROM jobs WHERE job_type = ? AND idempotency_key = ? \
-             AND status IN ('Failed', 'Killed')",
-        )
-        .bind(QUEUE_NAME)
-        .bind(job_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| QueueError::Backend(err.to_string()))?;
+        // 分片队列名不同，唯一索引按 (job_type, idempotency_key) 生效，
+        // 因此这里覆盖全部分片，避免旧分片的失败行阻塞重投。
+        let mut delete = QueryBuilder::<MySql>::new("DELETE FROM jobs WHERE job_type IN (");
+        {
+            let mut separated = delete.separated(", ");
+            for name in &self.queue_names {
+                separated.push_bind(name.as_str());
+            }
+        }
+        delete
+            .push(") AND idempotency_key = ")
+            .push_bind(job_id)
+            .push(" AND status IN ('Failed', 'Killed')");
+        delete
+            .build()
+            .execute(&self.pool)
+            .await
+            .map_err(|err| QueueError::Backend(err.to_string()))?;
 
         // 重试由 worker 的 retry 中间件完成（固定 5 秒、共 3 次尝试），
         // 因此这里把数据库层的最大尝试次数固定为 1，避免中间件耗尽后又被重新取出。
@@ -195,6 +305,7 @@ impl PushQueue {
             .max_attempts(1)
             .build();
 
+        let mut storage = self.storages[shard as usize].lock().await;
         match storage.push_task(task).await {
             Ok(()) => {
                 // 入队成功即唤醒 worker 立刻拾取；MySQL 没有 LISTEN/NOTIFY 类的
@@ -209,37 +320,72 @@ impl PushQueue {
     }
 }
 
-/// 删除入队超过 [`JOB_EXPIRES_SECONDS`] 仍未开始的任务。
+/// 删除入队超过 [`JOB_EXPIRES_SECONDS`] 仍未开始的任务（覆盖全部分片队列）。
 ///
 /// 旧实现按 SAQ 任务的 `queued` 时间在执行时判断；MySQL 队列没有该字段，
 /// 但 `jobs.run_at` 在入队时写入，等价于排队起始时间。
-pub async fn purge_expired_pending(pool: &MySqlPool) -> Result<u64, sqlx::Error> {
+pub async fn purge_expired_pending(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
     let cutoff = Utc::now().naive_utc() - ChronoDuration::seconds(JOB_EXPIRES_SECONDS as i64);
-    let result = sqlx::query(
-        "DELETE FROM jobs WHERE job_type = ? AND status IN ('Pending', 'Queued') \
-         AND run_at < ?",
-    )
-    .bind(QUEUE_NAME)
-    .bind(cutoff)
-    .execute(pool)
-    .await?;
+    let names = all_queue_names(shards);
+    let mut query = QueryBuilder::<MySql>::new("DELETE FROM jobs WHERE job_type IN (");
+    {
+        let mut separated = query.separated(", ");
+        for name in &names {
+            separated.push_bind(name.as_str());
+        }
+    }
+    query
+        .push(") AND status IN ('Pending', 'Queued') AND run_at < ")
+        .push_bind(cutoff);
+    let result = query.build().execute(pool).await?;
+    Ok(result.rows_affected())
+}
+
+/// 删除不属于当前分片队列集合的历史 `push*` 任务行，返回删除数量。
+///
+/// 分片数变更（或从单分片切到多分片）后，旧队列名下的任务不会再被任何 worker
+/// 消费，也不会进入按当前分片名构造的清理条件。这里在 worker 启动时一次性删除，
+/// 只处理 `job_type LIKE 'push%'`，不触碰其他业务队列。默认单分片下当前队列名
+/// 为 `push`，仅会清掉其他 `push-*` 残留（正常部署为空操作）。
+///
+/// 注意：更换分片数时应先停掉全部旧进程、避免混版本滚动，否则新进程启动会删除
+/// 旧配置下仍处于 `Queued`/`Running` 的 `push*` 行。
+pub async fn purge_stale_shard_jobs(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
+    let names = all_queue_names(shards);
+    let mut query = QueryBuilder::<MySql>::new(
+        "DELETE FROM jobs WHERE job_type LIKE 'push%' AND job_type NOT IN (",
+    );
+    {
+        let mut separated = query.separated(", ");
+        for name in &names {
+            separated.push_bind(name.as_str());
+        }
+    }
+    query.push(")");
+    let result = query.build().execute(pool).await?;
     Ok(result.rows_affected())
 }
 
 /// 清理已终结的任务行，返回删除数量。
 ///
 /// 语义对齐 apalis 的 vacuum：`Done`、`Killed`，以及尝试次数已耗尽的 `Failed`
-/// 行都不再需要；这里限定 `job_type` 只清理本队列。`Done` 行同时是已完成
+/// 行都不再需要；这里覆盖全部分片队列。`Done` 行同时是已完成
 /// 投递的幂等记录，清理后同一 delivery 的重投会重新入队；因此完成态幂等窗口
 /// 为 `VACUUM_INTERVAL_SECONDS`，窗口内 worker 重试由 `sent_guards` 跳过。
-pub async fn vacuum_finished(pool: &MySqlPool) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
-        "DELETE FROM jobs WHERE job_type = ? AND (status = 'Done' OR status = 'Killed' \
+pub async fn vacuum_finished(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
+    let names = all_queue_names(shards);
+    let mut query = QueryBuilder::<MySql>::new("DELETE FROM jobs WHERE job_type IN (");
+    {
+        let mut separated = query.separated(", ");
+        for name in &names {
+            separated.push_bind(name.as_str());
+        }
+    }
+    query.push(
+        ") AND (status = 'Done' OR status = 'Killed' \
          OR (status = 'Failed' AND attempts >= max_attempts))",
-    )
-    .bind(QUEUE_NAME)
-    .execute(pool)
-    .await?;
+    );
+    let result = query.build().execute(pool).await?;
     Ok(result.rows_affected())
 }
 
@@ -603,6 +749,52 @@ mod tests {
         assert_eq!(key, "1294d46df1a8e8653f4c44165abab585aab8");
         assert_eq!(key, dedupe_key("dingtalk", 9, None, "request-1"));
         assert_ne!(key, dedupe_key("dingtalk", 9, None, "request-2"));
+    }
+
+    #[test]
+    fn queue_and_worker_names_follow_shards() {
+        // 单分片沿用旧名称，保证默认部署与升级兼容。
+        assert_eq!(queue_name(1, 0), "push");
+        assert_eq!(all_queue_names(1), vec!["push"]);
+        assert_eq!(worker_name(1, 0), "push-worker");
+        assert_eq!(all_worker_names(1), vec!["push-worker"]);
+
+        // 多分片按分片序号命名。
+        assert_eq!(queue_name(4, 2), "push-4-2");
+        assert_eq!(worker_name(4, 2), "push-worker-4-2");
+        assert_eq!(all_queue_names(3), vec!["push-3-0", "push-3-1", "push-3-2"]);
+        assert_eq!(
+            all_worker_names(3),
+            vec!["push-worker-3-0", "push-worker-3-1", "push-worker-3-2"]
+        );
+    }
+
+    #[test]
+    fn shard_of_is_stable_and_covers_range() {
+        let shards = 8;
+        // 同输入稳定。
+        assert_eq!(
+            shard_of("api.bot.qq.com", "appid-1", shards),
+            shard_of("api.bot.qq.com", "appid-1", shards)
+        );
+        // 不同 AppID 应覆盖全部 0..shards。
+        let mut seen = [false; 8];
+        for index in 0..1_000 {
+            let shard = shard_of("api.bot.qq.com", &format!("appid-{index}"), shards);
+            assert!(shard < shards);
+            seen[shard as usize] = true;
+        }
+        assert!(seen.iter().all(|hit| *hit));
+        // 单分片恒为 0。
+        assert_eq!(shard_of("api.bot.qq.com", "appid", 1), 0);
+    }
+
+    #[test]
+    fn shard_of_handles_empty_appid() {
+        // 空 AppID 不应 panic，且结果落在合法范围。
+        let shard = shard_of("api.bot.qq.com", "", 4);
+        assert!(shard < 4);
+        assert_eq!(shard_of("", "", 1), 0);
     }
 
     #[test]
