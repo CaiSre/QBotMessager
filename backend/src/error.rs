@@ -48,6 +48,9 @@ pub enum AppError {
     /// 503：数据库繁忙（连接池等待超时等）。
     #[error("{0}")]
     DatabaseBusy(String),
+    /// 503：服务配置缺失或非法，需运维修正配置。
+    #[error("{0}")]
+    Configuration(String),
     /// 502：外部服务（QQ、OAuth、SMTP、GitHub）调用失败。
     #[error("{0}")]
     ExternalService(String),
@@ -100,6 +103,11 @@ impl AppError {
         Self::DatabaseBusy(message.into())
     }
 
+    /// 503 配置缺失或非法。
+    pub fn configuration(message: impl Into<String>) -> Self {
+        Self::Configuration(message.into())
+    }
+
     /// 502 外部服务失败。
     pub fn external_service(message: impl Into<String>) -> Self {
         Self::ExternalService(message.into())
@@ -120,6 +128,7 @@ impl AppError {
             | Self::Conflict(m)
             | Self::Validation(m)
             | Self::DatabaseBusy(m)
+            | Self::Configuration(m)
             | Self::ExternalService(m)
             | Self::Internal(m) => m,
             Self::RateLimited { message, .. } => message,
@@ -146,6 +155,7 @@ impl ResponseError for AppError {
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::DatabaseBusy(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Configuration(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::ExternalService(_) => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -167,10 +177,15 @@ impl From<sqlx::Error> for AppError {
         match &err {
             // 连接池等待超时：交给调用方重试，而不是暴露成 500。
             sqlx::Error::PoolTimedOut => Self::database_busy("数据库繁忙，请稍后重试"),
-            // MySQL 1205（锁等待超时）/ 1213（死锁）同样按繁忙处理。
+            // 死锁由 SQLSTATE 40001 标识；MySQL 1205（锁等待超时）/ 1213（死锁）
+            // 是错误号，需下转型后读取 `number()`。
             sqlx::Error::Database(db_err) => {
-                let code = db_err.code().unwrap_or_default().to_string();
-                if code == "1205" || code == "1213" {
+                let sqlstate = db_err.code().unwrap_or_default();
+                let mysql_number = db_err
+                    .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                    .map(sqlx::mysql::MySqlDatabaseError::number);
+                let busy = sqlstate == "40001" || matches!(mysql_number, Some(1205 | 1213));
+                if busy {
                     Self::database_busy("数据库繁忙，请稍后重试")
                 } else {
                     tracing::error!(error = %db_err, "数据库操作失败");
@@ -220,6 +235,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
+            AppError::configuration("未配置").status_code(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
             AppError::external_service("失败").status_code(),
             StatusCode::BAD_GATEWAY
         );
@@ -234,5 +253,13 @@ mod tests {
         assert_eq!(AppError::not_found("通道不存在").detail(), "通道不存在");
         assert_eq!(AppError::rate_limited("慢一点", 5).retry_after(), Some(5));
         assert_eq!(AppError::not_found("x").retry_after(), None);
+    }
+
+    #[test]
+    fn configuration_is_service_unavailable_without_retry_after() {
+        let err = AppError::configuration("未配置对外访问地址");
+        assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.detail(), "未配置对外访问地址");
+        assert_eq!(err.retry_after(), None);
     }
 }

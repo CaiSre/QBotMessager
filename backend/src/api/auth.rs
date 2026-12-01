@@ -1695,7 +1695,7 @@ fn passkey_transports(credential: &Value) -> Option<Value> {
 /// 校验失去意义。未配置时按 503 拒绝，部署需显式设置站点地址。
 fn request_origin(settings: &RuntimeSettings) -> Result<String, AppError> {
     passkey::resolve_origin(settings.public_base_url())
-        .ok_or_else(|| AppError::database_busy("未配置对外访问地址（PUBLIC_BASE_URL）"))
+        .ok_or_else(|| AppError::configuration("未配置对外访问地址（PUBLIC_BASE_URL）"))
 }
 
 /// WebAuthn RP ID：`settings.rp_id` → `public_base_url` 的 hostname。
@@ -1703,7 +1703,7 @@ fn request_origin(settings: &RuntimeSettings) -> Result<String, AppError> {
 /// 与 origin 相同，配置缺失时拒绝，不做请求 Host 回退。
 fn request_rp_id(settings: &RuntimeSettings) -> Result<String, AppError> {
     passkey::resolve_rp_id(settings.rp_id(), settings.public_base_url())
-        .ok_or_else(|| AppError::database_busy("未配置对外访问地址（PUBLIC_BASE_URL）"))
+        .ok_or_else(|| AppError::configuration("未配置对外访问地址（PUBLIC_BASE_URL）"))
 }
 
 // --------------------------------------------------------------- Passkey 持久化
