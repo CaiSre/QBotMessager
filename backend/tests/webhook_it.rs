@@ -1541,8 +1541,7 @@ async fn queue_duplicate_delivery_is_acked() {
     assert_eq!(
         duplicate.json()["errmsg"],
         json!("重复投递，已忽略"),
-        "实现缺陷：src/services/queue.rs::is_duplicate_key 用 SQLSTATE 与 \"1062\" 比较，\
-         而 sqlx-mysql 的 DatabaseError::code() 返回 \"23000\"，导致判重失败并降级为同步发送"
+        "重复投递应按幂等键判重并直接确认，不得再次发送"
     );
     assert!(fixture.mock.calls().is_empty());
 
