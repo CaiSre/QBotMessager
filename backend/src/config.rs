@@ -16,6 +16,32 @@ pub const DEFAULT_APP_NAME: &str = "QBotMessager";
 pub const DEFAULT_COOKIE_NAME: &str = "sid";
 /// 默认允许的 QQ 接口主机白名单。
 pub const DEFAULT_QQ_ALLOWED_HOSTS: &str = "api.bot.qq.com";
+/// 最大 worker 分片数。
+pub const MAX_WORKER_SHARDS: u32 = crate::services::queue::MAX_SHARDS;
+
+/// 进程运行模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppMode {
+    /// 同一进程提供 HTTP 并消费推送队列（默认，行为与旧版一致）。
+    #[default]
+    All,
+    /// 仅提供 HTTP，推送由独立 worker 进程消费。
+    Web,
+    /// 仅消费推送队列，不绑定端口。
+    Worker,
+}
+
+impl AppMode {
+    /// 是否启动 HTTP 服务。
+    pub fn runs_http(self) -> bool {
+        matches!(self, Self::All | Self::Web)
+    }
+
+    /// 是否启动推送 worker。
+    pub fn runs_worker(self) -> bool {
+        matches!(self, Self::All | Self::Worker)
+    }
+}
 
 /// 配置装载失败。
 #[derive(Debug, Error)]
@@ -143,6 +169,12 @@ pub struct Config {
     pub push_queue_max: usize,
     /// 单个用户可占用的推送队列积压上限。
     pub push_queue_max_per_user: usize,
+    /// 进程运行模式。
+    pub app_mode: AppMode,
+    /// 推送 worker 分片总数（1..=64）。
+    pub worker_shards: u32,
+    /// 本进程负责的分片序号；每项必须小于 [`Config::worker_shards`]。
+    pub worker_shard_indices: Vec<u32>,
     /// 过期数据保留策略。
     pub retention: RetentionPolicy,
     /// 是否信任 `X-Forwarded-For` 最右一跳。
@@ -169,6 +201,11 @@ impl Config {
         let allow_plaintext = parse_bool_env("ALLOW_PLAINTEXT_SECRETS", false)?;
         let app_secret_key =
             resolve_app_secret_key(env::var("APP_SECRET_KEY").ok().as_deref(), allow_plaintext)?;
+
+        let app_mode = parse_app_mode("APP_MODE", AppMode::All)?;
+        let worker_shards = parse_worker_shards("WORKER_SHARDS")?;
+        let worker_shard_indices = parse_worker_shard_indices("WORKER_SHARD_INDEX", worker_shards)?;
+        let static_dir = parse_static_dir(app_mode);
 
         Ok(Self {
             mysql_url,
@@ -201,9 +238,12 @@ impl Config {
                 "PUSH_QUEUE_MAX_PER_USER",
                 crate::services::queue::DEFAULT_MAX_PENDING_PER_USER,
             )?,
+            app_mode,
+            worker_shards,
+            worker_shard_indices,
             retention: RetentionPolicy::from_env()?,
             trust_proxy: parse_bool_env("TRUST_PROXY", false)?,
-            static_dir: PathBuf::from(env_or("STATIC_DIR", DEFAULT_STATIC_DIR)),
+            static_dir,
         })
     }
 }
@@ -286,6 +326,90 @@ fn parse_bool_env(key: &'static str, default: bool) -> Result<bool, ConfigError>
             )),
         },
         Err(_) => Ok(default),
+    }
+}
+
+/// 解析运行模式；缺失或为空时用默认值，非法值报错（不静默回退）。
+fn parse_app_mode(key: &'static str, default: AppMode) -> Result<AppMode, ConfigError> {
+    match env::var(key) {
+        Ok(value) if !value.trim().is_empty() => {
+            app_mode_from_str(&value).map_err(|msg| ConfigError::Invalid(key, msg))
+        }
+        _ => Ok(default),
+    }
+}
+
+/// 运行模式字符串解析（大小写不敏感）。
+fn app_mode_from_str(raw: &str) -> Result<AppMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => Ok(AppMode::All),
+        "web" => Ok(AppMode::Web),
+        "worker" => Ok(AppMode::Worker),
+        other => Err(format!("{other}（只接受 all/web/worker）")),
+    }
+}
+
+/// 解析分片总数；缺失时默认为 1，非法值报错。
+fn parse_worker_shards(key: &'static str) -> Result<u32, ConfigError> {
+    let shards = parse_env(key, 1u32)?;
+    validate_worker_shards(shards).map_err(|msg| ConfigError::Invalid(key, msg))
+}
+
+/// 分片总数范围校验：`1..=MAX_WORKER_SHARDS`。
+fn validate_worker_shards(shards: u32) -> Result<u32, String> {
+    if (1..=MAX_WORKER_SHARDS).contains(&shards) {
+        Ok(shards)
+    } else {
+        Err(format!("取值范围 1~{MAX_WORKER_SHARDS}"))
+    }
+}
+
+/// 解析本进程负责的分片序号；缺失或为空时默认为 `0`，非法值报错。
+fn parse_worker_shard_indices(key: &'static str, shards: u32) -> Result<Vec<u32>, ConfigError> {
+    match env::var(key) {
+        Ok(value) if !value.trim().is_empty() => {
+            parse_shard_indices(&value, shards).map_err(|msg| ConfigError::Invalid(key, msg))
+        }
+        _ => Ok(vec![0]),
+    }
+}
+
+/// 分片序号列表解析：逗号分隔，每项必须是 `< shards` 的非负整数且不重复。
+fn parse_shard_indices(raw: &str, shards: u32) -> Result<Vec<u32>, String> {
+    let mut indices = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err("分片序号不能为空（示例：0 或 0,2）".to_string());
+        }
+        let index: u32 = item
+            .parse()
+            .map_err(|_| format!("{item} 不是合法的分片序号"))?;
+        if index >= shards {
+            return Err(format!(
+                "分片序号 {index} 超出范围 0~{}",
+                shards.saturating_sub(1)
+            ));
+        }
+        if indices.contains(&index) {
+            return Err(format!("分片序号 {index} 重复"));
+        }
+        indices.push(index);
+    }
+    if indices.is_empty() {
+        return Err("至少需要一个分片序号".to_string());
+    }
+    Ok(indices)
+}
+
+/// 解析静态资源目录。
+///
+/// worker 模式不托管静态资源，缺省时留空；web/all 模式缺省为 [`DEFAULT_STATIC_DIR`]。
+fn parse_static_dir(mode: AppMode) -> PathBuf {
+    match env::var("STATIC_DIR") {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
+        _ if mode == AppMode::Worker => PathBuf::new(),
+        _ => PathBuf::from(DEFAULT_STATIC_DIR),
     }
 }
 
@@ -409,5 +533,51 @@ mod tests {
             resolve_app_secret_key(Some("not-a-key"), false),
             Err(ConfigError::Crypto(crate::crypto::CryptoError::InvalidKey))
         ));
+    }
+
+    #[test]
+    fn app_mode_parses_known_values() {
+        assert_eq!(app_mode_from_str("all").unwrap(), AppMode::All);
+        assert_eq!(app_mode_from_str("web").unwrap(), AppMode::Web);
+        assert_eq!(app_mode_from_str("worker").unwrap(), AppMode::Worker);
+        // 大小写与首尾空白不敏感
+        assert_eq!(app_mode_from_str("  WORKER ").unwrap(), AppMode::Worker);
+    }
+
+    #[test]
+    fn app_mode_rejects_unknown_value() {
+        assert!(app_mode_from_str("server").is_err());
+        assert!(app_mode_from_str("").is_err());
+    }
+
+    #[test]
+    fn shard_indices_parse_comma_separated() {
+        assert_eq!(parse_shard_indices("0", 4).unwrap(), vec![0]);
+        assert_eq!(parse_shard_indices("0,2", 4).unwrap(), vec![0, 2]);
+        assert_eq!(parse_shard_indices(" 3 , 1 ", 4).unwrap(), vec![3, 1]);
+    }
+
+    #[test]
+    fn shard_indices_reject_invalid_values() {
+        // 超出范围
+        assert!(parse_shard_indices("4", 4).is_err());
+        // 重复
+        assert!(parse_shard_indices("1,1", 4).is_err());
+        // 空项 / 非数字 / 空列表
+        assert!(parse_shard_indices("0,", 4).is_err());
+        assert!(parse_shard_indices("x", 4).is_err());
+        assert!(parse_shard_indices("", 4).is_err());
+    }
+
+    #[test]
+    fn worker_shards_validate_range() {
+        assert_eq!(validate_worker_shards(1).unwrap(), 1);
+        assert_eq!(
+            validate_worker_shards(MAX_WORKER_SHARDS).unwrap(),
+            MAX_WORKER_SHARDS
+        );
+        // 0 与超过上限非法。
+        assert!(validate_worker_shards(0).is_err());
+        assert!(validate_worker_shards(MAX_WORKER_SHARDS + 1).is_err());
     }
 }

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::adapters::AdapterError;
+use crate::config::AppMode;
 use crate::crypto::{decrypt_secret, hash_token};
 use crate::db::models::BotProfile;
 use crate::db::queries;
@@ -305,7 +306,8 @@ async fn receive(
                     request_id = %request_id,
                     "推送队列积压，拒绝入队"
                 );
-                // 不重试的插件改走同步发送，避免事件丢失。
+                // 不重试的插件在 all 模式下改走同步发送，避免事件丢失；
+                // 拆分模式不满足该条件，随后统一返回 503。
                 if meta.queue_full == QueueFullPolicy::Reject503 {
                     return Ok(plugin.respond(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -319,10 +321,29 @@ async fn receive(
                     error = %err,
                     plugin_id,
                     request_id = %request_id,
-                    "推送队列不可用，改为同步发送"
+                    "推送队列不可用，准备回退（仅 all 模式会同步发送）"
                 );
             }
         }
+    }
+
+    // 拆分部署（web/worker）下 HTTP 与 worker 分属不同进程，各自持有独立的
+    // 进程内 QQ 限流器；若 Web 进程在此同步发送，会绕过 worker 分片内的频控，
+    // 同一机器人可能超出 QQ 限速。因此只有单进程 all 模式允许同步回退。
+    // 拆分模式在队列满/不可用时返回 503：钉钉/企业微信等会重投，但 GitHub
+    // 不会自动重投（见 services::queue 模块头与 plugins 的 SyncFallback 定义），
+    // 该事件需人工 redeliver。这是「宁可 503、不绕过跨进程频控」的取舍。
+    if state.config.app_mode != AppMode::All {
+        tracing::warn!(
+            plugin_id,
+            request_id = %request_id,
+            "拆分模式不支持同步回退，队列不可用时返回 503"
+        );
+        return Ok(plugin.respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            503,
+            "推送队列繁忙，请稍后重试",
+        ));
     }
 
     // 未配置队列（或队列不可用）时同步发送。同步路径的 request_id 每请求都新生成，

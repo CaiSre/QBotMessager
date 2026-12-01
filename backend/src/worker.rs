@@ -1,13 +1,17 @@
 //! 推送 worker：apalis + MySQL 队列，按频控节奏执行 Webhook 推送任务。
 //!
-//! 与 Web 进程共用 [`AppState`]，但必须单进程运行（QQ 频控是机器人账号级）。
+//! 与 Web 进程共用 [`AppState`]。QQ 频控是机器人账号级的，因此按
+//! `bot_host + bot_appid` 分片：同一机器人只由一个分片（一个 worker）消费，
+//! 进程内限流器语义与单进程一致。`WORKER_SHARDS == 1` 时行为与旧版完全相同。
 //!
 //! 设计要点：
 //! - 任务超时 180s、重试 2 次（最多 3 次尝试）、固定 5s 重试间隔；
-//! - 不周期 reload 运行期设置：Web 与 worker 共享同一份 `AppState`，管理端
-//!   修改即时生效；worker 再整体覆盖共享 `RwLock` 会与 PATCH 竞争写回旧快照；
+//! - 运行期设置：`all`/`web` 模式与 HTTP 共享同一份 `AppState`，管理端 PATCH
+//!   即时生效，worker 不做周期 reload（避免整体覆盖共享 `RwLock` 与 PATCH 竞争）；
+//!   `worker` 拆分模式进程收不到 PATCH，因此每 60s 重新 load 并重建限流器；
 //! - 定期清理 `sent_guards` 过期行、入队过期任务与 jobs 表终态行；
-//! - 启动时按租约回收崩溃残留的 worker 注册行与在跑任务，租约未过期则拒绝启动。
+//! - 启动时清理不属于当前分片队列的历史 `push*` 任务行，并按租约回收崩溃残留的
+//!   worker 注册行与在跑任务，租约未过期则拒绝启动。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,26 +24,27 @@ use tokio::task::JoinHandle;
 use tokio_stream::StreamExt as _;
 use tower::retry::Policy;
 
+use crate::config::AppMode;
 use crate::error::AppError;
 use crate::services::push::{PushJob, execute_push};
 use crate::services::queue::{
-    JOB_RETRIES, QUEUE_NAME, RegistrationRecoveryError, job_retry_delay, job_timeout,
-    purge_expired_pending, recover_worker_registration, release_worker_registration,
-    vacuum_finished,
+    JOB_RETRIES, RegistrationRecoveryError, job_retry_delay, job_timeout, purge_expired_pending,
+    purge_stale_shard_jobs, queue_name, recover_worker_registration, release_worker_registration,
+    vacuum_finished, worker_name,
 };
 use crate::services::retention;
 use crate::state::AppState;
 
 /// worker 并发数：频控由进程内限流器串行化，并发只用于让不同机器人互不阻塞。
 pub const WORKER_CONCURRENCY: usize = 8;
+/// worker-only 模式下同步库内运行期设置的间隔（秒）。
+pub const SETTINGS_REFRESH_SECONDS: u64 = 60;
 /// 过期守卫清理间隔（秒）。
 pub const SENT_GUARD_CLEANUP_SECONDS: u64 = 300;
 /// 入队过期任务清理间隔（秒）。
 pub const EXPIRED_JOBS_PURGE_SECONDS: u64 = 60;
 /// 已终结任务行（Done/Killed/Failed）清理间隔（秒）。
 pub const VACUUM_INTERVAL_SECONDS: u64 = 3600;
-/// worker 名称。
-pub const WORKER_NAME: &str = "push-worker";
 /// 空闲时轮询队列的间隔（毫秒）。
 ///
 /// MySQL 没有类似 PG LISTEN/NOTIFY 的入队通知，默认只有 30 秒心跳会顺带查库，
@@ -104,50 +109,144 @@ where
     }
 }
 
-/// 启动 worker：建表、注册推送处理器与定时任务，然后运行直到收到关停信号。
+/// 启动 worker：建表、按分片回收租约，然后为每个分片运行一个 apalis worker，
+/// 各 worker 共享同一 [`AppState`]。
 pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     MySqlStorage::<()>::setup(&state.pool)
         .await
         .map_err(|err| AppError::internal(format!("初始化推送队列表失败：{err}")))?;
 
-    let config = apalis_mysql::Config::default().queue(QUEUE_NAME);
-    let heartbeat_seconds = config.heartbeat_interval.as_secs();
+    let shards = state.config.worker_shards.max(1);
+    let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
 
-    // 崩溃残留的注册行会让 apalis 拒绝注册（WorkerAlreadyExists），worker 随即退出；
-    // 先按租约回收旧进程的注册与在跑任务。租约未过期说明另一实例仍可能在运行，
-    // 此时 fail-closed 直接退出，绝不抢任务。
-    match recover_worker_registration(&state.pool, WORKER_NAME, heartbeat_seconds).await {
-        Ok(requeued) => {
-            if requeued > 0 {
-                tracing::info!(requeued, "已回收崩溃残留的推送任务");
-            }
-        }
-        Err(RegistrationRecoveryError::LeaseActive(name, age)) => {
-            tracing::error!(
-                worker = %name,
-                heartbeat_age_seconds = age,
-                lease_seconds = crate::services::queue::lease_seconds(heartbeat_seconds),
-                "worker 租约仍有效，判定另一实例仍在运行，拒绝启动以避免重复消费"
+    // 多分片部署需要每个 worker 进程显式声明自己负责的分片，且跨进程全覆盖；
+    // 未显式设置时只消费分片 0，这里只提示不报错（多容器部署时单进程覆盖子集是正常的）。
+    if shards > 1 {
+        let explicit_index = std::env::var("WORKER_SHARD_INDEX")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+        if !explicit_index {
+            tracing::warn!(
+                shards,
+                "WORKER_SHARDS > 1 但未显式设置 WORKER_SHARD_INDEX：本进程只消费分片 0；\
+                 多进程部署需为每个 worker 显式配置分片并确保所有分片被覆盖"
             );
-            return Err(AppError::internal(
-                "推送 worker 的租约仍被占用，拒绝重复启动",
-            ));
         }
-        Err(err) => tracing::warn!(error = %err, "回收崩溃残留的 worker 注册失败"),
     }
 
-    // 服务停摆期间积压的旧任务不应在重启后集中补发。
-    if let Err(err) = purge_expired_pending(&state.pool).await {
+    // 分片数变更后，旧队列名下的任务行不会再被消费或清理；启动时一次性删除
+    // 所有不属于当前分片队列集合的 `push*` 行（不触碰其他 job_type）。
+    match purge_stale_shard_jobs(&state.pool, shards).await {
+        Ok(removed) if removed > 0 => {
+            tracing::info!(removed, "已清理不属于当前分片的历史推送任务行");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "清理历史分片任务行失败"),
+    }
+
+    // 每个分片使用独立的 worker 名与队列；先按租约回收旧进程的注册与在跑任务。
+    // 崩溃残留的注册行会让 apalis 拒绝注册（WorkerAlreadyExists），worker 随即
+    // 退出。租约未过期说明另一实例仍可能在运行，此时 fail-closed 直接退出，
+    // 绝不抢任务。
+    for shard in &state.config.worker_shard_indices {
+        let name = worker_name(shards, *shard);
+        match recover_worker_registration(&state.pool, &name, heartbeat_seconds).await {
+            Ok(requeued) => {
+                if requeued > 0 {
+                    tracing::info!(shard = *shard, requeued, "已回收崩溃残留的推送任务");
+                }
+            }
+            Err(RegistrationRecoveryError::LeaseActive(name, age)) => {
+                tracing::error!(
+                    worker = %name,
+                    heartbeat_age_seconds = age,
+                    lease_seconds = crate::services::queue::lease_seconds(heartbeat_seconds),
+                    "worker 租约仍有效，判定另一实例仍在运行，拒绝启动以避免重复消费"
+                );
+                return Err(AppError::internal(
+                    "推送 worker 的租约仍被占用，拒绝重复启动",
+                ));
+            }
+            Err(err) => tracing::warn!(error = %err, "回收崩溃残留的 worker 注册失败"),
+        }
+    }
+
+    // 服务停摆期间积压的旧任务不应在重启后集中补发（清理覆盖全部分片）。
+    if let Err(err) = purge_expired_pending(&state.pool, shards).await {
         tracing::warn!(error = %err, "清理过期的排队推送任务失败");
     }
 
+    // 定时任务每个进程只启动一份，避免因多分片重复执行清理造成竞争。
+    // worker-only 进程收不到管理端 PATCH，需周期同步运行期设置并重建限流器；
+    // all/web 与 HTTP 共享 AppState，保持不做周期 reload（避免写回旧快照）。
+    let settings_task =
+        (state.config.app_mode == AppMode::Worker).then(|| spawn_settings_refresh(state.clone()));
+    let cleanup_task = spawn_sent_guard_cleanup(state.clone());
+    let purge_task = spawn_expired_jobs_purge(state.clone());
+    let vacuum_task = spawn_jobs_vacuum(state.clone());
+    let retention_task = spawn_retention(state.clone());
+
+    // 每个分片一个 apalis worker；任一异常退出即 fail-closed。
+    let mut workers = tokio::task::JoinSet::new();
+    for shard in state.config.worker_shard_indices.clone() {
+        let shard_state = state.clone();
+        workers.spawn(async move { run_shard(shard_state, shard).await });
+    }
+
+    let mut failure: Option<AppError> = None;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "分片推送 worker 异常退出，进程跟随退出");
+                failure = Some(err);
+                workers.abort_all();
+                break;
+            }
+            Err(err) if err.is_cancelled() => {}
+            Err(err) => {
+                let err = AppError::internal(format!("分片推送 worker 任务终止：{err}"));
+                tracing::error!(error = %err, "分片推送 worker 任务终止，进程跟随退出");
+                failure = Some(err);
+                workers.abort_all();
+                break;
+            }
+        }
+    }
+    drop(workers);
+
+    // worker 进入优雅停止后会等待在跑任务完成；定时任务没有收尾动作，直接取消。
+    if let Some(task) = settings_task {
+        task.abort();
+    }
+    cleanup_task.abort();
+    purge_task.abort();
+    vacuum_task.abort();
+    retention_task.abort();
+
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// 运行单个分片的 apalis worker，直到收到关停信号。
+async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
+    let shards = state.config.worker_shards.max(1);
+    let queue = queue_name(shards, shard);
+    let name = worker_name(shards, shard);
+    let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
+
+    let config = apalis_mysql::Config::default().queue(&queue);
     let backend = MySqlStorage::<PushJob>::new(&state.pool).with_config(config);
 
     // 双驱动拾取：入队通知优先（Webhook 入队成功即唤醒，拾取延迟压到通知
     // 投递 + 一次查库），间隔轮询兜底（通知因通道满或无人订阅丢失时，
     // 空闲拾取仍有一个轮询周期上限）。通知与间隔都在 worker 空闲停车时才
     // 生效；繁忙时批量拾取本来就无停顿。
-    let strategy = match state.queue.as_ref().map(|queue| queue.wake_receiver()) {
+    // 拆分部署下入队广播只在同一进程内有效，跨进程收不到通知，worker 实际
+    // 仅依赖这里的间隔轮询（100ms），任务不丢。
+    let strategy = match state.queue.as_ref().map(|q| q.wake_receiver()) {
         Some(receiver) => {
             let stream = tokio_stream::wrappers::BroadcastStream::new(receiver);
             // 丢弃 Lagged 残帧后继续等待下一条通知，不让策略因缺帧退出。
@@ -167,14 +266,9 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     };
     let backend = backend.poll_with_strategy(strategy);
 
-    let cleanup_task = spawn_sent_guard_cleanup(state.clone());
-    let purge_task = spawn_expired_jobs_purge(state.clone());
-    let vacuum_task = spawn_jobs_vacuum(state.clone());
-    let retention_task = spawn_retention(state.clone());
-
     // 顺序即层级：concurrency 最外层、retry 居中、timeout 最内层，
     // 这样每次尝试各自享有 180 秒上限，且重试不会额外占用并发槽。
-    let worker = WorkerBuilder::new(WORKER_NAME)
+    let worker = WorkerBuilder::new(name.clone())
         .backend(backend)
         .data(state.clone())
         .concurrency(WORKER_CONCURRENCY)
@@ -183,6 +277,10 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
         .build(push_bot_message);
 
     tracing::info!(
+        shard,
+        shards,
+        queue = %queue,
+        worker = %name,
         concurrency = WORKER_CONCURRENCY,
         timeout_seconds = job_timeout().as_secs(),
         retries = JOB_RETRIES,
@@ -195,19 +293,12 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     // 一个租约窗口。异常退出不释放，避免毒丸任务导致「重启即回收→再崩溃」的
     // 快速循环；崩溃时租约保护仍然生效。
     if result.is_ok()
-        && let Err(err) =
-            release_worker_registration(&state.pool, WORKER_NAME, heartbeat_seconds).await
+        && let Err(err) = release_worker_registration(&state.pool, &name, heartbeat_seconds).await
     {
-        tracing::warn!(error = %err, "释放 worker 租约失败");
+        tracing::warn!(error = %err, worker = %name, "释放 worker 租约失败");
     }
 
-    // worker 进入优雅停止后会等待在跑任务完成；定时任务没有收尾动作，直接取消。
-    cleanup_task.abort();
-    purge_task.abort();
-    vacuum_task.abort();
-    retention_task.abort();
-
-    result.map_err(|err| AppError::internal(format!("推送 worker 异常退出：{err}")))
+    result.map_err(|err| AppError::internal(format!("推送 worker（{name}）异常退出：{err}")))
 }
 
 /// 推送任务处理器。
@@ -260,7 +351,7 @@ pub async fn cleanup_sent_guards(state: WorkerData) -> Result<(), WorkerError> {
 /// 清理已终结的队列任务行（Done/Killed/耗尽重试的 Failed）。
 pub async fn vacuum_finished_jobs(state: WorkerData) -> Result<(), WorkerError> {
     let state = state.0.clone();
-    let removed = vacuum_finished(&state.pool)
+    let removed = vacuum_finished(&state.pool, state.config.worker_shards.max(1))
         .await
         .map_err(|err| format!("清理终态队列任务失败：{err}"))?;
     if removed > 0 {
@@ -274,13 +365,46 @@ pub async fn vacuum_finished_jobs(state: WorkerData) -> Result<(), WorkerError> 
 /// 清理入队超过保留期仍未开始的任务。
 pub async fn purge_expired_jobs(state: WorkerData) -> Result<(), WorkerError> {
     let state = state.0.clone();
-    let removed = purge_expired_pending(&state.pool)
+    let removed = purge_expired_pending(&state.pool, state.config.worker_shards.max(1))
         .await
         .map_err(|err| format!("清理过期排队任务失败：{err}"))?;
     if removed > 0 {
         tracing::info!(removed, "已清理过期的排队推送任务");
     }
     Ok(())
+}
+
+/// 同步库内运行期设置并重建限流器。
+///
+/// 仅在 `worker` 拆分模式使用：该进程没有 HTTP，收不到管理端的 PATCH 更新。
+pub async fn refresh_runtime_settings(state: WorkerData) -> Result<(), WorkerError> {
+    let state = state.0.clone();
+    // 先读出副本再在锁外做数据库 IO，避免长时间占用共享写锁。
+    let mut next = state.settings().clone();
+    if let Err(err) = next.load(&state.pool).await {
+        return Err(format!("同步系统设置失败：{err}").into());
+    }
+    next.apply_side_effects(&state.limiters, &state.login_limiter, &state.issue_limiter);
+    *state
+        .runtime
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+    Ok(())
+}
+
+/// 启动运行期设置刷新定时任务（仅 worker-only 模式；首个 tick 立即执行一次）。
+fn spawn_settings_refresh(state: Arc<AppState>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let data = Data(state);
+        let mut ticker = tokio::time::interval(Duration::from_secs(SETTINGS_REFRESH_SECONDS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = refresh_runtime_settings(data.clone()).await {
+                tracing::warn!(error = %err, "worker 同步系统设置失败");
+            }
+        }
+    })
 }
 
 /// 启动入队过期任务清理定时任务（首个 tick 立即执行一次）。
