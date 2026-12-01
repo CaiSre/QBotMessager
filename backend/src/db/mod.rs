@@ -41,31 +41,47 @@ pub fn migrator(is_mariadb: bool) -> Migrator {
     let mut migrator = sqlx::migrate!();
     migrator.dangerous_set_table_name("_qbot_migrations");
     if is_mariadb {
-        for migration in migrator.migrations.to_mut() {
-            if migration.version != INIT_MIGRATION_VERSION {
-                continue;
-            }
-            let sql = migration
-                .sql
-                .as_str()
-                .replace(MYSQL_NAME_INDEX, MARIADB_NAME_INDEX);
-            // 命中与否决定 MariaDB 能否建表：文本漂移（例如换行符被改）时立即中止，
-            // 而不是让启动停在 MariaDB 的 1064 语法错误上。
-            assert_ne!(
-                sql.as_str(),
-                migration.sql.as_str(),
-                "初始迁移中的用户名唯一索引写法已变更，MariaDB 改写未命中"
-            );
-            *migration = Migration::new(
-                migration.version,
-                migration.description.clone(),
-                migration.migration_type,
-                AssertSqlSafe(sql).into_sql_str(),
-                migration.no_tx,
-            );
-        }
+        rewrite_init_migration_for_mariadb(&mut migrator);
     }
     migrator
+}
+
+/// 把初始迁移里的用户名唯一索引改写成 MariaDB 支持的生成列写法。
+///
+/// 改写以版本号定位初始迁移，因此未命中意味着迁移被改名或改版本号，改写会被
+/// 静默跳过，MariaDB 只会在执行迁移时报 1064。这里用 `assert!`（而非
+/// `debug_assert!`）显式中止，保证 release 构建同样在启动阶段给出明确原因。
+fn rewrite_init_migration_for_mariadb(migrator: &mut Migrator) {
+    let mut matched = false;
+    for migration in migrator.migrations.to_mut() {
+        if migration.version != INIT_MIGRATION_VERSION {
+            continue;
+        }
+        matched = true;
+        let sql = migration
+            .sql
+            .as_str()
+            .replace(MYSQL_NAME_INDEX, MARIADB_NAME_INDEX);
+        // 命中与否决定 MariaDB 能否建表：文本漂移（例如换行符被改）时立即中止，
+        // 而不是让启动停在 MariaDB 的 1064 语法错误上。
+        assert_ne!(
+            sql.as_str(),
+            migration.sql.as_str(),
+            "初始迁移中的用户名唯一索引写法已变更，MariaDB 改写未命中"
+        );
+        *migration = Migration::new(
+            migration.version,
+            migration.description.clone(),
+            migration.migration_type,
+            AssertSqlSafe(sql).into_sql_str(),
+            migration.no_tx,
+        );
+    }
+    assert!(
+        matched,
+        "初始迁移（版本 {}）未找到，MariaDB 改写未执行",
+        INIT_MIGRATION_VERSION
+    );
 }
 
 /// 按服务端方言执行全部迁移。
@@ -122,5 +138,20 @@ mod tests {
                 .clone()
         };
         assert_ne!(checksum(false), checksum(true));
+    }
+
+    /// 迁移集合里没有目标初始迁移时，MariaDB 改写必须显式中止；否则改写被静默
+    /// 跳过，只会在执行迁移时暴露为 1064。
+    #[test]
+    #[should_panic(expected = "未找到，MariaDB 改写未执行")]
+    fn mariadb_aborts_when_init_migration_missing() {
+        let mut migrator = Migrator::with_migrations(vec![Migration::new(
+            INIT_MIGRATION_VERSION + 1,
+            "not_init".into(),
+            sqlx::migrate::MigrationType::Simple,
+            AssertSqlSafe("SELECT 1").into_sql_str(),
+            false,
+        )]);
+        rewrite_init_migration_for_mariadb(&mut migrator);
     }
 }
