@@ -77,7 +77,7 @@ Rust (Actix Web) :3000
   └─ 进程内 worker ──▶ QQ 机器人
       │
       ▼
-MySQL 8.4（业务表 + apalis 队列表）
+MySQL 8.4 / MariaDB 11.8+（业务表 + apalis 队列表）
 ```
 
 - 启动时执行 `sqlx::migrate!` 内嵌迁移（幂等），无需额外迁移容器或命令。
@@ -201,7 +201,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 | 设置项 | 说明 | 默认 |
 |---|---|---|
-| 对外访问地址（`PUBLIC_BASE_URL`） | 用于生成 Webhook URL 与 OAuth 回调 | 空（按请求头推导） |
+| 对外访问地址（`PUBLIC_BASE_URL`） | 用于生成 Webhook URL 与 OAuth 回调；Webhook 地址可留空并按请求头推导，OAuth 与通行密钥必须填写该地址，留空会返回 503 | 空（仅 Webhook 按请求头推导） |
 | 统计时区（`TIMEZONE`） | 留空取容器 `TZ`，再退回本机时区 | 空 |
 | 日志级别（`LOG_LEVEL`） | 通过 `RUST_LOG` 生效，保存后立即调整 | `INFO` |
 | 请求体上限（`MAX_BODY_BYTES`） | Webhook 单次请求体上限（字节） | `65536` |
@@ -315,7 +315,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串；前端检查：
+集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
 
 ```bash
 cd web
