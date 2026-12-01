@@ -144,7 +144,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .configure(site::configure)
     })
     .workers(workers)
-    .shutdown_timeout(10)
+    // 关停预算：HTTP 优雅关闭 5s，随后最多等 worker 收尾 20s，合计 25s，
+    // 在 compose 的 30s stop_grace_period 内留 5s 余量。
+    .shutdown_timeout(5)
     .bind(("0.0.0.0", port))?
     .run();
 
@@ -158,13 +160,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     server.await?;
 
-    // docker stop_grace_period 为 30s，留 5s 余量等待 worker 收尾：
-    // HTTP 已停止收尾后，在这里等监督任务发出 worker 结束通知。
+    // 关停预算 25s = HTTP 5s + worker 20s，compose 的 stop_grace_period 为 30s，
+    // 留 5s 余量。HTTP 已停止收尾后，在这里等监督任务发出 worker 结束通知。
     let mut worker_done_rx = worker_done_rx;
-    match tokio::time::timeout(Duration::from_secs(25), &mut worker_done_rx).await {
+    match tokio::time::timeout(Duration::from_secs(20), &mut worker_done_rx).await {
         Ok(Ok(())) => tracing::info!("推送 worker 已停止"),
         Ok(Err(_lost)) => tracing::warn!("worker 结束通知通道已关闭"),
-        Err(_) => tracing::warn!("等待推送 worker 收尾超时（25s），直接退出"),
+        Err(_) => tracing::warn!("等待推送 worker 收尾超时（20s），直接退出"),
     }
 
     tracing::info!("QBotMessager 后端已停止");

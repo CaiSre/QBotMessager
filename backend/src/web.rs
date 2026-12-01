@@ -21,6 +21,7 @@ use actix_web::{Error, HttpRequest, HttpResponse, web};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use regex::bytes::Regex;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::state::AppState;
@@ -128,6 +129,12 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 /// 静态资源请求处理。
 pub async fn serve_static(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
+    // `/api/*` 未匹配到路由时返回 JSON，保持与其它 API 错误一致的 `detail` 结构；
+    // 不能让前端把 text/plain 404 当成页面回退。
+    if req.path() == "/api" || req.path().starts_with("/api/") {
+        return HttpResponse::NotFound().json(json!({"detail": "接口不存在"}));
+    }
+
     let requested = req.path().trim_start_matches('/');
     let Some(file_path) = resolve_file(state.config.static_dir.as_path(), requested) else {
         return not_found();

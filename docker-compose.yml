@@ -51,7 +51,7 @@ services:
       MYSQL_URL: mysql://qbotmessager:${MYSQL_PASSWORD}@db:3306/qbotmessager
     ports:
       - "${APP_PORT:-3000}:3000"
-    # 与 worker 的优雅退出时间对齐，让队列里的任务跑完
+    # 与后端关停预算对齐：HTTP 5s + worker 收尾 20s = 25s，留 5s 余量
     stop_grace_period: 30s
 
 volumes:

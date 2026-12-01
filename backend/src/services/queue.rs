@@ -4,8 +4,10 @@
 //! 队列不可用时上层降级为同步发送（GitHub 不重投，始终走同步回退）。
 //!
 //! 幂等守卫落在 MySQL 表 `sent_guards`：
-//! - key = `{request_id}:{target_label}`；
-//! - TTL 900s；用 `INSERT IGNORE` 判首次；读取失败按「未发送」处理；
+//! - 目标级 key = `{request_id}:{target_label}`，用于 worker 至少一次语义下跳过已发送目标；
+//! - 投递级 key = `delivery:{sha256(channel_id:delivery_id)}`，用于同步降级时
+//!   以 `channel_id + delivery_id` 抢占投递权，防止同一投递并发/重投重复推送；
+//! - 用 `INSERT IGNORE` 判首次；读取失败按「未发送」处理；
 //! - worker 内定时任务清理过期行。
 
 use std::time::Duration;
@@ -36,6 +38,8 @@ pub const JOB_RETRIES: usize = 2;
 pub const JOB_RETRY_DELAY_SECONDS: u64 = 5;
 /// 幂等守卫 TTL（秒）。
 pub const SENT_GUARD_TTL_SECONDS: u64 = 900;
+/// 同步降级投递占位 TTL（秒）：仅需覆盖平台重投窗口，短于目标级守卫。
+pub const DELIVERY_CLAIM_TTL_SECONDS: u64 = 300;
 /// 去重键在 `jobs.idempotency_key` 列中的最大长度（`varchar(36)`）。
 pub const DEDUPE_KEY_MAX_LEN: usize = 36;
 
@@ -239,25 +243,58 @@ pub async fn vacuum_finished(pool: &MySqlPool) -> Result<u64, sqlx::Error> {
     Ok(result.rows_affected())
 }
 
-/// 回收崩溃残留的 worker 注册状态。
+/// worker 租约回收错误。
+#[derive(Debug, thiserror::Error)]
+pub enum RegistrationRecoveryError {
+    /// 数据库操作失败。
+    #[error("数据库操作失败：{0}")]
+    Database(#[from] sqlx::Error),
+    /// 旧 worker 的租约仍然有效：另一实例可能仍在运行，拒绝启动以免抢任务。
+    #[error("worker「{0}」的租约仍有效（上次心跳 {1}s 前），判定另一实例仍在运行")]
+    LeaseActive(String, i64),
+}
+
+/// 租约时长：心跳间隔的 3 倍。
 ///
-/// apalis 用 `workers` 表做 worker 注册去重：同名 worker 的心跳未超过窗口
-/// （默认 30 秒）时拒绝注册，直接返回 `WorkerAlreadyExists`，worker 随即退出。
-/// 容器重建时旧进程被结束后不会删除自己的注册行，新进程在窗口内启动就会注册
-/// 失败，队列里的推送任务无人消费。
+/// apalis 的注册去重窗口只有 1 个心跳周期，但崩溃恢复必须更保守：
+/// 只有连续错过 3 次心跳才判定旧实例已死，避免新实例抢走仍在运行的任务。
+pub fn lease_seconds(heartbeat_seconds: u64) -> i64 {
+    heartbeat_seconds.saturating_mul(3).min(i64::MAX as u64) as i64
+}
+
+/// 回收崩溃残留的 worker 注册状态（fail-closed 租约回收）。
 ///
-/// 这里做两件事：
-/// - 把旧进程锁住的任务退回 `Pending`：apalis 的孤儿回收要等心跳超时
-///   （30s × 10）才触发，而新 worker 接管同一行后会持续刷新心跳，孤儿回收
-///   不会再触发，崩溃时在跑的任务会一直卡在 `Running`；
-/// - 把注册行的心跳回拨一个窗口，apalis 随即走「重复键更新」路径完成注册。
+/// apalis 用 `workers` 表做 worker 注册去重。容器被强杀时旧进程来不及清理，
+/// 注册行与锁住的任务都会残留。这里按租约回收：
+/// - `last_seen` 已超过 [`lease_seconds`]（3 个心跳周期）才认定旧实例已死：
+///   把属于该 worker 的 `Running`/`Queued` 任务退回 `Pending`，并把注册行
+///   心跳回拨一个窗口，让 apalis 走「重复键更新」路径完成注册；
+/// - 租约仍有效时返回 [`RegistrationRecoveryError::LeaseActive`]，调用方必须
+///   拒绝启动（fail-closed），不抢任务。
 ///
 /// 返回退回队列的任务数。
 pub async fn recover_worker_registration(
     pool: &MySqlPool,
     worker_name: &str,
     heartbeat_seconds: u64,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, RegistrationRecoveryError> {
+    let lease = lease_seconds(heartbeat_seconds);
+    let heartbeat_age: Option<i64> = sqlx::query_scalar(
+        "SELECT TIMESTAMPDIFF(SECOND, last_seen, NOW()) FROM workers WHERE id = ?",
+    )
+    .bind(worker_name)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(age) = heartbeat_age
+        && age < lease
+    {
+        return Err(RegistrationRecoveryError::LeaseActive(
+            worker_name.to_string(),
+            age.max(0),
+        ));
+    }
+
     let mut tx = pool.begin().await?;
 
     let requeued = sqlx::query(
@@ -280,6 +317,39 @@ pub async fn recover_worker_registration(
 
     tx.commit().await?;
     Ok(requeued)
+}
+
+/// 优雅停止时把租约标记为过期，让下次启动可以立即回收而不必等满一个租约。
+///
+/// 不能删除 `workers` 行：`jobs.lock_by` 是指向它的外键且 `ON DELETE CASCADE`，
+/// 删除会连带删掉所有归属任务。这里只回拨 `last_seen`。
+pub async fn release_worker_registration(
+    pool: &MySqlPool,
+    worker_name: &str,
+    heartbeat_seconds: u64,
+) -> Result<u64, sqlx::Error> {
+    let previous: Option<NaiveDateTime> =
+        sqlx::query_scalar("SELECT last_seen FROM workers WHERE id = ?")
+            .bind(worker_name)
+            .fetch_optional(pool)
+            .await?;
+    let Some(previous) = previous else {
+        return Ok(0);
+    };
+
+    // 乐观校验：只有 last_seen 仍是刚读到的值才回拨，避免滚动部署时
+    // 覆盖新实例刚写入的心跳。
+    let rollback = lease_seconds(heartbeat_seconds) + 1;
+    let result = sqlx::query(
+        "UPDATE workers SET last_seen = TIMESTAMPADD(SECOND, ?, NOW()) \
+         WHERE id = ? AND last_seen = ?",
+    )
+    .bind(-rollback)
+    .bind(worker_name)
+    .bind(previous)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// 是否为唯一索引冲突（MySQL 1062）。
@@ -356,6 +426,89 @@ impl SentGuard {
             .await?;
         Ok(result.rows_affected())
     }
+
+    /// 抢占一条投递的同步发送权。
+    ///
+    /// 返回 `Some(claim)` 表示本次抢到，可以进入同步发送；`None` 表示同一
+    /// `channel_id + delivery_id` 正在处理或已处理过，应直接确认重复投递。
+    /// 过期占位视为无人持有，会被接管；数据库冲突由唯一键保证原子性。
+    pub async fn claim_delivery(
+        &self,
+        channel_id: i64,
+        delivery_id: &str,
+    ) -> Result<Option<DeliveryClaim>, AppError> {
+        let key = delivery_guard_key(channel_id, delivery_id);
+        // `created_at` 是释放时的所有权凭据，必须与 DATETIME（秒精度）列存下的
+        // 值完全一致，否则释放删不掉自己的占位。
+        let now = chrono::DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0)
+            .ok_or_else(|| AppError::internal("当前时间戳超出可表示范围"))?
+            .naive_utc();
+        let expires_at = guard_expiry(now, DELIVERY_CLAIM_TTL_SECONDS);
+
+        let inserted = sqlx::query(
+            "INSERT IGNORE INTO sent_guards (guard_key, expires_at, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(&key)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            return Ok(Some(DeliveryClaim {
+                key,
+                created_at: now,
+            }));
+        }
+
+        // 已存在占位：仅当它已过期时接管，避免抢占仍在处理中的投递。
+        let taken = sqlx::query(
+            "UPDATE sent_guards SET expires_at = ?, created_at = ? \
+             WHERE guard_key = ? AND expires_at <= ?",
+        )
+        .bind(expires_at)
+        .bind(now)
+        .bind(&key)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        if taken.rows_affected() == 1 {
+            Ok(Some(DeliveryClaim {
+                key,
+                created_at: now,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// 释放未完成的投递占位，让提供方重投后可以再次处理。
+    ///
+    /// 只删除自己持有的行（`created_at` 作为所有权凭据），不会误删其他
+    /// 实例接管后的占位。
+    pub async fn release_delivery(&self, claim: &DeliveryClaim) -> Result<(), AppError> {
+        sqlx::query("DELETE FROM sent_guards WHERE guard_key = ? AND created_at = ?")
+            .bind(&claim.key)
+            .bind(claim.created_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+/// 同步降级的一次投递占位；释放时凭 `created_at` 只删除自己持有的行。
+#[derive(Debug, Clone)]
+pub struct DeliveryClaim {
+    key: String,
+    created_at: NaiveDateTime,
+}
+
+/// 投递级占位键：与目标级 `request_id:target` 守卫共用一张表，用前缀隔离。
+///
+/// 投递 ID 由平台提供、长度不可控，这里哈希成定长，避免超出 `varchar(255)`。
+fn delivery_guard_key(channel_id: i64, delivery_id: &str) -> String {
+    let digest = Sha256::digest(format!("{channel_id}:{delivery_id}").as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("delivery:{hex}")
 }
 
 /// 守卫行是否仍在有效期内。
