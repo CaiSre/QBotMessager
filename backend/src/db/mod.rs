@@ -1,7 +1,6 @@
 //! 数据库层：行结构体与 SQL 查询。
 //!
-//! 落地行结构体（`models`）与内嵌建表脚本；具体 SQL 查询由各 service 直接使用 `sqlx`，
-//! 需要复用的查询在后续阶段集中到 `queries`。
+//! 落地行结构体（`models`）、内嵌建表脚本与跨服务复用的参数化查询（`queries`）。
 
 pub mod models;
 pub mod queries;

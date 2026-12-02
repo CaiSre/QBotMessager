@@ -43,6 +43,7 @@ use webauthn_rs_core::proto::{
 };
 
 use crate::auth::cookies;
+use crate::crypto::hex_lower;
 use crate::error::AppError;
 use crate::services::runtime_settings::RuntimeSettings;
 
@@ -65,7 +66,7 @@ const FLOW_BYTES: usize = 8;
 pub fn new_flow() -> String {
     let mut bytes = [0u8; FLOW_BYTES];
     rand::rng().fill_bytes(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex_lower(&bytes)
 }
 
 /// flow 是否为合法格式（`new_flow` 的输出：16 个小写 hex 字符）。

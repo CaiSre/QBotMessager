@@ -231,29 +231,6 @@ pub struct PushLog {
     pub created_at: NaiveDateTime,
 }
 
-/// 邮箱验证码：只保存哈希，按用途与邮箱匹配，一次性消费。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct EmailVerificationCode {
-    /// 主键。
-    pub id: i64,
-    /// 邮箱。
-    pub email: String,
-    /// 用途：register / reset_password / set_password。
-    pub purpose: String,
-    /// 验证码哈希。
-    pub code_hash: String,
-    /// 过期时间。
-    pub expires_at: NaiveDateTime,
-    /// 消费时间。
-    pub consumed_at: Option<NaiveDateTime>,
-    /// 校验失败次数。
-    pub attempts: i32,
-    /// 签发时的客户端 IP。
-    pub ip: Option<String>,
-    /// 创建时间。
-    pub created_at: NaiveDateTime,
-}
-
 /// 后台写操作审计。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AdminAuditLog {

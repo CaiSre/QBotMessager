@@ -1621,11 +1621,15 @@ async fn oauth_account_sets_password_without_current() {
             &[("sid", token.as_str())]
         )
     );
-    let changed = assert_status!(changed, StatusCode::OK);
-    assert_eq!(changed.json(), json!({"ok": true}));
+    // 邮件未配置时无法完成验证码校验，必须拒绝设置首个密码。
+    let changed = assert_status!(changed, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        changed.detail(),
+        "邮件服务未配置，无法通过邮箱验证码设置密码；请先在系统设置中配置 SMTP"
+    );
 
     let after = send!(app, get_with("/api/auth/me", &[("sid", token.as_str())]));
-    assert_eq!(after.json()["has_password"], json!(true));
+    assert_eq!(after.json()["has_password"], json!(false));
 
     let login = send!(
         app,
@@ -1634,7 +1638,7 @@ async fn oauth_account_sets_password_without_current() {
             &json!({"account": account.email, "password": new_password})
         )
     );
-    assert_status!(login, StatusCode::OK);
+    assert_status!(login, StatusCode::UNAUTHORIZED);
 }
 
 #[actix_web::test]
@@ -1704,7 +1708,10 @@ async fn mail_unconfigured_providers_and_errors() {
         )
     );
     let code_request = assert_status!(code_request, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(code_request.detail(), "邮件服务未配置");
+    assert_eq!(
+        code_request.detail(),
+        "邮件服务未配置，请先在系统设置中配置 SMTP"
+    );
 
     let reset = send!(
         app,
@@ -1714,7 +1721,10 @@ async fn mail_unconfigured_providers_and_errors() {
         )
     );
     let reset = assert_status!(reset, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(reset.detail(), "邮件服务未配置");
+    assert_eq!(
+        reset.detail(),
+        "邮件服务未配置，无法发送密码重置验证码；请先在系统设置中配置 SMTP"
+    );
 
     let me_code = send!(
         app,
@@ -1725,7 +1735,10 @@ async fn mail_unconfigured_providers_and_errors() {
         )
     );
     let me_code = assert_status!(me_code, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(me_code.detail(), "邮件服务未配置");
+    assert_eq!(
+        me_code.detail(),
+        "邮件服务未配置，请先在系统设置中配置 SMTP"
+    );
 
     // 邮件未配置时，注册不强制邮箱验证码，仍可凭邀请码完成。
     fixture.enable_register();
@@ -2543,7 +2556,7 @@ async fn oauth_state_cookie_validation() {
         state_cookie,
         provider_cookie
     );
-    let mismatch = assert_oauth_failure(mismatch, "state 校验失败");
+    let mismatch = assert_oauth_failure(mismatch, "第三方登录失败");
 
     let missing_cookie = send!(
         app,
@@ -2551,7 +2564,7 @@ async fn oauth_state_cookie_validation() {
             "/api/auth/oauth/{key}/callback?code=abc&state={state}"
         ))
     );
-    let missing_cookie = assert_oauth_failure(missing_cookie, "state 校验失败");
+    let missing_cookie = assert_oauth_failure(missing_cookie, "第三方登录失败");
 
     let wrong_provider = oauth_callback!(
         app,
@@ -2561,10 +2574,10 @@ async fn oauth_state_cookie_validation() {
         state_cookie,
         "another-provider".to_string()
     );
-    let wrong_provider = assert_oauth_failure(wrong_provider, "state 校验失败");
+    let wrong_provider = assert_oauth_failure(wrong_provider, "第三方登录失败");
 
     let no_code = oauth_callback!(app, key, "", state, state_cookie, provider_cookie);
-    let no_code = assert_oauth_failure(no_code, "缺少授权码");
+    let no_code = assert_oauth_failure(no_code, "第三方登录失败");
     let _ = (mismatch, missing_cookie, wrong_provider, no_code);
 
     let _ = handle.stop(true).await;
@@ -2752,7 +2765,7 @@ async fn oauth_untrusted_email_cannot_take_over_account() {
         .unwrap();
 
     let callback = oauth_callback!(app, key, "mock-code", state, state_cookie, provider_cookie);
-    let location = assert_oauth_failure(callback, "可信验证");
+    let location = assert_oauth_failure(callback, "第三方登录失败");
     let _ = location;
     let _ = handle.stop(true).await;
 
@@ -2823,7 +2836,7 @@ async fn oauth_signup_without_invite_is_rejected() {
         .unwrap();
 
     let callback = oauth_callback!(app, key, "mock-code", state, state_cookie, provider_cookie);
-    assert_oauth_failure(callback, "需要邀请码");
+    assert_oauth_failure(callback, "第三方登录失败");
     let _ = handle.stop(true).await;
 
     let users: i64 =
@@ -2903,7 +2916,7 @@ async fn oauth_provider_must_trust_email_for_signup() {
         provider_cookie,
         invite.as_str()
     );
-    assert_oauth_failure(callback, "可信验证");
+    assert_oauth_failure(callback, "第三方登录失败");
     let _ = handle.stop(true).await;
 
     let users: i64 =
@@ -3356,7 +3369,7 @@ async fn oauth_link_rejects_identity_bound_to_other_user() {
             ]
         )
     );
-    let location = assert_oauth_failure(callback, "已绑定到其他用户");
+    let location = assert_oauth_failure(callback, "第三方登录失败");
     let _ = location;
     let _ = handle.stop(true).await;
 
@@ -3509,7 +3522,7 @@ async fn oauth_no_identity_with_register_closed_redirects_to_failure_page() {
     );
 
     let callback = oauth_callback!(app, key, "mock-code", state, state_cookie, provider_cookie);
-    let location = assert_oauth_failure(callback, "注册入口已关闭");
+    let location = assert_oauth_failure(callback, "第三方登录失败");
     let _ = location;
     let _ = handle.stop(true).await;
 

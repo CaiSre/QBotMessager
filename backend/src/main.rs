@@ -254,26 +254,64 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// 解析 HTTP 端口。
+/// 解析 HTTP 端口；非法值记录原值并回退默认端口。
 fn parse_port() -> u16 {
-    std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(3000)
+    const DEFAULT_PORT: u16 = 3000;
+    match std::env::var("PORT") {
+        Ok(value) if !value.trim().is_empty() => match value.trim().parse::<u16>() {
+            Ok(0) => {
+                tracing::warn!(value = %value, "PORT=0 将绑定随机端口，实际监听地址需从日志确认");
+                0
+            }
+            Ok(port) => port,
+            Err(err) => {
+                tracing::warn!(
+                    value = %value,
+                    error = %err,
+                    fallback = DEFAULT_PORT,
+                    "PORT 非法，使用默认端口"
+                );
+                DEFAULT_PORT
+            }
+        },
+        _ => DEFAULT_PORT,
+    }
 }
 
-/// Actix worker 数：默认按 CPU 核数但在容器内压到最多 2 个以降低内存占用。
+/// Actix worker 数默认值：按 CPU 核数但在容器内压到最多 2 个以降低内存占用。
+fn default_actix_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(2)
+}
+
+/// 解析 Actix worker 数；非法值或 0 记录原值并回退默认值。
 fn parse_actix_workers() -> usize {
-    std::env::var("WORKERS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|count| *count > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(2)
-        })
+    let fallback = default_actix_workers();
+    match std::env::var("WORKERS") {
+        Ok(value) if !value.trim().is_empty() => match value.trim().parse::<usize>() {
+            Ok(count) if count > 0 => count,
+            Ok(_) => {
+                tracing::warn!(
+                    value = %value,
+                    fallback,
+                    "WORKERS 必须大于 0，使用默认 worker 数"
+                );
+                fallback
+            }
+            Err(err) => {
+                tracing::warn!(
+                    value = %value,
+                    error = %err,
+                    fallback,
+                    "WORKERS 非法，使用默认 worker 数"
+                );
+                fallback
+            }
+        },
+        _ => fallback,
+    }
 }
 
 /// 初始化 tracing：`RUST_LOG` 优先，缺省 INFO。

@@ -22,12 +22,18 @@ pub fn random_token(bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(buffer)
 }
 
+/// 把字节编码为小写十六进制。
+///
+/// SHA-256 摘要与随机流程标识都复用这一实现，避免多处各写一份编码循环。
+pub fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// 计算随机 token 的入库哈希（SHA-256 小写十六进制）。
 ///
 /// token 本身是全熵随机串，无需慢速 KDF；哈希后仍可直接按唯一索引比对。
 pub fn hash_token(token: &str) -> String {
-    let digest = Sha256::digest(token.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex_lower(&Sha256::digest(token.as_bytes()))
 }
 
 /// 密文前缀。
@@ -120,6 +126,7 @@ pub fn decrypt_secret(stored: &str, key: Option<&str>) -> Result<String, CryptoE
 }
 
 /// 是否为带 `enc1:` 前缀的密文。
+#[cfg(test)]
 pub fn is_encrypted(stored: &str) -> bool {
     stored.starts_with(ENC_PREFIX)
 }
@@ -147,6 +154,12 @@ mod tests {
         let raw = [seed; 32];
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE.encode(raw)
+    }
+
+    #[test]
+    fn hex_lower_encodes_bytes_without_padding() {
+        assert_eq!(hex_lower(&[]), "");
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
     }
 
     #[test]

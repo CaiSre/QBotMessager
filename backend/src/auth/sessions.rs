@@ -17,6 +17,7 @@ use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use rand::Rng;
 use sqlx::MySqlPool;
 
+use crate::auth::cookies;
 use crate::config::Config;
 use crate::db::models::{Session, User};
 use crate::error::AppError;
@@ -28,8 +29,6 @@ pub const TOKEN_BYTES: usize = 32;
 pub const USER_AGENT_MAX: usize = 255;
 /// 敏感操作要求的最近验证窗口（分钟）。
 pub const STEP_UP_WINDOW_MINUTES: i64 = 10;
-/// 仅 HTTPS 可用的 Cookie 前缀。
-pub const HOST_COOKIE_PREFIX: &str = "__Host-";
 
 /// 生成会话 token（base64url 无填充）。
 pub fn new_session_token() -> String {
@@ -58,8 +57,8 @@ pub fn step_up_valid(verified_at: Option<NaiveDateTime>, now: NaiveDateTime) -> 
 /// HTTPS 使用 `__Host-` 前缀，浏览器会强制该 Cookie 必须 `Secure`、`Path=/`
 /// 且不带 `Domain`，降低子域覆盖风险。
 pub fn session_cookie_name(config: &Config, settings: &RuntimeSettings) -> String {
-    if settings.secure_cookies() && !config.cookie_name.starts_with(HOST_COOKIE_PREFIX) {
-        format!("{HOST_COOKIE_PREFIX}{}", config.cookie_name)
+    if settings.secure_cookies() && !config.cookie_name.starts_with(cookies::HOST_PREFIX) {
+        format!("{}{}", cookies::HOST_PREFIX, config.cookie_name)
     } else {
         config.cookie_name.clone()
     }
@@ -209,11 +208,14 @@ pub async fn verified_at(pool: &MySqlPool, token: &str) -> Result<Option<NaiveDa
     if token.is_empty() {
         return Ok(None);
     }
-    let row: Option<(Option<NaiveDateTime>,)> =
-        sqlx::query_as("SELECT verified_at FROM sessions WHERE token_hash = ?")
-            .bind(hash_token(token))
-            .fetch_optional(pool)
-            .await?;
+    // 只认仍然有效的会话：已撤销或已过期的 token 不能继续满足 step-up 条件。
+    let row: Option<(Option<NaiveDateTime>,)> = sqlx::query_as(
+        "SELECT verified_at FROM sessions \
+         WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > NOW()",
+    )
+    .bind(hash_token(token))
+    .fetch_optional(pool)
+    .await?;
     Ok(row.and_then(|(value,)| value))
 }
 

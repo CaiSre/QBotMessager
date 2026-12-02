@@ -8,9 +8,11 @@
 //! 邮箱验证码复用同一套哈希。
 //!
 //! PBKDF2 是 CPU 密集型（600k 轮约 0.15s），必须放 `spawn_blocking`，
-//! 不能阻塞 actix worker 线程。
+//! 不能阻塞 actix worker 线程。异步变体还经过进程级信号量限流：来源地址无法区分
+//! （回环/共享 IP）时登录限速只按 `(来源, 账号)` 计数，若不限制并发哈希数量，
+//! 攻击者可不断更换账号触发 CPU 耗尽。
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -18,6 +20,7 @@ use pbkdf2::pbkdf2_hmac;
 use rand::Rng;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::error::AppError;
 
@@ -83,8 +86,23 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     digest.ct_eq(expected.as_slice()).into()
 }
 
+/// 同时执行的 PBKDF2 哈希上限。
+///
+/// 正常登录是低频操作，4 个并发足够；上限只约束恶意并发，不拒绝请求，
+/// 因此不影响正常登录（排队时间在毫秒级）。
+const MAX_CONCURRENT_HASHES: usize = 4;
+
+/// 进程级哈希信号量：限制同时运行的 PBKDF2 数量。
+static HASH_GATE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_HASHES));
+
+/// 取得一次哈希执行许可；信号量不会关闭，`acquire` 不会失败。
+async fn acquire_hash_permit() -> SemaphorePermit<'static> {
+    HASH_GATE.acquire().await.expect("哈希信号量不会关闭")
+}
+
 /// 生成密码哈希（在线程池中执行，不阻塞 actix worker 线程）。
 pub async fn hash_password_async(password: &str) -> Result<String, AppError> {
+    let _permit = acquire_hash_permit().await;
     let owned = password.to_string();
     tokio::task::spawn_blocking(move || hash_password(&owned))
         .await
@@ -93,6 +111,7 @@ pub async fn hash_password_async(password: &str) -> Result<String, AppError> {
 
 /// 校验密码（在线程池中执行，不阻塞 actix worker 线程）。
 pub async fn verify_password_async(password: &str, stored: &str) -> bool {
+    let _permit = acquire_hash_permit().await;
     let (owned_password, owned_stored) = (password.to_string(), stored.to_string());
     tokio::task::spawn_blocking(move || verify_password(&owned_password, &owned_stored))
         .await
@@ -109,6 +128,7 @@ pub fn burn_password(password: &str) {
 
 /// 账号不存在时消耗一次等价 PBKDF2 计算（在线程池中执行）。
 pub async fn burn_password_async(password: &str) {
+    let _permit = acquire_hash_permit().await;
     let owned = password.to_string();
     let _ = tokio::task::spawn_blocking(move || burn_password(&owned)).await;
 }

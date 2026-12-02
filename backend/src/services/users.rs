@@ -277,15 +277,8 @@ pub async fn register(
     let now = Utc::now().naive_utc();
     let invite = validate_invite(pool, input.invite_code, &email).await?;
 
-    if queries::users::email_taken(pool, &email, None).await? {
-        return Err(AppError::conflict("该邮箱已注册"));
-    }
-
-    let explicit_name = input.name.trim();
-    if !explicit_name.is_empty() && name_taken(pool, explicit_name, None).await? {
-        return Err(AppError::conflict("该用户名已被使用"));
-    }
-
+    // 邮箱验证码先于唯一性检查：持有邀请码但未通过验证码时，不能借注册接口
+    // 判断某邮箱/用户名是否已注册。
     if mail::is_configured(settings) {
         let code = input.email_code.unwrap_or("");
         if code.is_empty() {
@@ -294,6 +287,15 @@ pub async fn register(
         if !email_codes::verify_code(pool, &email, email_codes::PURPOSE_REGISTER, code).await? {
             return Err(AppError::bad_request("邮箱验证码错误或已过期"));
         }
+    }
+
+    if queries::users::email_taken(pool, &email, None).await? {
+        return Err(AppError::conflict("该邮箱已注册"));
+    }
+
+    let explicit_name = input.name.trim();
+    if !explicit_name.is_empty() && name_taken(pool, explicit_name, None).await? {
+        return Err(AppError::conflict("该用户名已被使用"));
     }
 
     let final_name = if explicit_name.is_empty() {
@@ -321,7 +323,10 @@ pub async fn register(
     let user_id = match queries::users::insert(&mut *tx, &new_user).await {
         Ok(user_id) => user_id,
         Err(err) => {
-            let _ = tx.rollback().await;
+            // 回滚失败不能覆盖原始冲突错误；记录 warn 以便排查连接/事务状态。
+            if let Err(rollback_err) = tx.rollback().await {
+                tracing::warn!(error = %rollback_err, "注册失败后回滚事务失败");
+            }
             return Err(map_register_duplicate(err));
         }
     };
@@ -389,12 +394,14 @@ pub async fn authenticate(
         return Err(AppError::unauthorized("用户名或密码错误"));
     };
 
-    let password_ok = match user.password_hash.as_deref() {
-        Some(stored) => verify_password_async(password, stored).await,
-        // 仅 OAuth 创建的账号没有密码，按密码错误处理。
-        None => false,
+    let Some(stored) = user.password_hash.as_deref() else {
+        // 仅 OAuth 创建的账号没有密码：同样消耗一次 PBKDF2 计算，避免用
+        // 「无密码账号更快返回」的时序差异枚举账号。
+        burn_password_async(password).await;
+        limiter.record_failure(ip, &account);
+        return Err(AppError::unauthorized("用户名或密码错误"));
     };
-    if !password_ok {
+    if !verify_password_async(password, stored).await {
         limiter.record_failure(ip, &account);
         return Err(AppError::unauthorized("用户名或密码错误"));
     }
@@ -630,10 +637,25 @@ pub async fn update_profile_email(
     Ok(updated)
 }
 
+/// 无密码账号设置首个密码依赖邮箱验证码；邮件服务未配置时拒绝。
+///
+/// 无密码账号（仅 OAuth 创建）没有可校验的旧密码，设置密码等同新增登录凭据；
+/// 若邮件服务未配置就无法完成验证码验证，必须明确拒绝而不能直接写入密码。
+fn ensure_mail_configured_for_password(settings: &RuntimeSettings) -> Result<(), AppError> {
+    if mail::is_configured(settings) {
+        Ok(())
+    } else {
+        Err(AppError::configuration(
+            "邮件服务未配置，无法通过邮箱验证码设置密码；请先在系统设置中配置 SMTP",
+        ))
+    }
+}
+
 /// 修改密码（个人中心）。
 ///
 /// - 已有密码：必须验证当前密码，且新密码不能与当前密码相同；
 /// - 无密码且邮件已配置：必须提供 `set_password` 邮箱验证码；
+/// - 无密码且邮件未配置：拒绝设置密码并提示先配置邮件服务；
 /// - 成功后撤销除当前会话外的其他会话。
 #[allow(clippy::too_many_arguments)]
 pub async fn change_password(
@@ -654,7 +676,8 @@ pub async fn change_password(
         if verify_password_async(new_password, stored).await {
             return Err(AppError::bad_request("新密码不能与当前密码相同"));
         }
-    } else if mail::is_configured(settings) {
+    } else {
+        ensure_mail_configured_for_password(settings)?;
         if email_code.is_empty() {
             return Err(AppError::bad_request("请填写邮箱验证码"));
         }
@@ -689,9 +712,10 @@ pub async fn reset_password(
     validate_password(new_password)?;
 
     if !mail::is_configured(settings) {
-        // 邮件服务未配置返回 503；错误类型里只有 DatabaseBusy 映射 503，
-        // 这里沿用该变体以保证状态码与响应体一致。
-        return Err(AppError::database_busy("邮件服务未配置"));
+        // 配置缺失而非数据库繁忙：用 Configuration 变体表达，同样返回 503。
+        return Err(AppError::configuration(
+            "邮件服务未配置，无法发送密码重置验证码；请先在系统设置中配置 SMTP",
+        ));
     }
 
     let Some(user) = queries::users::find_by_email(pool, &email).await? else {
@@ -770,6 +794,32 @@ fn map_email_duplicate(err: sqlx::Error) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::ResponseError;
+
+    fn settings(values: serde_json::Value) -> RuntimeSettings {
+        let mut settings = RuntimeSettings::new(None);
+        let object = values.as_object().unwrap();
+        let values = settings.validate(object).unwrap();
+        settings.apply(&values);
+        settings
+    }
+
+    #[test]
+    fn initial_password_requires_mail_configuration() {
+        let unconfigured = settings(serde_json::json!({}));
+        let err = ensure_mail_configured_for_password(&unconfigured).unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(err.detail().contains("邮件服务未配置"), "{}", err.detail());
+
+        let configured = settings(serde_json::json!({
+            "smtp_host": "smtp.example.com",
+            "smtp_from": "noreply@example.com",
+        }));
+        assert!(ensure_mail_configured_for_password(&configured).is_ok());
+    }
 
     fn sample_user(role: &str, status: &str) -> User {
         User {

@@ -1,9 +1,10 @@
 //! 业务服务层。
 //!
-//! - `runtime_settings`：`system_settings` 的内存缓存与一次性环境变量导入（已实现）；
-//! - `throttle`：进程内 QPS/QPM 与登录失败限速（已实现）；
-//! - `qq` / `mail` / `email_codes` / `users` / `audit` / `push` / `queue`
-//!   为契约层：类型与签名已固定，函数体在后续阶段实现。
+//! - `runtime_settings`：`system_settings` 的内存缓存与一次性环境变量导入；
+//! - `throttle`：进程内 QPS/QPM 与登录失败限速；
+//! - `qq` / `mail` / `email_codes` / `users` / `audit` / `push` / `queue`：
+//!   QQ 推送、邮件、账号、审计、任务执行与持久化队列。
+//! - `retention`：按保留策略清理历史数据。
 
 pub mod audit;
 pub mod email_codes;

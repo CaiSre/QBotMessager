@@ -1,6 +1,6 @@
 //! 钩子适配器：负载 → 统一消息模型。
 //!
-//! 四个钩子类型（钉钉 / 企业微信 / 飞书 / GitHub）的适配器在后续阶段实现本模块的
+//! 四个钩子类型（钉钉 / 企业微信 / 飞书 / GitHub）的适配器实现本模块的
 //! [`Adapter`] trait。统一消息结构复用 `renderer` 中的定义，避免两份模型漂移。
 
 pub use crate::renderer::{Attachment, FMT_MARKDOWN, FMT_TEXT, UnifiedMessage};

@@ -58,21 +58,28 @@ pub async fn readyz(state: web::Data<AppState>) -> HttpResponse {
         .push(") AND last_seen >= NOW() - INTERVAL ")
         .push_bind(WORKER_HEARTBEAT_FRESH_SECONDS)
         .push(" SECOND");
-    let worker_alive: i64 = query
-        .build_query_scalar()
-        .fetch_one(&state.pool)
-        .await
-        .unwrap_or(0);
+    // 查询失败与心跳过期是两类问题：前者是数据库故障，后者才是 worker 故障，
+    // 不能把查询错误当成 worker_alive = 0 混为一谈。
+    let worker_alive: i64 = match query.build_query_scalar().fetch_one(&state.pool).await {
+        Ok(count) => count,
+        Err(err) => {
+            tracing::error!(error = %err, "就绪探针：worker 心跳查询失败");
+            return HttpResponse::ServiceUnavailable().json(json!({
+                "status": "error",
+                "detail": "worker 心跳查询失败",
+            }));
+        }
+    };
 
     if worker_alive < names.len() as i64 {
-        tracing::warn!(
+        tracing::error!(
             alive = worker_alive,
             expected = names.len(),
-            "就绪探针：推送 worker 不可用"
+            "就绪探针：推送 worker 心跳过期"
         );
         return HttpResponse::ServiceUnavailable().json(json!({
             "status": "error",
-            "detail": "push worker unavailable",
+            "detail": "推送 worker 不可用或心跳已过期",
         }));
     }
 
