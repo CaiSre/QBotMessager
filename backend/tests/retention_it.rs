@@ -9,6 +9,7 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use qbotmessager::config::RetentionPolicy;
+use qbotmessager::services::queue::{self, RegistrationRecoveryError};
 use qbotmessager::services::retention;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
@@ -269,4 +270,115 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
     assert_eq!(again.audit_logs, 0);
     assert_eq!(again.push_logs, 0);
     assert_eq!(again.push_previews_cleared, 0);
+}
+
+/// 队列表由 apalis 管理，集成测试需要先建表再验证 worker 租约回收。
+async fn queue_pool() -> MySqlPool {
+    let pool = test_pool().await;
+    apalis_mysql::MySqlStorage::<()>::setup(&pool)
+        .await
+        .expect("初始化 apalis 队列表失败");
+    pool
+}
+
+/// 插入一个心跳与启动标记都已过期的 worker 注册行。
+async fn insert_expired_worker(pool: &MySqlPool, worker: &str) {
+    sqlx::query(
+        "INSERT INTO workers (id, worker_type, storage_name, layers, last_seen, started_at) \
+         VALUES (?, 'test', 'test', '', NOW() - INTERVAL 10 MINUTE, NOW() - INTERVAL 10 MINUTE)",
+    )
+    .bind(worker)
+    .execute(pool)
+    .await
+    .expect("插入 worker 注册行失败");
+}
+
+/// 插入心跳有效、启动标记过期的 worker 注册行。
+async fn insert_live_lease_worker(pool: &MySqlPool, worker: &str) {
+    sqlx::query(
+        "INSERT INTO workers (id, worker_type, storage_name, layers, last_seen, started_at) \
+         VALUES (?, 'test', 'test', '', NOW(), NOW() - INTERVAL 10 MINUTE)",
+    )
+    .bind(worker)
+    .execute(pool)
+    .await
+    .expect("插入 worker 注册行失败");
+}
+
+async fn remove_worker(pool: &MySqlPool, worker: &str) {
+    sqlx::query("DELETE FROM workers WHERE id = ?")
+        .bind(worker)
+        .execute(pool)
+        .await
+        .expect("清理 worker 注册行失败");
+}
+
+/// 同一 worker 名第二次启动必须被 `started_at` 认领标记拒绝。
+#[tokio::test]
+async fn recover_worker_registration_rejects_second_starter() {
+    let pool = queue_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    // workers.id 是 varchar(36)，避免超长。
+    let worker = format!("it-recover-{}", &suffix[..16]);
+
+    insert_expired_worker(&pool, &worker).await;
+
+    queue::recover_worker_registration(&pool, &worker, 10)
+        .await
+        .expect("租约过期时应允许回收");
+
+    let err = queue::recover_worker_registration(&pool, &worker, 10)
+        .await
+        .expect_err("刚认领的 worker 不应允许第二个启动者");
+    assert!(
+        matches!(&err, RegistrationRecoveryError::LeaseActive(name, _) if name == &worker),
+        "期望 LeaseActive，实际 {err:?}"
+    );
+
+    remove_worker(&pool, &worker).await;
+}
+
+/// 心跳仍有效的 worker 必须拒绝回收，fail-closed。
+#[tokio::test]
+async fn recover_worker_registration_rejects_live_lease() {
+    let pool = queue_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let worker = format!("it-live-{}", &suffix[..16]);
+
+    insert_live_lease_worker(&pool, &worker).await;
+
+    let err = queue::recover_worker_registration(&pool, &worker, 10)
+        .await
+        .expect_err("心跳有效时不应允许回收");
+    assert!(
+        matches!(&err, RegistrationRecoveryError::LeaseActive(name, _) if name == &worker),
+        "期望 LeaseActive，实际 {err:?}"
+    );
+
+    remove_worker(&pool, &worker).await;
+}
+
+/// 优雅释放后必须清掉启动认领，让下一个实例立即接管而不是等满一个租约。
+#[tokio::test]
+async fn released_worker_can_restart_immediately() {
+    let pool = queue_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let worker = format!("it-release-{}", &suffix[..16]);
+
+    insert_expired_worker(&pool, &worker).await;
+
+    queue::recover_worker_registration(&pool, &worker, 10)
+        .await
+        .expect("首次回收应成功并写入启动认领");
+
+    let released = queue::release_worker_registration(&pool, &worker, 10)
+        .await
+        .expect("优雅释放失败");
+    assert_eq!(released, 1, "应命中刚认领的 worker 行");
+
+    queue::recover_worker_registration(&pool, &worker, 10)
+        .await
+        .expect("优雅释放后应立即允许新实例接管");
+
+    remove_worker(&pool, &worker).await;
 }
