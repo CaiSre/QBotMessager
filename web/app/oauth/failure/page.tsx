@@ -4,22 +4,26 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense } from "react";
 
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
-// URL 参数由外链可控，渲染前截断长度上限，避免异常超长文案破坏版面。
-const PARAM_MAX_CHARS = 200;
+// 只按后端可能给出的固定错误码映射中文文案；URL 中的任意文本一律不渲染，
+// 避免外链通过 message/detail 注入内容。
+const ERROR_MESSAGES: Record<string, string> = {
+  state_invalid: "登录请求已过期，请返回登录页重试。",
+  access_denied: "已取消第三方授权，如需登录请重新发起。",
+  provider_error: "第三方平台返回了错误，请稍后重试。",
+  email_conflict: "该第三方账号关联的邮箱已被其他账户使用，请联系管理员。",
+  invite_required: "首次使用第三方登录需要有效的邀请码，请返回登录页填写。",
+};
 
-function truncateParam(value: string | null): string | null {
-  if (value === null) return null;
-  return value.length > PARAM_MAX_CHARS ? `${value.slice(0, PARAM_MAX_CHARS)}…` : value;
-}
+const DEFAULT_MESSAGE = "第三方授权未完成，请返回登录页重试。";
 
 function FailureContent() {
   const searchParams = useSearchParams();
-  const message = truncateParam(searchParams.get("message")) ?? "第三方授权未完成";
-  const detail = truncateParam(searchParams.get("detail"));
+  const code = searchParams.get("code") ?? "";
+  const message = ERROR_MESSAGES[code] ?? DEFAULT_MESSAGE;
 
   return (
     <main className="flex min-h-screen items-center justify-center px-4 py-10">
@@ -31,23 +35,20 @@ function FailureContent() {
 
         <Card>
           <CardContent className="flex flex-col gap-4">
-            <p className="text-sm text-muted-foreground">以下信息来自登录跳转参数</p>
             <Alert variant="destructive">
               <AlertTitle>授权未完成</AlertTitle>
-              <AlertDescription>
-                {message}
-                {detail ? <span className="mt-1 block break-all text-sm opacity-70">{detail}</span> : null}
-              </AlertDescription>
+              <AlertDescription>{message}</AlertDescription>
             </Alert>
 
             <div className="flex flex-col gap-2">
-              <Link className="w-full" href="/login">
-                <Button className="w-full">返回登录</Button>
+              <Link className={buttonVariants({ className: "w-full" })} href="/login">
+                返回登录
               </Link>
-              <Link className="w-full" href="/">
-                <Button className="w-full" variant="outline">
-                  回到首页
-                </Button>
+              <Link
+                className={buttonVariants({ className: "w-full", variant: "outline" })}
+                href="/"
+              >
+                回到首页
               </Link>
             </div>
 

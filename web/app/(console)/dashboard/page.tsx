@@ -41,9 +41,13 @@ export default function DashboardPage() {
   const me = useMe();
   const { data, error, loading } = useApi<Stats>("/api/stats");
 
-  // 后端异常响应可能缺 trend，兜底避免渲染时 TypeError 白屏。
+  // 首帧或旧缓存可能缺字段/为 null，逐项兜底避免渲染时 TypeError 白屏。
+  const today = data?.today ?? { total: 0, success: 0 };
   const trend = data?.trend ?? [];
-  const weekTotal = trend.reduce((sum, day) => sum + day.count, 0);
+  const bySource = data?.by_source ?? [];
+  const recentFailures = data?.recent_failures ?? [];
+  const successRate = data?.success_rate ?? 0;
+  const weekTotal = trend.reduce((sum, day) => sum + (day.count ?? 0), 0);
 
   return (
     <div>
@@ -58,9 +62,9 @@ export default function DashboardPage() {
       {data ? (
         <div className="flex flex-col gap-6">
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <Metric label="今日推送" value={String(data.today.total)} hint="含成功与失败" />
-            <Metric label="今日成功" value={String(data.today.success)} />
-            <Metric label="今日成功率" value={formatPercent(data.success_rate)} />
+            <Metric label="今日推送" value={String(today.total)} hint="含成功与失败" />
+            <Metric label="今日成功" value={String(today.success)} />
+            <Metric label="今日成功率" value={formatPercent(successRate)} />
             <Metric label="近 7 日推送" value={String(weekTotal)} />
           </div>
 
@@ -72,11 +76,11 @@ export default function DashboardPage() {
                 <CardTitle>今日推送来源</CardTitle>
               </CardHeader>
               <CardContent>
-                {data.by_source.length === 0 ? (
+                {bySource.length === 0 ? (
                   <EmptyHint>今日暂无推送</EmptyHint>
                 ) : (
                   <ul className="flex flex-col gap-3">
-                    {data.by_source.map((row) => (
+                    {bySource.map((row) => (
                       <li className="flex items-center justify-between" key={row.source}>
                         <span className="text-sm">{row.source || "未设置"}</span>
                         <Badge variant="secondary">{row.count}</Badge>
@@ -99,7 +103,7 @@ export default function DashboardPage() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              {data.recent_failures.length === 0 ? (
+              {recentFailures.length === 0 ? (
                 <EmptyHint>没有失败记录</EmptyHint>
               ) : (
                 <Table>
@@ -113,7 +117,7 @@ export default function DashboardPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {data.recent_failures.map((row) => (
+                    {recentFailures.map((row) => (
                       <TableRow key={row.id}>
                         <TableCell>{formatDateTime(row.created_at)}</TableCell>
                         <TableCell>

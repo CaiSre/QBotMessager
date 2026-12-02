@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { getPasskey, passkeySupported } from "@/lib/passkey";
+import { clearApiCache } from "@/lib/swr";
 import type { AuthMeta, Me } from "@/lib/types";
 
 export default function LoginPage() {
@@ -24,6 +25,7 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<{ account?: string; password?: string }>({});
   const [busy, setBusy] = useState<"password" | "passkey" | null>(null);
+  const [oauthBusy, setOauthBusy] = useState<string | null>(null);
   const [supported, setSupported] = useState(false);
 
   useEffect(() => {
@@ -44,6 +46,8 @@ export default function LoginPage() {
         method: "POST",
         body: { account: account.trim(), password },
       });
+      // 共享浏览器下清掉上一账号的 SWR 列表缓存，再进入控制台。
+      await clearApiCache();
       router.replace("/dashboard");
     } catch (err) {
       setError(messageOf(err));
@@ -60,11 +64,29 @@ export default function LoginPage() {
       const credential = await getPasskey(JSON.stringify(options), "登录");
       // flow 由后端在 begin 响应下发，finish 需原样带回以关联流程
       await api("/api/auth/passkey/login/finish", { method: "POST", body: { credential, flow: options["flow"] as string } });
+      await clearApiCache();
       router.replace("/dashboard");
     } catch (err) {
       setError(messageOf(err));
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function startOAuth(providerKey: string) {
+    setOauthBusy(providerKey);
+    setError(null);
+    try {
+      // 邀请码先写入短时 HttpOnly Cookie，跳转 URL 中不再出现 invite_code。
+      // 空邀请码也提交，用于清除上一次流程残留的待消费 Cookie。
+      await api(`/api/auth/oauth/${encodeURIComponent(providerKey)}/prepare`, {
+        method: "POST",
+        body: { invite_code: inviteCode.trim() },
+      });
+      window.location.href = `/api/auth/oauth/${encodeURIComponent(providerKey)}/start`;
+    } catch (err) {
+      setError(messageOf(err));
+      setOauthBusy(null);
     }
   }
 
@@ -171,13 +193,9 @@ export default function LoginPage() {
                   <Button
                     key={provider.key}
                     className="w-full"
+                    disabled={busy !== null || oauthBusy !== null}
                     variant="outline"
-                    onClick={() => {
-                      const invite = inviteCode.trim();
-                      window.location.href = `/api/auth/oauth/${provider.key}/start${
-                        invite ? `?invite_code=${encodeURIComponent(invite)}` : ""
-                      }`;
-                    }}
+                    onClick={() => void startOAuth(provider.key)}
                   >
                     {provider.key === "github" ? (
                       <svg
@@ -189,7 +207,7 @@ export default function LoginPage() {
                         <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
                       </svg>
                     ) : null}
-                    {provider.display_name}
+                    {oauthBusy === provider.key ? "正在跳转…" : provider.display_name}
                   </Button>
                 ))}
               </div>

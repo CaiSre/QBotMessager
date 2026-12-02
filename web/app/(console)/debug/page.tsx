@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { SendIcon } from "lucide-react";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,7 +36,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { useHighlightedCode } from "@/hooks/use-highlighted-code";
-import { messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import {
   HOOK_TYPE_LABELS,
@@ -164,6 +164,19 @@ function prettyBody(text: string): string {
   }
 }
 
+/** 调试请求最长等待时间；超时主动中止，避免按钮长时间卡在发送中。 */
+const DEBUG_TIMEOUT_MS = 20_000;
+
+/** POSIX shell 单引号字符串转义：内部的 ' 写为 '\''。 */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** PowerShell 单引号字符串转义：内部的 ' 写为 ''。 */
+function powershellQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
 function buildPayload(form: {
   hookType: BuiltinHookType;
   msgType: string;
@@ -245,9 +258,19 @@ export default function DebugPage() {
   const [result, setResult] = useState<PushResult | null>(null);
 
   const initialized = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(false);
 
   useEffect(() => {
     setOrigin(window.location.origin);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -263,7 +286,9 @@ export default function DebugPage() {
     setMsgType(defaultMsgType(first.hook_type).value);
   }, [channelList]);
 
-  const hookTypeChannels = channelList.filter((item) => item.hook_type === hookType);
+  const selectedChannel = channelList.find((item) => String(item.id) === channelId) ?? null;
+  // 自定义插件没有内置消息模板，选中时只提示，不生成/发送内置 payload。
+  const isCustomChannel = Boolean(selectedChannel && !isBuiltinHookType(selectedChannel.hook_type));
 
   const typeDef =
     MSG_TYPES[hookType].find((item) => item.value === msgType) ?? defaultMsgType(hookType);
@@ -280,14 +305,14 @@ export default function DebugPage() {
 
   function changeChannel(next: string) {
     setChannelId(next);
+    setResult(null);
+    setError(null);
     const channel = channelList.find((item) => String(item.id) === next);
     if (!channel || !isBuiltinHookType(channel.hook_type)) return;
     setHookType(channel.hook_type);
     if (!MSG_TYPES[channel.hook_type].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(channel.hook_type).value);
     }
-    setResult(null);
-    setError(null);
   }
 
   const payload = buildPayload({ hookType, msgType, title, content, url, atAll });
@@ -300,22 +325,21 @@ export default function DebugPage() {
 
   const endpoint = `${origin}/webhook/${hookType}`;
   const tokenText = token.trim() || "<YOUR_TOKEN>";
+  const authorization = `Bearer ${tokenText}`;
   const payloadJson = JSON.stringify(payload, null, 2);
 
   const curlCode = [
-    `curl -X POST '${endpoint}' \\`,
-    `  -H 'Authorization: Bearer ${tokenText}' \\`,
+    `curl -X POST ${shellQuote(endpoint)} \\`,
+    `  -H ${shellQuote(`Authorization: ${authorization}`)} \\`,
     `  -H 'Content-Type: application/json' \\`,
-    `  -d '${payloadJson.replace(/'/g, "'\\''")}'`,
+    `  -d ${shellQuote(payloadJson)}`,
   ].join("\n");
 
   const powershellCode = [
-    `$headers = @{ Authorization = "Bearer ${tokenText}" }`,
-    `$body = @'`,
-    payloadJson,
-    `'@`,
-    `Invoke-RestMethod -Method Post -Uri "${endpoint}" \``,
-    `  -Headers $headers -ContentType "application/json; charset=utf-8" \``,
+    `$headers = @{ Authorization = ${powershellQuote(authorization)} }`,
+    `$body = ${powershellQuote(payloadJson)}`,
+    `Invoke-RestMethod -Method Post -Uri ${powershellQuote(endpoint)} \``,
+    `  -Headers $headers -ContentType 'application/json; charset=utf-8' \``,
     `  -Body ([System.Text.Encoding]::UTF8.GetBytes($body))`,
   ].join("\n");
 
@@ -323,11 +347,10 @@ export default function DebugPage() {
     "import json",
     "import requests",
     "",
-    `url = "${endpoint}"`,
-    `headers = {"Authorization": "Bearer ${tokenText}"}`,
-    `payload = json.loads(r"""`,
-    payloadJson,
-    `""")`,
+    `url = ${JSON.stringify(endpoint)}`,
+    `headers = {"Authorization": ${JSON.stringify(authorization)}}`,
+    // 用 JSON 字符串字面量承载请求体，可正确处理引号、反斜杠与换行。
+    `payload = json.loads(${JSON.stringify(payloadJson)})`,
     "",
     'resp = requests.post(url, headers=headers, json=payload)',
     "print(resp.status_code, resp.text)",
@@ -357,6 +380,17 @@ export default function DebugPage() {
     setError(invalid);
     if (invalid) return;
 
+    // 重复发送时中止上一请求；卸载时也会 abort，避免卸载后 setState。
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, DEBUG_TIMEOUT_MS);
+    const isCurrent = () => mountedRef.current && abortRef.current === controller;
+
     setSending(true);
     setResult(null);
     const started = performance.now();
@@ -369,8 +403,10 @@ export default function DebugPage() {
           "X-QBot-Debug": "1",
         },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
       const text = await response.text();
+      if (!isCurrent()) return;
       setResult({
         status: response.status,
         ok: response.ok,
@@ -378,14 +414,24 @@ export default function DebugPage() {
         body: prettyBody(text),
       });
     } catch (err) {
+      if (!isCurrent()) return;
+      const aborted = err instanceof Error && err.name === "AbortError";
       setResult({
         status: 0,
         ok: false,
         durationMs: performance.now() - started,
-        body: messageOf(err),
+        body: timedOut
+          ? "请求超时（20 秒），请确认服务可用后重试"
+          : aborted
+            ? "请求已取消"
+            : "网络异常，无法连接服务，请检查网络或服务状态后重试",
       });
     } finally {
-      setSending(false);
+      clearTimeout(timer);
+      if (isCurrent()) {
+        abortRef.current = null;
+        setSending(false);
+      }
     }
   }
 
@@ -394,8 +440,10 @@ export default function DebugPage() {
     value: item,
   }));
   const typeItems = MSG_TYPES[hookType].map((item) => ({ label: item.label, value: item.value }));
-  const channelItems = hookTypeChannels.map((item) => ({
-    label: `${hookTypeLabel(item.hook_type)} #${item.id}${item.enabled ? "" : "（停用）"}`,
+  const channelItems = channelList.map((item) => ({
+    label: `${isBuiltinHookType(item.hook_type) ? hookTypeLabel(item.hook_type) : "自定义插件"} #${item.id}${
+      item.enabled ? "" : "（停用）"
+    }`,
     value: String(item.id),
   }));
   const targetItems = TARGET_OPTIONS.map((item) => ({ label: item.label, value: item.value }));
@@ -408,7 +456,16 @@ export default function DebugPage() {
       />
       <ErrorAlert message={error ?? channels.error} />
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      {isCustomChannel ? (
+        <Alert className="mb-4">
+          <AlertTitle>自定义插件</AlertTitle>
+          <AlertDescription>
+            自定义插件需按其配置自行构造请求，调试页仅支持内置插件模板。
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      <div className={isCustomChannel ? "hidden" : "grid gap-6 lg:grid-cols-2"}>
         {/* 左侧：参数表单 */}
         <Card className="self-start">
           <CardHeader>
@@ -476,7 +533,7 @@ export default function DebugPage() {
                   onValueChange={(value) => changeChannel(String(value))}
                 >
                   <SelectTrigger className="w-full">
-                    <SelectValue placeholder="选择通道以自动填入 Token" />
+                    <SelectValue placeholder="选择通道以同步钩子类型" />
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
                     <SelectGroup>
@@ -489,7 +546,7 @@ export default function DebugPage() {
                   </SelectContent>
                 </Select>
                 <p className="text-sm text-muted-foreground">
-                  当前钩子类型还没有通道？先到「机器人」页面新增。
+                  还没有通道？先到「机器人」页面新增。
                 </p>
               </div>
 
@@ -505,7 +562,7 @@ export default function DebugPage() {
                   }}
                 />
                 <p className="text-sm text-muted-foreground">
-                  令牌只在创建/轮换通道时展示一次，请从当时的窗口复制到这里。
+                  Webhook Token 是通道创建或轮换时仅展示一次的明文，系统不会再次提供；如已遗失，请到「机器人」页面轮换令牌。
                 </p>
               </div>
 
