@@ -1,7 +1,5 @@
 //! GitHub 入站插件：HMAC-SHA256 验签、投递去重与路径凭据。
 
-use std::fmt::Write as _;
-
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
@@ -15,7 +13,7 @@ use super::{
     PreparedChannel, QueueFullPolicy, Reject,
 };
 use crate::adapters::{Adapter, AdapterError, GitHubAdapter, UnifiedMessage};
-use crate::crypto::{decrypt_secret, encrypt_secret, random_token};
+use crate::crypto::{decrypt_secret, encrypt_secret, hex_lower, random_token};
 use crate::db::models::Channel;
 use crate::error::AppError;
 
@@ -190,13 +188,4 @@ impl HookPlugin for GitHubPlugin {
             secret_plain: Some(secret),
         })
     }
-}
-
-/// 小写十六进制编码。
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }

@@ -6,8 +6,6 @@
 //!
 //! 统一消息 → 目标钩子类型文案渲染。
 
-use serde::Serialize;
-
 use crate::markdown::{
     escape_markdown, sanitize_markdown, sanitize_text, sanitize_title, truncate,
 };
@@ -141,29 +139,6 @@ impl QqPayload {
             })
         }
     }
-}
-
-/// QQ 请求体的可序列化形式（保持字段顺序）。
-#[derive(Debug, Clone, Serialize)]
-pub struct QqRequestBody {
-    /// 消息类型。
-    pub msg_type: i32,
-    /// Markdown 内容体（纯文本消息缺省）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub markdown: Option<MarkdownBody>,
-    /// 纯文本内容。
-    pub content: String,
-    /// 消息 ID（发送时留空）。
-    pub msg_id: String,
-    /// 消息序号。
-    pub msg_seq: i32,
-}
-
-/// Markdown 内容体。
-#[derive(Debug, Clone, Serialize)]
-pub struct MarkdownBody {
-    /// Markdown 文本。
-    pub content: String,
 }
 
 /// 把统一消息渲染为 QQ 消息体（默认长度上限）。

@@ -1,8 +1,8 @@
 //! 推送任务队列：MySQL 队列（apalis + apalis-mysql）与幂等守卫。
 //!
 //! Webhook 只做校验与入队后立即确认，实际发送由 worker 按频控节奏完成；
-//! `APP_MODE=all` 下队列满/不可用时上层降级为同步发送（GitHub 不重投，始终走同步回退）；
-//! 拆分模式（`web`/`worker`）不做同步回退，改为返回 503。
+//! 仅 `APP_MODE=all` 在队列满/不可用时降级为同步发送（GitHub 不重投，始终走同步回退）；
+//! 拆分模式（`web`/`worker`）不做同步回退，队列不可用直接返回 503。
 //!
 //! 幂等守卫落在 MySQL 表 `sent_guards`：
 //! - 目标级 key = `{request_id}:{target_label}`，用于 worker 至少一次语义下跳过已发送目标；
@@ -10,6 +10,9 @@
 //!   以 `channel_id + delivery_id` 抢占投递权，防止同一投递并发/重投重复推送；
 //! - 用 `INSERT IGNORE` 判首次；读取失败按「未发送」处理；
 //! - worker 内定时任务清理过期行。
+//!
+//! 分片：单分片沿用队列名 `push`；多分片按 `bot_host + bot_appid` 的 SHA-256
+//! 稳定映射到 `push-{shards}-{shard}`，保证同一机器人只由一个 worker 消费。
 
 use std::time::Duration;
 
@@ -19,6 +22,7 @@ use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{MySql, MySqlPool, QueryBuilder};
 
+use crate::crypto::hex_lower;
 use crate::error::AppError;
 use crate::services::push::PushJob;
 
@@ -29,8 +33,6 @@ pub const WORKER_NAME: &str = "push-worker";
 /// 最大 worker 分片数。
 pub const MAX_SHARDS: u32 = 64;
 
-/// 队列积压默认上限。
-pub const DEFAULT_MAX_PENDING: usize = 200;
 /// 单用户队列积压默认上限。
 pub const DEFAULT_MAX_PENDING_PER_USER: usize = 20;
 /// 入队超过该秒数仍未开始的任务直接丢弃。
@@ -177,11 +179,6 @@ impl PushQueue {
         })
     }
 
-    /// 分片总数。
-    pub fn shards(&self) -> u32 {
-        self.shards
-    }
-
     /// 订阅入队通知；worker 用它驱动拾取。
     pub fn wake_receiver(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.wake_tx.subscribe()
@@ -191,21 +188,6 @@ impl PushQueue {
     /// 由 worker 的间隔轮询兜底。
     fn notify_worker(&self) {
         let _ = self.wake_tx.send(());
-    }
-
-    /// 队列使用的数据库连接池。
-    pub fn pool(&self) -> &MySqlPool {
-        &self.pool
-    }
-
-    /// 积压上限。
-    pub fn max_pending(&self) -> usize {
-        self.max_pending
-    }
-
-    /// 单用户积压上限。
-    pub fn max_pending_per_user(&self) -> usize {
-        self.max_pending_per_user
     }
 
     /// 当前积压（全部分片队列中 `status = 'Pending'` 的任务数）。
@@ -653,8 +635,7 @@ pub struct DeliveryClaim {
 /// 投递 ID 由平台提供、长度不可控，这里哈希成定长，避免超出 `varchar(255)`。
 fn delivery_guard_key(channel_id: i64, delivery_id: &str) -> String {
     let digest = Sha256::digest(format!("{channel_id}:{delivery_id}").as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("delivery:{hex}")
+    format!("delivery:{}", hex_lower(&digest))
 }
 
 /// 守卫行是否仍在有效期内。
@@ -683,8 +664,7 @@ pub fn dedupe_key(
         None => format!("push:{hook_type}:{channel_id}:{request_id}"),
     };
     let digest = Sha256::digest(raw.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    hex[..DEDUPE_KEY_MAX_LEN].to_string()
+    hex_lower(&digest)[..DEDUPE_KEY_MAX_LEN].to_string()
 }
 
 /// 任务超时。

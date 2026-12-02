@@ -15,13 +15,31 @@ use sqlx::{Executor, FromRow, MySql, QueryBuilder, Row};
 
 use crate::db::models::{
     AdminAuditLog, AuthIdentity, BotProfile, Channel, InviteCode, OAuthProvider, PluginRow,
-    PushLog, Session, SystemSetting, User,
+    PushLog, User,
 };
 
 /// 默认分页大小（与管理端日志接口一致）。
 pub const DEFAULT_PAGE_SIZE: i64 = 20;
 /// 单页上限（与管理端日志接口一致）。
 pub const MAX_PAGE_SIZE: i64 = 200;
+/// 无分页列表（用户、邀请码、通道、OAuth 提供方等）的硬上限。
+///
+/// 这些接口一次返回全部行且前端未分页；设置上限避免异常数据规模把响应与内存
+/// 拉爆，正常部署远达不到该数量。
+pub const NON_PAGINATED_LIST_LIMIT: i64 = 1000;
+
+/// 无分页列表达到硬上限时记录一次 warn，避免结果被静默截断。
+///
+/// `len == limit` 也可能只是恰好等于上限，无法区分；宁可多报一次。
+fn warn_if_list_truncated<T>(list: &str, rows: &[T]) {
+    if rows.len() as i64 >= NON_PAGINATED_LIST_LIMIT {
+        tracing::warn!(
+            list,
+            limit = NON_PAGINATED_LIST_LIMIT,
+            "无分页列表达到硬上限，结果可能被截断"
+        );
+    }
+}
 
 /// 规范化分页参数，返回 `(page_size, offset)`。
 ///
@@ -185,12 +203,15 @@ pub mod users {
     where
         E: Executor<'e, Database = MySql>,
     {
-        sqlx::query_as::<_, User>(
+        let rows = sqlx::query_as::<_, User>(
             "SELECT id, email, name, password_hash, role, status, last_login_at, created_at \
-             FROM users ORDER BY id",
+             FROM users ORDER BY id LIMIT ?",
         )
+        .bind(NON_PAGINATED_LIST_LIMIT)
         .fetch_all(executor)
-        .await
+        .await?;
+        warn_if_list_truncated("users", &rows);
+        Ok(rows)
     }
 
     /// 插入账号，返回自增主键。
@@ -399,12 +420,15 @@ pub mod invites {
     where
         E: Executor<'e, Database = MySql>,
     {
-        sqlx::query_as::<_, InviteCode>(
+        let rows = sqlx::query_as::<_, InviteCode>(
             "SELECT id, code, email, max_uses, used_count, expires_at, revoked_at, created_by, \
-             created_at FROM invite_codes ORDER BY id DESC",
+             created_at FROM invite_codes ORDER BY id DESC LIMIT ?",
         )
+        .bind(NON_PAGINATED_LIST_LIMIT)
         .fetch_all(executor)
-        .await
+        .await?;
+        warn_if_list_truncated("invite_codes", &rows);
+        Ok(rows)
     }
 
     /// 撤销邀请码。
@@ -525,19 +549,22 @@ pub mod bots {
                     "SELECT b.id, b.owner_user_id, b.name, b.qq_appid, b.qq_app_secret, b.qq_host, \
                      b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email \
                      FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id \
-                     WHERE b.owner_user_id = ? ORDER BY b.id",
+                     WHERE b.owner_user_id = ? ORDER BY b.id LIMIT ?",
                 )
                 .bind(owner_user_id)
+                .bind(NON_PAGINATED_LIST_LIMIT)
                 .fetch_all(executor)
                 .await?,
                 None => sqlx::query(
                     "SELECT b.id, b.owner_user_id, b.name, b.qq_appid, b.qq_app_secret, b.qq_host, \
                      b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email \
-                     FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id ORDER BY b.id",
+                     FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id ORDER BY b.id LIMIT ?",
                 )
+                .bind(NON_PAGINATED_LIST_LIMIT)
                 .fetch_all(executor)
                 .await?,
             };
+        warn_if_list_truncated("bot_profiles", &rows);
         let mut result = Vec::with_capacity(rows.len());
         for row in rows {
             let bot = BotProfile::from_row(&row)?;
@@ -726,9 +753,10 @@ pub mod channels {
                      b.default_group_openid AS b_default_group_openid, b.enabled AS b_enabled, \
                      b.created_at AS b_created_at FROM channels c \
                      JOIN bot_profiles b ON b.id = c.bot_profile_id \
-                     WHERE b.owner_user_id = ? ORDER BY c.id",
+                     WHERE b.owner_user_id = ? ORDER BY c.id LIMIT ?",
                 )
                 .bind(owner_user_id)
+                .bind(NON_PAGINATED_LIST_LIMIT)
                 .fetch_all(executor)
                 .await?
             }
@@ -743,8 +771,9 @@ pub mod channels {
                      b.qq_host AS b_qq_host, b.default_openids AS b_default_openids, \
                      b.default_group_openid AS b_default_group_openid, b.enabled AS b_enabled, \
                      b.created_at AS b_created_at FROM channels c \
-                     JOIN bot_profiles b ON b.id = c.bot_profile_id ORDER BY c.id",
+                     JOIN bot_profiles b ON b.id = c.bot_profile_id ORDER BY c.id LIMIT ?",
                 )
+                .bind(NON_PAGINATED_LIST_LIMIT)
                 .fetch_all(executor)
                 .await?
             }
@@ -775,6 +804,7 @@ pub mod channels {
             };
             result.push((channel, bot));
         }
+        warn_if_list_truncated("channels", &result);
         Ok(result)
     }
 
@@ -961,13 +991,16 @@ pub mod oauth {
     where
         E: Executor<'e, Database = MySql>,
     {
-        sqlx::query_as::<_, OAuthProvider>(
+        let rows = sqlx::query_as::<_, OAuthProvider>(
             "SELECT id, `key`, display_name, client_id, client_secret, authorization_url, \
              token_url, userinfo_url, scopes, email_field, id_field, name_field, enabled, \
-             email_verified, created_at FROM oauth_providers ORDER BY id",
+             email_verified, created_at FROM oauth_providers ORDER BY id LIMIT ?",
         )
+        .bind(NON_PAGINATED_LIST_LIMIT)
         .fetch_all(executor)
-        .await
+        .await?;
+        warn_if_list_truncated("oauth_providers", &rows);
+        Ok(rows)
     }
 
     /// 按标识查询。
@@ -1108,175 +1141,6 @@ pub mod oauth {
                 .fetch_one(executor)
                 .await?;
         Ok(count)
-    }
-}
-
-/// 会话。
-pub mod sessions {
-    use super::*;
-
-    /// 新会话的插入参数。
-    #[derive(Debug, Clone)]
-    pub struct NewSession<'a> {
-        /// token 的 SHA-256 十六进制。
-        pub token_hash: &'a str,
-        /// 所属用户。
-        pub user_id: i64,
-        /// 客户端 IP。
-        pub ip: Option<&'a str>,
-        /// 客户端 UA。
-        pub user_agent: Option<&'a str>,
-        /// 最近一次身份验证时间。
-        pub verified_at: NaiveDateTime,
-        /// 过期时间。
-        pub expires_at: NaiveDateTime,
-        /// 创建时间。
-        pub created_at: NaiveDateTime,
-    }
-
-    /// 按 token 哈希查询会话。
-    pub async fn find_by_token_hash<'e, E>(
-        executor: E,
-        token_hash: &str,
-    ) -> Result<Option<Session>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, Session>(
-            "SELECT id, token_hash, user_id, ip, user_agent, verified_at, expires_at, revoked_at, created_at \
-             FROM sessions WHERE token_hash = ?",
-        )
-        .bind(token_hash)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 插入会话。
-    pub async fn insert<'e, E>(executor: E, session: &NewSession<'_>) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "INSERT INTO sessions (token_hash, user_id, ip, user_agent, verified_at, expires_at, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(session.token_hash)
-        .bind(session.user_id)
-        .bind(session.ip)
-        .bind(session.user_agent)
-        .bind(session.verified_at)
-        .bind(session.expires_at)
-        .bind(session.created_at)
-        .execute(executor)
-        .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// 撤销用户的全部会话。
-    pub async fn revoke_all<'e, E>(
-        executor: E,
-        user_id: i64,
-        now: NaiveDateTime,
-    ) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(user_id)
-        .execute(executor)
-        .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// 撤销用户除指定 token 外的其他会话。
-    pub async fn revoke_others<'e, E>(
-        executor: E,
-        user_id: i64,
-        keep_token_hash: &str,
-        now: NaiveDateTime,
-    ) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "UPDATE sessions SET revoked_at = ? \
-             WHERE user_id = ? AND token_hash <> ? AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(user_id)
-        .bind(keep_token_hash)
-        .execute(executor)
-        .await?;
-        Ok(result.rows_affected())
-    }
-}
-
-/// 系统设置。
-pub mod settings {
-    use super::*;
-
-    /// 按 key 查询。
-    pub async fn get<'e, E>(executor: E, key: &str) -> Result<Option<SystemSetting>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, SystemSetting>(
-            "SELECT `key`, `value`, updated_at, created_at FROM system_settings WHERE `key` = ?",
-        )
-        .bind(key)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 按 key 读取字符串值。
-    pub async fn get_value<'e, E>(executor: E, key: &str) -> Result<Option<String>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_scalar("SELECT `value` FROM system_settings WHERE `key` = ?")
-            .bind(key)
-            .fetch_optional(executor)
-            .await
-    }
-
-    /// 全部设置项。
-    pub async fn list_all<'e, E>(executor: E) -> Result<Vec<SystemSetting>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, SystemSetting>(
-            "SELECT `key`, `value`, updated_at, created_at FROM system_settings ORDER BY `key`",
-        )
-        .fetch_all(executor)
-        .await
-    }
-
-    /// 写入或更新设置项。
-    pub async fn upsert<'e, E>(
-        executor: E,
-        key: &str,
-        value: &str,
-        now: NaiveDateTime,
-    ) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
-             VALUES (?, ?, ?, ?) \
-             ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), \
-             `updated_at` = VALUES(`updated_at`)",
-        )
-        .bind(key)
-        .bind(value)
-        .bind(now)
-        .bind(now)
-        .execute(executor)
-        .await?;
-        Ok(result.rows_affected())
     }
 }
 

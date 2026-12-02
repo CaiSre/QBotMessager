@@ -23,7 +23,7 @@ use url::form_urlencoded;
 
 use crate::auth::cookies;
 use crate::auth::passkey::is_valid_flow;
-use crate::crypto::decrypt_secret;
+use crate::crypto::{decrypt_secret, hex_lower};
 use crate::db::models::OAuthProvider;
 use crate::error::AppError;
 use crate::services::runtime_settings::RuntimeSettings;
@@ -36,7 +36,7 @@ pub const PROVIDER_COOKIE: &str = "oauth_provider";
 pub const LINK_COOKIE: &str = "oauth_link";
 /// 首次注册所需邀请码 Cookie 名。
 pub const INVITE_COOKIE: &str = "oauth_invite";
-/// 两个临时 Cookie 的有效期（秒）。
+/// 各临时流程 Cookie 的有效期（秒）。
 pub const COOKIE_MAX_AGE_SECONDS: i64 = 600;
 /// state 的随机字节数（24 字节 → 32 字符 base64url）。
 pub const STATE_BYTES: usize = 24;
@@ -75,8 +75,7 @@ pub fn new_state() -> String {
 pub fn new_flow() -> String {
     let mut bytes = [0u8; FLOW_BYTES];
     rand::rng().fill_bytes(&mut bytes);
-    // 手写 hex 编码避免新增依赖；小写与 hex 惯例一致。
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex_lower(&bytes)
 }
 
 /// 拼接带 flow 后缀的 Cookie 名：`{base}_{flow}`。

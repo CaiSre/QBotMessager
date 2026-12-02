@@ -244,22 +244,16 @@ impl QqClient {
         }
     }
 
-    /// 共享的 HTTP 客户端。
-    pub fn http(&self) -> &reqwest::Client {
-        &self.client
-    }
-
-    /// 取 access_token；`force` 为 true 时忽略缓存。
+    /// 取 access_token；缓存有效时直接复用。
     pub async fn get_access_token(
         &self,
         key: &str,
         host: &str,
         app_id: &str,
         app_secret: &str,
-        force: bool,
     ) -> Result<String, QqError> {
         let cache_key = token_cache_key(key, app_secret);
-        if !force && let Some(token) = self.cached_token(&cache_key) {
+        if let Some(token) = self.cached_token(&cache_key) {
             return Ok(token);
         }
 
@@ -271,7 +265,7 @@ impl QqClient {
             .clone();
         let _guard = lock.lock().await;
 
-        if !force && let Some(token) = self.cached_token(&cache_key) {
+        if let Some(token) = self.cached_token(&cache_key) {
             return Ok(token);
         }
 
@@ -373,9 +367,7 @@ impl QqClient {
         loop {
             // 频控许可在取 token 之前获取（含 401 刷新与退避重试）。
             limiter.acquire().await;
-            let token = self
-                .get_access_token(key, host, app_id, app_secret, false)
-                .await?;
+            let token = self.get_access_token(key, host, app_id, app_secret).await?;
 
             let response = self
                 .client

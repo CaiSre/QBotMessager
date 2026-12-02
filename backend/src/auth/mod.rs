@@ -1,9 +1,10 @@
 //! 认证相关能力。
 //!
-//! - `passwords`：PBKDF2 密码哈希（已实现）；
-//! - `sessions`：会话创建/校验/撤销/过期与 Cookie（契约）；
+//! - `passwords`：PBKDF2 密码哈希；
+//! - `sessions`：会话创建/校验/撤销/过期与 Cookie；
 //! - `oauth`：OAuth2 授权码流程；
-//! - `passkey`：WebAuthn 注册与断言。
+//! - `passkey`：WebAuthn 注册与断言；
+//! - `cookies`：临时认证 Cookie 的命名与读取。
 
 pub mod cookies;
 pub mod oauth;

@@ -187,28 +187,12 @@ struct OAuthCallbackQuery {
     state: String,
 }
 
-/// 请求体解析错误的统一映射。
-///
-/// 校验失败返回 422；请求体过大映射为 400；`detail` 一律使用中文，
-/// 前端 `detailOf()` 只取字符串分支。
+/// 请求体解析配置：错误映射复用 [`crate::error::json_payload_error`]。
 fn json_config() -> web::JsonConfig {
     web::JsonConfig::default()
-        // 认证请求体不含大文件；限制上限，避免超大 JSON 占用内存。
+        // 认证请求体不含大文件；与管理员端不同，这里限制为 64 KiB。
         .limit(64 * 1024)
-        .error_handler(|err, _req| json_payload_error(err).into())
-}
-
-fn json_payload_error(err: actix_web::error::JsonPayloadError) -> AppError {
-    use actix_web::error::JsonPayloadError;
-
-    match err {
-        JsonPayloadError::ContentType => AppError::validation("请求体必须是 application/json"),
-        JsonPayloadError::Deserialize(_) => AppError::validation("请求体字段缺失或格式非法"),
-        JsonPayloadError::Overflow { .. } | JsonPayloadError::OverflowKnownLength { .. } => {
-            AppError::bad_request("请求体过大")
-        }
-        _ => AppError::validation("请求体格式非法"),
-    }
+        .error_handler(|err, _req| crate::error::json_payload_error(err).into())
 }
 
 // --------------------------------------------------------------------- 元信息 / 会话
@@ -348,7 +332,9 @@ async fn request_email_change_code(
     validate_optional_password(&body.current_password)?;
     let settings = (*state.settings()).clone();
     if !mail::is_configured(&settings) {
-        return Err(AppError::database_busy("邮件服务未配置"));
+        return Err(AppError::configuration(
+            "邮件服务未配置，请先在系统设置中配置 SMTP",
+        ));
     }
     let email = validate_email_input(&body.email)?;
     if email == user.email {
@@ -427,7 +413,9 @@ async fn request_password_code(
     let user = require_user(&state, &req).await?;
     let settings = (*state.settings()).clone();
     if !mail::is_configured(&settings) {
-        return Err(AppError::database_busy("邮件服务未配置"));
+        return Err(AppError::configuration(
+            "邮件服务未配置，请先在系统设置中配置 SMTP",
+        ));
     }
     if user.password_hash.is_some() {
         return Err(AppError::bad_request("账号已有密码，请直接修改密码"));
@@ -456,7 +444,9 @@ async fn request_email_code(
 
     let settings = (*state.settings()).clone();
     if !mail::is_configured(&settings) {
-        return Err(AppError::database_busy("邮件服务未配置"));
+        return Err(AppError::configuration(
+            "邮件服务未配置，请先在系统设置中配置 SMTP",
+        ));
     }
     if body.purpose == email_codes::PURPOSE_REGISTER && !settings.register_enabled() {
         return Err(AppError::forbidden("注册入口已关闭"));
@@ -1056,12 +1046,13 @@ fn oauth_done_redirect(
 /// flow 为空（state 无法解析出 flow）时不下发任何清除指令，
 /// 避免误清其它并行流程仍在使用的 Cookie。
 fn oauth_failure_redirect(settings: &RuntimeSettings, flow: &str, err: &AppError) -> HttpResponse {
+    // 内部错误串可能包含 token_url、提供方响应等细节，只写日志；
+    // 跳转 URL 仅携带固定的中文提示，避免把内部信息带进浏览器历史/日志。
     let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("message", err.detail())
-        .append_pair("detail", &err.to_string())
+        .append_pair("message", "第三方登录失败，请稍后重试")
         .finish();
     let location = format!("/oauth/failure?{query}");
-    tracing::warn!(error = %err, "OAuth 回调失败，重定向到提示页");
+    tracing::warn!(error = %err, detail = %err.detail(), "OAuth 回调失败，重定向到提示页");
     // 无法解析 flow 时不下发任何清除指令，避免误删其它并行流程仍在使用的 Cookie。
     let mut builder = HttpResponse::Found();
     let mut response = builder.append_header((LOCATION, location));
@@ -1598,7 +1589,9 @@ async fn send_code(
             tracing::warn!(error = %discard_err, "作废验证码失败");
         }
         return Err(match err {
-            mail::MailError::NotConfigured => AppError::database_busy("邮件服务未配置"),
+            mail::MailError::NotConfigured => {
+                AppError::configuration("邮件服务未配置，请先在系统设置中配置 SMTP")
+            }
             mail::MailError::SendFailed => {
                 AppError::external_service("验证码邮件发送失败，请稍后重试")
             }

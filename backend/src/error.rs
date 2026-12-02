@@ -144,6 +144,23 @@ impl AppError {
     }
 }
 
+/// 请求体 JSON 解析错误的统一映射。
+///
+/// 校验失败返回 422；请求体过大映射为 400；`detail` 一律使用中文，
+/// 前端 `detailOf()` 只取字符串分支。各端点只需各自设定 body 上限。
+pub fn json_payload_error(err: actix_web::error::JsonPayloadError) -> AppError {
+    use actix_web::error::JsonPayloadError;
+
+    match err {
+        JsonPayloadError::ContentType => AppError::validation("请求体必须是 application/json"),
+        JsonPayloadError::Deserialize(_) => AppError::validation("请求体字段缺失或格式非法"),
+        JsonPayloadError::Overflow { .. } | JsonPayloadError::OverflowKnownLength { .. } => {
+            AppError::bad_request("请求体过大")
+        }
+        _ => AppError::validation("请求体格式非法"),
+    }
+}
+
 impl ResponseError for AppError {
     fn status_code(&self) -> StatusCode {
         match self {

@@ -11,6 +11,7 @@
 //! - `GET/POST   /api/admin/invites`；`DELETE /api/admin/invites/{id}`
 //! - `GET/POST   /api/admin/oauth-providers`；
 //!   `PATCH/DELETE /api/admin/oauth-providers/{id}`
+//! - `GET  /api/admin/plugins`；`PATCH /api/admin/plugins/{plugin_id}`
 //! - `GET/PATCH  /api/admin/settings`
 //! - `GET  /api/admin/stats`
 //!
@@ -270,7 +271,7 @@ struct OAuthPatch {
 }
 
 fn default_qq_host() -> String {
-    "https://api.bot.qq.com".to_string()
+    qq::DEFAULT_HOST.to_string()
 }
 
 fn default_true() -> bool {
@@ -299,25 +300,12 @@ fn default_name_field() -> String {
 
 // ------------------------------------------------------------------ 请求解析
 
-/// JSON 解析错误映射：422 字段错误，400 请求体过大。
+/// JSON 解析配置：错误映射复用 [`crate::error::json_payload_error`]。
 fn json_config() -> web::JsonConfig {
     web::JsonConfig::default()
-        // 管理端配置有明确字段上限，128 KiB 足够覆盖批量填写。
+        // 管理端配置有明确字段上限，128 KiB 足够覆盖批量填写（与认证端 64 KiB 不同）。
         .limit(128 * 1024)
-        .error_handler(|err, _req| json_payload_error(err).into())
-}
-
-fn json_payload_error(err: actix_web::error::JsonPayloadError) -> AppError {
-    use actix_web::error::JsonPayloadError;
-
-    match err {
-        JsonPayloadError::ContentType => AppError::validation("请求体必须是 application/json"),
-        JsonPayloadError::Deserialize(_) => AppError::validation("请求体字段缺失或格式非法"),
-        JsonPayloadError::Overflow { .. } | JsonPayloadError::OverflowKnownLength { .. } => {
-            AppError::bad_request("请求体过大")
-        }
-        _ => AppError::validation("请求体格式非法"),
-    }
+        .error_handler(|err, _req| crate::error::json_payload_error(err).into())
 }
 
 // ----------------------------------------------------------------------- 通用
@@ -366,7 +354,7 @@ fn ensure_optional_length(
 fn validate_qq_host(value: &str, allowed_hosts: &[String]) -> Result<String, AppError> {
     let value = value.trim().trim_end_matches('/');
     if value.is_empty() {
-        return Ok("https://api.bot.qq.com".to_string());
+        return Ok(qq::DEFAULT_HOST.to_string());
     }
     qq::validate_host(value).map_err(AppError::validation)?;
     let parsed = url::Url::parse(value)
@@ -511,14 +499,20 @@ fn channel_has_secret(channel: &Channel) -> bool {
         .is_some_and(json_truthy)
 }
 
-/// 生成 Webhook 地址前缀：优先运行期 `public_base_url`，否则按请求头推导。
-fn webhook_base(req: &HttpRequest, settings: &RuntimeSettings) -> String {
+/// 生成 Webhook 地址前缀：只使用运行期 `public_base_url`。
+///
+/// 未配置时返回空前缀（前端展示的是 `/webhook/...` 相对路径），不回退信任请求
+/// 的 Host 头：反向代理场景下 Host 可由客户端伪造，拼出的地址可能指向攻击者的
+/// 主机，导致凭据被投递到错误位置。
+fn webhook_base(_req: &HttpRequest, settings: &RuntimeSettings) -> String {
     let configured = settings.public_base_url().trim();
-    if !configured.is_empty() {
-        return configured.trim_end_matches('/').to_string();
+    if configured.is_empty() {
+        tracing::warn!(
+            "未配置对外访问地址（PUBLIC_BASE_URL），Webhook 地址仅返回相对路径；请在系统设置中配置"
+        );
+        return String::new();
     }
-    let info = req.connection_info();
-    format!("{}://{}", info.scheme(), info.host())
+    configured.trim_end_matches('/').to_string()
 }
 
 /// 通道列表里代替令牌明文的占位符。
@@ -1256,12 +1250,9 @@ async fn list_audit_logs(
     let params = query_params(&req);
     let page = parse_query_int(&params, "page", 1)?;
     let page_size = parse_query_int(&params, "page_size", 50)?;
-    if page < 1 {
-        return Err(AppError::validation("page 必须大于等于 1"));
-    }
-    if !(1..=200).contains(&page_size) {
-        return Err(AppError::validation("page_size 需在 1 到 200 之间"));
-    }
+    // 统一走共享分页规范化：页码至少 1，页大小上限 200；
+    // 前端传 page_size=50 时保持原值不变。
+    let (page_size, _offset) = queries::normalize_pagination(page, page_size);
     let actor_user_id = match params.get("actor_user_id").filter(|v| !v.is_empty()) {
         Some(raw) => Some(
             raw.parse::<i64>()
@@ -2253,10 +2244,18 @@ fn local_date(zone: &str, now_utc: NaiveDateTime) -> NaiveDate {
 
 /// 业务时区某一天零点对应的 UTC 时刻（naive UTC）。
 fn local_midnight_utc(day: NaiveDate, zone: &str) -> NaiveDateTime {
+    local_midnight_utc_with(day, |timestamp| timezone_offset(zone, timestamp))
+}
+
+/// 用给定的偏移函数计算某天零点对应的 UTC 时刻。
+///
+/// 两次询问偏移：先用 naive 零点作为猜测，再按第一次偏移修正后的时刻重取，
+/// 保证 DST 切换日也能落到正确的本地零点。拆出偏移函数便于用纯逻辑测试。
+fn local_midnight_utc_with(day: NaiveDate, offset_at: impl Fn(i64) -> i32) -> NaiveDateTime {
     let naive = day.and_hms_opt(0, 0, 0).expect("日期零点始终是合法时间");
     let guess = naive.and_utc().timestamp();
-    let first = timezone_offset(zone, guess);
-    let offset = timezone_offset(zone, guess - first as i64);
+    let first = offset_at(guess);
+    let offset = offset_at(guess - first as i64);
     naive - ChronoDuration::seconds(offset as i64)
 }
 
@@ -2348,4 +2347,179 @@ fn parse_tzif(data: &[u8], at: i64) -> Option<i32> {
     Some(i32::from_be_bytes(
         data[position..position + 4].try_into().ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- 最小 TZif 构造：测试不读取系统 tzdata，避免依赖宿主机时区文件。 ----
+
+    fn tzif_header(out: &mut Vec<u8>, version: u8, timecnt: usize, typecnt: usize, charcnt: usize) {
+        out.extend_from_slice(b"TZif");
+        out.push(version);
+        out.extend_from_slice(&[0u8; 15]);
+        // 顺序：isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt。
+        for count in [0u32, 0, 0, timecnt as u32, typecnt as u32, charcnt as u32] {
+            out.extend_from_slice(&count.to_be_bytes());
+        }
+    }
+
+    fn tzif_block(
+        out: &mut Vec<u8>,
+        time_size: usize,
+        transitions: &[i64],
+        indices: &[u8],
+        types: &[(i32, bool)],
+        designations: &[u8],
+    ) {
+        for &timestamp in transitions {
+            if time_size == 4 {
+                out.extend_from_slice(&(timestamp as i32).to_be_bytes());
+            } else {
+                out.extend_from_slice(&timestamp.to_be_bytes());
+            }
+        }
+        out.extend_from_slice(indices);
+        for &(offset, is_dst) in types {
+            out.extend_from_slice(&offset.to_be_bytes());
+            out.push(u8::from(is_dst));
+            out.push(0);
+        }
+        out.extend_from_slice(designations);
+    }
+
+    fn build_tzif(
+        version: u8,
+        transitions: &[i64],
+        indices: &[u8],
+        types: &[(i32, bool)],
+        designations: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(transitions.len(), indices.len());
+        let mut out = Vec::new();
+        if version >= b'2' {
+            // v2 文件的首个头部也标记为 '2'，但第一块（v1 兼容块）计数为零，
+            // 解析器据此跳到第二个头部再按 64 位时间解析。
+            tzif_header(&mut out, version, 0, 0, 0);
+        }
+        let time_size = if version >= b'2' { 8 } else { 4 };
+        tzif_header(
+            &mut out,
+            version,
+            transitions.len(),
+            types.len(),
+            designations.len(),
+        );
+        tzif_block(
+            &mut out,
+            time_size,
+            transitions,
+            indices,
+            types,
+            designations,
+        );
+        out
+    }
+
+    #[test]
+    fn parse_tzif_supports_v1_and_v2_fixed_offsets() {
+        let types = [(28_800, false)]; // Asia/Shanghai +08:00
+        for version in [0u8, b'2'] {
+            let data = build_tzif(version, &[], &[], &types, b"UTC\0");
+            assert_eq!(parse_tzif(&data, 1_700_000_000), Some(28_800), "v{version}");
+        }
+        // Asia/Kathmandu +05:45（非整点偏移）
+        let data = build_tzif(b'2', &[], &[], &[(20_700, false)], b"NPT\0");
+        assert_eq!(parse_tzif(&data, 0), Some(20_700));
+    }
+
+    #[test]
+    fn parse_tzif_applies_dst_transitions() {
+        // America/New_York：EST(-05:00) → EDT(-04:00) → EST(-05:00)。
+        let transitions = [1_710_054_000, 1_730_613_600];
+        let indices = [1u8, 0];
+        let types = [(-18_000, false), (-14_400, true)];
+        for version in [0u8, b'2'] {
+            let data = build_tzif(version, &transitions, &indices, &types, b"EST\0EDT\0");
+            // 首个转换之前回退到标准时间类型。
+            assert_eq!(parse_tzif(&data, 0), Some(-18_000));
+            assert_eq!(
+                parse_tzif(&data, transitions[0] - 1),
+                Some(-18_000),
+                "DST 开始前"
+            );
+            assert_eq!(parse_tzif(&data, transitions[0]), Some(-14_400), "DST 开始");
+            assert_eq!(
+                parse_tzif(&data, transitions[1] - 1),
+                Some(-14_400),
+                "DST 结束前"
+            );
+            assert_eq!(parse_tzif(&data, transitions[1]), Some(-18_000), "DST 结束");
+        }
+    }
+
+    #[test]
+    fn parse_tzif_rejects_malformed_input() {
+        assert_eq!(parse_tzif(b"", 0), None);
+        assert_eq!(parse_tzif(b"TZif", 0), None);
+
+        // typecnt 为 0 时没有可用的时间类型。
+        let mut no_types = Vec::new();
+        tzif_header(&mut no_types, b'\0', 0, 0, 0);
+        assert_eq!(parse_tzif(&no_types, 0), None);
+
+        // 头部声明的转换记录与类型记录超出实际数据。
+        let mut truncated = Vec::new();
+        tzif_header(&mut truncated, b'\0', 1, 1, 1);
+        assert_eq!(parse_tzif(&truncated, 0), None);
+    }
+
+    #[test]
+    fn timezone_offset_handles_utc_aliases_unknown_and_unsafe_zones() {
+        for zone in ["UTC", "utc", "Etc/UTC", "GMT", "Z"] {
+            assert_eq!(timezone_offset(zone, 1_700_000_000), 0, "{zone}");
+        }
+        // 空值、未知 zone 与含路径穿越的非法 zone 都回退到进程本地偏移。
+        let local = local_offset();
+        for zone in ["", "Not/AZone", "Asia/../UTC", "/etc/passwd"] {
+            assert_eq!(timezone_offset(zone, 1_700_000_000), local, "{zone}");
+        }
+        assert!(valid_zone_name("Asia/Shanghai"));
+        assert!(!valid_zone_name("../etc/passwd"));
+        assert!(!valid_zone_name("/etc/passwd"));
+    }
+
+    #[test]
+    fn local_midnight_utc_applies_offsets_and_dst() {
+        let date = NaiveDate::from_ymd_opt(2024, 3, 10).unwrap();
+        let at = |day: NaiveDate, hour: u32, minute: u32| day.and_hms_opt(hour, minute, 0).unwrap();
+
+        // UTC 时区：零点就是零点。
+        assert_eq!(local_midnight_utc(date, "UTC"), at(date, 0, 0));
+        assert_eq!(local_midnight_utc_with(date, |_| 0), at(date, 0, 0));
+
+        // Asia/Shanghai +08:00 → 前一天 16:00 UTC。
+        assert_eq!(
+            local_midnight_utc_with(date, |_| 28_800),
+            at(NaiveDate::from_ymd_opt(2024, 3, 9).unwrap(), 16, 0)
+        );
+        // Asia/Kathmandu +05:45 → 前一天 18:15 UTC。
+        assert_eq!(
+            local_midnight_utc_with(date, |_| 20_700),
+            at(NaiveDate::from_ymd_opt(2024, 3, 9).unwrap(), 18, 15)
+        );
+
+        // America/New_York：3-10 本地零点仍是 EST(-05:00)，3-11 已是 EDT(-04:00)。
+        let ny_offset = |timestamp: i64| {
+            if (1_710_054_000..1_730_613_600).contains(&timestamp) {
+                -14_400
+            } else {
+                -18_000
+            }
+        };
+        assert_eq!(local_midnight_utc_with(date, ny_offset), at(date, 5, 0));
+        let after = NaiveDate::from_ymd_opt(2024, 3, 11).unwrap();
+        assert_eq!(local_midnight_utc_with(after, ny_offset), at(after, 4, 0));
+    }
 }

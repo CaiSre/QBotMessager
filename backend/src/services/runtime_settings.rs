@@ -271,7 +271,7 @@ pub static CATALOG: [SettingSpec; 32] = [
         group: GROUP_SITE,
         kind: SettingKind::Bool,
         default: SettingDefault::Bool(false),
-        description: "允许用 ?token= 传 Webhook 凭据；查询参数会落入访问日志，默认关闭",
+        description: "允许用 ?token= 传 Webhook 凭据；令牌会进入 URL、浏览器历史与访问日志，可能被第三方日志留存，默认关闭",
         minimum: None,
         maximum: None,
         options: &[],
@@ -543,7 +543,7 @@ pub static CATALOG: [SettingSpec; 32] = [
         label: "QQ API 域名",
         group: GROUP_QQ,
         kind: SettingKind::Str,
-        default: SettingDefault::Str("https://api.bot.qq.com"),
+        default: SettingDefault::Str(qq::DEFAULT_HOST),
         description: "机器人未单独配置域名时使用的默认地址",
         minimum: None,
         maximum: None,
@@ -756,7 +756,7 @@ impl RuntimeSettings {
                 match decrypt_secret(raw, self.secret_key.as_deref()) {
                     Ok(value) => value,
                     Err(err) => {
-                        tracing::warn!("系统设置 {} 解密失败：{err}", item.key);
+                        tracing::warn!(key = item.key, error = %err, "系统设置解密失败");
                         String::new()
                     }
                 }
@@ -770,7 +770,11 @@ impl RuntimeSettings {
                         .insert(item.key.to_string(), SettingSource::Database);
                 }
                 Err(message) => {
-                    tracing::warn!("系统设置 {} 的值非法，改用默认值：{message}", item.key);
+                    tracing::warn!(
+                        key = item.key,
+                        error = %message,
+                        "系统设置的值非法，改用默认值"
+                    );
                 }
             }
         }
