@@ -12,6 +12,7 @@ import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field
 import { Input } from "@/components/ui/input";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
+import { clearApiCache } from "@/lib/swr";
 import type { AuthMeta, Me } from "@/lib/types";
 import { isEmail } from "@/lib/validation";
 
@@ -59,6 +60,8 @@ export default function RegisterPage() {
           email_code: emailCode.trim(),
         },
       });
+      // 共享浏览器下清掉上一账号的 SWR 列表缓存，再进入控制台。
+      await clearApiCache();
       router.replace("/dashboard");
     } catch (err) {
       setError(messageOf(err));
