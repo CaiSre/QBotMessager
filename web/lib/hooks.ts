@@ -3,6 +3,7 @@
 import useSWR from "swr";
 
 import { api, isUnauthorized, messageOf } from "./api";
+import { clearApiCache } from "./swr";
 
 /**
  * 读取一个 GET 接口；`path` 变化（或为 null）时重新拉取。
@@ -16,6 +17,8 @@ export function useApi<T>(path: string | null) {
     (requestPath) =>
       api<T>(requestPath).catch((err: unknown) => {
         if (isUnauthorized(err)) {
+          // 会话已失效：先清空共享 SWR 缓存，避免下一账号读到上一账号的数据。
+          void clearApiCache();
           window.location.replace("/login");
         }
         throw err;
@@ -32,7 +35,6 @@ export function useApi<T>(path: string | null) {
     error: error ? messageOf(error) : null,
     loading: isLoading,
     reload: () => mutate(),
-    refresh: () => mutate(),
     setData: (value: T) => void mutate(value, { revalidate: false }),
   };
 }

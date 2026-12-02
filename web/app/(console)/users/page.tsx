@@ -20,15 +20,6 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -45,61 +36,23 @@ import {
   PageHeader,
   SuccessAlert,
 } from "@/components/ui";
+import { PageState } from "@/components/page-state";
+import { SelectField, type SelectOption } from "@/components/select-field";
 import { api, messageOf } from "@/lib/api";
 import { formatDateTime, parseUtcDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
 import { ROLE_LABELS, type Invite, type Role, type UserRow } from "@/lib/types";
 
-const ROLE_OPTIONS: { id: Role; label: string }[] = [
-  { id: "user", label: ROLE_LABELS.user },
-  { id: "super_admin", label: ROLE_LABELS.super_admin },
+const ROLE_OPTIONS: SelectOption<Role>[] = [
+  { value: "user", label: ROLE_LABELS.user },
+  { value: "super_admin", label: ROLE_LABELS.super_admin },
 ];
 
-const STATUS_OPTIONS = [
-  { id: "active", label: "正常" },
-  { id: "disabled", label: "停用" },
+const STATUS_OPTIONS: SelectOption[] = [
+  { value: "active", label: "正常" },
+  { value: "disabled", label: "停用" },
 ];
-
-function SelectField({
-  label,
-  value,
-  options,
-  onChange,
-  disabled = false,
-}: {
-  label: string;
-  value: string;
-  options: { id: string; label: string }[];
-  onChange: (value: string) => void;
-  disabled?: boolean;
-}) {
-  const items = options.map((option) => ({ label: option.label, value: option.id }));
-  return (
-    <div className="flex flex-col gap-2">
-      <Label>{label}</Label>
-      <Select
-        disabled={disabled}
-        items={items}
-        value={value}
-        onValueChange={(next) => onChange(String(next))}
-      >
-        <SelectTrigger className="w-full">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent alignItemWithTrigger={false}>
-          <SelectGroup>
-            {items.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
-    </div>
-  );
-}
 
 export default function UsersPage() {
   const me = useMe();
@@ -203,11 +156,11 @@ export default function UsersPage() {
             <CardDescription>超级管理员可调整角色与账号状态</CardDescription>
           </CardHeader>
           <CardContent>
-            {users.loading && userList.length === 0 ? (
-              <EmptyHint>加载中…</EmptyHint>
-            ) : userList.length === 0 ? (
-              <EmptyHint>暂无用户</EmptyHint>
-            ) : (
+            <PageState
+              empty={userList.length === 0}
+              emptyText="暂无用户"
+              loading={users.loading}
+            >
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -256,7 +209,7 @@ export default function UsersPage() {
                   ))}
                 </TableBody>
               </Table>
-            )}
+            </PageState>
           </CardContent>
         </Card>
 
@@ -282,11 +235,11 @@ export default function UsersPage() {
             </CardAction>
           </CardHeader>
           <CardContent>
-            {invites.loading && inviteList.length === 0 ? (
-              <EmptyHint>加载中…</EmptyHint>
-            ) : inviteList.length === 0 ? (
-              <EmptyHint>还没有邀请码</EmptyHint>
-            ) : (
+            <PageState
+              empty={inviteList.length === 0}
+              emptyText="还没有邀请码"
+              loading={invites.loading}
+            >
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -355,7 +308,7 @@ export default function UsersPage() {
                   })}
                 </TableBody>
               </Table>
-            )}
+            </PageState>
           </CardContent>
         </Card>
       </div>
@@ -376,19 +329,21 @@ export default function UsersPage() {
                   onChange={(event) => setEditName(event.target.value)}
                 />
               </Field>
-              <SelectField
+              <SelectField<Role>
                 disabled={editing?.id === me.id}
+                id="user-role"
                 label="角色"
                 options={ROLE_OPTIONS}
                 value={editRole}
-                onChange={(value) => setEditRole(value as Role)}
+                onChange={setEditRole}
               />
               <SelectField
                 disabled={editing?.id === me.id}
+                id="user-status"
                 label="账号状态"
                 options={STATUS_OPTIONS}
                 value={editStatus}
-                onChange={(value) => setEditStatus(value)}
+                onChange={setEditStatus}
               />
               {editing && editing.id === me.id ? (
                 <p className="text-sm text-muted-foreground">不能修改自己的角色与账号状态。</p>

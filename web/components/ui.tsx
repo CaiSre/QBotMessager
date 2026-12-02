@@ -1,5 +1,8 @@
 "use client";
 
+// 本文件是业务级复合组件（页头、提示、确认框等）；`components/ui/` 目录
+// 存放 shadcn 基础原语。两者命名并存是有意为之，不要互相合并。
+
 import { useState, type ReactNode } from "react";
 import { CheckIcon, CircleCheckIcon, CopyIcon, TriangleAlertIcon } from "lucide-react";
 
@@ -14,7 +17,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export function PageHeader({
@@ -58,16 +60,6 @@ export function SuccessAlert({ message }: { message: string | null | undefined }
       <AlertTitle>已完成</AlertTitle>
       <AlertDescription>{message}</AlertDescription>
     </Alert>
-  );
-}
-
-export function EnabledChip({ enabled }: { enabled: boolean }) {
-  return enabled ? (
-    <Badge className="bg-emerald-600/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
-      启用
-    </Badge>
-  ) : (
-    <Badge variant="outline">停用</Badge>
   );
 }
 
