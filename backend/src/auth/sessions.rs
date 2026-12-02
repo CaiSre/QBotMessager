@@ -209,11 +209,14 @@ pub async fn verified_at(pool: &MySqlPool, token: &str) -> Result<Option<NaiveDa
         return Ok(None);
     }
     // 只认仍然有效的会话：已撤销或已过期的 token 不能继续满足 step-up 条件。
+    // 过期判断使用 Rust 侧 UTC 时间，与写入时的 Utc::now().naive_utc() 保持同一时区。
+    let now = Utc::now().naive_utc();
     let row: Option<(Option<NaiveDateTime>,)> = sqlx::query_as(
         "SELECT verified_at FROM sessions \
-         WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > NOW()",
+         WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
     )
     .bind(hash_token(token))
+    .bind(now)
     .fetch_optional(pool)
     .await?;
     Ok(row.and_then(|(value,)| value))
