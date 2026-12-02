@@ -126,17 +126,30 @@ const MSG_TYPES: Record<BuiltinHookType, MsgTypeDef[]> = {
   github: [],
 };
 
-const HOOK_TYPES: BuiltinHookType[] = ["dingtalk", "wecom", "feishu"];
+type DebugHookType = Exclude<BuiltinHookType, "github">;
 
+const DEBUG_HOOK_TYPES: DebugHookType[] = ["dingtalk", "wecom", "feishu"];
+
+/** 四个内置类型，含需要真实事件与签名校验的 GitHub。 */
 function isBuiltinHookType(value: string): value is BuiltinHookType {
-  return HOOK_TYPES.includes(value as BuiltinHookType);
+  return (
+    value === "dingtalk" ||
+    value === "wecom" ||
+    value === "feishu" ||
+    value === "github"
+  );
+}
+
+/** 调试页可构造模板的三个内置类型。 */
+function isDebugHookType(value: string): value is DebugHookType {
+  return value === "dingtalk" || value === "wecom" || value === "feishu";
 }
 
 // GitHub 不参与调试页，其消息类型列表为空；兜底常量保证取默认类型时不会越界。
 const FALLBACK_MSG_TYPE: MsgTypeDef = { value: "text", label: "文本 text" };
 
 /** 取该钩子类型的默认消息类型（各列表的首项）。 */
-function defaultMsgType(hookType: BuiltinHookType): MsgTypeDef {
+function defaultMsgType(hookType: DebugHookType): MsgTypeDef {
   return MSG_TYPES[hookType].at(0) ?? FALLBACK_MSG_TYPE;
 }
 
@@ -178,7 +191,7 @@ function powershellQuote(value: string): string {
 }
 
 function buildPayload(form: {
-  hookType: BuiltinHookType;
+  hookType: DebugHookType;
   msgType: string;
   title: string;
   content: string;
@@ -239,7 +252,7 @@ export default function DebugPage() {
   const channels = useApi<Channel[]>("/api/channels");
   const channelList = channels.data ?? [];
 
-  const [hookType, setHookType] = useState<BuiltinHookType>("dingtalk");
+  const [hookType, setHookType] = useState<DebugHookType>("dingtalk");
   const [channelId, setChannelId] = useState("");
   const [token, setToken] = useState("");
   const [msgType, setMsgType] = useState("text");
@@ -277,9 +290,9 @@ export default function DebugPage() {
     if (initialized.current) return;
     const first =
       channelList.find(
-        (item) => isBuiltinHookType(item.hook_type) && item.enabled,
-      ) ?? channelList.find((item) => isBuiltinHookType(item.hook_type));
-    if (!first || !isBuiltinHookType(first.hook_type)) return;
+        (item) => isDebugHookType(item.hook_type) && item.enabled,
+      ) ?? channelList.find((item) => isDebugHookType(item.hook_type));
+    if (!first || !isDebugHookType(first.hook_type)) return;
     initialized.current = true;
     setHookType(first.hook_type);
     setChannelId(String(first.id));
@@ -288,12 +301,16 @@ export default function DebugPage() {
 
   const selectedChannel = channelList.find((item) => String(item.id) === channelId) ?? null;
   // 自定义插件没有内置消息模板，选中时只提示，不生成/发送内置 payload。
-  const isCustomChannel = Boolean(selectedChannel && !isBuiltinHookType(selectedChannel.hook_type));
+  const isCustomChannel = Boolean(
+    selectedChannel && !isBuiltinHookType(selectedChannel.hook_type),
+  );
+  // GitHub 需要真实事件和签名校验，不能套用其他内置插件的模板。
+  const isGithubChannel = selectedChannel?.hook_type === "github";
 
   const typeDef =
     MSG_TYPES[hookType].find((item) => item.value === msgType) ?? defaultMsgType(hookType);
 
-  function changeHookType(next: BuiltinHookType) {
+  function changeHookType(next: DebugHookType) {
     setHookType(next);
     if (!MSG_TYPES[next].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(next).value);
@@ -308,7 +325,7 @@ export default function DebugPage() {
     setResult(null);
     setError(null);
     const channel = channelList.find((item) => String(item.id) === next);
-    if (!channel || !isBuiltinHookType(channel.hook_type)) return;
+    if (!channel || !isDebugHookType(channel.hook_type)) return;
     setHookType(channel.hook_type);
     if (!MSG_TYPES[channel.hook_type].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(channel.hook_type).value);
@@ -435,7 +452,7 @@ export default function DebugPage() {
     }
   }
 
-  const hookTypeItems = HOOK_TYPES.map((item) => ({
+  const hookTypeItems = DEBUG_HOOK_TYPES.map((item) => ({
     label: HOOK_TYPE_LABELS[item],
     value: item,
   }));
@@ -464,8 +481,20 @@ export default function DebugPage() {
           </AlertDescription>
         </Alert>
       ) : null}
+      {isGithubChannel ? (
+        <Alert className="mb-4">
+          <AlertTitle>GitHub 插件</AlertTitle>
+          <AlertDescription>
+            GitHub 请使用真实事件调试，需通过 X-Hub-Signature-256 校验，调试页不构造模板请求。
+          </AlertDescription>
+        </Alert>
+      ) : null}
 
-      <div className={isCustomChannel ? "hidden" : "grid gap-6 lg:grid-cols-2"}>
+      <div
+        className={
+          isCustomChannel || isGithubChannel ? "hidden" : "grid gap-6 lg:grid-cols-2"
+        }
+      >
         {/* 左侧：参数表单 */}
         <Card className="self-start">
           <CardHeader>
@@ -476,16 +505,16 @@ export default function DebugPage() {
             <div className="flex flex-col gap-4">
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="flex flex-col gap-2">
-                  <Label>钩子类型</Label>
+                  <Label htmlFor="debug-hook-type">钩子类型</Label>
                   <Select
                     items={hookTypeItems}
                     value={hookType}
                     onValueChange={(value) => {
                       const next = String(value);
-                      if (isBuiltinHookType(next)) changeHookType(next);
+                      if (isDebugHookType(next)) changeHookType(next);
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger className="w-full" id="debug-hook-type">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -500,7 +529,7 @@ export default function DebugPage() {
                   </Select>
                 </div>
                 <div className="flex flex-col gap-2">
-                  <Label>消息类型</Label>
+                  <Label htmlFor="debug-msg-type">消息类型</Label>
                   <Select
                     items={typeItems}
                     value={msgType}
@@ -509,7 +538,7 @@ export default function DebugPage() {
                       setResult(null);
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger className="w-full" id="debug-msg-type">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -526,13 +555,13 @@ export default function DebugPage() {
               </div>
 
               <div className="flex flex-col gap-2">
-                <Label>Webhook 通道</Label>
+                <Label htmlFor="debug-channel">Webhook 通道</Label>
                 <Select
                   items={channelItems}
                   value={channelId}
                   onValueChange={(value) => changeChannel(String(value))}
                 >
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger className="w-full" id="debug-channel">
                     <SelectValue placeholder="选择通道以同步钩子类型" />
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
@@ -620,7 +649,7 @@ export default function DebugPage() {
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="flex flex-col gap-2">
-                  <Label>推送目标</Label>
+                  <Label htmlFor="debug-target">推送目标</Label>
                   <Select
                     items={targetItems}
                     value={targetKind}
@@ -630,7 +659,7 @@ export default function DebugPage() {
                       setResult(null);
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger className="w-full" id="debug-target">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -646,11 +675,11 @@ export default function DebugPage() {
                 </div>
                 {targetKind !== "default" ? (
                   <div className="flex flex-col gap-2">
-                    <Label htmlFor="debug-target">
+                    <Label htmlFor="debug-target-value">
                       {targetKind === "group" ? "group_openid" : "openid"}
                     </Label>
                     <Input
-                      id="debug-target"
+                      id="debug-target-value"
                       placeholder={targetKind === "group" ? "群 OpenID" : "用户 OpenID"}
                       value={targetValue}
                       onChange={(event) => setTargetValue(event.target.value)}

@@ -120,7 +120,7 @@ Dockerfile 是多阶段构建：Bun 构建 `web/out` → Rust musl 静态二进�
 
 - 会话 Cookie + PBKDF2 密码 + OAuth2 授权码 + WebAuthn 通行密钥（`auth/`）。
 - 角色只有 `super_admin` 与 `user`；普通用户按 `owner_user_id` 隔离资源，超管可管理全部资源、用户、邀请码、OAuth 提供方、插件与系统设置。
-- 用户级资源走 `/api/bot-profiles`、`/api/channels`、`/api/logs`、`/api/stats`、`GET /api/plugins`，进程内用 `require_user` 中间件；超管资源保留在 `/api/admin/*`（users、invites、settings、audit、oauth-providers、plugins、custom-plugins），用 `require_super_admin`。插件元数据另由 `/api/plugins` 提供，供普通用户创建通道时选择。
+- 用户级资源走 `/api/bot-profiles`、`/api/channels`、`/api/logs`、`/api/stats`、`GET /api/plugins`，进程内用 `require_user_mw` 中间件；超管资源保留在 `/api/admin/*`（users、invites、settings、audit、oauth-providers、plugins、custom-plugins），用 `require_super_admin_mw`。插件元数据另由 `/api/plugins` 提供，供普通用户创建通道时选择。
 - OAuth 登录的邀请码不再放 URL：登录页先 `POST /api/auth/oauth/{provider_key}/prepare` 写入短时 HttpOnly Cookie，`/start` 消费后清除。
 - 高风险账号操作要求最近 10 分钟内完成过身份验证（step-up）。
 - Webhook token 只存 SHA-256 哈希，明文仅在创建/轮换时展示一次。

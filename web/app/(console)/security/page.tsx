@@ -15,6 +15,7 @@ import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe, useRefreshMe } from "@/lib/me";
 import { createPasskey, passkeySupported } from "@/lib/passkey";
 import { withStepUp } from "@/lib/stepup";
+import { clearApiCache } from "@/lib/swr";
 import type {
   AuthMeta,
   OAuthIdentity,
@@ -165,6 +166,8 @@ function SecurityPageInner() {
     } catch {
       // 退出失败也回到登录页，凭据可通过重新登录刷新。
     }
+    // 与正常登出保持一致，避免共享浏览器残留上一账号的列表缓存。
+    await clearApiCache();
     settleStepUp(false);
     router.replace("/login");
   }

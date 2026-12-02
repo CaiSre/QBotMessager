@@ -176,16 +176,6 @@ struct PasskeyFinishIn {
     flow: String,
 }
 
-/// OAuth 发起参数；首次注册必须携带邀请码，已有账号登录可省略。
-///
-/// 登录页改为先 POST `/prepare` 把邀请码放进 HttpOnly Cookie，`invite_code`
-/// 查询参数仅为兼容旧调用保留，不再写入前端跳转 URL。
-#[derive(Debug, Default, Deserialize)]
-struct OAuthStartQuery {
-    #[serde(default)]
-    invite_code: String,
-}
-
 /// OAuth prepare 请求体：短时保存邀请码，避免拼进跳转 URL。
 #[derive(Debug, Default, Deserialize)]
 struct OAuthPrepareIn {
@@ -690,13 +680,22 @@ async fn oauth_prepare(
             users::INVITE_CODE_MAX
         )));
     }
+    if !invite_code.is_empty() && !oauth::is_valid_invite_code(invite_code) {
+        return Err(AppError::validation(
+            "邀请码只能包含字母、数字、下划线和连字符",
+        ));
+    }
 
     let settings = (*state.settings()).clone();
     let mut response = HttpResponse::Ok();
     if invite_code.is_empty() {
         response.cookie(oauth::clear_pending_invite(&settings));
     } else {
-        response.cookie(oauth::pending_invite_cookie(&settings, invite_code));
+        response.cookie(oauth::pending_invite_cookie(
+            &settings,
+            &provider_key,
+            invite_code,
+        ));
     }
     Ok(response.json(json!({"ok": true})))
 }
@@ -706,7 +705,6 @@ async fn oauth_start(
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<String>,
-    query: web::Query<OAuthStartQuery>,
 ) -> Result<HttpResponse, AppError> {
     let provider_key = path.into_inner();
     let provider = queries::oauth::find_enabled_by_key(&state.pool, &provider_key)
@@ -716,19 +714,8 @@ async fn oauth_start(
     // 只做一次可解密性校验：结果不写回实体。
     let _client_secret = oauth::client_secret(&provider, state.config.app_secret_key.as_deref())?;
     let settings = (*state.settings()).clone();
-    // prepare 写入的短时 Cookie 优先；查询参数仅为兼容旧调用。
-    let pending_invite = oauth::read_cookie(&req, oauth::PENDING_INVITE_COOKIE, "", &settings);
-    let invite_code = if pending_invite.is_empty() {
-        query.invite_code.trim().to_string()
-    } else {
-        pending_invite
-    };
-    if invite_code.chars().count() > users::INVITE_CODE_MAX {
-        return Err(AppError::validation(format!(
-            "邀请码最长 {} 个字符",
-            users::INVITE_CODE_MAX
-        )));
-    }
+    // 只认 prepare 写入、且与当前 provider 绑定的短时 Cookie；邀请码绝不从 URL 读取。
+    let invite_code = oauth::read_pending_invite(&req, &provider_key, &settings);
 
     let origin = request_origin(&settings)?;
     let redirect_uri = oauth::redirect_uri(&origin, &provider.key);

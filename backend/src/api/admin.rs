@@ -1249,13 +1249,19 @@ async fn delete_channel(
 
 /// `GET /api/plugins`（用户级）与 `GET /api/admin/plugins`（超管）共用。
 async fn list_plugins(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
     let rows = queries::plugins::list(&state.pool).await?;
-    let counts = queries::plugins::channel_counts(&state.pool).await?;
+    // 超管看全站统计；普通用户只看自己拥有的通道数，避免泄露全局数据。
+    let counts = if users::is_super_admin(&actor.0) {
+        queries::plugins::channel_counts(&state.pool).await?
+    } else {
+        queries::plugins::channel_counts_for_owner(&state.pool, actor.0.id).await?
+    };
 
     let all = plugins::registry().all();
     let mut items = Vec::with_capacity(rows.len().max(all.len()));

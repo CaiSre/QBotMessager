@@ -1225,6 +1225,11 @@ async fn plugin_metadata_is_user_readable_and_toggle_super_admin_only() {
             .count(),
         4
     );
+    // 普通用户看不到全站通道数；该用户没有通道，所有计数应为 0。
+    assert!(
+        rows.iter().all(|row| row["channel_count"] == json!(0)),
+        "普通用户插件列表不应暴露全站通道数"
+    );
 
     let feishu = rows
         .iter()

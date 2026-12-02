@@ -123,7 +123,7 @@ export function ChannelDialog({
         <form onSubmit={createChannel}>
           <FieldGroup className="gap-4">
             <div className="flex flex-col gap-2">
-              <Label>钩子类型</Label>
+              <Label htmlFor="channel-hook-type">钩子类型</Label>
               <Select
                 items={hookTypeItems}
                 value={hookType}
@@ -132,7 +132,7 @@ export function ChannelDialog({
                   setFieldValues({});
                 }}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger className="w-full" id="channel-hook-type">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
@@ -158,13 +158,13 @@ export function ChannelDialog({
               <FieldDescription>用于区分该 Webhook 的使用位置，可留空。</FieldDescription>
             </Field>
             <div className="flex flex-col gap-2">
-              <Label>推送目标机器人</Label>
+              <Label htmlFor="channel-bot">推送目标机器人</Label>
               <Select
                 items={botItems}
                 value={botId}
                 onValueChange={(value) => setBotId(String(value))}
               >
-                <SelectTrigger className="w-full">
+                <SelectTrigger className="w-full" id="channel-bot">
                   <SelectValue placeholder="选择机器人" />
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>

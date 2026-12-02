@@ -377,13 +377,52 @@ pub fn invite_cookie(settings: &RuntimeSettings, flow: &str, invite_code: &str) 
     )
 }
 
+/// 邀请码只允许 URL-safe 字符，避免 `;`、换行等改变 Set-Cookie 属性。
+pub fn is_valid_invite_code(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// provider key 的 Cookie 绑定值；hex 编码保证值本身不含分隔符或控制字符。
+fn provider_binding(provider_key: &str) -> String {
+    hex_lower(provider_key.as_bytes())
+}
+
 /// 构造 prepare 端点写入的待消费邀请码 Cookie。
-pub fn pending_invite_cookie(settings: &RuntimeSettings, invite_code: &str) -> Cookie<'static> {
+///
+/// 值形如 `{provider_key_hex}:{invite_code}`，读取时校验 provider 绑定，
+/// 防止把为提供方 A 准备的邀请码用于提供方 B。
+pub fn pending_invite_cookie(
+    settings: &RuntimeSettings,
+    provider_key: &str,
+    invite_code: &str,
+) -> Cookie<'static> {
     oauth_cookie(
         cookies::preferred_name(PENDING_INVITE_COOKIE, "", settings),
-        invite_code.to_string(),
+        format!("{}:{}", provider_binding(provider_key), invite_code),
         settings,
     )
+}
+
+/// 读取并校验 prepare 写入的邀请码；绑定不匹配、值非法或缺失时返回空串。
+pub fn read_pending_invite(
+    req: &actix_web::HttpRequest,
+    provider_key: &str,
+    settings: &RuntimeSettings,
+) -> String {
+    let raw = read_cookie(req, PENDING_INVITE_COOKIE, "", settings);
+    let Some((bound, invite_code)) = raw.split_once(':') else {
+        return String::new();
+    };
+    if bound != provider_binding(provider_key)
+        || !is_valid_invite_code(invite_code)
+        || invite_code.chars().count() > crate::services::users::INVITE_CODE_MAX
+    {
+        return String::new();
+    }
+    invite_code.to_string()
 }
 
 /// 构造待消费邀请码 Cookie 的删除指令。
