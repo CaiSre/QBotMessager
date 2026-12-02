@@ -10,10 +10,10 @@
 
 use std::future::{Ready, ready};
 
-use actix_web::body::MessageBody;
+use actix_web::body::{BoxBody, MessageBody};
 use actix_web::dev::{Payload, ServiceRequest, ServiceResponse};
 use actix_web::middleware::Next;
-use actix_web::{FromRequest, HttpMessage, HttpRequest, web};
+use actix_web::{FromRequest, HttpMessage, HttpRequest, ResponseError, web};
 
 use crate::auth::sessions;
 use crate::db::models::{STATUS_ACTIVE, User};
@@ -62,24 +62,36 @@ async fn authenticate(state: &AppState, req: &HttpRequest) -> Result<User, AppEr
 }
 
 /// 仅要求登录的中间件。
+///
+/// 鉴权失败直接构造 `AppError` 响应，而不是向上返回 `Err`：中间件返回的
+/// `Err` 不会被 handler 的 `Result` 转换机制处理，测试工具与部分调用方会
+/// 把它当成服务故障。
 pub async fn require_user_mw(
     state: web::Data<AppState>,
     req: ServiceRequest,
-    next: Next<impl MessageBody>,
-) -> Result<ServiceResponse<impl MessageBody>, actix_web::Error> {
-    let user = authenticate(&state, req.request()).await?;
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    let user = match authenticate(&state, req.request()).await {
+        Ok(user) => user,
+        Err(err) => return Ok(req.into_response(err.error_response().map_into_boxed_body())),
+    };
     req.extensions_mut().insert(AuthUser(user));
-    next.call(req).await
+    Ok(next.call(req).await?.map_into_boxed_body())
 }
 
 /// 仅要求超级管理员的中间件。
 pub async fn require_super_admin_mw(
     state: web::Data<AppState>,
     req: ServiceRequest,
-    next: Next<impl MessageBody>,
-) -> Result<ServiceResponse<impl MessageBody>, actix_web::Error> {
-    let user = authenticate(&state, req.request()).await?;
-    crate::services::users::require_super_admin(&user)?;
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    let user = match authenticate(&state, req.request()).await {
+        Ok(user) => user,
+        Err(err) => return Ok(req.into_response(err.error_response().map_into_boxed_body())),
+    };
+    if let Err(err) = crate::services::users::require_super_admin(&user) {
+        return Ok(req.into_response(err.error_response().map_into_boxed_body()));
+    }
     req.extensions_mut().insert(AuthUser(user));
-    next.call(req).await
+    Ok(next.call(req).await?.map_into_boxed_body())
 }
