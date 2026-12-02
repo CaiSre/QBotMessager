@@ -10,7 +10,8 @@ use serde_json::{Map, Value};
 use crate::markdown::markdown_link;
 
 use super::base::{
-    Adapter, AdapterError, Attachment, FMT_MARKDOWN, FMT_TEXT, UnifiedMessage, truthy, value_text,
+    Adapter, AdapterError, Attachment, FMT_MARKDOWN, FMT_TEXT, UnifiedMessage, first_truthy,
+    non_empty, object, stripped_field, truthy, value_text,
 };
 
 /// 飞书适配器。
@@ -298,20 +299,18 @@ fn render_card_element(element: &Value) -> String {
         Value::Object(map) => {
             let tag = map.get("tag").and_then(Value::as_str).unwrap_or("");
             match tag {
-                "markdown" => first_truthy_value(map, &["content", "text"])
+                "markdown" => first_truthy(map, &["content", "text"])
                     .map(value_text)
                     .unwrap_or_default()
                     .trim()
                     .to_string(),
                 "hr" => "---".to_string(),
                 "div" => match map.get("text").filter(|value| truthy(value)) {
-                    Some(Value::Object(text_map)) => {
-                        first_truthy_value(text_map, &["content", "text"])
-                            .map(value_text)
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string()
-                    }
+                    Some(Value::Object(text_map)) => first_truthy(text_map, &["content", "text"])
+                        .map(value_text)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
                     Some(value) => value_text(value).trim().to_string(),
                     None => String::new(),
                 },
@@ -334,22 +333,10 @@ fn render_card_element(element: &Value) -> String {
     }
 }
 
-fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
-    value.and_then(Value::as_object)
-}
-
 fn non_empty_object(value: Option<&Value>) -> Option<&Map<String, Value>> {
     value
         .and_then(Value::as_object)
         .filter(|map| !map.is_empty())
-}
-
-fn stripped_field(map: Option<&Map<String, Value>>, key: &str) -> String {
-    map.and_then(|map| map.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
 }
 
 fn field_trim(map: &Map<String, Value>, key: &str) -> String {
@@ -360,24 +347,8 @@ fn field_trim(map: &Map<String, Value>, key: &str) -> String {
         .to_string()
 }
 
-fn non_empty(text: String) -> Option<String> {
-    if text.is_empty() { None } else { Some(text) }
-}
-
-fn first_truthy<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter()
-        .filter_map(|key| map.get(*key))
-        .find(|value| truthy(value))
-}
-
-fn first_truthy_value<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter()
-        .filter_map(|key| map.get(*key))
-        .find(|value| truthy(value))
-}
-
 fn first_truthy_str<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    first_truthy_value(map, keys).and_then(Value::as_str)
+    first_truthy(map, keys).and_then(Value::as_str)
 }
 
 #[cfg(test)]

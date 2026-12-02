@@ -391,7 +391,7 @@ fn pull_request_message(payload: &Map<String, Value>) -> UnifiedMessage {
         (label, actor)
     };
 
-    let link = link_text(&title_text, &url);
+    let link = markdown_link(&title_text, &url);
     let source = format!(
         "pull_request.{}",
         if action.is_empty() {
@@ -439,7 +439,7 @@ fn issues_message(payload: &Map<String, Value>) -> UnifiedMessage {
         .map(str::to_string)
         .unwrap_or_else(|| action_or_update(&action));
 
-    let link = link_text(&title_text, &url);
+    let link = markdown_link(&title_text, &url);
     let source = format!(
         "issues.{}",
         if action.is_empty() {
@@ -487,7 +487,7 @@ fn release_message(payload: &Map<String, Value>) -> UnifiedMessage {
         .map(str::to_string)
         .unwrap_or_else(|| action_or_update(&action));
 
-    let link = link_text(&name, &url);
+    let link = markdown_link(&name, &url);
     let mut body = format!("**{actor}** {label}：{link}");
     let notes = release
         .and_then(|map| map.get("body"))
@@ -629,7 +629,7 @@ fn generic_message(payload: &Map<String, Value>, event: &str) -> UnifiedMessage 
         format!("**{actor}** {action_text}")
     };
     if !subject.is_empty() {
-        let link = link_text(&subject, &url);
+        let link = markdown_link(&subject, &url);
         body.push_str(&format!("：{link}"));
     }
     let repo_url = repo_url(payload);
@@ -775,10 +775,6 @@ fn subject(payload: &Map<String, Value>, event: &str) -> (String, String) {
         }
     }
     (String::new(), String::new())
-}
-
-fn link_text(label: &str, url: &str) -> String {
-    markdown_link(label, url)
 }
 
 fn action_or_update(action: &str) -> String {
