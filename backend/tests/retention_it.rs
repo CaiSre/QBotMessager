@@ -273,11 +273,20 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
 }
 
 /// 队列表由 apalis 管理，集成测试需要先建表再验证 worker 租约回收。
+///
+/// `cargo test` 默认并行执行用例；apalis 迁移不能并发跑，否则会在
+/// `_sqlx_migrations` 主键上冲突，因此整个测试进程只初始化一次。
+static QUEUE_SETUP: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
 async fn queue_pool() -> MySqlPool {
     let pool = test_pool().await;
-    apalis_mysql::MySqlStorage::<()>::setup(&pool)
-        .await
-        .expect("初始化 apalis 队列表失败");
+    QUEUE_SETUP
+        .get_or_init(|| async {
+            apalis_mysql::MySqlStorage::<()>::setup(&pool)
+                .await
+                .expect("初始化 apalis 队列表失败");
+        })
+        .await;
     pool
 }
 
