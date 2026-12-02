@@ -228,17 +228,6 @@ pub async fn execute_push(
     limiter: &RateLimiter,
     sent: Option<&SentGuard>,
 ) -> PushOutcome {
-    // 入队超时的任务直接终结：服务停摆或长时间积压后恢复时不应集中补发旧推送。
-    let age = Utc::now().timestamp().saturating_sub(job.enqueued_at);
-    if age > JOB_EXPIRES_SECONDS as i64 {
-        tracing::warn!(
-            request_id = %job.request_id,
-            age_seconds = age,
-            "推送任务入队超时，已丢弃"
-        );
-        return PushOutcome::uniform(job.targets.len(), "任务已过期", false);
-    }
-
     let payload = QqPayload {
         msg_type: job.msg_type,
         content: job.content.clone(),
@@ -248,6 +237,46 @@ pub async fn execute_push(
     let text = payload.text().to_string();
     let content_preview: String = text.chars().take(PREVIEW_CHARS).collect();
     let content_len = text.chars().count() as i32;
+
+    // 入队超时的任务直接终结：服务停摆或长时间积压后恢复时不应集中补发旧推送。
+    let age = Utc::now().timestamp().saturating_sub(job.enqueued_at);
+    if age > JOB_EXPIRES_SECONDS as i64 {
+        // 与其它失败分支一致，为每个目标留一条审计记录，便于在日志页排查。
+        for target in &job.targets {
+            let target_label = target.to_db_value();
+            let entry = NewPushLog {
+                owner_user_id: job.owner_user_id,
+                channel_id: job.channel_id,
+                bot_profile_id: Some(job.bot_id),
+                hook_type: &job.hook_type,
+                push_source: &job.push_source,
+                source_msgtype: &job.source_msgtype,
+                target: &target_label,
+                qq_msg_type: Some(job.msg_type),
+                content_preview: &content_preview,
+                content_len,
+                status: "failed",
+                error_code: Some("expired"),
+                error_message: Some("任务已过期"),
+                duration_ms: 0.0,
+                request_id: &job.request_id,
+                created_at: chrono::Utc::now().naive_utc(),
+            };
+            if let Err(err) = push_logs::insert(pool, &entry).await {
+                tracing::error!(
+                    error = %err,
+                    request_id = %job.request_id,
+                    "写入过期推送日志失败"
+                );
+            }
+        }
+        tracing::warn!(
+            request_id = %job.request_id,
+            age_seconds = age,
+            "推送任务入队超时，已丢弃"
+        );
+        return PushOutcome::uniform(job.targets.len(), "任务已过期", false);
+    }
 
     // 任务可能已在队列中停留一段时间；执行前以数据库当前状态为准。
     let block = match push_block(pool, job).await {
