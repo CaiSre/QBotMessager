@@ -287,7 +287,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 
 ```bash
 cd backend
-export MYSQL_URL="mysql://qbotmessager:${MYSQL_PASSWORD}@localhost:3306/qbotmessager"
+export MYSQL_URL="mysql://qbotmessager:${MYSQL_PASSWORD}@<容器IP>:3306/qbotmessager"
 export STATIC_DIR=../web/out
 cargo run
 ```
@@ -316,7 +316,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
+集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。本地连接测试容器时使用 `<容器IP>:3306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
 
 ```bash
 cd web
