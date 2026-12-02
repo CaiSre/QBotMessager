@@ -475,13 +475,15 @@ pub async fn recover_worker_registration(
 /// 优雅停止时把租约标记为过期，让下次启动可以立即回收而不必等满一个租约。
 ///
 /// 不能删除 `workers` 行：`jobs.lock_by` 是指向它的外键且 `ON DELETE CASCADE`，
-/// 删除会连带删掉所有归属任务。这里只回拨 `last_seen`。
+/// 删除会连带删掉所有归属任务。这里回拨 `last_seen` 并清除 `started_at`
+/// 启动认领标记，让下次启动可以立即接管。
 pub async fn release_worker_registration(
     pool: &MySqlPool,
     worker_name: &str,
     heartbeat_seconds: u64,
 ) -> Result<u64, sqlx::Error> {
-    let previous: Option<NaiveDateTime> =
+    // TIMESTAMP 列按 UTC 解码（见 apalis 的 utc 迁移），不能用 NaiveDateTime。
+    let previous: Option<chrono::DateTime<Utc>> =
         sqlx::query_scalar("SELECT last_seen FROM workers WHERE id = ?")
             .bind(worker_name)
             .fetch_optional(pool)
@@ -491,10 +493,11 @@ pub async fn release_worker_registration(
     };
 
     // 乐观校验：只有 last_seen 仍是刚读到的值才回拨，避免滚动部署时
-    // 覆盖新实例刚写入的心跳。
+    // 覆盖新实例刚写入的心跳。清除 started_at 让下个实例立即接管。
     let rollback = lease_seconds(heartbeat_seconds) + 1;
     let result = sqlx::query(
-        "UPDATE workers SET last_seen = TIMESTAMPADD(SECOND, ?, NOW()) \
+        "UPDATE workers \
+         SET last_seen = TIMESTAMPADD(SECOND, ?, NOW()), started_at = NULL \
          WHERE id = ? AND last_seen = ?",
     )
     .bind(-rollback)

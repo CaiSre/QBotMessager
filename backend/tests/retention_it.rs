@@ -357,3 +357,28 @@ async fn recover_worker_registration_rejects_live_lease() {
 
     remove_worker(&pool, &worker).await;
 }
+
+/// 优雅释放后必须清掉启动认领，让下一个实例立即接管而不是等满一个租约。
+#[tokio::test]
+async fn released_worker_can_restart_immediately() {
+    let pool = queue_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let worker = format!("it-release-{}", &suffix[..16]);
+
+    insert_expired_worker(&pool, &worker).await;
+
+    queue::recover_worker_registration(&pool, &worker, 10)
+        .await
+        .expect("首次回收应成功并写入启动认领");
+
+    let released = queue::release_worker_registration(&pool, &worker, 10)
+        .await
+        .expect("优雅释放失败");
+    assert_eq!(released, 1, "应命中刚认领的 worker 行");
+
+    queue::recover_worker_registration(&pool, &worker, 10)
+        .await
+        .expect("优雅释放后应立即允许新实例接管");
+
+    remove_worker(&pool, &worker).await;
+}
