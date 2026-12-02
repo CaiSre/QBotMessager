@@ -49,7 +49,9 @@ pub fn purpose_label(purpose: &str) -> &'static str {
 
 /// 生成 6 位数字验证码。
 pub fn generate_code() -> String {
-    format!("{:06}", rand::random::<u32>() % 1_000_000)
+    // 取模会让 2^32 不能整除的区间概率偏高；random_range 在 [0, 1_000_000) 上均匀采样。
+    let n: u32 = rand::random_range(0..1_000_000);
+    format!("{n:06}")
 }
 
 /// 签发验证码。
@@ -259,11 +261,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_is_six_digits() {
+    fn code_is_six_digits_in_range() {
         for _ in 0..200 {
             let code = generate_code();
             assert_eq!(code.len(), 6, "{code}");
             assert!(code.chars().all(|ch| ch.is_ascii_digit()), "{code}");
+            assert!(code.parse::<u32>().unwrap() < 1_000_000, "{code}");
         }
     }
 
