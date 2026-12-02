@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { SendIcon } from "lucide-react";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,9 +36,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { useHighlightedCode } from "@/hooks/use-highlighted-code";
-import { messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { HOOK_TYPE_LABELS, type Channel, type HookType } from "@/lib/types";
+import {
+  HOOK_TYPE_LABELS,
+  hookTypeLabel,
+  type BuiltinHookType,
+  type Channel,
+} from "@/lib/types";
 
 interface MsgTypeDef {
   value: string;
@@ -74,7 +79,7 @@ function CodeSample({ code, language }: { code: string; language: string }) {
   );
 }
 
-const MSG_TYPES: Record<HookType, MsgTypeDef[]> = {
+const MSG_TYPES: Record<BuiltinHookType, MsgTypeDef[]> = {
   dingtalk: [
     { value: "text", label: "文本 text", showAtAll: true },
     { value: "markdown", label: "Markdown", showTitle: true, showAtAll: true },
@@ -121,13 +126,30 @@ const MSG_TYPES: Record<HookType, MsgTypeDef[]> = {
   github: [],
 };
 
-const HOOK_TYPES: HookType[] = ["dingtalk", "wecom", "feishu"];
+type DebugHookType = Exclude<BuiltinHookType, "github">;
+
+const DEBUG_HOOK_TYPES: DebugHookType[] = ["dingtalk", "wecom", "feishu"];
+
+/** 四个内置类型，含需要真实事件与签名校验的 GitHub。 */
+function isBuiltinHookType(value: string): value is BuiltinHookType {
+  return (
+    value === "dingtalk" ||
+    value === "wecom" ||
+    value === "feishu" ||
+    value === "github"
+  );
+}
+
+/** 调试页可构造模板的三个内置类型。 */
+function isDebugHookType(value: string): value is DebugHookType {
+  return value === "dingtalk" || value === "wecom" || value === "feishu";
+}
 
 // GitHub 不参与调试页，其消息类型列表为空；兜底常量保证取默认类型时不会越界。
 const FALLBACK_MSG_TYPE: MsgTypeDef = { value: "text", label: "文本 text" };
 
 /** 取该钩子类型的默认消息类型（各列表的首项）。 */
-function defaultMsgType(hookType: HookType): MsgTypeDef {
+function defaultMsgType(hookType: DebugHookType): MsgTypeDef {
   return MSG_TYPES[hookType].at(0) ?? FALLBACK_MSG_TYPE;
 }
 
@@ -155,8 +177,21 @@ function prettyBody(text: string): string {
   }
 }
 
+/** 调试请求最长等待时间；超时主动中止，避免按钮长时间卡在发送中。 */
+const DEBUG_TIMEOUT_MS = 20_000;
+
+/** POSIX shell 单引号字符串转义：内部的 ' 写为 '\''。 */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** PowerShell 单引号字符串转义：内部的 ' 写为 ''。 */
+function powershellQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
 function buildPayload(form: {
-  hookType: HookType;
+  hookType: DebugHookType;
   msgType: string;
   title: string;
   content: string;
@@ -214,10 +249,10 @@ function buildPayload(form: {
 }
 
 export default function DebugPage() {
-  const channels = useApi<Channel[]>("/api/admin/channels");
+  const channels = useApi<Channel[]>("/api/channels");
   const channelList = channels.data ?? [];
 
-  const [hookType, setHookType] = useState<HookType>("dingtalk");
+  const [hookType, setHookType] = useState<DebugHookType>("dingtalk");
   const [channelId, setChannelId] = useState("");
   const [token, setToken] = useState("");
   const [msgType, setMsgType] = useState("text");
@@ -236,28 +271,46 @@ export default function DebugPage() {
   const [result, setResult] = useState<PushResult | null>(null);
 
   const initialized = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(false);
 
   useEffect(() => {
     setOrigin(window.location.origin);
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     if (initialized.current) return;
     const first =
-      channelList.find((item) => HOOK_TYPES.includes(item.hook_type) && item.enabled) ??
-      channelList.find((item) => HOOK_TYPES.includes(item.hook_type));
-    if (!first) return;
+      channelList.find(
+        (item) => isDebugHookType(item.hook_type) && item.enabled,
+      ) ?? channelList.find((item) => isDebugHookType(item.hook_type));
+    if (!first || !isDebugHookType(first.hook_type)) return;
     initialized.current = true;
     setHookType(first.hook_type);
     setChannelId(String(first.id));
     setMsgType(defaultMsgType(first.hook_type).value);
   }, [channelList]);
 
-  const hookTypeChannels = channelList.filter((item) => item.hook_type === hookType);
+  const selectedChannel = channelList.find((item) => String(item.id) === channelId) ?? null;
+  // 自定义插件没有内置消息模板，选中时只提示，不生成/发送内置 payload。
+  const isCustomChannel = Boolean(
+    selectedChannel && !isBuiltinHookType(selectedChannel.hook_type),
+  );
+  // GitHub 需要真实事件和签名校验，不能套用其他内置插件的模板。
+  const isGithubChannel = selectedChannel?.hook_type === "github";
+
   const typeDef =
     MSG_TYPES[hookType].find((item) => item.value === msgType) ?? defaultMsgType(hookType);
 
-  function changeHookType(next: HookType) {
+  function changeHookType(next: DebugHookType) {
     setHookType(next);
     if (!MSG_TYPES[next].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(next).value);
@@ -269,14 +322,14 @@ export default function DebugPage() {
 
   function changeChannel(next: string) {
     setChannelId(next);
+    setResult(null);
+    setError(null);
     const channel = channelList.find((item) => String(item.id) === next);
-    if (!channel) return;
+    if (!channel || !isDebugHookType(channel.hook_type)) return;
     setHookType(channel.hook_type);
     if (!MSG_TYPES[channel.hook_type].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(channel.hook_type).value);
     }
-    setResult(null);
-    setError(null);
   }
 
   const payload = buildPayload({ hookType, msgType, title, content, url, atAll });
@@ -289,22 +342,21 @@ export default function DebugPage() {
 
   const endpoint = `${origin}/webhook/${hookType}`;
   const tokenText = token.trim() || "<YOUR_TOKEN>";
+  const authorization = `Bearer ${tokenText}`;
   const payloadJson = JSON.stringify(payload, null, 2);
 
   const curlCode = [
-    `curl -X POST '${endpoint}' \\`,
-    `  -H 'Authorization: Bearer ${tokenText}' \\`,
+    `curl -X POST ${shellQuote(endpoint)} \\`,
+    `  -H ${shellQuote(`Authorization: ${authorization}`)} \\`,
     `  -H 'Content-Type: application/json' \\`,
-    `  -d '${payloadJson.replace(/'/g, "'\\''")}'`,
+    `  -d ${shellQuote(payloadJson)}`,
   ].join("\n");
 
   const powershellCode = [
-    `$headers = @{ Authorization = "Bearer ${tokenText}" }`,
-    `$body = @'`,
-    payloadJson,
-    `'@`,
-    `Invoke-RestMethod -Method Post -Uri "${endpoint}" \``,
-    `  -Headers $headers -ContentType "application/json; charset=utf-8" \``,
+    `$headers = @{ Authorization = ${powershellQuote(authorization)} }`,
+    `$body = ${powershellQuote(payloadJson)}`,
+    `Invoke-RestMethod -Method Post -Uri ${powershellQuote(endpoint)} \``,
+    `  -Headers $headers -ContentType 'application/json; charset=utf-8' \``,
     `  -Body ([System.Text.Encoding]::UTF8.GetBytes($body))`,
   ].join("\n");
 
@@ -312,11 +364,10 @@ export default function DebugPage() {
     "import json",
     "import requests",
     "",
-    `url = "${endpoint}"`,
-    `headers = {"Authorization": "Bearer ${tokenText}"}`,
-    `payload = json.loads(r"""`,
-    payloadJson,
-    `""")`,
+    `url = ${JSON.stringify(endpoint)}`,
+    `headers = {"Authorization": ${JSON.stringify(authorization)}}`,
+    // 用 JSON 字符串字面量承载请求体，可正确处理引号、反斜杠与换行。
+    `payload = json.loads(${JSON.stringify(payloadJson)})`,
     "",
     'resp = requests.post(url, headers=headers, json=payload)',
     "print(resp.status_code, resp.text)",
@@ -346,6 +397,17 @@ export default function DebugPage() {
     setError(invalid);
     if (invalid) return;
 
+    // 重复发送时中止上一请求；卸载时也会 abort，避免卸载后 setState。
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, DEBUG_TIMEOUT_MS);
+    const isCurrent = () => mountedRef.current && abortRef.current === controller;
+
     setSending(true);
     setResult(null);
     const started = performance.now();
@@ -358,8 +420,10 @@ export default function DebugPage() {
           "X-QBot-Debug": "1",
         },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
       const text = await response.text();
+      if (!isCurrent()) return;
       setResult({
         status: response.status,
         ok: response.ok,
@@ -367,24 +431,36 @@ export default function DebugPage() {
         body: prettyBody(text),
       });
     } catch (err) {
+      if (!isCurrent()) return;
+      const aborted = err instanceof Error && err.name === "AbortError";
       setResult({
         status: 0,
         ok: false,
         durationMs: performance.now() - started,
-        body: messageOf(err),
+        body: timedOut
+          ? "请求超时（20 秒），请确认服务可用后重试"
+          : aborted
+            ? "请求已取消"
+            : "网络异常，无法连接服务，请检查网络或服务状态后重试",
       });
     } finally {
-      setSending(false);
+      clearTimeout(timer);
+      if (isCurrent()) {
+        abortRef.current = null;
+        setSending(false);
+      }
     }
   }
 
-  const hookTypeItems = HOOK_TYPES.map((item) => ({
+  const hookTypeItems = DEBUG_HOOK_TYPES.map((item) => ({
     label: HOOK_TYPE_LABELS[item],
     value: item,
   }));
   const typeItems = MSG_TYPES[hookType].map((item) => ({ label: item.label, value: item.value }));
-  const channelItems = hookTypeChannels.map((item) => ({
-    label: `${HOOK_TYPE_LABELS[item.hook_type]} #${item.id}${item.enabled ? "" : "（停用）"}`,
+  const channelItems = channelList.map((item) => ({
+    label: `${isBuiltinHookType(item.hook_type) ? hookTypeLabel(item.hook_type) : "自定义插件"} #${item.id}${
+      item.enabled ? "" : "（停用）"
+    }`,
     value: String(item.id),
   }));
   const targetItems = TARGET_OPTIONS.map((item) => ({ label: item.label, value: item.value }));
@@ -397,7 +473,28 @@ export default function DebugPage() {
       />
       <ErrorAlert message={error ?? channels.error} />
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      {isCustomChannel ? (
+        <Alert className="mb-4">
+          <AlertTitle>自定义插件</AlertTitle>
+          <AlertDescription>
+            自定义插件需按其配置自行构造请求，调试页仅支持内置插件模板。
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {isGithubChannel ? (
+        <Alert className="mb-4">
+          <AlertTitle>GitHub 插件</AlertTitle>
+          <AlertDescription>
+            GitHub 请使用真实事件调试，需通过 X-Hub-Signature-256 校验，调试页不构造模板请求。
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      <div
+        className={
+          isCustomChannel || isGithubChannel ? "hidden" : "grid gap-6 lg:grid-cols-2"
+        }
+      >
         {/* 左侧：参数表单 */}
         <Card className="self-start">
           <CardHeader>
@@ -408,13 +505,16 @@ export default function DebugPage() {
             <div className="flex flex-col gap-4">
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="flex flex-col gap-2">
-                  <Label>钩子类型</Label>
+                  <Label htmlFor="debug-hook-type">钩子类型</Label>
                   <Select
                     items={hookTypeItems}
                     value={hookType}
-                    onValueChange={(value) => changeHookType(String(value) as HookType)}
+                    onValueChange={(value) => {
+                      const next = String(value);
+                      if (isDebugHookType(next)) changeHookType(next);
+                    }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger className="w-full" id="debug-hook-type">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -429,7 +529,7 @@ export default function DebugPage() {
                   </Select>
                 </div>
                 <div className="flex flex-col gap-2">
-                  <Label>消息类型</Label>
+                  <Label htmlFor="debug-msg-type">消息类型</Label>
                   <Select
                     items={typeItems}
                     value={msgType}
@@ -438,7 +538,7 @@ export default function DebugPage() {
                       setResult(null);
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger className="w-full" id="debug-msg-type">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -455,14 +555,14 @@ export default function DebugPage() {
               </div>
 
               <div className="flex flex-col gap-2">
-                <Label>Webhook 通道</Label>
+                <Label htmlFor="debug-channel">Webhook 通道</Label>
                 <Select
                   items={channelItems}
                   value={channelId}
                   onValueChange={(value) => changeChannel(String(value))}
                 >
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder="选择通道以自动填入 Token" />
+                  <SelectTrigger className="w-full" id="debug-channel">
+                    <SelectValue placeholder="选择通道以同步钩子类型" />
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
                     <SelectGroup>
@@ -475,7 +575,7 @@ export default function DebugPage() {
                   </SelectContent>
                 </Select>
                 <p className="text-sm text-muted-foreground">
-                  当前钩子类型还没有通道？先到「机器人」页面新增。
+                  还没有通道？先到「机器人」页面新增。
                 </p>
               </div>
 
@@ -491,7 +591,7 @@ export default function DebugPage() {
                   }}
                 />
                 <p className="text-sm text-muted-foreground">
-                  令牌只在创建/轮换通道时展示一次，请从当时的窗口复制到这里。
+                  Webhook Token 是通道创建或轮换时仅展示一次的明文，系统不会再次提供；如已遗失，请到「机器人」页面轮换令牌。
                 </p>
               </div>
 
@@ -549,7 +649,7 @@ export default function DebugPage() {
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="flex flex-col gap-2">
-                  <Label>推送目标</Label>
+                  <Label htmlFor="debug-target">推送目标</Label>
                   <Select
                     items={targetItems}
                     value={targetKind}
@@ -559,7 +659,7 @@ export default function DebugPage() {
                       setResult(null);
                     }}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger className="w-full" id="debug-target">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
@@ -575,11 +675,11 @@ export default function DebugPage() {
                 </div>
                 {targetKind !== "default" ? (
                   <div className="flex flex-col gap-2">
-                    <Label htmlFor="debug-target">
+                    <Label htmlFor="debug-target-value">
                       {targetKind === "group" ? "group_openid" : "openid"}
                     </Label>
                     <Input
-                      id="debug-target"
+                      id="debug-target-value"
                       placeholder={targetKind === "group" ? "群 OpenID" : "用户 OpenID"}
                       value={targetValue}
                       onChange={(event) => setTargetValue(event.target.value)}

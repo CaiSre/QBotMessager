@@ -405,14 +405,14 @@ async fn requires_login_returns_401() {
     let app = app!(fixture.state.clone());
 
     for uri in [
-        "/api/admin/bot-profiles",
-        "/api/admin/channels",
-        "/api/admin/logs",
+        "/api/bot-profiles",
+        "/api/channels",
+        "/api/logs",
         "/api/admin/users",
         "/api/admin/invites",
         "/api/admin/oauth-providers",
         "/api/admin/settings",
-        "/api/admin/stats",
+        "/api/stats",
     ] {
         let reply = send!(app, request(Method::GET, uri, None, &[]));
         let reply = assert_status!(reply, StatusCode::UNAUTHORIZED);
@@ -430,10 +430,7 @@ async fn requires_login_returns_401() {
     );
     assert_status!(reply, StatusCode::UNAUTHORIZED);
 
-    let reply = send!(
-        app,
-        get_with("/api/admin/bot-profiles", &[("sid", "bad-token")])
-    );
+    let reply = send!(app, get_with("/api/bot-profiles", &[("sid", "bad-token")]));
     let reply = assert_status!(reply, StatusCode::UNAUTHORIZED);
     assert_eq!(reply.detail(), "未登录");
 }
@@ -447,14 +444,14 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let auth = cookies(&token);
 
     // 资源端点可用，但只见自己的数据。
-    let bots = send!(app, get_with("/api/admin/bot-profiles", &auth));
+    let bots = send!(app, get_with("/api/bot-profiles", &auth));
     let bots = assert_status!(bots, StatusCode::OK);
     assert_eq!(bots.json(), json!([]));
 
-    let channels = send!(app, get_with("/api/admin/channels", &auth));
+    let channels = send!(app, get_with("/api/channels", &auth));
     assert_status!(channels, StatusCode::OK);
 
-    let logs = send!(app, get_with("/api/admin/logs", &auth));
+    let logs = send!(app, get_with("/api/logs", &auth));
     let logs = assert_status!(logs, StatusCode::OK);
     assert_eq!(logs.json()["total"], json!(0));
     assert_eq!(logs.json()["items"], json!([]));
@@ -462,14 +459,14 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let own = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "x", "qq_appid": "1", "qq_app_secret": "s"}),
             &auth
         )
     );
     let own = assert_status!(own, StatusCode::CREATED);
     let own_id = own.json()["id"].as_i64().unwrap();
-    let list = send!(app, get_with("/api/admin/bot-profiles", &auth));
+    let list = send!(app, get_with("/api/bot-profiles", &auth));
     let list = assert_status!(list, StatusCode::OK);
     assert_eq!(list.json()[0]["id"], json!(own_id));
     assert_eq!(list.json()[0]["owner_email"], json!(user.email));
@@ -525,7 +522,7 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     assert_status!(create_provider, StatusCode::FORBIDDEN);
 
     // 统计对普通用户开放，但只统计自己。
-    let stats = send!(app, get_with("/api/admin/stats", &auth));
+    let stats = send!(app, get_with("/api/stats", &auth));
     let stats = assert_status!(stats, StatusCode::OK);
     assert_eq!(stats.json()["scope"], json!("mine"));
 
@@ -541,7 +538,7 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let disabled_token = token_for(&fixture, disabled.id).await;
     let reply = send!(
         app,
-        get_with("/api/admin/bot-profiles", &cookies(&disabled_token))
+        get_with("/api/bot-profiles", &cookies(&disabled_token))
     );
     let reply = assert_status!(reply, StatusCode::FORBIDDEN);
     assert_eq!(reply.detail(), "账号已停用");
@@ -561,7 +558,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     let ok = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "白名单机器人",
                 "qq_appid": "102000002",
@@ -577,7 +574,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     let bad_host = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "白名单机器人",
                 "qq_appid": "102000002",
@@ -593,7 +590,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     let bad_scheme = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "x",
                 "qq_appid": "1",
@@ -617,7 +614,7 @@ async fn bot_create_validates_qq_host_allowlist() {
         let reply = send!(
             app,
             post_json_with(
-                "/api/admin/bot-profiles",
+                "/api/bot-profiles",
                 &json!({
                     "name": "x",
                     "qq_appid": "hostcase",
@@ -638,7 +635,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     let bad_openid = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "x",
                 "qq_appid": "openidbad",
@@ -658,7 +655,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     let bad_group = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "x",
                 "qq_appid": "groupbad",
@@ -678,7 +675,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     let empty_name = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "", "qq_appid": "1", "qq_app_secret": "s"}),
             &auth
         )
@@ -690,7 +687,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     let too_many = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "x",
                 "qq_appid": "1",
@@ -704,7 +701,7 @@ async fn bot_create_validates_qq_host_allowlist() {
     assert_eq!(too_many.detail(), "默认目标最多 50 个");
 
     // 只有第一个请求成功。
-    let list = send!(app, get_with("/api/admin/bot-profiles", &auth));
+    let list = send!(app, get_with("/api/bot-profiles", &auth));
     let list = assert_status!(list, StatusCode::OK);
     assert_eq!(list.json().as_array().unwrap().len(), 1);
 }
@@ -721,7 +718,7 @@ async fn bot_profile_crud_and_secret_masking() {
     let created = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "主机器人",
                 "qq_appid": "102000001",
@@ -735,7 +732,7 @@ async fn bot_profile_crud_and_secret_masking() {
     let created = assert_status!(created, StatusCode::CREATED);
     let bot_id = created.json()["id"].as_i64().unwrap();
 
-    let list = send!(app, get_with("/api/admin/bot-profiles", &auth));
+    let list = send!(app, get_with("/api/bot-profiles", &auth));
     let list = assert_status!(list, StatusCode::OK);
     let item = &list.json()[0];
     assert_eq!(item["id"], json!(bot_id));
@@ -762,7 +759,7 @@ async fn bot_profile_crud_and_secret_masking() {
     let patched = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/bot-profiles/{bot_id}"),
+            &format!("/api/bot-profiles/{bot_id}"),
             &json!({
                 "name": "改过的机器人",
                 "qq_app_secret": "rotated-secret-abcdef",
@@ -777,7 +774,7 @@ async fn bot_profile_crud_and_secret_masking() {
     let patched = assert_status!(patched, StatusCode::OK);
     assert_eq!(patched.json(), json!({"id": bot_id}));
 
-    let list = send!(app, get_with("/api/admin/bot-profiles", &auth));
+    let list = send!(app, get_with("/api/bot-profiles", &auth));
     let list = assert_status!(list, StatusCode::OK);
     let item = &list.json()[0];
     assert_eq!(item["name"], json!("改过的机器人"));
@@ -802,30 +799,30 @@ async fn bot_profile_crud_and_secret_masking() {
     let cleared = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/bot-profiles/{bot_id}"),
+            &format!("/api/bot-profiles/{bot_id}"),
             &json!({"qq_app_secret": ""}),
             &auth
         )
     );
     assert_status!(cleared, StatusCode::OK);
-    let list = send!(app, get_with("/api/admin/bot-profiles", &auth));
+    let list = send!(app, get_with("/api/bot-profiles", &auth));
     let item = &list.json()[0];
     assert_eq!(item["qq_app_secret_masked"], json!(""));
     assert_eq!(item["has_secret"], json!(false));
 
     let deleted = send!(
         app,
-        delete_with(&format!("/api/admin/bot-profiles/{bot_id}"), &auth)
+        delete_with(&format!("/api/bot-profiles/{bot_id}"), &auth)
     );
     let deleted = assert_status!(deleted, StatusCode::OK);
     assert_eq!(deleted.json(), json!({"ok": true}));
 
-    let list = send!(app, get_with("/api/admin/bot-profiles", &auth));
+    let list = send!(app, get_with("/api/bot-profiles", &auth));
     assert_eq!(list.json(), json!([]));
 
     let missing = send!(
         app,
-        delete_with(&format!("/api/admin/bot-profiles/{bot_id}"), &auth)
+        delete_with(&format!("/api/bot-profiles/{bot_id}"), &auth)
     );
     let missing = assert_status!(missing, StatusCode::NOT_FOUND);
     assert_eq!(missing.detail(), "机器人配置不存在");
@@ -841,7 +838,7 @@ async fn bot_appid_is_unique_per_owner() {
     let first = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "主机器人", "qq_appid": "dup-app", "qq_app_secret": "s"}),
             &cookies(&token)
         )
@@ -852,7 +849,7 @@ async fn bot_appid_is_unique_per_owner() {
     let duplicate = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "重复", "qq_appid": "dup-app", "qq_app_secret": "s"}),
             &cookies(&token)
         )
@@ -863,7 +860,7 @@ async fn bot_appid_is_unique_per_owner() {
     let second = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "副机器人", "qq_appid": "other-app", "qq_app_secret": "s"}),
             &cookies(&token)
         )
@@ -874,7 +871,7 @@ async fn bot_appid_is_unique_per_owner() {
     let patch = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/bot-profiles/{second}"),
+            &format!("/api/bot-profiles/{second}"),
             &json!({"qq_appid": "dup-app"}),
             &cookies(&token)
         )
@@ -886,7 +883,7 @@ async fn bot_appid_is_unique_per_owner() {
     let other = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "他人机器人", "qq_appid": "dup-app", "qq_app_secret": "s"}),
             &cookies(&other_token)
         )
@@ -908,7 +905,7 @@ async fn bot_ownership_isolation() {
     let admin_bot = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "管理员机器人", "qq_appid": "1", "qq_app_secret": "s"}),
             &cookies(&admin_token)
         )
@@ -920,7 +917,7 @@ async fn bot_ownership_isolation() {
     let user_bot = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "用户机器人", "qq_appid": "2", "qq_app_secret": "s"}),
             &cookies(&user_token)
         )
@@ -930,10 +927,7 @@ async fn bot_ownership_isolation() {
         .unwrap();
 
     // 普通用户看不到、也改不了他人的机器人。
-    let list = send!(
-        app,
-        get_with("/api/admin/bot-profiles", &cookies(&user_token))
-    );
+    let list = send!(app, get_with("/api/bot-profiles", &cookies(&user_token)));
     let list = assert_status!(list, StatusCode::OK);
     assert_eq!(
         list.json(),
@@ -961,7 +955,7 @@ async fn bot_ownership_isolation() {
     let hijack = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/bot-profiles/{admin_bot}"),
+            &format!("/api/bot-profiles/{admin_bot}"),
             &json!({"name": "hijack"}),
             &cookies(&user_token)
         )
@@ -972,17 +966,14 @@ async fn bot_ownership_isolation() {
     let remove = send!(
         app,
         delete_with(
-            &format!("/api/admin/bot-profiles/{admin_bot}"),
+            &format!("/api/bot-profiles/{admin_bot}"),
             &cookies(&user_token)
         )
     );
     assert_status!(remove, StatusCode::NOT_FOUND);
 
     // 超级管理员可见全部用户资源。
-    let all = send!(
-        app,
-        get_with("/api/admin/bot-profiles", &cookies(&admin_token))
-    );
+    let all = send!(app, get_with("/api/bot-profiles", &cookies(&admin_token)));
     let all = assert_status!(all, StatusCode::OK);
     let rows = all.json();
     let find = |id: i64| {
@@ -996,7 +987,7 @@ async fn bot_ownership_isolation() {
     assert_eq!(find(admin_bot)["owner_email"], json!(admin.email));
     assert_eq!(find(user_bot)["owner_email"], json!(user.email));
 
-    let stats = send!(app, get_with("/api/admin/stats", &cookies(&admin_token)));
+    let stats = send!(app, get_with("/api/stats", &cookies(&admin_token)));
     assert_eq!(
         assert_status!(stats, StatusCode::OK).json()["scope"],
         json!("all")
@@ -1017,7 +1008,7 @@ async fn channel_crud_rotate_and_secret() {
     let bot = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "通道机器人", "qq_appid": "1", "qq_app_secret": "s"}),
             &auth
         )
@@ -1029,7 +1020,7 @@ async fn channel_crud_rotate_and_secret() {
     let dingtalk = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": "dingtalk", "push_source": "订单系统", "bot_profile_id": bot_id}),
             &auth
         )
@@ -1040,7 +1031,7 @@ async fn channel_crud_rotate_and_secret() {
     assert_eq!(dingtalk_token.len(), 32);
     assert!(dingtalk.get("secret").is_none());
 
-    let list = send!(app, get_with("/api/admin/channels", &auth));
+    let list = send!(app, get_with("/api/channels", &auth));
     let list = assert_status!(list, StatusCode::OK);
     let item = &list.json()[0];
     assert_eq!(item["id"], json!(dingtalk_id));
@@ -1068,20 +1059,20 @@ async fn channel_crud_rotate_and_secret() {
     let patched = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/channels/{dingtalk_id}"),
+            &format!("/api/channels/{dingtalk_id}"),
             &json!({"enabled": false}),
             &auth
         )
     );
     let patched = assert_status!(patched, StatusCode::OK);
     assert_eq!(patched.json(), json!({"id": dingtalk_id, "enabled": false}));
-    let list = send!(app, get_with("/api/admin/channels", &auth));
+    let list = send!(app, get_with("/api/channels", &auth));
     assert_eq!(list.json()[0]["enabled"], json!(false));
 
     let rotated = send!(
         app,
         post_json_with(
-            &format!("/api/admin/channels/{dingtalk_id}/rotate"),
+            &format!("/api/channels/{dingtalk_id}/rotate"),
             &json!({}),
             &auth
         )
@@ -1096,7 +1087,7 @@ async fn channel_crud_rotate_and_secret() {
     let github = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": "github", "bot_profile_id": bot_id}),
             &auth
         )
@@ -1125,7 +1116,7 @@ async fn channel_crud_rotate_and_secret() {
     let github_rotated = send!(
         app,
         post_json_with(
-            &format!("/api/admin/channels/{github_id}/rotate"),
+            &format!("/api/channels/{github_id}/rotate"),
             &json!({}),
             &auth
         )
@@ -1141,7 +1132,7 @@ async fn channel_crud_rotate_and_secret() {
     let bad_hook_type = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": "slack", "bot_profile_id": bot_id}),
             &auth
         )
@@ -1152,7 +1143,7 @@ async fn channel_crud_rotate_and_secret() {
     let too_long_source = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({
                 "hook_type": "dingtalk",
                 "push_source": "x".repeat(65),
@@ -1169,7 +1160,7 @@ async fn channel_crud_rotate_and_secret() {
     let foreign_create = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": "dingtalk", "bot_profile_id": bot_id}),
             &other_auth
         )
@@ -1180,7 +1171,7 @@ async fn channel_crud_rotate_and_secret() {
     let foreign_patch = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/channels/{dingtalk_id}"),
+            &format!("/api/channels/{dingtalk_id}"),
             &json!({"enabled": true}),
             &other_auth
         )
@@ -1190,13 +1181,13 @@ async fn channel_crud_rotate_and_secret() {
 
     let deleted = send!(
         app,
-        delete_with(&format!("/api/admin/channels/{dingtalk_id}"), &auth)
+        delete_with(&format!("/api/channels/{dingtalk_id}"), &auth)
     );
     assert_eq!(
         assert_status!(deleted, StatusCode::OK).json(),
         json!({"ok": true})
     );
-    let list = send!(app, get_with("/api/admin/channels", &auth));
+    let list = send!(app, get_with("/api/channels", &auth));
     let rows = list.json();
     assert!(
         rows.as_array()
@@ -1209,7 +1200,7 @@ async fn channel_crud_rotate_and_secret() {
 // ------------------------------------------------------------------------- 插件
 
 #[actix_web::test]
-async fn plugins_list_and_toggle_are_super_admin_only() {
+async fn plugin_metadata_is_user_readable_and_toggle_super_admin_only() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1220,7 +1211,11 @@ async fn plugins_list_and_toggle_are_super_admin_only() {
         .await
         .expect("重置插件状态失败");
 
-    let list = send!(app, get_with("/api/admin/plugins", &cookies(&user_token)));
+    // /api/admin/* 一律要求超管；普通用户从 /api/plugins 读取元数据。
+    let denied_list = send!(app, get_with("/api/admin/plugins", &cookies(&user_token)));
+    assert_status!(denied_list, StatusCode::FORBIDDEN);
+
+    let list = send!(app, get_with("/api/plugins", &cookies(&user_token)));
     let list = assert_status!(list, StatusCode::OK).json();
     let rows = list.as_array().expect("插件列表必须是数组");
     // 自定义插件由独立接口管理；这里只断言内置插件数量，避免受其它用例残留影响。
@@ -1229,6 +1224,11 @@ async fn plugins_list_and_toggle_are_super_admin_only() {
             .filter(|row| row["source"] == json!("builtin"))
             .count(),
         4
+    );
+    // 普通用户看不到全站通道数；该用户没有通道，所有计数应为 0。
+    assert!(
+        rows.iter().all(|row| row["channel_count"] == json!(0)),
+        "普通用户插件列表不应暴露全站通道数"
     );
 
     let feishu = rows
@@ -1282,7 +1282,7 @@ async fn plugins_list_and_toggle_are_super_admin_only() {
     let bot = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "插件机器人", "qq_appid": "1", "qq_app_secret": "s"}),
             &cookies(&admin_token)
         )
@@ -1294,7 +1294,7 @@ async fn plugins_list_and_toggle_are_super_admin_only() {
     let blocked = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": "feishu", "bot_profile_id": bot_id}),
             &cookies(&admin_token)
         )
@@ -1455,7 +1455,7 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     let bot = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "自定义机器人", "qq_appid": "1", "qq_app_secret": "s"}),
             &auth
         )
@@ -1466,7 +1466,7 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     let channel = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": plugin_id, "bot_profile_id": bot_id}),
             &auth
         )
@@ -1619,7 +1619,7 @@ async fn logs_pagination_and_filters() {
     }
 
     // 默认分页。
-    let first = send!(app, get_with("/api/admin/logs", &auth));
+    let first = send!(app, get_with("/api/logs", &auth));
     let first = assert_status!(first, StatusCode::OK).json();
     assert_eq!(first["total"], json!(25));
     assert_eq!(first["page"], json!(1));
@@ -1638,17 +1638,17 @@ async fn logs_pagination_and_filters() {
     assert_eq!(first_item["duration_ms"], json!(12.5));
 
     // 分页边界。
-    let page_two = send!(app, get_with("/api/admin/logs?page=2&page_size=10", &auth));
+    let page_two = send!(app, get_with("/api/logs?page=2&page_size=10", &auth));
     let page_two = assert_status!(page_two, StatusCode::OK).json();
     assert_eq!(page_two["page"], json!(2));
     assert_eq!(page_two["page_size"], json!(10));
     assert_eq!(page_two["items"].as_array().unwrap().len(), 10);
-    let page_three = send!(app, get_with("/api/admin/logs?page=3&page_size=10", &auth));
+    let page_three = send!(app, get_with("/api/logs?page=3&page_size=10", &auth));
     let page_three = assert_status!(page_three, StatusCode::OK).json();
     assert_eq!(page_three["items"].as_array().unwrap().len(), 5);
 
     // 钩子类型、状态、关键词过滤。
-    let dingtalk = send!(app, get_with("/api/admin/logs?hook_type=dingtalk", &auth));
+    let dingtalk = send!(app, get_with("/api/logs?hook_type=dingtalk", &auth));
     let dingtalk = assert_status!(dingtalk, StatusCode::OK).json();
     assert_eq!(dingtalk["total"], json!(13));
     assert!(
@@ -1659,21 +1659,21 @@ async fn logs_pagination_and_filters() {
             .all(|row| row["hook_type"] == json!("dingtalk"))
     );
 
-    let failed = send!(app, get_with("/api/admin/logs?status=failed", &auth));
+    let failed = send!(app, get_with("/api/logs?status=failed", &auth));
     let failed = assert_status!(failed, StatusCode::OK).json();
     assert_eq!(failed["total"], json!(12));
     assert_eq!(failed["items"][0]["error_code"], json!("50012"));
 
     let keyword_rows = send!(
         app,
-        get_with(&format!("/api/admin/logs?keyword={keyword}"), &auth)
+        get_with(&format!("/api/logs?keyword={keyword}"), &auth)
     );
     let keyword_rows = assert_status!(keyword_rows, StatusCode::OK).json();
     assert_eq!(keyword_rows["total"], json!(5));
 
     let combined = send!(
         app,
-        get_with("/api/admin/logs?hook_type=wecom&status=failed", &auth)
+        get_with("/api/logs?hook_type=wecom&status=failed", &auth)
     );
     let combined = assert_status!(combined, StatusCode::OK).json();
     assert_eq!(combined["total"], json!(12));
@@ -1686,7 +1686,7 @@ async fn logs_pagination_and_filters() {
         "page_size=201",
         "page_size=abc",
     ] {
-        let reply = send!(app, get_with(&format!("/api/admin/logs?{query}"), &auth));
+        let reply = send!(app, get_with(&format!("/api/logs?{query}"), &auth));
         let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!reply.detail().is_empty(), "{query}");
     }
@@ -1696,7 +1696,7 @@ async fn logs_pagination_and_filters() {
     let super_rows = send!(
         app,
         get_with(
-            &format!("/api/admin/logs?keyword={keyword}"),
+            &format!("/api/logs?keyword={keyword}"),
             &cookies(&admin_token)
         )
     );
@@ -1705,10 +1705,7 @@ async fn logs_pagination_and_filters() {
 
     // 详情：本人可读，他人 404。
     let detail_id = ids[7];
-    let detail = send!(
-        app,
-        get_with(&format!("/api/admin/logs/{detail_id}"), &auth)
-    );
+    let detail = send!(app, get_with(&format!("/api/logs/{detail_id}"), &auth));
     let detail = assert_status!(detail, StatusCode::OK).json();
     assert_eq!(detail["id"], json!(detail_id));
     assert_eq!(detail["owner_email"], json!(owner.email));
@@ -1719,15 +1716,12 @@ async fn logs_pagination_and_filters() {
 
     let foreign = send!(
         app,
-        get_with(
-            &format!("/api/admin/logs/{detail_id}"),
-            &cookies(&other_token)
-        )
+        get_with(&format!("/api/logs/{detail_id}"), &cookies(&other_token))
     );
     let foreign = assert_status!(foreign, StatusCode::NOT_FOUND);
     assert_eq!(foreign.detail(), "日志不存在");
 
-    let ghost = send!(app, get_with("/api/admin/logs/999999999", &auth));
+    let ghost = send!(app, get_with("/api/logs/999999999", &auth));
     let ghost = assert_status!(ghost, StatusCode::NOT_FOUND);
     assert_eq!(ghost.detail(), "日志不存在");
 
@@ -1743,10 +1737,10 @@ async fn logs_pagination_and_filters() {
         now,
     )
     .await;
-    let own = send!(app, get_with("/api/admin/logs", &auth));
+    let own = send!(app, get_with("/api/logs", &auth));
     let own = assert_status!(own, StatusCode::OK).json();
     assert_eq!(own["total"], json!(25));
-    let other_scope = send!(app, get_with("/api/admin/logs", &cookies(&other_token)));
+    let other_scope = send!(app, get_with("/api/logs", &cookies(&other_token)));
     let other_scope = assert_status!(other_scope, StatusCode::OK).json();
     assert_eq!(other_scope["total"], json!(1));
 }
@@ -1876,10 +1870,7 @@ async fn users_list_and_patch() {
         )
     );
     assert_status!(disable, StatusCode::OK);
-    let blocked = send!(
-        app,
-        get_with("/api/admin/bot-profiles", &cookies(&target_token))
-    );
+    let blocked = send!(app, get_with("/api/bot-profiles", &cookies(&target_token)));
     let blocked = assert_status!(blocked, StatusCode::FORBIDDEN);
     assert_eq!(blocked.detail(), "账号已停用");
 }
@@ -2502,7 +2493,7 @@ async fn settings_public_base_url_applies_immediately() {
     let bot = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({"name": "x", "qq_appid": "1", "qq_app_secret": "s"}),
             &user_auth
         )
@@ -2513,7 +2504,7 @@ async fn settings_public_base_url_applies_immediately() {
     let channel = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": "dingtalk", "bot_profile_id": bot_id}),
             &user_auth
         )
@@ -2522,7 +2513,7 @@ async fn settings_public_base_url_applies_immediately() {
     let github = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({"hook_type": "github", "bot_profile_id": bot_id}),
             &user_auth
         )
@@ -2530,7 +2521,7 @@ async fn settings_public_base_url_applies_immediately() {
     let github = assert_status!(github, StatusCode::CREATED).json();
     let github_token = github["webhook_token"].as_str().unwrap().to_string();
 
-    let channels = send!(app, get_with("/api/admin/channels", &user_auth));
+    let channels = send!(app, get_with("/api/channels", &user_auth));
     let channels = assert_status!(channels, StatusCode::OK).json();
     let rows = channels.as_array().unwrap();
     assert_eq!(rows.len(), 2);
@@ -2677,7 +2668,7 @@ async fn stats_today_follows_timezone_and_trend() {
     )
     .await;
 
-    let stats = send!(app, get_with("/api/admin/stats", &auth));
+    let stats = send!(app, get_with("/api/stats", &auth));
     let stats = assert_status!(stats, StatusCode::OK).json();
     assert_eq!(stats["scope"], json!("mine"));
     assert_eq!(stats["today"]["total"], json!(2));
@@ -2738,7 +2729,7 @@ async fn stats_today_follows_timezone_and_trend() {
     assert!(before > 0 && after_success > 0);
 
     let (_admin, admin_token) = make_admin(&fixture, "statsadmin").await;
-    let all = send!(app, get_with("/api/admin/stats", &cookies(&admin_token)));
+    let all = send!(app, get_with("/api/stats", &cookies(&admin_token)));
     let all = assert_status!(all, StatusCode::OK).json();
     assert_eq!(all["scope"], json!("all"));
     assert!(all["today"]["total"].as_i64().unwrap() >= 2);
@@ -2914,7 +2905,7 @@ async fn admin_input_limits_reject_oversize_fields() {
     let bot = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "Limit Bot",
                 "qq_appid": format!("limit-{}", fixture.prefix),
@@ -2929,7 +2920,7 @@ async fn admin_input_limits_reject_oversize_fields() {
     let channel = send!(
         app,
         post_json_with(
-            "/api/admin/channels",
+            "/api/channels",
             &json!({
                 "hook_type": "github",
                 "bot_profile_id": bot_id,
@@ -2948,7 +2939,7 @@ async fn admin_input_limits_reject_oversize_fields() {
     let empty_name = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/bot-profiles/{bot_id}"),
+            &format!("/api/bot-profiles/{bot_id}"),
             &json!({"name": ""}),
             &auth
         )

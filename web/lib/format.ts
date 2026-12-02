@@ -35,3 +35,10 @@ export const STATUS_COLORS: Record<string, "success" | "danger" | "warning" | "d
   failed: "danger",
   partial: "warning",
 };
+
+/** 推送状态映射到 shadcn Badge 的 variant。 */
+export const STATUS_VARIANTS: Record<string, "default" | "destructive" | "secondary" | "outline"> = {
+  success: "default",
+  failed: "destructive",
+  partial: "secondary",
+};

@@ -20,16 +20,10 @@ import {
   FieldTitle,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { ErrorAlert, PageHeader, SuccessAlert } from "@/components/ui";
+import { PageState } from "@/components/page-state";
+import { SelectField } from "@/components/select-field";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import type { SettingItem, SystemSettings } from "@/lib/types";
@@ -134,10 +128,14 @@ export default function SettingsPage() {
           className="rounded-2xl border bg-muted/20 p-3"
         >
           <FieldContent>
-            <FieldTitle>{item.label}</FieldTitle>
-            <FieldDescription className="text-sm">{item.description}</FieldDescription>
+            <FieldTitle id={`setting-${item.key}-label`}>{item.label}</FieldTitle>
+            <FieldDescription className="text-sm" id={`setting-${item.key}-description`}>
+              {item.description}
+            </FieldDescription>
           </FieldContent>
           <Switch
+            aria-describedby={`setting-${item.key}-description`}
+            aria-labelledby={`setting-${item.key}-label`}
             checked={Boolean(value)}
             id={`setting-${item.key}`}
             onCheckedChange={(checked) => update(item.key, checked)}
@@ -146,73 +144,61 @@ export default function SettingsPage() {
       );
     }
 
+    if (item.key === "timezone") {
+      return (
+        <SelectField
+          key={item.key}
+          description={item.description}
+          id={`setting-${item.key}`}
+          label={item.label}
+          options={timezoneItems}
+          value={String(value ?? "")}
+          onChange={(next) => update(item.key, next)}
+        />
+      );
+    }
+
+    if (item.kind === "select") {
+      return (
+        <SelectField
+          key={item.key}
+          description={item.description}
+          id={`setting-${item.key}`}
+          label={item.label}
+          options={item.options.map((option) => ({ value: option, label: option }))}
+          value={String(value ?? "")}
+          onChange={(next) => update(item.key, next)}
+        />
+      );
+    }
+
     return (
       <Field key={item.key} className="gap-2">
         <FieldLabel htmlFor={`setting-${item.key}`}>{item.label}</FieldLabel>
-        {item.key === "timezone" ? (
-          <Select
-            items={timezoneItems}
-            value={String(value ?? "")}
-            onValueChange={(next) => update(item.key, String(next))}
-          >
-            <SelectTrigger className="w-full" id={`setting-${item.key}`}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {timezoneItems.map((option) => (
-                  <SelectItem key={option.value} value={option.value}>
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        ) : item.kind === "select" ? (
-          <Select
-            items={item.options.map((option) => ({ value: option, label: option }))}
-            value={String(value ?? "")}
-            onValueChange={(next) => update(item.key, String(next))}
-          >
-            <SelectTrigger className="w-full" id={`setting-${item.key}`}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {item.options.map((option) => (
-                  <SelectItem key={option} value={option}>
-                    {option}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        ) : (
-          <Input
-            id={`setting-${item.key}`}
-            max={item.maximum ?? undefined}
-            min={item.minimum ?? undefined}
-            placeholder={
-              item.secret
-                ? item.has_value
-                  ? "已设置，留空保持不变"
-                  : "未设置"
-                : undefined
-            }
-            step={item.kind === "float" ? "0.01" : item.kind === "int" ? "1" : undefined}
-            type={
-              item.secret
-                ? "password"
-                : item.kind === "float" || item.kind === "int"
-                  ? "number"
-                  : item.key === "public_base_url"
-                    ? "url"
-                    : "text"
-            }
-            value={String(value ?? "")}
-            onChange={(event) => update(item.key, event.target.value)}
-          />
-        )}
+        <Input
+          id={`setting-${item.key}`}
+          max={item.maximum ?? undefined}
+          min={item.minimum ?? undefined}
+          placeholder={
+            item.secret
+              ? item.has_value
+                ? "已设置，留空保持不变"
+                : "未设置"
+              : undefined
+          }
+          step={item.kind === "float" ? "0.01" : item.kind === "int" ? "1" : undefined}
+          type={
+            item.secret
+              ? "password"
+              : item.kind === "float" || item.kind === "int"
+                ? "number"
+                : item.key === "public_base_url"
+                  ? "url"
+                  : "text"
+          }
+          value={String(value ?? "")}
+          onChange={(event) => update(item.key, event.target.value)}
+        />
         <FieldDescription className="text-sm">{item.description}</FieldDescription>
       </Field>
     );
@@ -232,13 +218,15 @@ export default function SettingsPage() {
       <ErrorAlert message={error ?? settings.error} />
       <SuccessAlert message={notice} />
 
-      {!settings.data ? (
-        <p className="py-10 text-center text-sm text-muted-foreground">
-          {settings.loading ? "正在读取系统设置…" : "暂无设置数据"}
-        </p>
-      ) : (
-        <div className="columns-1 gap-4 xl:columns-2">
-          {settings.data.groups.map((group) => (
+      <PageState
+        empty={!settings.data}
+        emptyText="暂无设置数据"
+        loading={settings.loading}
+        loadingText="正在读取系统设置…"
+      >
+        {settings.data ? (
+          <div className="columns-1 gap-4 xl:columns-2">
+            {settings.data.groups.map((group) => (
             <Card key={group.name} size="sm" className="mb-4 break-inside-avoid">
               <CardHeader>
                 <CardTitle>{group.name}</CardTitle>
@@ -252,9 +240,10 @@ export default function SettingsPage() {
                 </FieldGroup>
               </CardContent>
             </Card>
-          ))}
-        </div>
-      )}
+            ))}
+          </div>
+        ) : null}
+      </PageState>
 
       <Alert className="mt-4">
         <AlertTitle>仍由环境变量提供</AlertTitle>

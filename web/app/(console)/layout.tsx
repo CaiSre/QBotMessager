@@ -17,10 +17,12 @@ import {
 } from "lucide-react";
 
 import { ThemeToggle } from "@/components/theme-toggle";
+import { ErrorAlert } from "@/components/ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { api, isUnauthorized, messageOf } from "@/lib/api";
 import { MeProvider, isSuperAdmin } from "@/lib/me";
+import { clearApiCache } from "@/lib/swr";
 import { ROLE_LABELS, type Me } from "@/lib/types";
 
 const NAV = [
@@ -44,6 +46,8 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const load = useCallback(async () => {
     setError(null);
@@ -63,11 +67,21 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
   }, [load]);
 
   async function logout() {
+    setLogoutError(null);
+    setLoggingOut(true);
     try {
       await api("/api/auth/logout", { method: "POST" });
-    } catch {
-      // 忽略退出失败，本地仍跳回登录页
+    } catch (err) {
+      // 会话已失效等价于登出成功；其它失败必须提示，不能静默跳转。
+      if (!isUnauthorized(err)) {
+        setLogoutError(`退出登录失败：${messageOf(err)}`);
+        setLoggingOut(false);
+        // 失败也清一次缓存，避免共享浏览器残留上一账号的列表数据。
+        await clearApiCache();
+        return;
+      }
     }
+    await clearApiCache();
     router.replace("/login");
   }
 
@@ -132,14 +146,17 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
               <p className="truncate text-sm font-medium">{me.name || me.email}</p>
               <p className="truncate text-sm text-muted-foreground">{me.email}</p>
             </div>
-            <Button variant="outline" onClick={logout}>
-              退出登录
+            <Button disabled={loggingOut} variant="outline" onClick={() => void logout()}>
+              {loggingOut ? "退出中…" : "退出登录"}
             </Button>
           </div>
         </aside>
 
         <main className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-8 lg:py-8">
-          <div className="mx-auto w-full max-w-[1400px]">{children}</div>
+          <div className="mx-auto w-full max-w-[1400px]">
+            <ErrorAlert message={logoutError} />
+            {children}
+          </div>
         </main>
       </div>
     </MeProvider>

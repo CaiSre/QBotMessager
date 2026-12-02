@@ -18,24 +18,6 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Pagination,
-  PaginationContent,
-  PaginationEllipsis,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from "@/components/ui/pagination";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import {
   Table,
   TableBody,
@@ -44,84 +26,31 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
-import { STATUS_LABELS, formatDateTime, truncate } from "@/lib/format";
+import { PageHeader } from "@/components/ui";
+import { ListPagination } from "@/components/pagination";
+import { PageState } from "@/components/page-state";
+import { SelectField, type SelectOption } from "@/components/select-field";
+import { STATUS_LABELS, STATUS_VARIANTS, formatDateTime, truncate } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
-import { HOOK_TYPE_LABELS, type LogPage, type HookType, type PushLog } from "@/lib/types";
+import { HOOK_TYPE_LABELS, hookTypeLabel, type LogPage, type PushLog } from "@/lib/types";
 
 const PAGE_SIZE = 20;
 
-const HOOK_TYPE_OPTIONS: { id: string; label: string }[] = [
-  { id: "all", label: "全部钩子类型" },
-  { id: "dingtalk", label: HOOK_TYPE_LABELS.dingtalk },
-  { id: "wecom", label: HOOK_TYPE_LABELS.wecom },
-  { id: "feishu", label: HOOK_TYPE_LABELS.feishu },
-  { id: "github", label: HOOK_TYPE_LABELS.github },
+const HOOK_TYPE_OPTIONS: SelectOption[] = [
+  { value: "all", label: "全部钩子类型" },
+  { value: "dingtalk", label: HOOK_TYPE_LABELS.dingtalk },
+  { value: "wecom", label: HOOK_TYPE_LABELS.wecom },
+  { value: "feishu", label: HOOK_TYPE_LABELS.feishu },
+  { value: "github", label: HOOK_TYPE_LABELS.github },
 ];
 
-const STATUS_OPTIONS = [
-  { id: "all", label: "全部状态" },
-  { id: "success", label: "成功" },
-  { id: "partial", label: "部分成功" },
-  { id: "failed", label: "失败" },
+const STATUS_OPTIONS: SelectOption[] = [
+  { value: "all", label: "全部状态" },
+  { value: "success", label: "成功" },
+  { value: "partial", label: "部分成功" },
+  { value: "failed", label: "失败" },
 ];
-
-function FilterSelect({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  options: { id: string; label: string }[];
-  onChange: (value: string) => void;
-}) {
-  const items = options.map((option) => ({ label: option.label, value: option.id }));
-  return (
-    <div className="flex flex-col gap-2">
-      <Label>{label}</Label>
-      <Select
-        items={items}
-        value={value}
-        onValueChange={(next) => onChange(String(next))}
-      >
-        <SelectTrigger className="w-full">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent alignItemWithTrigger={false}>
-          <SelectGroup>
-            {items.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
-    </div>
-  );
-}
-
-const STATUS_VARIANTS: Record<string, "default" | "destructive" | "secondary" | "outline"> = {
-  success: "default",
-  failed: "destructive",
-  partial: "secondary",
-};
-
-/** 最多 7 个页码位，超出部分用省略号折叠。 */
-function pageWindow(current: number, total: number): (number | "gap-start" | "gap-end")[] {
-  if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1);
-  const start = Math.max(2, Math.min(current - 1, total - 3));
-  const end = Math.min(total - 1, Math.max(current + 1, 4));
-  const items: (number | "gap-start" | "gap-end")[] = [1];
-  if (start > 2) items.push("gap-start");
-  for (let value = start; value <= end; value += 1) items.push(value);
-  if (end < total - 1) items.push("gap-end");
-  items.push(total);
-  return items;
-}
 
 export default function LogsPage() {
   const me = useMe();
@@ -138,12 +67,11 @@ export default function LogsPage() {
     if (hookType !== "all") params.set("hook_type", hookType);
     if (status !== "all") params.set("status", status);
     if (appliedKeyword) params.set("keyword", appliedKeyword);
-    return `/api/admin/logs?${params.toString()}`;
+    return `/api/logs?${params.toString()}`;
   }, [page, hookType, status, appliedKeyword]);
 
   const { data, error, loading } = useApi<LogPage>(query);
 
-  const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
   const currentPage = data?.page ?? page;
 
   function applyFilters() {
@@ -151,21 +79,16 @@ export default function LogsPage() {
     setPage(1);
   }
 
-  function goTo(next: number) {
-    if (next < 1 || next > totalPages || next === page) return;
-    setPage(next);
-  }
-
   return (
     <div className="flex flex-col lg:h-[calc(100dvh-4rem)]">
       <PageHeader title="推送日志" description="记录每一次 Webhook 转换与 QQ 推送的结果" />
-      <ErrorAlert message={error} />
 
       <Card className="mb-4 shrink-0" size="sm">
         <CardContent>
           <div className="flex flex-row flex-wrap items-end gap-4">
             <div className="w-44">
-              <FilterSelect
+              <SelectField
+                id="log-hook-type"
                 label="钩子类型"
                 options={HOOK_TYPE_OPTIONS}
                 value={hookType}
@@ -176,7 +99,8 @@ export default function LogsPage() {
               />
             </div>
             <div className="w-44">
-              <FilterSelect
+              <SelectField
+                id="log-status"
                 label="状态"
                 options={STATUS_OPTIONS}
                 value={status}
@@ -213,14 +137,14 @@ export default function LogsPage() {
         </CardHeader>
         <CardContent className="flex min-h-0 flex-1 flex-col">
           <div className="min-h-0 flex-1 overflow-auto max-lg:max-h-[60dvh]">
-            {loading && !data ? (
-              <p className="py-6 text-sm text-muted-foreground">加载中…</p>
-            ) : null}
-            {data && data.items.length === 0 ? (
-              <EmptyHint>没有符合条件的日志</EmptyHint>
-            ) : null}
-            {data && data.items.length > 0 ? (
-              <Table containerClassName="overflow-visible">
+            <PageState
+              empty={Boolean(data && data.items.length === 0)}
+              emptyText="没有符合条件的日志"
+              error={error}
+              loading={loading}
+            >
+              {data && data.items.length > 0 ? (
+                <Table containerClassName="overflow-visible">
                 <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
                     <TableHead>时间</TableHead>
@@ -243,7 +167,7 @@ export default function LogsPage() {
                         </TableCell>
                       ) : null}
                       <TableCell>
-                        {HOOK_TYPE_LABELS[row.hook_type as HookType] ?? row.hook_type}
+                        {hookTypeLabel(row.hook_type)}
                       </TableCell>
                       <TableCell>
                         <span className="text-sm">{row.push_source || "—"}</span>
@@ -272,65 +196,16 @@ export default function LogsPage() {
                   ))}
                 </TableBody>
               </Table>
-            ) : null}
+              ) : null}
+            </PageState>
           </div>
 
-          <div className="mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-muted-foreground">
-              共 {data?.total ?? 0} 条 · 第 {currentPage} / {totalPages} 页
-            </p>
-            <Pagination className="mx-0 w-auto">
-              <PaginationContent>
-                <PaginationItem>
-                  <PaginationPrevious
-                    aria-disabled={page <= 1}
-                    aria-label="上一页"
-                    className={page <= 1 ? "pointer-events-none opacity-50" : undefined}
-                    href="#"
-                    text="上一页"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      goTo(page - 1);
-                    }}
-                  />
-                </PaginationItem>
-                {pageWindow(currentPage, totalPages).map((item) =>
-                  typeof item === "number" ? (
-                    <PaginationItem key={item}>
-                      <PaginationLink
-                        aria-label={`第 ${item} 页`}
-                        href="#"
-                        isActive={item === currentPage}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          goTo(item);
-                        }}
-                      >
-                        {item}
-                      </PaginationLink>
-                    </PaginationItem>
-                  ) : (
-                    <PaginationItem key={item}>
-                      <PaginationEllipsis />
-                    </PaginationItem>
-                  ),
-                )}
-                <PaginationItem>
-                  <PaginationNext
-                    aria-disabled={page >= totalPages}
-                    aria-label="下一页"
-                    className={page >= totalPages ? "pointer-events-none opacity-50" : undefined}
-                    href="#"
-                    text="下一页"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      goTo(page + 1);
-                    }}
-                  />
-                </PaginationItem>
-              </PaginationContent>
-            </Pagination>
-          </div>
+          <ListPagination
+            page={currentPage}
+            pageSize={data?.page_size ?? PAGE_SIZE}
+            total={data?.total ?? 0}
+            onPageChange={setPage}
+          />
         </CardContent>
       </Card>
 
@@ -345,7 +220,7 @@ export default function LogsPage() {
                 <dt className="text-muted-foreground">时间</dt>
                 <dd>{formatDateTime(detail.created_at)}</dd>
                 <dt className="text-muted-foreground">钩子类型</dt>
-                <dd>{HOOK_TYPE_LABELS[detail.hook_type] ?? detail.hook_type}</dd>
+                <dd>{hookTypeLabel(detail.hook_type)}</dd>
                 <dt className="text-muted-foreground">推送来源</dt>
                 <dd>{detail.push_source || "—"}</dd>
                 <dt className="text-muted-foreground">来源类型</dt>

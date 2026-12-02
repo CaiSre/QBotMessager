@@ -1,6 +1,9 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+// 本文件是业务级复合组件（页头、提示、确认框等）；`components/ui/` 目录
+// 存放 shadcn 基础原语。两者命名并存是有意为之，不要互相合并。
+
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CheckIcon, CircleCheckIcon, CopyIcon, TriangleAlertIcon } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -14,7 +17,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 export function PageHeader({
@@ -61,18 +63,17 @@ export function SuccessAlert({ message }: { message: string | null | undefined }
   );
 }
 
-export function EnabledChip({ enabled }: { enabled: boolean }) {
-  return enabled ? (
-    <Badge className="bg-emerald-600/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
-      启用
-    </Badge>
-  ) : (
-    <Badge variant="outline">停用</Badge>
-  );
-}
-
 export function CopyButton({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+
   return (
     <Button
       aria-label="复制"
@@ -83,7 +84,11 @@ export function CopyButton({ value }: { value: string }) {
         try {
           await navigator.clipboard.writeText(value);
           setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
+          if (timer.current) clearTimeout(timer.current);
+          timer.current = setTimeout(() => {
+            setCopied(false);
+            timer.current = null;
+          }, 1500);
         } catch {
           setCopied(false);
         }

@@ -270,13 +270,14 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | | `POST /api/auth/email-code`、`/password/reset` | 发送注册/找回密码验证码、用验证码重置密码；注册发码需邀请码 |
 | | `PATCH /api/auth/me/email`、`POST /api/auth/me/email-code` | 修改邮箱需当前密码与新地址验证码 |
 | | `GET /api/auth/me` | 当前用户信息 |
-| | `GET /api/auth/oauth/{key}/start`、`/callback` | OAuth2 授权码流程；`start?invite_code=` 携带首次建号所需邀请码 |
+| | `POST /api/auth/oauth/{key}/prepare`、`GET /api/auth/oauth/{key}/start`、`/callback` | OAuth2 授权码流程；首次建号邀请码先由 `prepare` 写入短时 HttpOnly Cookie，不出现在 URL |
 | | `GET /api/auth/passkey`、`POST /api/auth/passkey/*` | 通行密钥注册与登录；HTTPS 下临时 Cookie 使用 `__Host-` 前缀 |
-| 管理台 | `/api/admin/bot-profiles`、`/channels` | 资源增删改查（按归属过滤） |
-| | `GET /api/admin/logs`、`/stats` | 推送日志与统计 |
+| 用户资源 | `/api/bot-profiles`、`/api/channels` | 资源增删改查（按归属过滤） |
+| | `GET /api/logs`、`GET /api/stats` | 推送日志与统计（按归属过滤） |
 | | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
 | 超管 | `/api/admin/users`、`/invites`、`/oauth-providers`、`/settings` | 用户、邀请码、OAuth2 与系统设置 |
-| | `GET /api/admin/plugins`、`PATCH /api/admin/plugins/{id}` | 入站插件列表与启停（列表任意登录用户可读，启停仅超管） |
+| 用户资源 | `GET /api/plugins` | 插件元数据（登录可读，供创建通道选择） |
+| 超管 | `GET /api/admin/plugins`、`PATCH /api/admin/plugins/{id}` | 插件列表与启停 |
 
 > 管理接口均需登录会话；普通用户只能访问本人资源，超管专属接口对其他角色返回 403。
 
@@ -286,7 +287,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 
 ```bash
 cd backend
-export MYSQL_URL="mysql://qbotmessager:${MYSQL_PASSWORD}@localhost:3306/qbotmessager"
+export MYSQL_URL="mysql://qbotmessager:${MYSQL_PASSWORD}@<容器IP>:3306/qbotmessager"
 export STATIC_DIR=../web/out
 cargo run
 ```
@@ -315,7 +316,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。本地默认连接 `127.0.0.1:13306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
+集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。本地连接测试容器时使用 `<容器IP>:3306`；也可通过 `MYSQL_URL` 覆盖，单套件运行时设为对应库即可（如 `cargo test --test bootstrap_it`）。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
 
 ```bash
 cd web

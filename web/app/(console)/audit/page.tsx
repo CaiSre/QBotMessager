@@ -19,15 +19,6 @@ import {
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import {
-  Pagination,
-  PaginationContent,
-  PaginationEllipsis,
-  PaginationItem,
-  PaginationLink,
-  PaginationNext,
-  PaginationPrevious,
-} from "@/components/ui/pagination";
-import {
   Table,
   TableBody,
   TableCell,
@@ -35,25 +26,14 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
+import { PageHeader } from "@/components/ui";
+import { ListPagination } from "@/components/pagination";
+import { PageState } from "@/components/page-state";
 import { formatDateTime, truncate } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import type { AuditLog, AuditPage } from "@/lib/types";
 
 const PAGE_SIZE = 50;
-
-/** 最多 7 个页码位，超出部分用省略号折叠。 */
-function pageWindow(current: number, total: number): (number | "gap-start" | "gap-end")[] {
-  if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1);
-  const start = Math.max(2, Math.min(current - 1, total - 3));
-  const end = Math.min(total - 1, Math.max(current + 1, 4));
-  const items: (number | "gap-start" | "gap-end")[] = [1];
-  if (start > 2) items.push("gap-start");
-  for (let value = start; value <= end; value += 1) items.push(value);
-  if (end < total - 1) items.push("gap-end");
-  items.push(total);
-  return items;
-}
 
 function detailText(detail: unknown): string {
   if (detail == null) return "—";
@@ -82,17 +62,11 @@ export default function AuditPage() {
   }, [page, applied]);
 
   const { data, error, loading } = useApi<AuditPage>(query);
-  const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
   const currentPage = data?.page ?? page;
 
   function applyFilters() {
     setApplied({ action: action.trim(), actorId: actorId.trim(), keyword: keyword.trim() });
     setPage(1);
-  }
-
-  function goTo(next: number) {
-    if (next < 1 || next > totalPages || next === page) return;
-    setPage(next);
   }
 
   return (
@@ -101,7 +75,6 @@ export default function AuditPage() {
         title="审计日志"
         description="管理操作与认证敏感事件；仅超级管理员可见"
       />
-      <ErrorAlert message={error} />
 
       <Card className="mb-4 shrink-0" size="sm">
         <CardContent>
@@ -162,14 +135,14 @@ export default function AuditPage() {
         </CardHeader>
         <CardContent className="flex min-h-0 flex-1 flex-col">
           <div className="min-h-0 flex-1 overflow-auto max-lg:max-h-[60dvh]">
-            {loading && !data ? (
-              <p className="py-6 text-sm text-muted-foreground">加载中…</p>
-            ) : null}
-            {data && data.items.length === 0 ? (
-              <EmptyHint>没有符合条件的审计记录</EmptyHint>
-            ) : null}
-            {data && data.items.length > 0 ? (
-              <Table containerClassName="overflow-visible">
+            <PageState
+              empty={Boolean(data && data.items.length === 0)}
+              emptyText="没有符合条件的审计记录"
+              error={error}
+              loading={loading}
+            >
+              {data && data.items.length > 0 ? (
+                <Table containerClassName="overflow-visible">
                 <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
                     <TableHead>时间</TableHead>
@@ -214,65 +187,16 @@ export default function AuditPage() {
                   ))}
                 </TableBody>
               </Table>
-            ) : null}
+              ) : null}
+            </PageState>
           </div>
 
-          <div className="mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-muted-foreground">
-              共 {data?.total ?? 0} 条 · 第 {currentPage} / {totalPages} 页
-            </p>
-            <Pagination className="mx-0 w-auto">
-              <PaginationContent>
-                <PaginationItem>
-                  <PaginationPrevious
-                    aria-disabled={page <= 1}
-                    aria-label="上一页"
-                    className={page <= 1 ? "pointer-events-none opacity-50" : undefined}
-                    href="#"
-                    text="上一页"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      goTo(page - 1);
-                    }}
-                  />
-                </PaginationItem>
-                {pageWindow(currentPage, totalPages).map((item) =>
-                  typeof item === "number" ? (
-                    <PaginationItem key={item}>
-                      <PaginationLink
-                        aria-label={`第 ${item} 页`}
-                        href="#"
-                        isActive={item === currentPage}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          goTo(item);
-                        }}
-                      >
-                        {item}
-                      </PaginationLink>
-                    </PaginationItem>
-                  ) : (
-                    <PaginationItem key={item}>
-                      <PaginationEllipsis />
-                    </PaginationItem>
-                  ),
-                )}
-                <PaginationItem>
-                  <PaginationNext
-                    aria-disabled={page >= totalPages}
-                    aria-label="下一页"
-                    className={page >= totalPages ? "pointer-events-none opacity-50" : undefined}
-                    href="#"
-                    text="下一页"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      goTo(page + 1);
-                    }}
-                  />
-                </PaginationItem>
-              </PaginationContent>
-            </Pagination>
-          </div>
+          <ListPagination
+            page={currentPage}
+            pageSize={data?.page_size ?? PAGE_SIZE}
+            total={data?.total ?? 0}
+            onPageChange={setPage}
+          />
         </CardContent>
       </Card>
 

@@ -967,6 +967,25 @@ pub mod plugins {
         Ok(rows.into_iter().collect())
     }
 
+    /// 指定用户拥有的通道数；用于普通用户的插件列表，避免泄露全站统计。
+    pub async fn channel_counts_for_owner<'e, E>(
+        executor: E,
+        owner_user_id: i64,
+    ) -> Result<HashMap<String, i64>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT c.hook_type, COUNT(*) FROM channels c \
+             JOIN bot_profiles b ON b.id = c.bot_profile_id \
+             WHERE b.owner_user_id = ? GROUP BY c.hook_type",
+        )
+        .bind(owner_user_id)
+        .fetch_all(executor)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// 安装自定义插件；`source` 固定为 `custom`，已存在时不覆盖启停状态。
     pub async fn insert_custom_if_missing<'e, E>(
         executor: E,
