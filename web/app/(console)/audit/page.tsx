@@ -26,11 +26,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { PageHeader } from "@/components/ui";
+import { EmptyHint, PageHeader } from "@/components/ui";
 import { ListPagination } from "@/components/pagination";
 import { PageState } from "@/components/page-state";
 import { formatDateTime, truncate } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
+import { isSuperAdmin, useMe } from "@/lib/me";
 import type { AuditLog, AuditPage } from "@/lib/types";
 
 const PAGE_SIZE = 50;
@@ -46,6 +47,8 @@ function detailText(detail: unknown): string {
 }
 
 export default function AuditPage() {
+  const me = useMe();
+  const superAdmin = isSuperAdmin(me.role);
   const [action, setAction] = useState("");
   const [actorId, setActorId] = useState("");
   const [keyword, setKeyword] = useState("");
@@ -61,12 +64,24 @@ export default function AuditPage() {
     return `/api/admin/audit?${params.toString()}`;
   }, [page, applied]);
 
-  const { data, error, loading } = useApi<AuditPage>(query);
+  const { data, error, loading } = useApi<AuditPage>(superAdmin ? query : null);
   const currentPage = data?.page ?? page;
 
   function applyFilters() {
     setApplied({ action: action.trim(), actorId: actorId.trim(), keyword: keyword.trim() });
     setPage(1);
+  }
+
+  if (!superAdmin) {
+    return (
+      <div>
+        <PageHeader
+          title="审计日志"
+          description="管理操作与认证敏感事件；仅超级管理员可见"
+        />
+        <EmptyHint>仅超级管理员可访问。</EmptyHint>
+      </div>
+    );
   }
 
   return (

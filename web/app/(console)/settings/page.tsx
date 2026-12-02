@@ -21,11 +21,12 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { ErrorAlert, PageHeader, SuccessAlert } from "@/components/ui";
+import { EmptyHint, ErrorAlert, PageHeader, SuccessAlert } from "@/components/ui";
 import { PageState } from "@/components/page-state";
 import { SelectField } from "@/components/select-field";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
+import { isSuperAdmin, useMe } from "@/lib/me";
 import type { SettingItem, SystemSettings } from "@/lib/types";
 
 type Draft = Record<string, string | number | boolean>;
@@ -43,7 +44,11 @@ const TIMEZONE_SUGGESTIONS = [
 ];
 
 export default function SettingsPage() {
-  const settings = useApi<SystemSettings>("/api/admin/settings");
+  const me = useMe();
+  const superAdmin = isSuperAdmin(me.role);
+  const settings = useApi<SystemSettings>(
+    superAdmin ? "/api/admin/settings" : null,
+  );
   const [draft, setDraft] = useState<Draft>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,6 +81,18 @@ export default function SettingsPage() {
       ...names.map((zone) => ({ value: zone, label: zone })),
     ];
   }, [draft.timezone]);
+
+  if (!superAdmin) {
+    return (
+      <div>
+        <PageHeader
+          title="系统设置"
+          description="非敏感运行配置保存在数据库中，保存后立即生效，无需重启容器"
+        />
+        <EmptyHint>仅超级管理员可访问。</EmptyHint>
+      </div>
+    );
+  }
 
   function update(key: string, value: string | number | boolean) {
     setDraft((previous) => ({ ...previous, [key]: value }));
