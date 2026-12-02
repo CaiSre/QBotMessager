@@ -1137,7 +1137,7 @@ async fn cross_user_resource_isolation() {
     let created = send!(
         app,
         post_json_with(
-            "/api/admin/bot-profiles",
+            "/api/bot-profiles",
             &json!({
                 "name": "Alice Bot",
                 "qq_appid": "123456",
@@ -1152,7 +1152,7 @@ async fn cross_user_resource_isolation() {
 
     let bob_list = send!(
         app,
-        get_with("/api/admin/bot-profiles", &[("sid", bob_token.as_str())])
+        get_with("/api/bot-profiles", &[("sid", bob_token.as_str())])
     );
     let bob_list = assert_status!(bob_list, StatusCode::OK);
     assert_eq!(bob_list.json(), json!([]));
@@ -1160,7 +1160,7 @@ async fn cross_user_resource_isolation() {
     let hijack = send!(
         app,
         patch_json_with(
-            &format!("/api/admin/bot-profiles/{bot_id}"),
+            &format!("/api/bot-profiles/{bot_id}"),
             &json!({"name": "hijacked"}),
             &[("sid", bob_token.as_str())]
         )
@@ -1169,7 +1169,7 @@ async fn cross_user_resource_isolation() {
 
     let alice_list = send!(
         app,
-        get_with("/api/admin/bot-profiles", &[("sid", alice_token.as_str())])
+        get_with("/api/bot-profiles", &[("sid", alice_token.as_str())])
     );
     let alice_list = assert_status!(alice_list, StatusCode::OK);
     let items = alice_list.json();
@@ -2581,6 +2581,100 @@ async fn oauth_state_cookie_validation() {
     let _ = (mismatch, missing_cookie, wrong_provider, no_code);
 
     let _ = handle.stop(true).await;
+}
+
+/// 邀请码通过 prepare 写入 HttpOnly Cookie，不再拼进 start 的跳转 URL。
+#[actix_web::test]
+async fn oauth_prepare_stores_invite_in_cookie_not_url() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "adminprepare").await;
+    let key = format!("{}-prepare", fixture.prefix);
+    let created = create_provider!(
+        app,
+        admin_token,
+        key.clone(),
+        "http://127.0.0.1:9",
+        Value::Bool(false),
+        false
+    );
+    assert_status!(created, StatusCode::CREATED);
+
+    let invite = format!("{}-invite", fixture.prefix);
+    let prepared = send!(
+        app,
+        post_json(
+            &format!("/api/auth/oauth/{key}/prepare"),
+            &json!({"invite_code": &invite})
+        )
+    );
+    let prepared = assert_status!(prepared, StatusCode::OK);
+    let raw = prepared
+        .raw_cookie("oauth_invite_pending")
+        .expect("prepare 必须写入邀请码 Cookie");
+    assert!(raw.contains("HttpOnly"), "{raw}");
+    assert!(raw.contains("Max-Age=600"), "{raw}");
+    assert!(
+        raw.contains(&format!("oauth_invite_pending={invite}")),
+        "{raw}"
+    );
+    let pending = prepared
+        .cookie("oauth_invite_pending")
+        .expect("缺少邀请码 Cookie 值");
+
+    let start = send!(
+        app,
+        get_with(
+            &format!("/api/auth/oauth/{key}/start"),
+            &[("oauth_invite_pending", pending.as_str())]
+        )
+    );
+    let start = assert_status!(start, StatusCode::FOUND);
+    let location = start
+        .headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("start 必须返回 Location")
+        .to_string();
+    assert!(
+        !location.contains("invite_code"),
+        "邀请码不得出现在跳转 URL：{location}"
+    );
+    assert!(
+        !location.contains(&invite),
+        "邀请码不得出现在跳转 URL：{location}"
+    );
+    let flow = state_flow(&location);
+    assert!(!flow.is_empty(), "缺少 flow：{location}");
+    assert_eq!(
+        start.cookie(&format!("oauth_invite_{flow}")).as_deref(),
+        Some(invite.as_str()),
+        "start 应把待消费邀请码转移到本次 flow"
+    );
+    // pending 是一次性凭据，start 消费后立即失效。
+    let cleared = start
+        .raw_cookie("oauth_invite_pending")
+        .expect("start 必须清理 pending Cookie");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+
+    let missing = send!(
+        app,
+        post_json(
+            &format!("/api/auth/oauth/{key}/prepare"),
+            &json!({"invite_code": "x".repeat(65)})
+        )
+    );
+    assert_status!(missing, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let unknown = send!(
+        app,
+        post_json(
+            &format!("/api/auth/oauth/{}-missing/prepare", fixture.prefix),
+            &json!({"invite_code": invite})
+        )
+    );
+    assert_status!(unknown, StatusCode::NOT_FOUND);
 }
 
 #[actix_web::test]

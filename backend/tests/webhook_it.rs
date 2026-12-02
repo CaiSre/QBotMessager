@@ -1230,11 +1230,8 @@ async fn github_rotate_replaces_token_and_secret() {
 
     let rotated = send!(
         app,
-        json_request(
-            &format!("/api/admin/channels/{channel_id}/rotate"),
-            &json!({})
-        )
-        .insert_header((header::COOKIE, format!("sid={session}")))
+        json_request(&format!("/api/channels/{channel_id}/rotate"), &json!({}))
+            .insert_header((header::COOKIE, format!("sid={session}")))
     );
     let rotated = assert_status!(rotated, StatusCode::OK).json();
     let new_token = rotated["webhook_token"]

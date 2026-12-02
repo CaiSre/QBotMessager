@@ -37,7 +37,12 @@ import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { useHighlightedCode } from "@/hooks/use-highlighted-code";
 import { messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { HOOK_TYPE_LABELS, type Channel, type HookType } from "@/lib/types";
+import {
+  HOOK_TYPE_LABELS,
+  hookTypeLabel,
+  type BuiltinHookType,
+  type Channel,
+} from "@/lib/types";
 
 interface MsgTypeDef {
   value: string;
@@ -74,7 +79,7 @@ function CodeSample({ code, language }: { code: string; language: string }) {
   );
 }
 
-const MSG_TYPES: Record<HookType, MsgTypeDef[]> = {
+const MSG_TYPES: Record<BuiltinHookType, MsgTypeDef[]> = {
   dingtalk: [
     { value: "text", label: "文本 text", showAtAll: true },
     { value: "markdown", label: "Markdown", showTitle: true, showAtAll: true },
@@ -121,13 +126,17 @@ const MSG_TYPES: Record<HookType, MsgTypeDef[]> = {
   github: [],
 };
 
-const HOOK_TYPES: HookType[] = ["dingtalk", "wecom", "feishu"];
+const HOOK_TYPES: BuiltinHookType[] = ["dingtalk", "wecom", "feishu"];
+
+function isBuiltinHookType(value: string): value is BuiltinHookType {
+  return HOOK_TYPES.includes(value as BuiltinHookType);
+}
 
 // GitHub 不参与调试页，其消息类型列表为空；兜底常量保证取默认类型时不会越界。
 const FALLBACK_MSG_TYPE: MsgTypeDef = { value: "text", label: "文本 text" };
 
 /** 取该钩子类型的默认消息类型（各列表的首项）。 */
-function defaultMsgType(hookType: HookType): MsgTypeDef {
+function defaultMsgType(hookType: BuiltinHookType): MsgTypeDef {
   return MSG_TYPES[hookType].at(0) ?? FALLBACK_MSG_TYPE;
 }
 
@@ -156,7 +165,7 @@ function prettyBody(text: string): string {
 }
 
 function buildPayload(form: {
-  hookType: HookType;
+  hookType: BuiltinHookType;
   msgType: string;
   title: string;
   content: string;
@@ -214,10 +223,10 @@ function buildPayload(form: {
 }
 
 export default function DebugPage() {
-  const channels = useApi<Channel[]>("/api/admin/channels");
+  const channels = useApi<Channel[]>("/api/channels");
   const channelList = channels.data ?? [];
 
-  const [hookType, setHookType] = useState<HookType>("dingtalk");
+  const [hookType, setHookType] = useState<BuiltinHookType>("dingtalk");
   const [channelId, setChannelId] = useState("");
   const [token, setToken] = useState("");
   const [msgType, setMsgType] = useState("text");
@@ -244,9 +253,10 @@ export default function DebugPage() {
   useEffect(() => {
     if (initialized.current) return;
     const first =
-      channelList.find((item) => HOOK_TYPES.includes(item.hook_type) && item.enabled) ??
-      channelList.find((item) => HOOK_TYPES.includes(item.hook_type));
-    if (!first) return;
+      channelList.find(
+        (item) => isBuiltinHookType(item.hook_type) && item.enabled,
+      ) ?? channelList.find((item) => isBuiltinHookType(item.hook_type));
+    if (!first || !isBuiltinHookType(first.hook_type)) return;
     initialized.current = true;
     setHookType(first.hook_type);
     setChannelId(String(first.id));
@@ -254,10 +264,11 @@ export default function DebugPage() {
   }, [channelList]);
 
   const hookTypeChannels = channelList.filter((item) => item.hook_type === hookType);
+
   const typeDef =
     MSG_TYPES[hookType].find((item) => item.value === msgType) ?? defaultMsgType(hookType);
 
-  function changeHookType(next: HookType) {
+  function changeHookType(next: BuiltinHookType) {
     setHookType(next);
     if (!MSG_TYPES[next].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(next).value);
@@ -270,7 +281,7 @@ export default function DebugPage() {
   function changeChannel(next: string) {
     setChannelId(next);
     const channel = channelList.find((item) => String(item.id) === next);
-    if (!channel) return;
+    if (!channel || !isBuiltinHookType(channel.hook_type)) return;
     setHookType(channel.hook_type);
     if (!MSG_TYPES[channel.hook_type].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(channel.hook_type).value);
@@ -384,7 +395,7 @@ export default function DebugPage() {
   }));
   const typeItems = MSG_TYPES[hookType].map((item) => ({ label: item.label, value: item.value }));
   const channelItems = hookTypeChannels.map((item) => ({
-    label: `${HOOK_TYPE_LABELS[item.hook_type]} #${item.id}${item.enabled ? "" : "（停用）"}`,
+    label: `${hookTypeLabel(item.hook_type)} #${item.id}${item.enabled ? "" : "（停用）"}`,
     value: String(item.id),
   }));
   const targetItems = TARGET_OPTIONS.map((item) => ({ label: item.label, value: item.value }));
@@ -412,7 +423,10 @@ export default function DebugPage() {
                   <Select
                     items={hookTypeItems}
                     value={hookType}
-                    onValueChange={(value) => changeHookType(String(value) as HookType)}
+                    onValueChange={(value) => {
+                      const next = String(value);
+                      if (isBuiltinHookType(next)) changeHookType(next);
+                    }}
                   >
                     <SelectTrigger className="w-full">
                       <SelectValue />

@@ -1,38 +1,41 @@
-//! 管理端端点（`/api/admin`）。
+//! 控制台端点。
 //!
-//! 端点清单：
-//! - `GET/POST   /api/admin/bot-profiles`；`PATCH/DELETE /api/admin/bot-profiles/{id}`
-//! - `GET/POST   /api/admin/channels`；`PATCH/DELETE /api/admin/channels/{id}`；
-//!   `POST /api/admin/channels/{id}/rotate`
-//! - `GET  /api/admin/logs?page=&page_size=&hook_type=&status=&keyword=`；
-//!   `GET /api/admin/logs/{log_id}`
+//! 仅需登录、按 owner 隔离的用户级资源：
+//! - `GET/POST   /api/bot-profiles`；`PATCH/DELETE /api/bot-profiles/{id}`
+//! - `GET/POST   /api/channels`；`PATCH/DELETE /api/channels/{id}`；
+//!   `POST /api/channels/{id}/rotate`
+//! - `GET  /api/logs?page=&page_size=&hook_type=&status=&keyword=`；
+//!   `GET /api/logs/{log_id}`
+//! - `GET  /api/stats`
+//!
+//! 超级管理员资源（`/api/admin`）：
 //! - `GET  /api/admin/audit?page=&page_size=&action=&actor_user_id=&keyword=&since=&until=`
 //! - `GET  /api/admin/users`；`PATCH /api/admin/users/{id}`
 //! - `GET/POST   /api/admin/invites`；`DELETE /api/admin/invites/{id}`
 //! - `GET/POST   /api/admin/oauth-providers`；
 //!   `PATCH/DELETE /api/admin/oauth-providers/{id}`
-//! - `GET  /api/admin/plugins`；`PATCH /api/admin/plugins/{plugin_id}`
+//! - `GET  /api/admin/plugins`（登录即可查看元数据）；`PATCH /api/admin/plugins/{plugin_id}`
+//! - `GET/POST   /api/admin/custom-plugins`；
+//!   `PATCH/DELETE /api/admin/custom-plugins/{slug}`
 //! - `GET/PATCH  /api/admin/settings`
-//! - `GET  /api/admin/stats`
 //!
-//! 权限边界：普通登录用户只能管理
-//! 自己的机器人与通道、查看自己的日志与统计；用户、邀请码、OAuth 提供方与系统
-//! 设置仅超级管理员可用。
+//! 鉴权在路由层完成：用户级作用域挂 [`require_user_mw`]，超管资源挂
+//! [`require_super_admin_mw`]；处理器从 [`AuthUser`] 读取已认证用户。
 
 use std::collections::HashMap;
 
+use actix_web::middleware::from_fn;
 use actix_web::web;
 use actix_web::{HttpRequest, HttpResponse};
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{MySql, QueryBuilder};
 
-use crate::auth::sessions;
+use super::{AuthUser, require_super_admin_mw, require_user_mw};
+
 use crate::crypto::{encrypt_secret, hash_token, mask_secret, random_token};
-use crate::db::models::{
-    BotProfile, Channel, CustomPluginRow, PluginRow, PushLog, STATUS_ACTIVE, User,
-};
+use crate::db::models::{BotProfile, Channel, CustomPluginRow, PluginRow, PushLog, User};
 use crate::db::queries;
 use crate::db::queries::bots::NewBotProfile;
 use crate::db::queries::channels::NewChannel;
@@ -65,74 +68,123 @@ const GITHUB_PRESET_EMAIL_FIELD: &str = "email";
 const GITHUB_PRESET_ID_FIELD: &str = "id";
 const GITHUB_PRESET_NAME_FIELD: &str = "login";
 
-/// 注册管理端路由。
+/// 注册控制台路由。
 pub fn configure(cfg: &mut web::ServiceConfig) {
+    // 用户级资源：仅要求登录，按 owner 在处理器内隔离。
     cfg.service(
-        web::scope("/api/admin")
+        web::scope("/api/bot-profiles")
             .app_data(json_config())
+            .wrap(from_fn(require_user_mw))
             .service(
-                web::resource("/bot-profiles")
+                web::resource("")
                     .route(web::get().to(list_bots))
                     .route(web::post().to(create_bot)),
             )
             .service(
-                web::resource("/bot-profiles/{bot_id}")
+                web::resource("/{bot_id}")
                     .route(web::patch().to(patch_bot))
                     .route(web::delete().to(delete_bot)),
-            )
+            ),
+    )
+    .service(
+        web::scope("/api/channels")
+            .app_data(json_config())
+            .wrap(from_fn(require_user_mw))
             .service(
-                web::resource("/channels")
+                web::resource("")
                     .route(web::get().to(list_channels))
                     .route(web::post().to(create_channel)),
             )
             .service(
-                web::resource("/channels/{channel_id}")
+                web::resource("/{channel_id}")
                     .route(web::patch().to(patch_channel))
                     .route(web::delete().to(delete_channel)),
             )
-            .route(
-                "/channels/{channel_id}/rotate",
-                web::post().to(rotate_channel),
+            .route("/{channel_id}/rotate", web::post().to(rotate_channel)),
+    )
+    .service(
+        web::scope("/api/logs")
+            .wrap(from_fn(require_user_mw))
+            .route("", web::get().to(list_logs))
+            .route("/{log_id}", web::get().to(get_log)),
+    )
+    .service(
+        web::scope("/api/stats")
+            .wrap(from_fn(require_user_mw))
+            .route("", web::get().to(get_stats)),
+    );
+
+    // 超级管理员资源；插件列表元数据普通登录用户也需要（新增通道时选择插件），
+    // 因此该 GET 单独使用 require_user，写操作仍要求超管。
+    cfg.service(
+        web::scope("/api/admin")
+            .app_data(json_config())
+            .service(
+                web::resource("/plugins")
+                    .wrap(from_fn(require_user_mw))
+                    .route(web::get().to(list_plugins)),
             )
-            .service(web::resource("/plugins").route(web::get().to(list_plugins)))
-            .service(web::resource("/plugins/{plugin_id}").route(web::patch().to(patch_plugin)))
+            .service(
+                web::resource("/plugins/{plugin_id}")
+                    .wrap(from_fn(require_super_admin_mw))
+                    .route(web::patch().to(patch_plugin)),
+            )
             .service(
                 web::resource("/custom-plugins")
+                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(list_custom_plugins))
                     .route(web::post().to(create_custom_plugin)),
             )
             .service(
                 web::resource("/custom-plugins/{slug}")
+                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::patch().to(patch_custom_plugin))
                     .route(web::delete().to(delete_custom_plugin)),
             )
-            .route("/logs", web::get().to(list_logs))
-            .route("/logs/{log_id}", web::get().to(get_log))
-            .route("/audit", web::get().to(list_audit_logs))
-            .route("/users", web::get().to(list_users))
-            .route("/users/{user_id}", web::patch().to(patch_user))
+            .service(
+                web::resource("/audit")
+                    .wrap(from_fn(require_super_admin_mw))
+                    .route(web::get().to(list_audit_logs)),
+            )
+            .service(
+                web::resource("/users")
+                    .wrap(from_fn(require_super_admin_mw))
+                    .route(web::get().to(list_users)),
+            )
+            .service(
+                web::resource("/users/{user_id}")
+                    .wrap(from_fn(require_super_admin_mw))
+                    .route(web::patch().to(patch_user)),
+            )
             .service(
                 web::resource("/invites")
+                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(list_invites))
                     .route(web::post().to(create_invite)),
             )
-            .route("/invites/{invite_id}", web::delete().to(revoke_invite))
+            .service(
+                web::resource("/invites/{invite_id}")
+                    .wrap(from_fn(require_super_admin_mw))
+                    .route(web::delete().to(revoke_invite)),
+            )
             .service(
                 web::resource("/oauth-providers")
+                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(list_oauth_providers))
                     .route(web::post().to(create_oauth_provider)),
             )
             .service(
                 web::resource("/oauth-providers/{provider_id}")
+                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::patch().to(patch_oauth_provider))
                     .route(web::delete().to(delete_oauth_provider)),
             )
             .service(
                 web::resource("/settings")
+                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(get_settings))
                     .route(web::patch().to(patch_settings)),
-            )
-            .route("/stats", web::get().to(get_stats)),
+            ),
     );
 }
 
@@ -356,16 +408,6 @@ fn json_config() -> web::JsonConfig {
 }
 
 // ----------------------------------------------------------------------- 通用
-
-/// 读取当前请求的会话用户；未登录 401，停用 403。
-async fn require_user(state: &AppState, req: &HttpRequest) -> Result<User, AppError> {
-    let token = sessions::read_session_token(req, &state.config, &state.settings());
-    match sessions::resolve_session(&state.pool, &token).await? {
-        None => Err(AppError::unauthorized("未登录")),
-        Some(user) if user.status != STATUS_ACTIVE => Err(AppError::forbidden("账号已停用")),
-        Some(user) => Ok(user),
-    }
-}
 
 /// 按字符数校验长度上限。
 fn ensure_max_length(label: &str, value: &str, max: usize) -> Result<(), AppError> {
@@ -620,43 +662,64 @@ fn query_params(req: &HttpRequest) -> HashMap<String, String> {
 
 // ------------------------------------------------------------------- 机器人配置
 
-/// `GET /api/admin/bot-profiles`
-async fn list_bots(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+/// 机器人列表项；字段与 `web/lib/types.ts` 的 `BotProfile` 对齐。
+#[derive(Debug, Serialize)]
+struct BotProfileView {
+    id: i64,
+    owner_user_id: i64,
+    owner_email: String,
+    name: String,
+    qq_appid: String,
+    qq_app_secret_masked: String,
+    has_secret: bool,
+    qq_host: String,
+    default_openids: Value,
+    default_group_openid: Option<String>,
+    enabled: bool,
+}
+
+impl BotProfileView {
+    fn new(bot: BotProfile, owner_email: String) -> Self {
+        Self {
+            has_secret: !bot.qq_app_secret.is_empty(),
+            qq_app_secret_masked: mask_secret(&bot.qq_app_secret),
+            default_openids: json_openids(&bot.default_openids),
+            id: bot.id,
+            owner_user_id: bot.owner_user_id,
+            owner_email,
+            name: bot.name,
+            qq_appid: bot.qq_appid,
+            qq_host: bot.qq_host,
+            default_group_openid: bot.default_group_openid,
+            enabled: bot.enabled,
+        }
+    }
+}
+
+/// `GET /api/bot-profiles`
+async fn list_bots(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
     let owner = if users::is_super_admin(&actor) {
         None
     } else {
         Some(actor.id)
     };
     let rows = queries::bots::list_with_owner(&state.pool, owner).await?;
-    let items: Vec<Value> = rows
+    let items: Vec<BotProfileView> = rows
         .into_iter()
-        .map(|(bot, owner_email)| {
-            json!({
-                "id": bot.id,
-                "owner_user_id": bot.owner_user_id,
-                "owner_email": owner_email,
-                "name": bot.name,
-                "qq_appid": bot.qq_appid,
-                "qq_app_secret_masked": mask_secret(&bot.qq_app_secret),
-                "has_secret": !bot.qq_app_secret.is_empty(),
-                "qq_host": bot.qq_host,
-                "default_openids": json_openids(&bot.default_openids),
-                "default_group_openid": bot.default_group_openid,
-                "enabled": bot.enabled,
-            })
-        })
+        .map(|(bot, owner_email)| BotProfileView::new(bot, owner_email))
         .collect();
     Ok(HttpResponse::Ok().json(items))
 }
 
-/// `POST /api/admin/bot-profiles`
+/// `POST /api/bot-profiles`
 async fn create_bot(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<BotIn>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let data = body.into_inner();
     ensure_min_length("名称", &data.name, 1)?;
     ensure_max_length("名称", &data.name, BOT_TEXT_MAX)?;
@@ -715,14 +778,15 @@ async fn create_bot(
     Ok(HttpResponse::Created().json(json!({"id": bot_id})))
 }
 
-/// `PATCH /api/admin/bot-profiles/{bot_id}`
+/// `PATCH /api/bot-profiles/{bot_id}`
 async fn patch_bot(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
     body: web::Json<BotPatch>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let bot = owned_bot(&state, &actor, path.into_inner()).await?;
     let data = body.into_inner();
     let ip = state.client_ip(&req);
@@ -862,13 +926,14 @@ async fn patch_bot(
     Ok(HttpResponse::Ok().json(json!({"id": bot.id})))
 }
 
-/// `DELETE /api/admin/bot-profiles/{bot_id}`
+/// `DELETE /api/bot-profiles/{bot_id}`
 async fn delete_bot(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let bot = owned_bot(&state, &actor, path.into_inner()).await?;
     let ip = state.client_ip(&req);
 
@@ -896,12 +961,38 @@ async fn delete_bot(
 
 // ------------------------------------------------------------------------- 通道
 
-/// `GET /api/admin/channels`
+/// 通道列表项；字段与 `web/lib/types.ts` 的 `Channel` 对齐。
+#[derive(Debug, Serialize)]
+struct ChannelView {
+    id: i64,
+    owner_user_id: i64,
+    owner_email: String,
+    hook_type: String,
+    push_source: String,
+    bot_profile_id: i64,
+    webhook_url: String,
+    has_secret: bool,
+    plugin_available: bool,
+    enabled: bool,
+}
+
+/// 创建/轮换通道时一次性返回的凭据。
+#[derive(Debug, Serialize)]
+struct ChannelSecretResponse {
+    id: i64,
+    webhook_token: String,
+    webhook_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+}
+
+/// `GET /api/channels`
 async fn list_channels(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
     let owner = if users::is_super_admin(&actor) {
@@ -925,35 +1016,37 @@ async fn list_channels(
                 email
             }
         };
-        let plugin = plugins::registry().get(&channel.hook_type);
-        let webhook_url = match plugin.as_ref() {
+        let plugin_available = plugins::registry().get(&channel.hook_type).is_some();
+        let webhook_url = match plugins::registry().get(&channel.hook_type) {
             Some(plugin) => plugin.webhook_url(&base, WEBHOOK_TOKEN_PLACEHOLDER),
             None => format!("{base}/webhook/{}", channel.hook_type),
         };
-        items.push(json!({
-            "id": channel.id,
-            "owner_user_id": bot.owner_user_id,
-            "owner_email": owner_email,
-            "hook_type": channel.hook_type,
-            "push_source": channel.push_source,
-            "bot_profile_id": channel.bot_profile_id,
+        let has_secret = channel_has_secret(&channel);
+        items.push(ChannelView {
+            id: channel.id,
+            owner_user_id: bot.owner_user_id,
+            owner_email,
+            hook_type: channel.hook_type,
+            push_source: channel.push_source,
+            bot_profile_id: channel.bot_profile_id,
             // 令牌只存哈希，明文无法再取回；路径凭据地址用占位符表示。
-            "webhook_url": webhook_url,
-            "has_secret": channel_has_secret(&channel),
-            "plugin_available": plugin.is_some(),
-            "enabled": channel.enabled,
-        }));
+            webhook_url,
+            has_secret,
+            plugin_available,
+            enabled: channel.enabled,
+        });
     }
     Ok(HttpResponse::Ok().json(items))
 }
 
-/// `POST /api/admin/channels`
+/// `POST /api/channels`
 async fn create_channel(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<ChannelIn>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let data = body.into_inner();
     let Some(plugin) = plugins::registry().get(&data.hook_type) else {
         return Err(AppError::bad_request("钩子类型不受支持"));
@@ -1007,25 +1100,23 @@ async fn create_channel(
 
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
-    let mut result = json!({
-        "id": channel_id,
-        "webhook_token": token.clone(),
-        "webhook_url": plugin.webhook_url(&base, &token),
-    });
-    if let Some(secret) = secret_plain {
-        result["secret"] = Value::String(secret);
-    }
-    Ok(HttpResponse::Created().json(result))
+    Ok(HttpResponse::Created().json(ChannelSecretResponse {
+        id: channel_id,
+        webhook_url: plugin.webhook_url(&base, &token),
+        webhook_token: token,
+        secret: secret_plain,
+    }))
 }
 
-/// `PATCH /api/admin/channels/{channel_id}`
+/// `PATCH /api/channels/{channel_id}`
 async fn patch_channel(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
     body: web::Json<ChannelPatch>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let channel = owned_channel(&state, &actor, path.into_inner()).await?;
     let data = body.into_inner();
 
@@ -1072,13 +1163,14 @@ async fn patch_channel(
     })))
 }
 
-/// `POST /api/admin/channels/{channel_id}/rotate`
+/// `POST /api/channels/{channel_id}/rotate`
 async fn rotate_channel(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let channel = owned_channel(&state, &actor, path.into_inner()).await?;
     let Some(plugin) = plugins::registry().get(&channel.hook_type) else {
         return Err(AppError::bad_request("插件不可用，无法轮换凭据"));
@@ -1110,24 +1202,22 @@ async fn rotate_channel(
 
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
-    let mut result = json!({
-        "id": channel.id,
-        "webhook_token": token.clone(),
-        "webhook_url": plugin.webhook_url(&base, &token),
-    });
-    if let Some(secret) = secret_plain {
-        result["secret"] = Value::String(secret);
-    }
-    Ok(HttpResponse::Ok().json(result))
+    Ok(HttpResponse::Ok().json(ChannelSecretResponse {
+        id: channel.id,
+        webhook_url: plugin.webhook_url(&base, &token),
+        webhook_token: token,
+        secret: secret_plain,
+    }))
 }
 
-/// `DELETE /api/admin/channels/{channel_id}`
+/// `DELETE /api/channels/{channel_id}`
 async fn delete_channel(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let channel = owned_channel(&state, &actor, path.into_inner()).await?;
     let ip = state.client_ip(&req);
 
@@ -1155,7 +1245,6 @@ async fn list_plugins(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
-    require_user(&state, &req).await?;
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
     let rows = queries::plugins::list(&state.pool).await?;
@@ -1188,13 +1277,13 @@ async fn list_plugins(
 
 /// `PATCH /api/admin/plugins/{plugin_id}`
 async fn patch_plugin(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<String>,
     body: web::Json<PluginPatch>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
 
     let id = path.into_inner();
     if id.starts_with(plugins::custom::ID_PREFIX) {
@@ -1253,8 +1342,6 @@ async fn list_custom_plugins(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
     let rows = queries::custom_plugins::list(&state.pool).await?;
@@ -1267,12 +1354,12 @@ async fn list_custom_plugins(
 
 /// `POST /api/admin/custom-plugins`
 async fn create_custom_plugin(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<CustomPluginIn>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let data = body.into_inner();
 
     let slug = data.slug.trim();
@@ -1366,13 +1453,13 @@ async fn create_custom_plugin(
 
 /// `PATCH /api/admin/custom-plugins/{slug}`
 async fn patch_custom_plugin(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<String>,
     body: web::Json<CustomPluginPatch>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let slug = path.into_inner();
     if queries::custom_plugins::find_by_slug(&state.pool, &slug)
         .await?
@@ -1464,12 +1551,12 @@ async fn patch_custom_plugin(
 
 /// `DELETE /api/admin/custom-plugins/{slug}`
 async fn delete_custom_plugin(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<String>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let slug = path.into_inner();
     if queries::custom_plugins::find_by_slug(&state.pool, &slug)
         .await?
@@ -1554,9 +1641,66 @@ fn validate_custom_body_limit(value: Option<i64>) -> Result<Option<i32>, AppErro
 
 // ------------------------------------------------------------------------- 日志
 
-/// `GET /api/admin/logs`
-async fn list_logs(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+/// 推送日志视图；字段与 `web/lib/types.ts` 的 `PushLog` 对齐。
+#[derive(Debug, Serialize)]
+struct PushLogView {
+    id: i64,
+    owner_user_id: i64,
+    owner_email: Option<String>,
+    hook_type: String,
+    push_source: String,
+    source_msgtype: String,
+    target: String,
+    qq_msg_type: Option<i32>,
+    content_preview: String,
+    content_len: i32,
+    status: String,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    duration_ms: f32,
+    request_id: String,
+    created_at: String,
+}
+
+impl PushLogView {
+    fn new(row: &PushLog, owner_email: Option<String>) -> Self {
+        Self {
+            id: row.id,
+            owner_user_id: row.owner_user_id,
+            owner_email,
+            hook_type: row.hook_type.clone(),
+            push_source: row.push_source.clone(),
+            source_msgtype: row.source_msgtype.clone(),
+            target: row.target.clone(),
+            qq_msg_type: row.qq_msg_type,
+            content_preview: row.content_preview.clone(),
+            content_len: row.content_len,
+            status: row.status.clone(),
+            error_code: row.error_code.clone(),
+            error_message: row.error_message.clone(),
+            duration_ms: row.duration_ms,
+            request_id: row.request_id.clone(),
+            created_at: isoformat(row.created_at),
+        }
+    }
+}
+
+/// 日志分页视图；字段与 `web/lib/types.ts` 的 `LogPage` 对齐。
+#[derive(Debug, Serialize)]
+struct PushLogPage {
+    total: i64,
+    page: i64,
+    page_size: i64,
+    items: Vec<PushLogView>,
+}
+
+/// `GET /api/logs`
+async fn list_logs(
+    actor: AuthUser,
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
     let params = query_params(&req);
 
     let page = parse_query_int(&params, "page", 1)?;
@@ -1589,16 +1733,16 @@ async fn list_logs(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpR
     let total = queries::push_logs::count(&state.pool, &filter).await?;
     let rows = queries::push_logs::list(&state.pool, &filter, page_size, offset).await?;
 
-    let items: Vec<Value> = rows
+    let items: Vec<PushLogView> = rows
         .into_iter()
-        .map(|(row, owner_email)| log_json(&row, Some(owner_email)))
+        .map(|(row, owner_email)| PushLogView::new(&row, Some(owner_email)))
         .collect();
-    Ok(HttpResponse::Ok().json(json!({
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "items": items,
-    })))
+    Ok(HttpResponse::Ok().json(PushLogPage {
+        total,
+        page,
+        page_size,
+        items,
+    }))
 }
 
 /// `GET /api/admin/audit`
@@ -1608,10 +1752,6 @@ async fn list_audit_logs(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    if !users::is_super_admin(&actor) {
-        return Err(AppError::forbidden("仅超级管理员可查看审计日志"));
-    }
     let params = query_params(&req);
     let page = parse_query_int(&params, "page", 1)?;
     let page_size = parse_query_int(&params, "page_size", 50)?;
@@ -1684,13 +1824,13 @@ fn parse_query_time(
     }
 }
 
-/// `GET /api/admin/logs/{log_id}`
+/// `GET /api/logs/{log_id}`
 async fn get_log(
-    req: HttpRequest,
+    actor: AuthUser,
     state: web::Data<AppState>,
     path: web::Path<i64>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let Some(row) = queries::push_logs::find_by_id(&state.pool, path.into_inner()).await? else {
         return Err(AppError::not_found("日志不存在"));
     };
@@ -1700,29 +1840,7 @@ async fn get_log(
     let owner_email = queries::users::find_by_id(&state.pool, row.owner_user_id)
         .await?
         .map(|user| user.email);
-    Ok(HttpResponse::Ok().json(log_json(&row, owner_email)))
-}
-
-/// 日志响应体。
-fn log_json(row: &PushLog, owner_email: Option<String>) -> Value {
-    json!({
-        "id": row.id,
-        "owner_user_id": row.owner_user_id,
-        "owner_email": owner_email,
-        "hook_type": row.hook_type,
-        "push_source": row.push_source,
-        "source_msgtype": row.source_msgtype,
-        "target": row.target,
-        "qq_msg_type": row.qq_msg_type,
-        "content_preview": row.content_preview,
-        "content_len": row.content_len,
-        "status": row.status,
-        "error_code": row.error_code,
-        "error_message": row.error_message,
-        "duration_ms": row.duration_ms,
-        "request_id": row.request_id,
-        "created_at": isoformat(row.created_at),
-    })
+    Ok(HttpResponse::Ok().json(PushLogView::new(&row, owner_email)))
 }
 
 /// 读取查询参数中的整数；缺失时使用默认值。
@@ -1742,11 +1860,8 @@ fn parse_query_int(
 // ------------------------------------------------------------------------- 用户
 
 /// `GET /api/admin/users`
-async fn list_users(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+async fn list_users(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
     let rows = users::list_users(&state.pool, &actor).await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -1766,12 +1881,13 @@ async fn list_users(
 
 /// `PATCH /api/admin/users/{user_id}`
 async fn patch_user(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
     body: web::Json<UserPatch>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+    let actor = actor.0;
     let data = body.into_inner();
     if let Some(name) = data.name.as_deref() {
         ensure_max_length("用户名", name, USER_NAME_MAX)?;
@@ -1795,12 +1911,7 @@ async fn patch_user(
 // ----------------------------------------------------------------------- 邀请码
 
 /// `GET /api/admin/invites`
-async fn list_invites(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+async fn list_invites(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let rows = queries::invites::list_desc(&state.pool).await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -1822,12 +1933,12 @@ async fn list_invites(
 
 /// `POST /api/admin/invites`
 async fn create_invite(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<InviteIn>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let data = body.into_inner();
     if !(1..=100).contains(&data.max_uses) {
         return Err(AppError::validation("max_uses 需在 1 到 100 之间"));
@@ -1880,12 +1991,12 @@ async fn create_invite(
 
 /// `DELETE /api/admin/invites/{invite_id}`
 async fn revoke_invite(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let invite_id = path.into_inner();
     let now = Utc::now().naive_utc();
     let ip = state.client_ip(&req);
@@ -1917,12 +2028,7 @@ async fn revoke_invite(
 // --------------------------------------------------------------------- 安全设置
 
 /// `GET /api/admin/oauth-providers`
-async fn list_oauth_providers(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+async fn list_oauth_providers(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let rows = queries::oauth::list_all(&state.pool).await?;
     let items: Vec<Value> = rows
         .into_iter()
@@ -1950,12 +2056,12 @@ async fn list_oauth_providers(
 
 /// `POST /api/admin/oauth-providers`
 async fn create_oauth_provider(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<OAuthIn>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let data = body.into_inner();
 
     ensure_min_length("key", &data.key, 1)?;
@@ -2071,13 +2177,13 @@ async fn create_oauth_provider(
 
 /// `PATCH /api/admin/oauth-providers/{provider_id}`
 async fn patch_oauth_provider(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
     body: web::Json<OAuthPatch>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let provider_id = path.into_inner();
     let Some(row) = queries::oauth::list_all(&state.pool)
         .await?
@@ -2244,12 +2350,12 @@ async fn patch_oauth_provider(
 
 /// `DELETE /api/admin/oauth-providers/{provider_id}`
 async fn delete_oauth_provider(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<i64>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let provider_id = path.into_inner();
     let Some(row) = queries::oauth::list_all(&state.pool)
         .await?
@@ -2317,24 +2423,19 @@ fn require_https(value: &str) -> Result<(), AppError> {
 static SETTINGS_PATCH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `GET /api/admin/settings`
-async fn get_settings(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+async fn get_settings(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let runtime = state.settings();
     Ok(HttpResponse::Ok().json(settings_payload(&runtime)))
 }
 
 /// `PATCH /api/admin/settings`
 async fn patch_settings(
+    actor: AuthUser,
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<Value>,
 ) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
-    users::require_super_admin(&actor)?;
+    let actor = actor.0;
     let Value::Object(changes) = body.into_inner() else {
         return Err(AppError::validation("请求体必须是 JSON 对象"));
     };
@@ -2481,9 +2582,53 @@ fn setting_display(value: &SettingValue) -> String {
 
 // ------------------------------------------------------------------------- 统计
 
-/// `GET /api/admin/stats`
-async fn get_stats(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let actor = require_user(&state, &req).await?;
+/// 今日汇总；字段与 `web/lib/types.ts` 的 `Stats.today` 对齐。
+#[derive(Debug, Serialize)]
+struct StatsToday {
+    total: i64,
+    success: i64,
+}
+
+/// 推送来源计数。
+#[derive(Debug, Serialize)]
+struct StatsSource {
+    source: String,
+    count: i64,
+}
+
+/// 近 7 日趋势点。
+#[derive(Debug, Serialize)]
+struct StatsTrendPoint {
+    date: String,
+    count: i64,
+}
+
+/// 最近失败记录。
+#[derive(Debug, Serialize)]
+struct StatsFailure {
+    id: i64,
+    hook_type: String,
+    push_source: String,
+    target: String,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    created_at: String,
+}
+
+/// 概览统计；字段与 `web/lib/types.ts` 的 `Stats` 对齐。
+#[derive(Debug, Serialize)]
+struct StatsView {
+    scope: &'static str,
+    today: StatsToday,
+    success_rate: f64,
+    by_source: Vec<StatsSource>,
+    trend: Vec<StatsTrendPoint>,
+    recent_failures: Vec<StatsFailure>,
+}
+
+/// `GET /api/stats`
+async fn get_stats(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
     let super_admin = users::is_super_admin(&actor);
     let owner_user_id = if super_admin { None } else { Some(actor.id) };
     let timezone = state.settings().timezone().to_string();
@@ -2512,10 +2657,10 @@ async fn get_stats(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpR
         let count =
             queries::push_logs::count_between(&state.pool, owner_user_id, day_start, day_end, None)
                 .await?;
-        trend.push(json!({
-            "date": day.format("%Y-%m-%d").to_string(),
-            "count": count,
-        }));
+        trend.push(StatsTrendPoint {
+            date: day.format("%Y-%m-%d").to_string(),
+            count,
+        });
     }
 
     let success_rate = if total_today > 0 {
@@ -2523,33 +2668,34 @@ async fn get_stats(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpR
     } else {
         0.0
     };
-    let sources: Vec<Value> = by_source
+    let sources: Vec<StatsSource> = by_source
         .into_iter()
-        .map(|(source, count)| json!({"source": source, "count": count}))
+        .map(|(source, count)| StatsSource { source, count })
         .collect();
-    let failures: Vec<Value> = recent_failures
+    let failures: Vec<StatsFailure> = recent_failures
         .into_iter()
-        .map(|row| {
-            json!({
-                "id": row.id,
-                "hook_type": row.hook_type,
-                "push_source": row.push_source,
-                "target": row.target,
-                "error_code": row.error_code,
-                "error_message": row.error_message,
-                "created_at": isoformat(row.created_at),
-            })
+        .map(|row| StatsFailure {
+            id: row.id,
+            hook_type: row.hook_type,
+            push_source: row.push_source,
+            target: row.target,
+            error_code: row.error_code,
+            error_message: row.error_message,
+            created_at: isoformat(row.created_at),
         })
         .collect();
 
-    Ok(HttpResponse::Ok().json(json!({
-        "scope": if super_admin { "all" } else { "mine" },
-        "today": {"total": total_today, "success": success_today},
-        "success_rate": success_rate,
-        "by_source": sources,
-        "trend": trend,
-        "recent_failures": failures,
-    })))
+    Ok(HttpResponse::Ok().json(StatsView {
+        scope: if super_admin { "all" } else { "mine" },
+        today: StatsToday {
+            total: total_today,
+            success: success_today,
+        },
+        success_rate,
+        by_source: sources,
+        trend,
+        recent_failures: failures,
+    }))
 }
 
 // --------------------------------------------------------------------- 时区
@@ -2717,6 +2863,200 @@ fn parse_tzif(data: &[u8], at: i64) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 断言序列化后的顶层字段集合，防止重命名漂移与前端契约脱节。
+    fn assert_fields(value: &Value, expected: &[&str]) {
+        let object = value.as_object().expect("响应必须是 JSON 对象");
+        let mut actual: Vec<&str> = object.keys().map(String::as_str).collect();
+        let mut expected: Vec<&str> = expected.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    fn sample_log() -> PushLog {
+        PushLog {
+            id: 7,
+            owner_user_id: 3,
+            channel_id: None,
+            bot_profile_id: None,
+            hook_type: "dingtalk".to_string(),
+            push_source: "订单".to_string(),
+            source_msgtype: "text".to_string(),
+            target: "user-openid".to_string(),
+            qq_msg_type: Some(0),
+            content_preview: "hello".to_string(),
+            content_len: 5,
+            status: "success".to_string(),
+            error_code: None,
+            error_message: None,
+            duration_ms: 12.5,
+            request_id: "req-1".to_string(),
+            created_at: Utc::now().naive_utc(),
+        }
+    }
+
+    #[test]
+    fn bot_and_channel_views_match_frontend_contract() {
+        let bot = BotProfileView {
+            id: 1,
+            owner_user_id: 2,
+            owner_email: "owner@example.com".to_string(),
+            name: "bot".to_string(),
+            qq_appid: "appid".to_string(),
+            qq_app_secret_masked: "******".to_string(),
+            has_secret: true,
+            qq_host: "https://api.bot.qq.com".to_string(),
+            default_openids: json!(["a"]),
+            default_group_openid: None,
+            enabled: true,
+        };
+        assert_fields(
+            &serde_json::to_value(&bot).unwrap(),
+            &[
+                "id",
+                "owner_user_id",
+                "owner_email",
+                "name",
+                "qq_appid",
+                "qq_app_secret_masked",
+                "has_secret",
+                "qq_host",
+                "default_openids",
+                "default_group_openid",
+                "enabled",
+            ],
+        );
+
+        let channel = ChannelView {
+            id: 1,
+            owner_user_id: 2,
+            owner_email: "owner@example.com".to_string(),
+            hook_type: "feishu".to_string(),
+            push_source: "监控".to_string(),
+            bot_profile_id: 1,
+            webhook_url: "/webhook/feishu".to_string(),
+            has_secret: false,
+            plugin_available: true,
+            enabled: true,
+        };
+        assert_fields(
+            &serde_json::to_value(&channel).unwrap(),
+            &[
+                "id",
+                "owner_user_id",
+                "owner_email",
+                "hook_type",
+                "push_source",
+                "bot_profile_id",
+                "webhook_url",
+                "has_secret",
+                "plugin_available",
+                "enabled",
+            ],
+        );
+
+        let secret = ChannelSecretResponse {
+            id: 1,
+            webhook_token: "token".to_string(),
+            webhook_url: "/webhook/feishu".to_string(),
+            secret: Some("secret".to_string()),
+        };
+        assert_fields(
+            &serde_json::to_value(&secret).unwrap(),
+            &["id", "webhook_token", "webhook_url", "secret"],
+        );
+    }
+
+    #[test]
+    fn log_and_stats_views_match_frontend_contract() {
+        let log = PushLogView::new(&sample_log(), Some("owner@example.com".to_string()));
+        assert_fields(
+            &serde_json::to_value(&log).unwrap(),
+            &[
+                "id",
+                "owner_user_id",
+                "owner_email",
+                "hook_type",
+                "push_source",
+                "source_msgtype",
+                "target",
+                "qq_msg_type",
+                "content_preview",
+                "content_len",
+                "status",
+                "error_code",
+                "error_message",
+                "duration_ms",
+                "request_id",
+                "created_at",
+            ],
+        );
+
+        let page = PushLogPage {
+            total: 1,
+            page: 1,
+            page_size: 20,
+            items: vec![log],
+        };
+        assert_fields(
+            &serde_json::to_value(&page).unwrap(),
+            &["total", "page", "page_size", "items"],
+        );
+
+        let stats = StatsView {
+            scope: "mine",
+            today: StatsToday {
+                total: 1,
+                success: 1,
+            },
+            success_rate: 1.0,
+            by_source: vec![StatsSource {
+                source: "订单".to_string(),
+                count: 1,
+            }],
+            trend: vec![StatsTrendPoint {
+                date: "2026-12-02".to_string(),
+                count: 1,
+            }],
+            recent_failures: vec![StatsFailure {
+                id: 1,
+                hook_type: "wecom".to_string(),
+                push_source: "监控".to_string(),
+                target: "openid".to_string(),
+                error_code: Some("500".to_string()),
+                error_message: None,
+                created_at: "2026-12-02T00:00:00".to_string(),
+            }],
+        };
+        let value = serde_json::to_value(&stats).unwrap();
+        assert_fields(
+            &value,
+            &[
+                "scope",
+                "today",
+                "success_rate",
+                "by_source",
+                "trend",
+                "recent_failures",
+            ],
+        );
+        assert_fields(&value["today"], &["total", "success"]);
+        assert_fields(&value["by_source"][0], &["source", "count"]);
+        assert_fields(&value["trend"][0], &["date", "count"]);
+        assert_fields(
+            &value["recent_failures"][0],
+            &[
+                "id",
+                "hook_type",
+                "push_source",
+                "target",
+                "error_code",
+                "error_message",
+                "created_at",
+            ],
+        );
+    }
 
     // ---- 最小 TZif 构造：测试不读取系统 tzdata，避免依赖宿主机时区文件。 ----
 

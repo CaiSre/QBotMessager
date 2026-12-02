@@ -87,8 +87,8 @@ function CopyField({ label, value }: { label: string; value: string }) {
 export default function BotsPage() {
   const me = useMe();
   const superAdmin = isSuperAdmin(me.role);
-  const bots = useApi<BotProfile[]>("/api/admin/bot-profiles");
-  const channels = useApi<Channel[]>("/api/admin/channels");
+  const bots = useApi<BotProfile[]>("/api/bot-profiles");
+  const channels = useApi<Channel[]>("/api/channels");
   const plugins = useApi<PluginInfo[]>("/api/admin/plugins");
 
   const [error, setError] = useState<string | null>(null);
@@ -185,9 +185,9 @@ export default function BotsPage() {
       };
       if (botForm.secret.trim()) body.qq_app_secret = botForm.secret.trim();
       if (editingBot) {
-        await api(`/api/admin/bot-profiles/${editingBot.id}`, { method: "PATCH", body });
+        await api(`/api/bot-profiles/${editingBot.id}`, { method: "PATCH", body });
       } else {
-        await api("/api/admin/bot-profiles", { method: "POST", body });
+        await api("/api/bot-profiles", { method: "POST", body });
       }
       setBotOpen(false);
       await bots.reload();
@@ -200,7 +200,7 @@ export default function BotsPage() {
 
   async function toggleBot(bot: BotProfile) {
     try {
-      await api(`/api/admin/bot-profiles/${bot.id}`, {
+      await api(`/api/bot-profiles/${bot.id}`, {
         method: "PATCH",
         body: { enabled: !bot.enabled },
       });
@@ -228,7 +228,7 @@ export default function BotsPage() {
         webhook_url?: string;
         webhook_token?: string;
         secret?: string;
-      }>("/api/admin/channels", {
+      }>("/api/channels", {
         method: "POST",
         body: {
           hook_type: channelHookType,
@@ -258,7 +258,7 @@ export default function BotsPage() {
 
   async function toggleChannel(channel: Channel) {
     try {
-      await api(`/api/admin/channels/${channel.id}`, {
+      await api(`/api/channels/${channel.id}`, {
         method: "PATCH",
         body: { enabled: !channel.enabled },
       });
@@ -275,7 +275,7 @@ export default function BotsPage() {
         webhook_url?: string;
         webhook_token?: string;
         secret?: string;
-      }>(`/api/admin/channels/${channel.id}/rotate`, { method: "POST" });
+      }>(`/api/channels/${channel.id}/rotate`, { method: "POST" });
       await channels.reload();
       // 轮换后的新令牌同样只返回一次。
       setChannelResult({
@@ -389,7 +389,7 @@ export default function BotsPage() {
                                 title: "删除机器人",
                                 description: `将同时删除「${bot.name}」关联的所有通道，操作不可恢复。`,
                                 action: async () => {
-                                  await api(`/api/admin/bot-profiles/${bot.id}`, {
+                                  await api(`/api/bot-profiles/${bot.id}`, {
                                     method: "DELETE",
                                   });
                                   await Promise.all([bots.reload(), channels.reload()]);
@@ -526,7 +526,7 @@ export default function BotsPage() {
                                 title: "删除通道",
                                 description: "删除后该钩子类型的推送会立即失败。",
                                 action: async () => {
-                                  await api(`/api/admin/channels/${channel.id}`, {
+                                  await api(`/api/channels/${channel.id}`, {
                                     method: "DELETE",
                                   });
                                   await channels.reload();

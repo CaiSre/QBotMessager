@@ -55,6 +55,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/login", web::post().to(login))
             .route("/logout", web::post().to(logout))
             .route("/register", web::post().to(register))
+            .route(
+                "/oauth/{provider_key}/prepare",
+                web::post().to(oauth_prepare),
+            )
             .route("/oauth/{provider_key}/start", web::get().to(oauth_start))
             .route(
                 "/oauth/{provider_key}/callback",
@@ -172,8 +176,18 @@ struct PasskeyFinishIn {
 }
 
 /// OAuth 发起参数；首次注册必须携带邀请码，已有账号登录可省略。
+///
+/// 登录页改为先 POST `/prepare` 把邀请码放进 HttpOnly Cookie，`invite_code`
+/// 查询参数仅为兼容旧调用保留，不再写入前端跳转 URL。
 #[derive(Debug, Default, Deserialize)]
 struct OAuthStartQuery {
+    #[serde(default)]
+    invite_code: String,
+}
+
+/// OAuth prepare 请求体：短时保存邀请码，避免拼进跳转 URL。
+#[derive(Debug, Default, Deserialize)]
+struct OAuthPrepareIn {
     #[serde(default)]
     invite_code: String,
 }
@@ -653,6 +667,39 @@ async fn register(
 
 // ----------------------------------------------------------------------- OAuth2
 
+/// `POST /api/auth/oauth/{key}/prepare`
+///
+/// 把首次注册邀请码写入短时 HttpOnly Cookie，随后前端再跳转 `start`，
+/// 避免邀请码出现在可被历史/日志记录的 URL 中。
+async fn oauth_prepare(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<OAuthPrepareIn>,
+) -> Result<HttpResponse, AppError> {
+    let provider_key = path.into_inner();
+    // 提前校验提供方存在且启用，避免用户填完邀请码才在 start 收到 404。
+    queries::oauth::find_enabled_by_key(&state.pool, &provider_key)
+        .await?
+        .ok_or_else(|| AppError::not_found("提供方不存在或未启用"))?;
+
+    let invite_code = body.invite_code.trim();
+    if invite_code.chars().count() > users::INVITE_CODE_MAX {
+        return Err(AppError::validation(format!(
+            "邀请码最长 {} 个字符",
+            users::INVITE_CODE_MAX
+        )));
+    }
+
+    let settings = (*state.settings()).clone();
+    let mut response = HttpResponse::Ok();
+    if invite_code.is_empty() {
+        response.cookie(oauth::clear_pending_invite(&settings));
+    } else {
+        response.cookie(oauth::pending_invite_cookie(&settings, invite_code));
+    }
+    Ok(response.json(json!({"ok": true})))
+}
+
 /// `GET /api/auth/oauth/{key}/start`
 async fn oauth_start(
     req: HttpRequest,
@@ -667,7 +714,14 @@ async fn oauth_start(
 
     // 只做一次可解密性校验：结果不写回实体。
     let _client_secret = oauth::client_secret(&provider, state.config.app_secret_key.as_deref())?;
-    let invite_code = query.invite_code.trim();
+    let settings = (*state.settings()).clone();
+    // prepare 写入的短时 Cookie 优先；查询参数仅为兼容旧调用。
+    let pending_invite = oauth::read_cookie(&req, oauth::PENDING_INVITE_COOKIE, "", &settings);
+    let invite_code = if pending_invite.is_empty() {
+        query.invite_code.trim().to_string()
+    } else {
+        pending_invite
+    };
     if invite_code.chars().count() > users::INVITE_CODE_MAX {
         return Err(AppError::validation(format!(
             "邀请码最长 {} 个字符",
@@ -675,7 +729,6 @@ async fn oauth_start(
         )));
     }
 
-    let settings = (*state.settings()).clone();
     let origin = request_origin(&settings)?;
     let redirect_uri = oauth::redirect_uri(&origin, &provider.key);
     // flow 编码进 state 参数与 Cookie 名后缀，同一浏览器的并行流程互不覆盖。
@@ -715,9 +768,11 @@ async fn oauth_start(
             if invite_code.is_empty() {
                 Ok(())
             } else {
-                response.add_cookie(&oauth::invite_cookie(&settings, &flow, invite_code))
+                response.add_cookie(&oauth::invite_cookie(&settings, &flow, &invite_code))
             }
-        });
+        })
+        // 邀请码已转移到本次 flow 的 Cookie，pending 是一次性凭据，立即失效。
+        .and_then(|()| response.add_cookie(&oauth::clear_pending_invite(&settings)));
     cookie_result.map_err(|_| AppError::internal("响应构造失败"))?;
     Ok(response)
 }

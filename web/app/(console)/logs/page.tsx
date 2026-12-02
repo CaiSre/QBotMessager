@@ -48,7 +48,7 @@ import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { STATUS_LABELS, formatDateTime, truncate } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
-import { HOOK_TYPE_LABELS, type LogPage, type HookType, type PushLog } from "@/lib/types";
+import { HOOK_TYPE_LABELS, hookTypeLabel, type LogPage, type PushLog } from "@/lib/types";
 
 const PAGE_SIZE = 20;
 
@@ -138,7 +138,7 @@ export default function LogsPage() {
     if (hookType !== "all") params.set("hook_type", hookType);
     if (status !== "all") params.set("status", status);
     if (appliedKeyword) params.set("keyword", appliedKeyword);
-    return `/api/admin/logs?${params.toString()}`;
+    return `/api/logs?${params.toString()}`;
   }, [page, hookType, status, appliedKeyword]);
 
   const { data, error, loading } = useApi<LogPage>(query);
@@ -243,7 +243,7 @@ export default function LogsPage() {
                         </TableCell>
                       ) : null}
                       <TableCell>
-                        {HOOK_TYPE_LABELS[row.hook_type as HookType] ?? row.hook_type}
+                        {hookTypeLabel(row.hook_type)}
                       </TableCell>
                       <TableCell>
                         <span className="text-sm">{row.push_source || "—"}</span>
@@ -345,7 +345,7 @@ export default function LogsPage() {
                 <dt className="text-muted-foreground">时间</dt>
                 <dd>{formatDateTime(detail.created_at)}</dd>
                 <dt className="text-muted-foreground">钩子类型</dt>
-                <dd>{HOOK_TYPE_LABELS[detail.hook_type] ?? detail.hook_type}</dd>
+                <dd>{hookTypeLabel(detail.hook_type)}</dd>
                 <dt className="text-muted-foreground">推送来源</dt>
                 <dd>{detail.push_source || "—"}</dd>
                 <dt className="text-muted-foreground">来源类型</dt>

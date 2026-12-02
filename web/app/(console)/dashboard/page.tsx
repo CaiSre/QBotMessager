@@ -23,7 +23,7 @@ import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { formatDateTime, formatPercent, truncate } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { useMe } from "@/lib/me";
-import { HOOK_TYPE_LABELS, type Stats } from "@/lib/types";
+import { hookTypeLabel, type Stats } from "@/lib/types";
 
 function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
@@ -39,7 +39,7 @@ function Metric({ label, value, hint }: { label: string; value: string; hint?: s
 
 export default function DashboardPage() {
   const me = useMe();
-  const { data, error, loading } = useApi<Stats>("/api/admin/stats");
+  const { data, error, loading } = useApi<Stats>("/api/stats");
 
   // 后端异常响应可能缺 trend，兜底避免渲染时 TypeError 白屏。
   const trend = data?.trend ?? [];
@@ -117,7 +117,7 @@ export default function DashboardPage() {
                       <TableRow key={row.id}>
                         <TableCell>{formatDateTime(row.created_at)}</TableCell>
                         <TableCell>
-                          {HOOK_TYPE_LABELS[row.hook_type] ?? row.hook_type}
+                          {hookTypeLabel(row.hook_type)}
                         </TableCell>
                         <TableCell>{row.target ?? "—"}</TableCell>
                         <TableCell>{row.error_code ?? "—"}</TableCell>

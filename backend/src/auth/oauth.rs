@@ -36,6 +36,10 @@ pub const PROVIDER_COOKIE: &str = "oauth_provider";
 pub const LINK_COOKIE: &str = "oauth_link";
 /// 首次注册所需邀请码 Cookie 名。
 pub const INVITE_COOKIE: &str = "oauth_invite";
+/// prepare 端点写入、start 消费的短时邀请码 Cookie 名（不带 flow 后缀）。
+///
+/// 邀请码不再拼进授权跳转 URL，避免出现在浏览器历史与访问日志中。
+pub const PENDING_INVITE_COOKIE: &str = "oauth_invite_pending";
 /// 各临时流程 Cookie 的有效期（秒）。
 pub const COOKIE_MAX_AGE_SECONDS: i64 = 600;
 /// state 的随机字节数（24 字节 → 32 字符 base64url）。
@@ -369,6 +373,23 @@ pub fn invite_cookie(settings: &RuntimeSettings, flow: &str, invite_code: &str) 
     oauth_cookie(
         cookies::preferred_name(INVITE_COOKIE, flow, settings),
         invite_code.to_string(),
+        settings,
+    )
+}
+
+/// 构造 prepare 端点写入的待消费邀请码 Cookie。
+pub fn pending_invite_cookie(settings: &RuntimeSettings, invite_code: &str) -> Cookie<'static> {
+    oauth_cookie(
+        cookies::preferred_name(PENDING_INVITE_COOKIE, "", settings),
+        invite_code.to_string(),
+        settings,
+    )
+}
+
+/// 构造待消费邀请码 Cookie 的删除指令。
+pub fn clear_pending_invite(settings: &RuntimeSettings) -> Cookie<'static> {
+    clear_cookie(
+        &cookies::preferred_name(PENDING_INVITE_COOKIE, "", settings),
         settings,
     )
 }

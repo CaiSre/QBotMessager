@@ -1,18 +1,26 @@
 export type Role = "super_admin" | "user";
 export type AccountStatus = "active" | "disabled";
-export type HookType = "dingtalk" | "wecom" | "feishu" | "github";
+/** 后端允许内置插件与自定义插件（`custom-{slug}`），钩子类型是开放字符串。 */
+export type HookType = string;
+/** 调试页只覆盖内置且支持消息类型选择的平台。 */
+export type BuiltinHookType = "dingtalk" | "wecom" | "feishu" | "github";
 
 export const ROLE_LABELS: Record<Role, string> = {
   super_admin: "超级管理员",
   user: "普通用户",
 };
 
-export const HOOK_TYPE_LABELS: Record<HookType, string> = {
+export const HOOK_TYPE_LABELS: Record<BuiltinHookType, string> = {
   dingtalk: "钉钉",
   wecom: "企业微信",
   feishu: "飞书",
   github: "GitHub",
 };
+
+/** 内置平台显示名；自定义插件（`custom-{slug}`）回退展示原始钩子类型。 */
+export function hookTypeLabel(hookType: string): string {
+  return (HOOK_TYPE_LABELS as Record<string, string | undefined>)[hookType] ?? hookType;
+}
 
 export interface Me {
   id: number;
@@ -64,6 +72,18 @@ export interface Channel {
   has_secret: boolean;
   plugin_available: boolean;
   enabled: boolean;
+}
+
+/** 创建/轮换通道时一次性返回的凭据（令牌与签名密钥只展示这一次）。 */
+export interface ChannelSecretResult {
+  webhook_url?: string;
+  webhook_token?: string;
+  secret?: string | undefined;
+}
+
+/** 新建邀请码响应。 */
+export interface InviteCreated {
+  code: string;
 }
 
 export type PluginFieldKind = "text" | "secret" | "textarea";
