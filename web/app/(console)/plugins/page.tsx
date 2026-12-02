@@ -33,6 +33,7 @@ import {
 import { ConfirmDialog, CopyButton, EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
+import { isSuperAdmin, useMe } from "@/lib/me";
 import type { CustomPlugin, PluginInfo } from "@/lib/types";
 
 interface CustomForm {
@@ -56,8 +57,12 @@ const EMPTY_CUSTOM: CustomForm = {
 };
 
 export default function PluginsPage() {
-  const plugins = useApi<PluginInfo[]>("/api/admin/plugins");
-  const customPlugins = useApi<CustomPlugin[]>("/api/admin/custom-plugins");
+  const me = useMe();
+  const superAdmin = isSuperAdmin(me.role);
+  const plugins = useApi<PluginInfo[]>(superAdmin ? "/api/admin/plugins" : null);
+  const customPlugins = useApi<CustomPlugin[]>(
+    superAdmin ? "/api/admin/custom-plugins" : null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<PluginInfo | null>(null);
@@ -139,6 +144,18 @@ export default function PluginsPage() {
     } finally {
       setSavingId(null);
     }
+  }
+
+  if (!superAdmin) {
+    return (
+      <div>
+        <PageHeader
+          title="插件管理"
+          description="入站接口插件随版本内置，可独立启停；停用只影响新请求，不删除通道与历史日志。"
+        />
+        <EmptyHint>仅超级管理员可访问。</EmptyHint>
+      </div>
+    );
   }
 
   async function setEnabled(plugin: PluginInfo, enabled: boolean) {
