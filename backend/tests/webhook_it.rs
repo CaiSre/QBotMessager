@@ -1000,8 +1000,12 @@ async fn github_signed_ping_pushes_and_logs() {
     let secret = secret.expect("GitHub 通道必须有签名密钥");
     let body = ping_payload();
     let signed = signature(&secret, &body);
+    let delivery = format!("{}-delivery-ping", fixture.prefix);
 
-    let reply = send!(app, github_request(&token, "ping", &body, Some(&signed)));
+    let reply = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
     let reply = assert_status!(reply, StatusCode::OK);
     assert_eq!(reply.json(), json!({"ok": true}));
 
@@ -1064,6 +1068,41 @@ async fn github_rejects_missing_or_bad_signature() {
     assert!(fixture.mock.calls().is_empty());
 }
 
+/// 签名正确但刻意省略 X-GitHub-Delivery 时必须拒绝：该头不在签名覆盖范围内，
+/// 缺失时若静默放行，截获一次合法请求后删头即可重放。带上该头则正常处理。
+#[actix_web::test]
+async fn github_missing_delivery_header_is_rejected() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &[], Some("g-default")).await;
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+
+    let reply = send!(app, github_request(&token, "ping", &body, Some(&signed)));
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("投递 ID"),
+        "缺少投递 ID 时应返回可读错误：{}",
+        reply.json()
+    );
+    assert!(fixture.mock.calls().is_empty(), "缺失投递 ID 不得触发推送");
+
+    let delivery = format!("{}-delivery-missing-check", fixture.prefix);
+    let ok = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    assert_status!(ok, StatusCode::OK);
+    assert_eq!(fixture.mock.calls().len(), 1);
+}
+
 #[actix_web::test]
 async fn github_arbitrary_event_pushes_and_logs() {
     let _guard = TEST_LOCK.lock().await;
@@ -1080,10 +1119,11 @@ async fn github_arbitrary_event_pushes_and_logs() {
         "sender": {"login": "octocat"},
     });
     let signed = signature(&secret, &body);
+    let delivery = format!("{}-delivery-deployment", fixture.prefix);
 
     let reply = send!(
         app,
-        github_request(&token, "deployment", &body, Some(&signed))
+        github_request_with_delivery(&token, "deployment", &delivery, &body, &signed)
     );
     let reply = assert_status!(reply, StatusCode::OK);
     assert_eq!(reply.json()["ok"], json!(true));
@@ -1259,11 +1299,12 @@ async fn github_rotate_replaces_token_and_secret() {
 
     let fresh = send!(
         app,
-        github_request(
+        github_request_with_delivery(
             &new_token,
             "ping",
+            &format!("{}-delivery-rotate", fixture.prefix),
             &body,
-            Some(&signature(&new_secret, &body)),
+            &signature(&new_secret, &body),
         )
     );
     assert_status!(fresh, StatusCode::OK);
