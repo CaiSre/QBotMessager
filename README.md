@@ -56,7 +56,7 @@
 
 | 层次 | 选型 |
 |---|---|
-| 后端 | Rust 1.100、Actix Web 4、sqlx 0.9（MySQL、编译期校验 SQL 与内嵌迁移）、reqwest + rustls（ring，无 OpenSSL） |
+| 后端 | Rust 1.100、Actix Web 4、sqlx 0.9（MySQL、运行期参数化查询与编译期内嵌迁移）、reqwest + rustls（ring，无 OpenSSL） |
 | 数据库 | MySQL 8.4 或 MariaDB 11.8+；队列表与业务表同库 |
 | 队列 | apalis + apalis-mysql；进程内 worker，无额外中间件 |
 | 前端 | Next.js 16（App Router、静态导出）、React 19、Tailwind CSS v4、shadcn/ui；Bun 构建 |
