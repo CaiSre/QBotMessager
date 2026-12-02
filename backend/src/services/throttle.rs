@@ -189,7 +189,10 @@ struct AttemptState {
     failures: HashMap<String, VecDeque<Instant>>,
 }
 
-/// 计数桶数量的上限，超过后整体清理。
+/// 计数桶数量的上限：超过后先清理过期桶，仍超限则淘汰最旧的桶到半量。
+///
+/// 只清过期桶不足以限制键数量——攻击者用大量唯一账号制造失败时所有桶都是新鲜的，
+/// 因此清理后必须继续淘汰，否则每次失败都会触发一次 O(n) 全表扫描且键数量无上限。
 const MAX_KEYS: usize = 4096;
 
 impl AttemptLimiter {
@@ -420,11 +423,28 @@ fn wait_of(bucket: &VecDeque<Instant>, now: Instant, limit: u32, window_seconds:
     seconds.max(1)
 }
 
-/// 清理所有过期的失败记录。
+/// 清理所有过期的失败记录；仍然超限时淘汰时间戳最旧的桶，直到降到半量。
+///
+/// 一次淘汰到半量而不是逐个淘汰，可以把后续的全表扫描摊销到 `MAX_KEYS / 2` 次
+/// 新键上，避免每次失败都退化成 O(n)。
 fn prune_all(state: &mut AttemptState, now: Instant) {
     let keys: Vec<String> = state.failures.keys().cloned().collect();
     for key in keys {
         prune_bucket(state, &key, now);
+    }
+    // `prune_bucket` 已删除空桶，这里再兜一次底，防止残留空桶让淘汰循环空转。
+    state.failures.retain(|_, bucket| !bucket.is_empty());
+    while state.failures.len() > MAX_KEYS / 2 {
+        let Some(oldest) = state
+            .failures
+            .iter()
+            .filter_map(|(key, bucket)| bucket.front().map(|stamp| (*stamp, key.clone())))
+            .min_by_key(|(stamp, _)| *stamp)
+            .map(|(_, key)| key)
+        else {
+            break;
+        };
+        state.failures.remove(&oldest);
     }
 }
 
@@ -604,6 +624,19 @@ mod tests {
             limiter.record_failure(None, &format!("user{index}@example.com"));
         }
         assert_eq!(limiter.remaining_wait(None, "fresh@example.com"), 0);
+    }
+
+    #[test]
+    fn attempt_limiter_bounds_key_count() {
+        // 窗口内所有桶都是新鲜的，清理过期桶无法降低键数量，必须淘汰最旧的键。
+        let limiter = AttemptLimiter::new(2, 10, 3600);
+        for index in 0..(MAX_KEYS + 10) {
+            limiter.record_failure(None, &format!("u{index}"));
+        }
+        assert!(lock(&limiter.state).failures.len() < MAX_KEYS);
+        // 淘汰后查询老键与新键都不应 panic。
+        let _ = limiter.remaining_wait(None, "u0");
+        let _ = limiter.remaining_wait(None, "u1");
     }
 
     #[test]
