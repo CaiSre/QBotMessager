@@ -202,6 +202,11 @@ async fn receive(
     // 同一份 ID 既用于防重放，也用于队列与同步降级的幂等。
     let delivery = plugin.delivery_id(&inbound, &payload);
 
+    // 投递 ID 可能来自未被签名覆盖的请求头，缺失时不能静默放行，否则删头即可重放。
+    if meta.replay_guard && delivery.is_none() {
+        return Ok(plugin.respond(StatusCode::BAD_REQUEST, 400, "缺少投递 ID，无法防重放"));
+    }
+
     // 防重放：并发重投在真正开始处理前就被挡住，但记录只在处理后写入，
     // 处理失败的投递不占位，提供方 redeliver 不会因此被误判为重复。
     let delivery_key = if meta.replay_guard {
