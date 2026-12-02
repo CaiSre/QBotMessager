@@ -145,6 +145,18 @@ pub fn mask_secret(value: &str) -> String {
     format!("{head}{}{tail}", "*".repeat(6))
 }
 
+/// 界面回显用的存储值掩码：密文/降级明文一律固定掩码，避免暴露密文或明文片段。
+pub fn mask_stored_secret(stored: &str) -> String {
+    if stored.is_empty() {
+        return String::new();
+    }
+    if stored.starts_with(ENC_PREFIX) || stored.starts_with(PLAIN_PREFIX) {
+        "********".to_string()
+    } else {
+        mask_secret(stored)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +248,14 @@ mod tests {
         assert_eq!(mask_secret("12345678"), "********");
         assert_eq!(mask_secret("123456789"), "12******89");
         assert_eq!(mask_secret("short"), "*****");
+    }
+
+    #[test]
+    fn mask_stored_secret_hides_prefixed_values() {
+        assert_eq!(mask_stored_secret(""), "");
+        assert_eq!(mask_stored_secret("enc1:abcdefgh"), "********");
+        assert_eq!(mask_stored_secret("plain1:abcdefgh"), "********");
+        assert_eq!(mask_stored_secret("123456789"), mask_secret("123456789"));
+        assert_eq!(mask_stored_secret("123456789"), "12******89");
     }
 }
