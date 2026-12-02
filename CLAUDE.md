@@ -23,10 +23,10 @@ cargo test --all-features --no-run       # 只编译集成测试
 cargo test --all-features                # 单元 + 全部集成测试，需要 MySQL
 ```
 
-集成测试按套件拆分（`auth_it`、`admin_it`、`webhook_it`、`bootstrap_it`、`retention_it`）。每个套件固定使用自己的库名 `qbot_test_<suite>`；`MYSQL_URL` 只提供服务器与凭据，库名由测试代码替换。本地缺省连接 `127.0.0.1:13306`。运行单个套件：
+集成测试按套件拆分（`auth_it`、`admin_it`、`webhook_it`、`bootstrap_it`、`retention_it`）。每个套件固定使用自己的库名 `qbot_test_<suite>`；`MYSQL_URL` 只提供服务器与凭据，库名由测试代码替换。本地连接测试容器时使用 `<容器IP>:3306`。运行单个套件：
 
 ```bash
-MYSQL_URL='mysql://user:password@127.0.0.1:3306/qbot_test_auth' \
+MYSQL_URL='mysql://user:password@<容器IP>:3306/qbot_test_auth' \
   cargo test --test auth_it --all-features
 ```
 
@@ -36,7 +36,7 @@ MYSQL_URL='mysql://user:password@127.0.0.1:3306/qbot_test_auth' \
 
 ```bash
 cd backend
-export MYSQL_URL='mysql://user:password@127.0.0.1:3306/qbotmessager'
+export MYSQL_URL='mysql://user:password@<容器IP>:3306/qbotmessager'
 export APP_SECRET_KEY='<Fernet key>'      # 缺少时拒绝启动；本地可用 ALLOW_PLAINTEXT_SECRETS=true
 export STATIC_DIR=../web/out
 export APP_MODE=all                       # all / web / worker
