@@ -393,12 +393,20 @@ pub fn lease_seconds(heartbeat_seconds: u64) -> i64 {
 /// 回收崩溃残留的 worker 注册状态（fail-closed 租约回收）。
 ///
 /// apalis 用 `workers` 表做 worker 注册去重。容器被强杀时旧进程来不及清理，
-/// 注册行与锁住的任务都会残留。这里按租约回收：
+/// 注册行与锁住的任务都会残留。这里按租约回收，检查、回收与回拨在同一事务内
+/// 完成，并用 `SELECT ... FOR UPDATE` 锁住该 worker 行，使同一 worker 名的
+/// 启动串行化：
 /// - `last_seen` 已超过 [`lease_seconds`]（3 个心跳周期）才认定旧实例已死：
-///   把属于该 worker 的 `Running`/`Queued` 任务退回 `Pending`，并把注册行
-///   心跳回拨一个窗口，让 apalis 走「重复键更新」路径完成注册；
-/// - 租约仍有效时返回 [`RegistrationRecoveryError::LeaseActive`]，调用方必须
-///   拒绝启动（fail-closed），不抢任务。
+///   把属于该 worker 的 `Running`/`Queued` 任务退回 `Pending`，回拨注册行心跳，
+///   同时把 `started_at` 写为 `NOW()` 作为本次启动的认领标记；
+/// - `started_at` 仍在租约内说明另一个实例刚认领、正在向 apalis 注册：
+///   并发启动者会在行锁上等待，先到者提交后它读到新的 `started_at`，
+///   返回 [`RegistrationRecoveryError::LeaseActive`] 拒绝启动（fail-closed）；
+/// - 租约仍有效时同样返回 [`RegistrationRecoveryError::LeaseActive`]。
+///
+/// `started_at` 为 NULL 的旧行按「已过期」处理；先到者若在注册前崩溃，
+/// `started_at` 超过一个租约后允许新实例接管。行不存在时不做任何回拨，
+/// apalis 会按首次注册处理。
 ///
 /// 返回退回队列的任务数。
 pub async fn recover_worker_registration(
@@ -407,23 +415,35 @@ pub async fn recover_worker_registration(
     heartbeat_seconds: u64,
 ) -> Result<u64, RegistrationRecoveryError> {
     let lease = lease_seconds(heartbeat_seconds);
-    let heartbeat_age: Option<i64> = sqlx::query_scalar(
-        "SELECT TIMESTAMPDIFF(SECOND, last_seen, NOW()) FROM workers WHERE id = ?",
+    let mut tx = pool.begin().await?;
+
+    // 行锁保证同一 worker 名的启动串行化。
+    let row: Option<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT TIMESTAMPDIFF(SECOND, last_seen, NOW()), \
+                TIMESTAMPDIFF(SECOND, started_at, NOW()) \
+         FROM workers WHERE id = ? FOR UPDATE",
     )
     .bind(worker_name)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    if let Some(age) = heartbeat_age
-        && age < lease
-    {
-        return Err(RegistrationRecoveryError::LeaseActive(
-            worker_name.to_string(),
-            age.max(0),
-        ));
+    if let Some((heartbeat_age, started_age)) = row {
+        if heartbeat_age < lease {
+            tx.rollback().await?;
+            return Err(RegistrationRecoveryError::LeaseActive(
+                worker_name.to_string(),
+                heartbeat_age.max(0),
+            ));
+        }
+        // last_seen 已过期，但 started_at 仍新：另一个实例刚认领、正在向 apalis 注册。
+        if started_age.is_some_and(|age| age < lease) {
+            tx.rollback().await?;
+            return Err(RegistrationRecoveryError::LeaseActive(
+                worker_name.to_string(),
+                heartbeat_age.max(0),
+            ));
+        }
     }
-
-    let mut tx = pool.begin().await?;
 
     let requeued = sqlx::query(
         "UPDATE jobs SET status = 'Pending', lock_by = NULL, lock_at = NULL, done_at = NULL, \
@@ -437,11 +457,16 @@ pub async fn recover_worker_registration(
     .rows_affected();
 
     // 心跳回拨一个窗口再留一秒余量：apalis 的注册 SQL 只在心跳过期时才允许写入。
-    sqlx::query("UPDATE workers SET last_seen = TIMESTAMPADD(SECOND, ?, NOW()) WHERE id = ?")
-        .bind(-(heartbeat_seconds as i64) - 1)
-        .bind(worker_name)
-        .execute(&mut *tx)
-        .await?;
+    // 同时写 started_at 作为启动认领标记，供并发启动者 fail-closed 判定。
+    sqlx::query(
+        "UPDATE workers \
+         SET last_seen = TIMESTAMPADD(SECOND, ?, NOW()), started_at = NOW() \
+         WHERE id = ?",
+    )
+    .bind(-(lease) - 1)
+    .bind(worker_name)
+    .execute(&mut *tx)
+    .await?;
 
     tx.commit().await?;
     Ok(requeued)
