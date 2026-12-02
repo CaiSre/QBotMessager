@@ -192,6 +192,33 @@ pub struct PluginRow {
     pub updated_at: NaiveDateTime,
 }
 
+/// 用户自定义入站插件定义。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CustomPluginRow {
+    /// 主键。
+    pub id: i64,
+    /// URL 片段；插件 ID 为 `custom-{slug}`。
+    pub slug: String,
+    /// 展示名称。
+    pub name: String,
+    /// 说明。
+    pub description: String,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 覆盖全局请求体上限（字节）；`None` 表示使用运行设置。
+    pub body_limit: Option<i32>,
+    /// 用于提取投递 ID 的请求头（JSON 字符串数组，按顺序取第一个非空值）。
+    pub delivery_headers: Value,
+    /// 字段映射（JSON 对象，`$.path` 形式的取值路径）。
+    pub message_rules: Value,
+    /// 创建者。
+    pub created_by: i64,
+    /// 创建时间。
+    pub created_at: NaiveDateTime,
+    /// 最近更新时间。
+    pub updated_at: NaiveDateTime,
+}
+
 /// 推送日志（审计）。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PushLog {

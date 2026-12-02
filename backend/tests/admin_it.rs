@@ -1223,7 +1223,13 @@ async fn plugins_list_and_toggle_are_super_admin_only() {
     let list = send!(app, get_with("/api/admin/plugins", &cookies(&user_token)));
     let list = assert_status!(list, StatusCode::OK).json();
     let rows = list.as_array().expect("插件列表必须是数组");
-    assert_eq!(rows.len(), 4);
+    // 自定义插件由独立接口管理；这里只断言内置插件数量，避免受其它用例残留影响。
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["source"] == json!("builtin"))
+            .count(),
+        4
+    );
 
     let feishu = rows
         .iter()
@@ -1315,6 +1321,257 @@ async fn plugins_list_and_toggle_are_super_admin_only() {
     );
     let enabled = assert_status!(enabled, StatusCode::OK).json();
     assert_eq!(enabled["enabled"], json!(true));
+}
+
+#[actix_web::test]
+async fn custom_plugin_crud_validation_and_channel_lifecycle() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "customadmin").await;
+    let (_user, user_token) = make_user(&fixture, "customuser").await;
+    let auth = cookies(&admin_token);
+
+    // 仅超级管理员可管理自定义插件。
+    assert_status!(
+        send!(
+            app,
+            get_with("/api/admin/custom-plugins", &cookies(&user_token))
+        ),
+        StatusCode::FORBIDDEN
+    );
+    assert_status!(
+        send!(
+            app,
+            post_json_with(
+                "/api/admin/custom-plugins",
+                &json!({"slug": "forbidden", "name": "无权限"}),
+                &cookies(&user_token)
+            )
+        ),
+        StatusCode::FORBIDDEN
+    );
+
+    let suffix = fixture.prefix.clone();
+    let slug = format!("{suffix}-order");
+    let plugin_id = format!("custom-{slug}");
+
+    // 字段映射类型非法。
+    assert_status!(
+        send!(
+            app,
+            post_json_with(
+                "/api/admin/custom-plugins",
+                &json!({
+                    "slug": format!("{suffix}-bad"),
+                    "name": "非法映射",
+                    "message_rules": {"title": 1},
+                }),
+                &auth
+            )
+        ),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let created = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({
+                "slug": slug,
+                "name": "订单自定义",
+                "description": "测试插件",
+                "delivery_headers": ["X-Delivery-Id", "x-request-id", "X-Delivery-Id"],
+                "message_rules": {"title": "$.title", "content": "$.content"},
+            }),
+            &auth
+        )
+    );
+    let created = assert_status!(created, StatusCode::CREATED).json();
+    assert_eq!(created["slug"], json!(slug));
+    assert_eq!(created["hook_type"], json!(plugin_id));
+    assert_eq!(created["enabled"], json!(true));
+    assert_eq!(
+        created["delivery_headers"],
+        json!(["X-Delivery-Id", "x-request-id"])
+    );
+    assert_eq!(created["message_rules"]["content"], json!("$.content"));
+    let url = created["webhook_url"].as_str().expect("缺少 webhook_url");
+    assert!(
+        url.ends_with(&format!("/webhook/{plugin_id}/{{token}}")),
+        "{url}"
+    );
+
+    // 重复 slug 映射为 409。
+    assert_status!(
+        send!(
+            app,
+            post_json_with(
+                "/api/admin/custom-plugins",
+                &json!({"slug": slug, "name": "重复"}),
+                &auth
+            )
+        ),
+        StatusCode::CONFLICT
+    );
+
+    // MariaDB/MySQL 的 JSON 列可正常解码。
+    let (headers, rules): (Value, Value) =
+        sqlx::query_as("SELECT delivery_headers, message_rules FROM custom_plugins WHERE slug = ?")
+            .bind(&slug)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("读取自定义插件失败");
+    assert_eq!(headers, json!(["X-Delivery-Id", "x-request-id"]));
+    assert_eq!(rules["content"], json!("$.content"));
+
+    let list = assert_status!(
+        send!(app, get_with("/api/admin/custom-plugins", &auth)),
+        StatusCode::OK
+    )
+    .json();
+    assert!(
+        list.as_array()
+            .expect("自定义插件列表必须是数组")
+            .iter()
+            .any(|row| row["slug"] == json!(slug))
+    );
+
+    // 自定义插件以普通插件身份出现在插件列表中，供通道创建使用。
+    let plugins = assert_status!(
+        send!(app, get_with("/api/admin/plugins", &auth)),
+        StatusCode::OK
+    )
+    .json();
+    assert!(
+        plugins
+            .as_array()
+            .expect("插件列表必须是数组")
+            .iter()
+            .any(|row| row["id"] == json!(plugin_id))
+    );
+
+    // 创建机器人 + 通道：Webhook 地址必须包含本次下发的 token。
+    let bot = send!(
+        app,
+        post_json_with(
+            "/api/admin/bot-profiles",
+            &json!({"name": "自定义机器人", "qq_appid": "1", "qq_app_secret": "s"}),
+            &auth
+        )
+    );
+    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
+        .as_i64()
+        .unwrap();
+    let channel = send!(
+        app,
+        post_json_with(
+            "/api/admin/channels",
+            &json!({"hook_type": plugin_id, "bot_profile_id": bot_id}),
+            &auth
+        )
+    );
+    let channel = assert_status!(channel, StatusCode::CREATED).json();
+    let channel_id = channel["id"].as_i64().unwrap();
+    let token = channel["webhook_token"].as_str().unwrap().to_string();
+    let channel_url = channel["webhook_url"].as_str().unwrap();
+    assert!(
+        channel_url.ends_with(&format!("/webhook/{plugin_id}/{token}")),
+        "{channel_url}"
+    );
+
+    // 停用后从插件注册表移除，重新启用后恢复。
+    let disabled = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/custom-plugins/{slug}"),
+            &json!({"enabled": false}),
+            &auth
+        )
+    );
+    assert_status!(disabled, StatusCode::OK);
+    let plugins = assert_status!(
+        send!(app, get_with("/api/admin/plugins", &auth)),
+        StatusCode::OK
+    )
+    .json();
+    assert!(
+        !plugins
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == json!(plugin_id))
+    );
+    let enabled = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/custom-plugins/{slug}"),
+            &json!({"enabled": true}),
+            &auth
+        )
+    );
+    assert_status!(enabled, StatusCode::OK);
+
+    // 删除：插件行删除，同 hook_type 的通道自动停用但数据保留。
+    assert_status!(
+        send!(
+            app,
+            delete_with(&format!("/api/admin/custom-plugins/{slug}"), &auth)
+        ),
+        StatusCode::OK
+    );
+    let plugin_row: Option<(String,)> = sqlx::query_as("SELECT id FROM plugins WHERE id = ?")
+        .bind(&plugin_id)
+        .fetch_optional(&fixture.pool)
+        .await
+        .expect("查询插件安装行失败");
+    assert!(plugin_row.is_none());
+    let channel_enabled: bool = sqlx::query_scalar("SELECT enabled FROM channels WHERE id = ?")
+        .bind(channel_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("查询通道失败");
+    assert!(!channel_enabled);
+
+    // slug 边界：25/26/64 字符可创建，65 字符拒绝。
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    for length in [25usize, 26, 64] {
+        let boundary_slug = if length <= unique.len() {
+            unique[..length].to_string()
+        } else {
+            format!("{unique}{}", "a".repeat(length - unique.len()))
+        };
+        assert_status!(
+            send!(
+                app,
+                post_json_with(
+                    "/api/admin/custom-plugins",
+                    &json!({"slug": boundary_slug, "name": "边界"}),
+                    &auth
+                )
+            ),
+            StatusCode::CREATED
+        );
+        assert_status!(
+            send!(
+                app,
+                delete_with(&format!("/api/admin/custom-plugins/{boundary_slug}"), &auth)
+            ),
+            StatusCode::OK
+        );
+    }
+    let too_long = format!("{unique}{}", "a".repeat(64 - unique.len() + 1));
+    assert_status!(
+        send!(
+            app,
+            post_json_with(
+                "/api/admin/custom-plugins",
+                &json!({"slug": too_long, "name": "超长"}),
+                &auth
+            )
+        ),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }
 
 // ------------------------------------------------------------------------- 日志

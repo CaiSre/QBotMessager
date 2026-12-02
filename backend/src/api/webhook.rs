@@ -2,10 +2,12 @@
 //!
 //! 端点清单：
 //! - `POST /webhook/{plugin_id}` —— 路径凭据不在 URL 的插件
-//! - `POST /webhook/{plugin_id}/{token}` —— 路径凭据插件（GitHub）
+//! - `POST /webhook/{plugin_id}/{token}` —— 路径凭据插件（GitHub、自定义插件）
 //!
-//! 插件注册表决定路由形态、鉴权、验签、响应体与投递 ID；本模块只保留
-//! 通用流程：令牌提取、通道查找、读体、目标解析、入队与同步降级。
+//! 插件注册表决定路由形态、鉴权、验签、响应体与投递 ID。自定义插件以
+//! `custom-{slug}` 作为普通 `plugin_id` 走同一路径：凭据位于路径第二段，
+//! 是否启用由 `plugins` 表与自定义插件定义共同决定。
+//! 本模块只保留通用流程：令牌提取、通道查找、读体、目标解析、入队与同步降级。
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -106,18 +108,18 @@ async fn receive(
             return Ok(plugin.respond(
                 StatusCode::NOT_FOUND,
                 404,
-                meta.path_hint.unwrap_or("缺少 webhook token"),
+                meta.path_hint.as_deref().unwrap_or("缺少 webhook token"),
             ));
         }
     } else if path_token.is_some() {
         return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "该插件不接受路径凭据"));
     }
 
-    let enabled = match queries::plugins::is_enabled(&state.pool, meta.id).await {
+    let enabled = match queries::plugins::is_enabled(&state.pool, &meta.id).await {
         Ok(enabled) => enabled,
         Err(err) => {
             tracing::error!(error = %err, plugin_id, "查询插件启停状态失败");
-            return Ok(internal_error(plugin));
+            return Ok(internal_error(plugin.as_ref()));
         }
     };
     if !enabled {
@@ -135,7 +137,7 @@ async fn receive(
 
     let channel = match queries::channels::find_enabled_for_hook_type(
         &state.pool,
-        meta.id,
+        &meta.id,
         &hash_token(&token),
     )
     .await
@@ -146,7 +148,7 @@ async fn receive(
         }
         Err(err) => {
             tracing::error!(error = %err, plugin_id, "查询 webhook 通道失败");
-            return Ok(internal_error(plugin));
+            return Ok(internal_error(plugin.as_ref()));
         }
     };
 
@@ -221,7 +223,7 @@ async fn receive(
         }
         Err(err) => {
             tracing::error!(error = %err, bot_id = channel.bot_profile_id, "查询机器人配置失败");
-            return Ok(internal_error(plugin));
+            return Ok(internal_error(plugin.as_ref()));
         }
     };
 
@@ -290,7 +292,7 @@ async fn receive(
 
     if let Some(queue) = state.queue.as_ref() {
         // 通道并入去重键：同一条钩子投递可配置到多个通道，各通道独立计数。
-        let job_id = dedupe_key(meta.id, channel.id, delivery.as_deref(), &request_id);
+        let job_id = dedupe_key(&meta.id, channel.id, delivery.as_deref(), &request_id);
         match queue.enqueue(job.clone(), &job_id).await {
             Ok(false) => {
                 remember_delivery(delivery_key, Instant::now());

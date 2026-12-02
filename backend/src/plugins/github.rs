@@ -1,5 +1,7 @@
 //! GitHub 入站插件：HMAC-SHA256 验签、投递去重与路径凭据。
 
+use std::borrow::Cow;
+
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
@@ -26,31 +28,33 @@ const SIGNATURE_HEADER: &str = "X-Hub-Signature-256";
 
 /// 通道级字段：签名密钥。
 const CHANNEL_FIELDS: [ChannelField; 1] = [ChannelField {
-    key: "secret",
-    label: "签名密钥 Secret",
+    key: Cow::Borrowed("secret"),
+    label: Cow::Borrowed("签名密钥 Secret"),
     kind: ChannelFieldKind::Secret,
     required: false,
-    help: "留空时自动生成，用于校验 X-Hub-Signature-256；仅在创建/轮换时展示一次。",
+    help: Cow::Borrowed("留空时自动生成，用于校验 X-Hub-Signature-256；仅在创建/轮换时展示一次。"),
 }];
 
 static META: PluginMeta = PluginMeta {
-    id: "github",
-    name: "GitHub",
-    description: "接收 GitHub Webhook，校验 HMAC-SHA256 签名并按事件转换为 QQ 推送。",
-    version: env!("CARGO_PKG_VERSION"),
+    id: Cow::Borrowed("github"),
+    name: Cow::Borrowed("GitHub"),
+    description: Cow::Borrowed(
+        "接收 GitHub Webhook，校验 HMAC-SHA256 签名并按事件转换为 QQ 推送。",
+    ),
+    version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: true,
     replay_guard: true,
     queue_full: QueueFullPolicy::SyncFallback,
     default_enabled: true,
-    channel_fields: &CHANNEL_FIELDS,
-    path_hint: Some("GitHub 通道请使用 /webhook/github/{token}"),
+    channel_fields: Cow::Borrowed(&CHANNEL_FIELDS),
+    path_hint: Some(Cow::Borrowed("GitHub 通道请使用 /webhook/github/{token}")),
 };
 
 /// GitHub 入站插件。
 pub struct GitHubPlugin;
 
 impl HookPlugin for GitHubPlugin {
-    fn meta(&self) -> &'static PluginMeta {
+    fn meta(&self) -> &PluginMeta {
         &META
     }
 

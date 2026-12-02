@@ -67,6 +67,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if installed > 0 {
             tracing::info!(installed, "已安装内置入站插件");
         }
+        let custom = qbotmessager::plugins::install_custom(&pool).await?;
+        if custom > 0 {
+            tracing::info!(installed = custom, "已安装自定义入站插件");
+        }
     }
 
     let mut runtime = RuntimeSettings::new(config.app_secret_key.clone());
