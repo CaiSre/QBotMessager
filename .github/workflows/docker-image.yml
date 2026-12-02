@@ -21,7 +21,7 @@ env:
 
 jobs:
   # 质量门禁：Rust 与前端检查全绿才允许出镜像
-  test:
+  test-mysql:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -215,7 +215,7 @@ jobs:
         run: cargo test --test retention_it --all-features
 
   build:
-    needs: [test, test-mariadb]
+    needs: [test-mysql, test-mariadb]
     runs-on: ubuntu-latest
     permissions:
       contents: read
