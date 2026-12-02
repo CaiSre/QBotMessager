@@ -28,7 +28,7 @@ export default function BotsPage() {
   const superAdmin = isSuperAdmin(me.role);
   const bots = useApi<BotProfile[]>("/api/bot-profiles");
   const channels = useApi<Channel[]>("/api/channels");
-  const plugins = useApi<PluginInfo[]>("/api/admin/plugins");
+  const plugins = useApi<PluginInfo[]>("/api/plugins");
 
   const [error, setError] = useState<string | null>(null);
 

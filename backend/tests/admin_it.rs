@@ -1200,7 +1200,7 @@ async fn channel_crud_rotate_and_secret() {
 // ------------------------------------------------------------------------- 插件
 
 #[actix_web::test]
-async fn plugins_list_and_toggle_are_super_admin_only() {
+async fn plugin_metadata_is_user_readable_and_toggle_super_admin_only() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1211,7 +1211,11 @@ async fn plugins_list_and_toggle_are_super_admin_only() {
         .await
         .expect("重置插件状态失败");
 
-    let list = send!(app, get_with("/api/admin/plugins", &cookies(&user_token)));
+    // /api/admin/* 一律要求超管；普通用户从 /api/plugins 读取元数据。
+    let denied_list = send!(app, get_with("/api/admin/plugins", &cookies(&user_token)));
+    assert_status!(denied_list, StatusCode::FORBIDDEN);
+
+    let list = send!(app, get_with("/api/plugins", &cookies(&user_token)));
     let list = assert_status!(list, StatusCode::OK).json();
     let rows = list.as_array().expect("插件列表必须是数组");
     // 自定义插件由独立接口管理；这里只断言内置插件数量，避免受其它用例残留影响。

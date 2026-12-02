@@ -14,7 +14,8 @@
 //! - `GET/POST   /api/admin/invites`；`DELETE /api/admin/invites/{id}`
 //! - `GET/POST   /api/admin/oauth-providers`；
 //!   `PATCH/DELETE /api/admin/oauth-providers/{id}`
-//! - `GET  /api/admin/plugins`（登录即可查看元数据）；`PATCH /api/admin/plugins/{plugin_id}`
+//! - `GET  /api/plugins`（登录即可查看元数据，供创建通道使用）；
+//!   `GET/PATCH /api/admin/plugins/{plugin_id}`
 //! - `GET/POST   /api/admin/custom-plugins`；
 //!   `PATCH/DELETE /api/admin/custom-plugins/{slug}`
 //! - `GET/PATCH  /api/admin/settings`
@@ -112,16 +113,22 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         web::scope("/api/stats")
             .wrap(from_fn(require_user_mw))
             .route("", web::get().to(get_stats)),
+    )
+    // 插件元数据登录用户即可读取（新增通道时选择插件）；管理写操作在下方
+    // /api/admin 下单独要求超管。
+    .service(
+        web::scope("/api/plugins")
+            .wrap(from_fn(require_user_mw))
+            .route("", web::get().to(list_plugins)),
     );
 
-    // 超级管理员资源；插件列表元数据普通登录用户也需要（新增通道时选择插件），
-    // 因此该 GET 单独使用 require_user，写操作仍要求超管。
+    // 超级管理员资源。
     cfg.service(
         web::scope("/api/admin")
             .app_data(json_config())
             .service(
                 web::resource("/plugins")
-                    .wrap(from_fn(require_user_mw))
+                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(list_plugins)),
             )
             .service(
@@ -1240,7 +1247,7 @@ async fn delete_channel(
 
 // ------------------------------------------------------------------------- 插件
 
-/// `GET /api/admin/plugins`
+/// `GET /api/plugins`（用户级）与 `GET /api/admin/plugins`（超管）共用。
 async fn list_plugins(
     req: HttpRequest,
     state: web::Data<AppState>,
