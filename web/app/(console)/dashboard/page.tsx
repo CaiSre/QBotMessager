@@ -43,6 +43,8 @@ export default function DashboardPage() {
 
   // 首帧或旧缓存可能缺字段/为 null，逐项兜底避免渲染时 TypeError 白屏。
   const today = data?.today ?? { total: 0, success: 0 };
+  const todayTotal = today.total ?? 0;
+  const todaySuccess = today.success ?? 0;
   const trend = data?.trend ?? [];
   const bySource = data?.by_source ?? [];
   const recentFailures = data?.recent_failures ?? [];
@@ -62,8 +64,8 @@ export default function DashboardPage() {
       {data ? (
         <div className="flex flex-col gap-6">
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <Metric label="今日推送" value={String(today.total)} hint="含成功与失败" />
-            <Metric label="今日成功" value={String(today.success)} />
+            <Metric label="今日推送" value={String(todayTotal)} hint="含成功与失败" />
+            <Metric label="今日成功" value={String(todaySuccess)} />
             <Metric label="今日成功率" value={formatPercent(successRate)} />
             <Metric label="近 7 日推送" value={String(weekTotal)} />
           </div>

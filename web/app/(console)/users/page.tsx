@@ -42,7 +42,13 @@ import { api, messageOf } from "@/lib/api";
 import { formatDateTime, parseUtcDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
-import { ROLE_LABELS, type Invite, type Role, type UserRow } from "@/lib/types";
+import {
+  ROLE_LABELS,
+  type Invite,
+  type InviteCreated,
+  type Role,
+  type UserRow,
+} from "@/lib/types";
 
 const ROLE_OPTIONS: SelectOption<Role>[] = [
   { value: "user", label: ROLE_LABELS.user },
@@ -116,7 +122,7 @@ export default function UsersPage() {
     setError(null);
     setNotice(null);
     try {
-      const result = await api<{ code: string }>("/api/admin/invites", {
+      const result = await api<InviteCreated>("/api/admin/invites", {
         method: "POST",
         body: {
           email: inviteEmail.trim() || null,
