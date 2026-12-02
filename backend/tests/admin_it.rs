@@ -333,10 +333,13 @@ async fn make_user(fixture: &Fixture, label: &str) -> (Account, String) {
     (account, token)
 }
 
-/// 与 `src/crypto.rs::mask_secret` 相同的掩码规则（保留首尾各 2 位）。
+/// 与 `src/crypto.rs::mask_stored_secret` 相同的掩码规则：密文/降级明文固定掩码，裸值保留首尾各 2 位。
 fn mask_expected(value: &str) -> String {
     if value.is_empty() {
         return String::new();
+    }
+    if value.starts_with("enc1:") || value.starts_with("plain1:") {
+        return "********".to_string();
     }
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= 8 {

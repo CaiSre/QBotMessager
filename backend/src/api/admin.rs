@@ -35,7 +35,7 @@ use sqlx::{MySql, QueryBuilder};
 
 use super::{AuthUser, require_super_admin_mw, require_user_mw};
 
-use crate::crypto::{encrypt_secret, hash_token, mask_secret, random_token};
+use crate::crypto::{encrypt_secret, hash_token, mask_stored_secret, random_token};
 use crate::db::models::{BotProfile, Channel, CustomPluginRow, PluginRow, PushLog, User};
 use crate::db::queries;
 use crate::db::queries::bots::NewBotProfile;
@@ -689,7 +689,7 @@ impl BotProfileView {
     fn new(bot: BotProfile, owner_email: String) -> Self {
         Self {
             has_secret: !bot.qq_app_secret.is_empty(),
-            qq_app_secret_masked: mask_secret(&bot.qq_app_secret),
+            qq_app_secret_masked: mask_stored_secret(&bot.qq_app_secret),
             default_openids: json_openids(&bot.default_openids),
             id: bot.id,
             owner_user_id: bot.owner_user_id,
@@ -2051,7 +2051,7 @@ async fn list_oauth_providers(state: web::Data<AppState>) -> Result<HttpResponse
                 "key": row.key,
                 "display_name": row.display_name,
                 "client_id": row.client_id,
-                "client_secret_masked": mask_secret(&row.client_secret),
+                "client_secret_masked": mask_stored_secret(&row.client_secret),
                 "authorization_url": row.authorization_url,
                 "token_url": row.token_url,
                 "userinfo_url": row.userinfo_url,
