@@ -14,7 +14,8 @@
 //! - `POST /api/auth/email-code`
 //! - `POST /api/auth/password/reset`
 //! - `POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/auth/register`
-//! - `GET  /api/auth/oauth/{key}/start`、`GET /api/auth/oauth/{key}/callback`
+//! - `POST /api/auth/oauth/{key}/prepare`、`GET /api/auth/oauth/{key}/start`、
+//!   `GET  /api/auth/oauth/{key}/callback`
 //! - `GET  /api/auth/oauth/identities`、`DELETE /api/auth/oauth/identities/{id}`
 //! - `GET  /api/auth/passkey`、`DELETE /api/auth/passkey/{id}`
 //! - `POST /api/auth/passkey/register/begin`、`POST /api/auth/passkey/register/finish`
