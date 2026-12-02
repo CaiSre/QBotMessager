@@ -159,6 +159,8 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
 
     // 任何绑定之前拉起 worker；它自行监听关停信号并等待在跑任务完成。
     let worker_handle = tokio::spawn(qbotmessager::worker::run(state.clone()));
+    // 收尾超时时主动中止 worker，确保释放租约后不再有心跳写入。
+    let worker_abort = worker_handle.abort_handle();
 
     // worker 退出即进程退出：监督任务持有其 JoinHandle，异常返回（初始化失败、
     // panic、被取消）时记 error 并以非零码退出，交给容器编排
@@ -171,6 +173,8 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
         let _ = worker_done_tx.send(());
         match outcome {
             Ok(Ok(())) => {}
+            // 收尾超时会被主动中止，这里按正常退出处理，由下方兜底释放租约。
+            Err(err) if err.is_cancelled() => {}
             Ok(Err(err)) => {
                 tracing::error!(error = %err, "推送 worker 已退出，进程跟随退出");
                 std::process::exit(1);
@@ -182,6 +186,7 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
         }
     });
 
+    let release_state = state.clone();
     let shared = web::Data::from(state);
     let server = HttpServer::new(move || {
         let shared = shared.clone();
@@ -214,7 +219,14 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
     match tokio::time::timeout(Duration::from_secs(20), &mut worker_done_rx).await {
         Ok(Ok(())) => tracing::info!("推送 worker 已停止"),
         Ok(Err(_lost)) => tracing::warn!("worker 结束通知通道已关闭"),
-        Err(_) => tracing::warn!("等待推送 worker 收尾超时（20s），直接退出"),
+        Err(_) => {
+            // 在跑任务未在预算内结束：中止 worker 并兜底释放租约，避免下次
+            // 启动被 90s 租约挡住。中止后等监督任务确认，防止释放后仍有心跳。
+            tracing::warn!("等待推送 worker 收尾超时（20s），中止 worker 并释放租约后退出");
+            worker_abort.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut worker_done_rx).await;
+            qbotmessager::worker::release_worker_leases(&release_state).await;
+        }
     }
 
     tracing::info!("QBotMessager 后端已停止");
@@ -224,7 +236,7 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
 /// `worker` 模式：只消费推送队列，不绑定 HTTP 端口。
 async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("worker 模式启动，不绑定 HTTP 端口");
-    let mut worker_handle = tokio::spawn(qbotmessager::worker::run(state));
+    let mut worker_handle = tokio::spawn(qbotmessager::worker::run(state.clone()));
 
     let completed = tokio::select! {
         outcome = &mut worker_handle => Some(outcome),
@@ -237,7 +249,12 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
             match tokio::time::timeout(Duration::from_secs(25), &mut worker_handle).await {
                 Ok(outcome) => outcome,
                 Err(_) => {
-                    tracing::warn!("等待推送 worker 收尾超时（25s），直接退出");
+                    // 与 all 模式一致：中止 worker 后兜底释放租约，避免下次启动
+                    // 被 90s 租约挡住。
+                    tracing::warn!("等待推送 worker 收尾超时（25s），中止 worker 并释放租约后退出");
+                    worker_handle.abort();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut worker_handle).await;
+                    qbotmessager::worker::release_worker_leases(&state).await;
                     return Ok(());
                 }
             }

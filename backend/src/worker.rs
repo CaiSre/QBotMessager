@@ -230,6 +230,23 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     }
 }
 
+/// 关停预算耗尽、进程即将退出时的兜底：回拨本进程各分片的 worker 租约。
+///
+/// 正常情况下租约由 [`run_shard`] 在 worker 优雅停止后释放；一旦在跑任务超过
+/// 关停预算，主进程会在 worker 结束前退出，这里补一次释放，避免新实例被
+/// 90s 租约挡在启动之外。调用前应先中止 worker 任务，防止心跳再次刷新
+/// `last_seen`。
+pub async fn release_worker_leases(state: &AppState) {
+    let shards = state.config.worker_shards.max(1);
+    let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
+    for shard in &state.config.worker_shard_indices {
+        let name = worker_name(shards, *shard);
+        if let Err(err) = release_worker_registration(&state.pool, &name, heartbeat_seconds).await {
+            tracing::warn!(error = %err, worker = %name, "兜底释放 worker 租约失败");
+        }
+    }
+}
+
 /// 运行单个分片的 apalis worker，直到收到关停信号。
 async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
     let shards = state.config.worker_shards.max(1);
