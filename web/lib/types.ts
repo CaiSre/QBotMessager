@@ -81,7 +81,7 @@ export interface PluginInfo {
   name: string;
   description: string;
   version: string;
-  source: "builtin" | "third_party";
+  source: "builtin" | "third_party" | "custom";
   available: boolean;
   installed: boolean;
   enabled: boolean;
@@ -90,6 +90,22 @@ export interface PluginInfo {
   channel_fields: PluginChannelField[];
   installed_at: string | null;
   updated_at: string | null;
+}
+
+/** 管理台创建的自定义入站插件（`/api/admin/custom-plugins`）。 */
+export interface CustomPlugin {
+  id: number;
+  slug: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  body_limit: number | null;
+  delivery_headers: string[];
+  message_rules: Record<string, string>;
+  hook_type: string;
+  webhook_url: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface PushLog {

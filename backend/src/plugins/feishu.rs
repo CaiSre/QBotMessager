@@ -1,5 +1,7 @@
 //! 飞书入站插件。
 
+use std::borrow::Cow;
+
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
 use serde_json::{Value, json};
@@ -8,15 +10,15 @@ use super::{HookPlugin, Inbound, PluginMeta, QueueFullPolicy};
 use crate::adapters::{Adapter, AdapterError, FeishuAdapter, UnifiedMessage};
 
 static META: PluginMeta = PluginMeta {
-    id: "feishu",
-    name: "飞书",
-    description: "接收飞书自定义机器人消息并转换为 QQ 推送。",
-    version: env!("CARGO_PKG_VERSION"),
+    id: Cow::Borrowed("feishu"),
+    name: Cow::Borrowed("飞书"),
+    description: Cow::Borrowed("接收飞书自定义机器人消息并转换为 QQ 推送。"),
+    version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
     replay_guard: false,
     queue_full: QueueFullPolicy::Reject503,
     default_enabled: true,
-    channel_fields: &[],
+    channel_fields: Cow::Borrowed(&[]),
     path_hint: None,
 };
 
@@ -24,7 +26,7 @@ static META: PluginMeta = PluginMeta {
 pub struct FeishuPlugin;
 
 impl HookPlugin for FeishuPlugin {
-    fn meta(&self) -> &'static PluginMeta {
+    fn meta(&self) -> &PluginMeta {
         &META
     }
 

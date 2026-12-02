@@ -1,5 +1,7 @@
 //! 企业微信入站插件。
 
+use std::borrow::Cow;
+
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
 use serde_json::Value;
@@ -10,15 +12,15 @@ use super::{
 use crate::adapters::{Adapter, AdapterError, UnifiedMessage, WeComAdapter};
 
 static META: PluginMeta = PluginMeta {
-    id: "wecom",
-    name: "企业微信",
-    description: "接收企业微信群机器人消息并转换为 QQ 推送。",
-    version: env!("CARGO_PKG_VERSION"),
+    id: Cow::Borrowed("wecom"),
+    name: Cow::Borrowed("企业微信"),
+    description: Cow::Borrowed("接收企业微信群机器人消息并转换为 QQ 推送。"),
+    version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
     replay_guard: false,
     queue_full: QueueFullPolicy::Reject503,
     default_enabled: true,
-    channel_fields: &[],
+    channel_fields: Cow::Borrowed(&[]),
     path_hint: None,
 };
 
@@ -26,7 +28,7 @@ static META: PluginMeta = PluginMeta {
 pub struct WeComPlugin;
 
 impl HookPlugin for WeComPlugin {
-    fn meta(&self) -> &'static PluginMeta {
+    fn meta(&self) -> &PluginMeta {
         &META
     }
 

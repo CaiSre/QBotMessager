@@ -68,13 +68,14 @@ pub trait Adapter: Send + Sync {
     fn parse(&self, payload: &Value, event: &str) -> Result<UnifiedMessage, AdapterError>;
 }
 
-/// 把 JSON 值渲染为展示用文本：字符串原样、其余按 JSON 字面量。
+/// 把 JSON 值渲染为展示用文本：字符串原样、null 为空串、其余按 JSON 字面量。
 ///
-/// 布尔与 null 在提及列表 / 标题编号里极少出现，渲染成 `true` / `null`
-/// 是合理降级，保持与 JSON 负载一致的文本形式。
+/// 布尔在提及列表 / 标题编号里极少出现，渲染成 `true` / `false` 是合理降级；
+/// null 视为字段缺失，避免把字面量 `null` 推送到 QQ。
 pub fn value_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
+        Value::Null => String::new(),
         other => other.to_string(),
     }
 }
