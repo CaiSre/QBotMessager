@@ -5,7 +5,7 @@
 
 pub use crate::renderer::{Attachment, FMT_MARKDOWN, FMT_TEXT, UnifiedMessage};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// 负载非法或消息类型不受支持。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -90,4 +90,30 @@ pub fn truthy(value: &Value) -> bool {
         Value::Array(items) => !items.is_empty(),
         Value::Object(map) => !map.is_empty(),
     }
+}
+
+/// 把可选值当作 JSON 对象取出，非对象返回 `None`。
+pub(crate) fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    value.and_then(Value::as_object)
+}
+
+/// 从可选对象中取字符串字段并去除首尾空白，缺失或非字符串按空串处理。
+pub(crate) fn stripped_field(map: Option<&Map<String, Value>>, key: &str) -> String {
+    map.and_then(|map| map.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// 空串转 `None`，否则原样返回。
+pub(crate) fn non_empty(text: String) -> Option<String> {
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// 按顺序返回第一个「非空」（见 [`truthy`]）的字段值。
+pub(crate) fn first_truthy<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .filter_map(|key| map.get(*key))
+        .find(|value| truthy(value))
 }

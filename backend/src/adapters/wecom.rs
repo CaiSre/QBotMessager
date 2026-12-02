@@ -10,7 +10,8 @@ use serde_json::{Map, Value};
 use crate::markdown::{degrade_tables, markdown_link};
 
 use super::base::{
-    Adapter, AdapterError, Attachment, FMT_MARKDOWN, FMT_TEXT, UnifiedMessage, truthy, value_text,
+    Adapter, AdapterError, Attachment, FMT_MARKDOWN, FMT_TEXT, UnifiedMessage, first_truthy,
+    non_empty, object, stripped_field, truthy, value_text,
 };
 
 /// 企业微信适配器。
@@ -309,28 +310,6 @@ fn extract_card_text(node: &Value) -> String {
         }
         _ => String::new(),
     }
-}
-
-fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
-    value.and_then(Value::as_object)
-}
-
-fn stripped_field(map: Option<&Map<String, Value>>, key: &str) -> String {
-    map.and_then(|map| map.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn non_empty(text: String) -> Option<String> {
-    if text.is_empty() { None } else { Some(text) }
-}
-
-fn first_truthy<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter()
-        .filter_map(|key| map.get(*key))
-        .find(|value| truthy(value))
 }
 
 #[cfg(test)]
