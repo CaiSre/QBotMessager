@@ -179,7 +179,15 @@ export default function AccountPage() {
         title="个人中心"
         description="管理账号的用户名、登录邮箱与密码"
       />
-      <ErrorAlert message={error} />
+      <ErrorAlert
+        message={
+          error ??
+          // 接口失败与功能被关闭外观相同，必须单独提示，否则用户会以为入口不存在
+          (meta.error
+            ? `读取登录方式配置失败（${meta.error}），验证码字段可能暂时不显示`
+            : null)
+        }
+      />
       <SuccessAlert message={notice} />
 
       <Card className="mb-6">

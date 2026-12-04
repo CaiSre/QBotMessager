@@ -10,6 +10,7 @@ import { OAuthProvidersCard } from "@/components/security/oauth-providers-card";
 import { PasskeysCard } from "@/components/security/passkeys-card";
 import { RegistrationCard } from "@/components/security/registration-card";
 import { StepUpDialog } from "@/components/security/step-up-dialog";
+import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe, useRefreshMe } from "@/lib/me";
@@ -78,11 +79,7 @@ function SecurityPageInner() {
   const [oauthOpen, setOauthOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<OAuthProvider | null>(null);
 
-  const [confirm, setConfirm] = useState<{
-    title: string;
-    description: string;
-    action: () => Promise<void>;
-  } | null>(null);
+  const confirmDialog = useConfirm(setError);
 
   // 回调结果先落到 state，再清理查询串：清理后的重渲染不会丢提示，
   // 且只接受 ok/fail 固定码，URL 里的 message 不直接展示。
@@ -196,7 +193,7 @@ function SecurityPageInner() {
   }
 
   function confirmDeleteProvider(provider: OAuthProvider) {
-    setConfirm({
+    confirmDialog.ask({
       title: "删除提供方",
       description: `删除「${provider.display_name}」后，该方式将无法登录。`,
       action: async () => {
@@ -233,7 +230,7 @@ function SecurityPageInner() {
   }
 
   function confirmDeletePasskey(item: Passkey) {
-    setConfirm({
+    confirmDialog.ask({
       title: "删除通行密钥",
       description: `删除「${item.label}」后将无法再用它登录。`,
       action: async () => {
@@ -264,7 +261,7 @@ function SecurityPageInner() {
     const providerName =
       providerOptions.find((provider) => provider.key === item.provider)?.display_name ??
       item.provider;
-    setConfirm({
+    confirmDialog.ask({
       title: "解绑第三方账号",
       description: `解绑「${providerName}」后将无法再用该第三方账号登录本站。`,
       action: async () => {
@@ -284,6 +281,10 @@ function SecurityPageInner() {
           error ??
           settings.error ??
           providers.error ??
+          // 接口失败与功能被关闭外观相同，必须单独提示，否则用户会以为入口不存在
+          (providerMeta.error
+            ? `读取登录方式配置失败（${providerMeta.error}），第三方登录与通行密钥入口可能暂时不显示`
+            : null) ??
           passkeys.error ??
           identities.error
         }
@@ -357,25 +358,7 @@ function SecurityPageInner() {
         onRelogin={() => void reloginForStepUp()}
       />
 
-      <ConfirmDialog
-        description={confirm?.description ?? ""}
-        onConfirm={async () => {
-          if (!confirm) return;
-          const action = confirm.action;
-          setConfirm(null);
-          setError(null);
-          try {
-            await action();
-          } catch (err) {
-            setError(messageOf(err));
-          }
-        }}
-        onOpenChange={(open) => {
-          if (!open) setConfirm(null);
-        }}
-        open={confirm !== null}
-        title={confirm?.title ?? ""}
-      />
+      <ConfirmDialog {...confirmDialog.dialogProps} />
     </div>
   );
 }

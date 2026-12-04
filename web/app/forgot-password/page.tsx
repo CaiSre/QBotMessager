@@ -119,6 +119,14 @@ export default function ForgotPasswordPage() {
                 <AlertDescription>{error}</AlertDescription>
               </Alert>
             ) : null}
+            {/* 接口失败与功能被关闭外观相同，必须单独提示，否则用户会以为入口不存在 */}
+            {meta.error ? (
+              <Alert>
+                <AlertDescription>
+                  读取找回方式配置失败（{meta.error}），发送验证码可能不可用，请刷新重试。
+                </AlertDescription>
+              </Alert>
+            ) : null}
             <form noValidate onSubmit={submit}>
               <FieldGroup className="gap-4">
                 <Field data-invalid={Boolean(fieldErrors.email)}>

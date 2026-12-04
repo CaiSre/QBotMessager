@@ -11,7 +11,6 @@ export class ApiError extends Error {
 interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
-  signal?: AbortSignal;
   timeoutMs?: number;
 }
 
@@ -35,7 +34,7 @@ function detailOf(payload: unknown): string {
 }
 
 export async function api<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = "GET", body, signal, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
+  const { method = "GET", body, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
   const hasBody = body !== undefined;
   const controller = new AbortController();
   let timedOut = false;
@@ -43,8 +42,6 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  const onAbort = () => controller.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
 
   let response: Response;
   let text: string;
@@ -70,7 +67,6 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
     throw new ApiError(0, "网络异常，无法连接服务");
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
   }
 
   let payload: unknown = null;

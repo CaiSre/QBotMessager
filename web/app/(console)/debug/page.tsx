@@ -490,6 +490,69 @@ export default function DebugPage() {
         </Alert>
       ) : null}
 
+      {/*
+        钩子类型与通道决定还能不能继续调试：选中自定义插件或 GitHub 时若把它们
+        和模板表单一起隐藏，用户只能刷新页面才能切走，因此始终保留在可见区域。
+      */}
+      <Card className="mb-6">
+        <CardHeader>
+          <CardTitle>选择通道</CardTitle>
+          <CardDescription>不支持的通道只影响下方模板与发送，随时可以切回</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="debug-hook-type">钩子类型</Label>
+              <Select
+                items={hookTypeItems}
+                value={hookType}
+                onValueChange={(value) => {
+                  const next = String(value);
+                  if (isDebugHookType(next)) changeHookType(next);
+                }}
+              >
+                <SelectTrigger className="w-full" id="debug-hook-type">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {hookTypeItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="debug-channel">Webhook 通道</Label>
+              <Select
+                items={channelItems}
+                value={channelId}
+                onValueChange={(value) => changeChannel(String(value))}
+              >
+                <SelectTrigger className="w-full" id="debug-channel">
+                  <SelectValue placeholder="选择通道以同步钩子类型" />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {channelItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <p className="text-sm text-muted-foreground">
+                还没有通道？先到「机器人」页面新增。
+              </p>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
       <div
         className={
           isCustomChannel || isGithubChannel ? "hidden" : "grid gap-6 lg:grid-cols-2"
@@ -503,70 +566,22 @@ export default function DebugPage() {
           </CardHeader>
           <CardContent>
             <div className="flex flex-col gap-4">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="debug-hook-type">钩子类型</Label>
-                  <Select
-                    items={hookTypeItems}
-                    value={hookType}
-                    onValueChange={(value) => {
-                      const next = String(value);
-                      if (isDebugHookType(next)) changeHookType(next);
-                    }}
-                  >
-                    <SelectTrigger className="w-full" id="debug-hook-type">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent alignItemWithTrigger={false}>
-                      <SelectGroup>
-                        {hookTypeItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="debug-msg-type">消息类型</Label>
-                  <Select
-                    items={typeItems}
-                    value={msgType}
-                    onValueChange={(value) => {
-                      setMsgType(String(value));
-                      setResult(null);
-                    }}
-                  >
-                    <SelectTrigger className="w-full" id="debug-msg-type">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent alignItemWithTrigger={false}>
-                      <SelectGroup>
-                        {typeItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </div>
-              </div>
-
               <div className="flex flex-col gap-2">
-                <Label htmlFor="debug-channel">Webhook 通道</Label>
+                <Label htmlFor="debug-msg-type">消息类型</Label>
                 <Select
-                  items={channelItems}
-                  value={channelId}
-                  onValueChange={(value) => changeChannel(String(value))}
+                  items={typeItems}
+                  value={msgType}
+                  onValueChange={(value) => {
+                    setMsgType(String(value));
+                    setResult(null);
+                  }}
                 >
-                  <SelectTrigger className="w-full" id="debug-channel">
-                    <SelectValue placeholder="选择通道以同步钩子类型" />
+                  <SelectTrigger className="w-full" id="debug-msg-type">
+                    <SelectValue />
                   </SelectTrigger>
                   <SelectContent alignItemWithTrigger={false}>
                     <SelectGroup>
-                      {channelItems.map((item) => (
+                      {typeItems.map((item) => (
                         <SelectItem key={item.value} value={item.value}>
                           {item.label}
                         </SelectItem>
@@ -574,9 +589,6 @@ export default function DebugPage() {
                     </SelectGroup>
                   </SelectContent>
                 </Select>
-                <p className="text-sm text-muted-foreground">
-                  还没有通道？先到「机器人」页面新增。
-                </p>
               </div>
 
               <div className="flex flex-col gap-2">

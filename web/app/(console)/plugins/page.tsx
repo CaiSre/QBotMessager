@@ -30,7 +30,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
 import { ConfirmDialog, CopyButton, EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
+import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
@@ -65,11 +67,11 @@ export default function PluginsPage() {
   );
   const [error, setError] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<PluginInfo | null>(null);
+  const pluginConfirm = useConfirm(setError);
   const [customOpen, setCustomOpen] = useState(false);
   const [customForm, setCustomForm] = useState<CustomForm>(EMPTY_CUSTOM);
   const [customSaving, setCustomSaving] = useState(false);
-  const [customConfirm, setCustomConfirm] = useState<CustomPlugin | null>(null);
+  const customDeleteConfirm = useConfirm(setError);
 
   const items = plugins.data ?? [];
   const builtinItems = items.filter((plugin) => plugin.source === "builtin");
@@ -209,7 +211,11 @@ export default function PluginsPage() {
                         void setEnabled(plugin, true);
                         return;
                       }
-                      setConfirm(plugin);
+                      pluginConfirm.ask({
+                        title: "停用插件",
+                        description: `停用「${plugin.name}」后，该类型全部通道将停止接收新请求（当前 ${plugin.channel_count} 个通道），已入队任务不受影响。确定继续吗？`,
+                        action: () => setEnabled(plugin, false),
+                      });
                     }}
                   />
                 </CardAction>
@@ -309,7 +315,14 @@ export default function PluginsPage() {
                         <Button
                           size="sm"
                           variant="ghost"
-                          onClick={() => setCustomConfirm(plugin)}
+                          onClick={() =>
+                            customDeleteConfirm.ask({
+                              title: "删除自定义插件",
+                              confirmLabel: "删除插件",
+                              description: `删除「${plugin.name}」后其 Webhook 将停止接收；同类型的已有通道会自动停用（数据保留，可在「机器人」页手动清理）。`,
+                              action: () => deleteCustom(plugin),
+                            })
+                          }
                         >
                           删除
                         </Button>
@@ -353,8 +366,9 @@ export default function PluginsPage() {
               </Field>
               <Field>
                 <FieldLabel htmlFor="custom-headers">识别请求头</FieldLabel>
-                <Input
+                <Textarea
                   id="custom-headers"
+                  rows={3}
                   placeholder="X-Delivery-Id, X-Request-Id"
                   value={customForm.headers}
                   onChange={(event) => setCustomField("headers", event.target.value)}
@@ -422,45 +436,8 @@ export default function PluginsPage() {
         </DialogContent>
       </Dialog>
 
-      <ConfirmDialog
-        confirmLabel="删除插件"
-        description={
-          customConfirm
-            ? `删除「${customConfirm.name}」后其 Webhook 将停止接收；同类型的已有通道会自动停用（数据保留，可在「机器人」页手动清理）。`
-            : ""
-        }
-        onConfirm={() => {
-          if (!customConfirm) return;
-          const plugin = customConfirm;
-          setCustomConfirm(null);
-          void deleteCustom(plugin);
-        }}
-        onOpenChange={(open) => {
-          if (!open) setCustomConfirm(null);
-        }}
-        open={customConfirm !== null}
-        title="删除自定义插件"
-      />
-
-      <ConfirmDialog
-        confirmLabel="停用插件"
-        description={
-          confirm
-            ? `停用「${confirm.name}」后，该类型全部通道将停止接收新请求（当前 ${confirm.channel_count} 个通道），已入队任务不受影响。确定继续吗？`
-            : ""
-        }
-        onConfirm={() => {
-          if (!confirm) return;
-          const plugin = confirm;
-          setConfirm(null);
-          void setEnabled(plugin, false);
-        }}
-        onOpenChange={(open) => {
-          if (!open) setConfirm(null);
-        }}
-        open={confirm !== null}
-        title="停用插件"
-      />
+      <ConfirmDialog {...customDeleteConfirm.dialogProps} />
+      <ConfirmDialog {...pluginConfirm.dialogProps} />
     </div>
   );
 }

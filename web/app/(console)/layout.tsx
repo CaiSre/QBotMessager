@@ -116,7 +116,19 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
                 <Badge variant="secondary">{ROLE_LABELS[me.role]}</Badge>
               </div>
             </div>
-            <ThemeToggle className="-mt-1 -mr-1 shrink-0" />
+            <div className="flex shrink-0 items-center gap-1">
+              <ThemeToggle className="-mt-1 -mr-1 shrink-0" />
+              {/* 侧栏底部的退出按钮只在 lg 以上存在，窄屏必须另有入口 */}
+              <Button
+                className="-mt-1 lg:hidden"
+                disabled={loggingOut}
+                size="sm"
+                variant="ghost"
+                onClick={() => void logout()}
+              >
+                {loggingOut ? "退出中…" : "退出"}
+              </Button>
+            </div>
           </div>
 
           <nav className="flex gap-1 overflow-x-auto lg:flex-col lg:overflow-visible">
@@ -154,7 +166,8 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
 
         <main className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-8 lg:py-8">
           <div className="mx-auto w-full max-w-[1400px]">
-            <ErrorAlert message={logoutError} />
+            {/* load() 刷新失败（含刷新 me）也必须提示，否则只剩一个空白控制台 */}
+            <ErrorAlert message={logoutError ?? error} />
             {children}
           </div>
         </main>

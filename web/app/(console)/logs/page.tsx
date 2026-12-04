@@ -33,17 +33,17 @@ import { SelectField, type SelectOption } from "@/components/select-field";
 import { STATUS_LABELS, STATUS_VARIANTS, formatDateTime, truncate } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
-import { HOOK_TYPE_LABELS, hookTypeLabel, type LogPage, type PushLog } from "@/lib/types";
+import {
+  hookTypeLabel,
+  type BuiltinHookType,
+  type Channel,
+  type LogPage,
+  type PushLog,
+} from "@/lib/types";
 
 const PAGE_SIZE = 20;
 
-const HOOK_TYPE_OPTIONS: SelectOption[] = [
-  { value: "all", label: "全部钩子类型" },
-  { value: "dingtalk", label: HOOK_TYPE_LABELS.dingtalk },
-  { value: "wecom", label: HOOK_TYPE_LABELS.wecom },
-  { value: "feishu", label: HOOK_TYPE_LABELS.feishu },
-  { value: "github", label: HOOK_TYPE_LABELS.github },
-];
+const BUILTIN_HOOK_TYPES: BuiltinHookType[] = ["dingtalk", "wecom", "feishu", "github"];
 
 const STATUS_OPTIONS: SelectOption[] = [
   { value: "all", label: "全部状态" },
@@ -61,6 +61,16 @@ export default function LogsPage() {
   const [appliedKeyword, setAppliedKeyword] = useState("");
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<PushLog | null>(null);
+
+  // 钩子类型是开放字符串（自定义插件为 custom-{slug}），筛选项要跟随当前用户的通道；
+  // 内置四项固定在前，保证还没有任何通道时选项也稳定。
+  const channels = useApi<Channel[]>("/api/channels");
+  const hookTypeOptions: SelectOption[] = [
+    { value: "all", label: "全部钩子类型" },
+    ...[
+      ...new Set([...BUILTIN_HOOK_TYPES, ...(channels.data ?? []).map((item) => item.hook_type)]),
+    ].map((value) => ({ value, label: hookTypeLabel(value) })),
+  ];
 
   const query = useMemo(() => {
     const params = new URLSearchParams({ page: String(page), page_size: String(PAGE_SIZE) });
@@ -90,7 +100,7 @@ export default function LogsPage() {
               <SelectField
                 id="log-hook-type"
                 label="钩子类型"
-                options={HOOK_TYPE_OPTIONS}
+                options={hookTypeOptions}
                 value={hookType}
                 onChange={(value) => {
                   setHookType(value);

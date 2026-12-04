@@ -105,6 +105,14 @@ export default function LoginPage() {
                 <AlertDescription>{error}</AlertDescription>
               </Alert>
             ) : null}
+            {/* 接口失败与功能被关闭外观相同，必须单独提示，否则用户会以为入口不存在 */}
+            {meta.error ? (
+              <Alert>
+                <AlertDescription>
+                  读取登录方式配置失败（{meta.error}），通行密钥与第三方登录入口可能暂时不显示，请刷新重试。
+                </AlertDescription>
+              </Alert>
+            ) : null}
 
             <form noValidate onSubmit={submitPassword}>
               <FieldGroup className="gap-4">
@@ -220,6 +228,8 @@ export default function LoginPage() {
             <Link className="text-primary hover:underline" href="/register">
               使用邀请码注册
             </Link>
+          ) : meta.error ? (
+            <span>读取配置失败，无法确认注册入口状态</span>
           ) : (
             <span>注册入口已关闭，请联系管理员获取邀请</span>
           )}
