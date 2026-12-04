@@ -99,7 +99,8 @@ ENV PORT=3000 \
 USER qbot
 EXPOSE 3000
 
+# 用 shell 形式让 $PORT 在运行时展开：用户改 PORT 后探针仍指向真实监听端口
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1:3000/readyz || exit 1
+    CMD wget -q -O /dev/null "http://127.0.0.1:$PORT/readyz" || exit 1
 
 ENTRYPOINT ["/app/qbotmessager"]
