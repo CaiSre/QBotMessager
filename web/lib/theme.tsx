@@ -35,7 +35,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   // 首帧由 layout 中的内联脚本按 localStorage 上色，这里只同步状态与后续变化
   useEffect(() => {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
+    let stored: string | null = null;
+    try {
+      stored = window.localStorage.getItem(STORAGE_KEY);
+    } catch {
+      // 禁用站点存储时读取会抛 SecurityError；主题属于可选功能，退回跟随系统。
+    }
     const initial: ThemeMode =
       stored === "light" || stored === "dark" || stored === "system"
         ? stored
@@ -54,9 +59,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, [mode]);
 
   const setMode = useCallback((next: ThemeMode) => {
+    // 先落界面与 DOM：写入被拒时主题仍要立即生效，只是偏好无法跨会话保留。
     setModeState(next);
-    window.localStorage.setItem(STORAGE_KEY, next);
     apply(next);
+    try {
+      window.localStorage.setItem(STORAGE_KEY, next);
+    } catch {
+      // 存储不可用，本次会话内仍按所选主题显示。
+    }
   }, []);
 
   const value = useMemo(() => ({ mode, setMode }), [mode, setMode]);
