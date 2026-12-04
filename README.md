@@ -192,7 +192,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER` | 推送队列总积压上限 / 单用户积压上限；单用户超额时仅该用户的新投递返回忙 | `200` / `20` |
 | `RETENTION_*_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 推送日志 / 日志预览的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` |
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
-| `STATIC_DIR` | 前端静态产物目录；容器内为 `/app/web`，本地直跑可指向 `../web/out` | `./web/out` |
+| `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列 | `all` |
 | `WORKER_SHARDS` / `WORKER_SHARD_INDEX` | 消费分片数与本进程分片索引（1~64，索引可逗号分隔多个）；拆分部署时各 worker 分片数需一致，索引需全覆盖且不重叠 | `1` / `0` |
 | `WORKERS` | Actix worker 线程数；留空按 CPU 核数但最多 2，降低容器常驻内存 | 最多 2 |
