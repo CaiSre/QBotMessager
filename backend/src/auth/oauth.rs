@@ -264,9 +264,17 @@ pub async fn fetch_profile(
             provider.id_field
         ))
     })?;
+    // 只接受字符串与数字：null/bool/object/array 字符串化会把多个用户映射到同一个
+    // `(provider, provider_user_id)`，后登录者会被解析成第一个用户，等同账号接管。
     let provider_user_id = match raw_id {
         Value::String(value) => value.clone(),
-        other => other.to_string(),
+        Value::Number(number) => number.to_string(),
+        _ => {
+            return Err(AppError::external_service(format!(
+                "OAuth 登录失败：userinfo 字段 {} 类型非法",
+                provider.id_field
+            )));
+        }
     };
 
     let mut email = data

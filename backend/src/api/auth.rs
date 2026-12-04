@@ -356,6 +356,11 @@ async fn request_email_change_code(
     if queries::users::email_taken(&state.pool, &email, Some(user.id)).await? {
         return Err(AppError::conflict("该邮箱已被使用"));
     }
+    // 与公开发码接口一致按来源限速：持有效账号的人不应能把改绑邮件发往任意地址。
+    state
+        .issue_limiter
+        .try_acquire(ip.as_deref())
+        .map_err(issue_limiter_error)?;
     let response = send_code(
         &state,
         &settings,
@@ -460,13 +465,10 @@ async fn request_email_code(
     // 按来源地址限速：未登录调用者不得对大量邮箱触发邮件发送。
     // 检查放在账号查询之前，限额内外响应一致，避免被用来枚举已注册邮箱。
     let ip = state.client_ip(&req);
-    if let Err(wait) = state.issue_limiter.try_acquire(ip.as_deref()) {
-        let seconds = wait.as_secs().max(1);
-        return Err(AppError::rate_limited(
-            format!("发码请求过于频繁，请 {seconds} 秒后再试"),
-            seconds,
-        ));
-    }
+    state
+        .issue_limiter
+        .try_acquire(ip.as_deref())
+        .map_err(issue_limiter_error)?;
 
     if body.purpose == email_codes::PURPOSE_REGISTER {
         // 邀请码校验先于邮箱查询：无邀请码时，无论邮箱是否已注册都返回同一错误，
@@ -476,13 +478,31 @@ async fn request_email_code(
             .await?
             .is_some()
         {
-            // 邮箱已注册时不发信，但返回相同结果，避免枚举账号。
+            // 邮箱已注册时不发信；冷却与配额命中时必须与真实路径返回相同的 429，
+            // 否则 200/429 的差异本身就是枚举信道。
+            email_codes::check_issue_allowed(
+                &state.pool,
+                &email,
+                &body.purpose,
+                settings.email_code_resend_seconds(),
+                settings.email_code_hourly_limit(),
+            )
+            .await?;
             return Ok(HttpResponse::Ok().json(code_response(&settings)));
         }
     } else {
         let existing = queries::users::find_by_email(&state.pool, &email).await?;
         if !existing.is_some_and(|user| user.status == STATUS_ACTIVE) {
-            // 用户不存在或已停用时同样静默返回，避免枚举账号。
+            // 用户不存在或已停用时同样静默返回；冷却与配额判定与真实路径一致，
+            // 避免用 200/429 的差异枚举账号。
+            email_codes::check_issue_allowed(
+                &state.pool,
+                &email,
+                &body.purpose,
+                settings.email_code_resend_seconds(),
+                settings.email_code_hourly_limit(),
+            )
+            .await?;
             return Ok(HttpResponse::Ok().json(code_response(&settings)));
         }
     }
@@ -1149,16 +1169,24 @@ async fn unlink_oauth(
         return Err(AppError::not_found("绑定不存在"));
     }
 
-    let has_password = user.password_hash.is_some();
-    let passkey_count = passkey_store::count_for_user(&state.pool, user.id).await?;
-    let identity_count = queries::oauth::count_identities_for_user(&state.pool, user.id).await?;
-    if !has_password && passkey_count == 0 && identity_count <= 1 {
+    // 检查与删除必须在同一事务里并锁住用户行：否则并发解绑唯一的 OAuth 身份与
+    // 删除唯一的通行密钥会各自通过检查，最终账号一条登录方式都不剩。
+    let mut tx = state.pool.begin().await?;
+    let has_password: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? FOR UPDATE")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let passkey_count = passkey_store::count_for_user(&mut *tx, user.id).await?;
+    let identity_count = queries::oauth::count_identities_for_user(&mut *tx, user.id).await?;
+    if has_password.is_none() && passkey_count == 0 && identity_count <= 1 {
         return Err(AppError::conflict(
             "解绑后账号将没有任何登录方式，请先设置密码或通行密钥",
         ));
     }
 
-    queries::oauth::delete_identity(&state.pool, identity_id).await?;
+    queries::oauth::delete_identity(&mut *tx, identity_id).await?;
+    tx.commit().await?;
     let ip = state.client_ip(&req);
     audit_auth(
         &state,
@@ -1238,21 +1266,36 @@ async fn passkey_register_begin(
 }
 
 /// `POST /api/auth/passkey/register/finish`
+///
+/// 统一出口：无论校验成败都清掉 ceremony Cookie，challenge 只允许提交一次。
 async fn passkey_register_finish(
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
-    let user = require_user(&state, &req).await?;
-    require_step_up(&state, &req).await?;
+    let settings = (*state.settings()).clone();
+    let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
+    match passkey_register_finish_inner(&req, &state, &body).await {
+        Ok(response) => Ok(response),
+        Err(err) => Ok(passkey_finish_error(&settings, flow.as_deref(), err)),
+    }
+}
+
+async fn passkey_register_finish_inner(
+    req: &HttpRequest,
+    state: &web::Data<AppState>,
+    body: &PasskeyFinishIn,
+) -> Result<HttpResponse, AppError> {
+    let user = require_user(state, req).await?;
+    require_step_up(state, req).await?;
     let settings = (*state.settings()).clone();
     let flow = finish_flow(&body.flow)?;
-    let raw_challenge = passkey::read_cookie(&req, passkey::CHALLENGE_COOKIE, flow, &settings);
-    let cookie_user = passkey::read_cookie(&req, passkey::USER_COOKIE, flow, &settings);
+    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, &settings);
+    let cookie_user = passkey::read_cookie(req, passkey::USER_COOKIE, flow, &settings);
     if raw_challenge.is_empty() || cookie_user != user.id.to_string() {
         return Err(AppError::bad_request("注册会话已过期，请重试"));
     }
-    let state_cookie = passkey::read_cookie(&req, passkey::STATE_COOKIE, flow, &settings);
+    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, &settings);
     if state_cookie.is_empty() {
         return Err(AppError::bad_request("注册会话已过期，请重试"));
     }
@@ -1304,9 +1347,9 @@ async fn passkey_register_finish(
         },
     )
     .await?;
-    let ip = state.client_ip(&req);
+    let ip = state.client_ip(req);
     audit_auth(
-        &state,
+        state,
         Some(user.id),
         "auth.passkey.add",
         Some("passkey"),
@@ -1341,17 +1384,23 @@ async fn delete_passkey(
         return Err(AppError::not_found("凭证不存在"));
     }
 
-    // 与 OAuth 解绑一致：不允许删掉之后没有任何登录方式的最后凭据。
-    let has_password = user.password_hash.is_some();
-    let passkey_count = passkey_store::count_for_user(&state.pool, user.id).await?;
-    let identity_count = queries::oauth::count_identities_for_user(&state.pool, user.id).await?;
-    if !has_password && passkey_count <= 1 && identity_count == 0 {
+    // 与 OAuth 解绑一致：检查与删除同一事务并锁住用户行，避免并发删掉最后两种凭据。
+    let mut tx = state.pool.begin().await?;
+    let has_password: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? FOR UPDATE")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let passkey_count = passkey_store::count_for_user(&mut *tx, user.id).await?;
+    let identity_count = queries::oauth::count_identities_for_user(&mut *tx, user.id).await?;
+    if has_password.is_none() && passkey_count <= 1 && identity_count == 0 {
         return Err(AppError::conflict(
             "删除后账号将没有任何登录方式，请先设置密码或绑定第三方账号",
         ));
     }
 
-    passkey_store::delete(&state.pool, credential_id).await?;
+    passkey_store::delete(&mut *tx, credential_id).await?;
+    tx.commit().await?;
     let ip = state.client_ip(&req);
     audit_auth(
         &state,
@@ -1398,18 +1447,33 @@ async fn passkey_login_begin(state: web::Data<AppState>) -> Result<HttpResponse,
 }
 
 /// `POST /api/auth/passkey/login/finish`
+///
+/// 统一出口：无论校验成败都清掉 ceremony Cookie，challenge 只允许提交一次。
 async fn passkey_login_finish(
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
+    let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
+    match passkey_login_finish_inner(&req, &state, &body).await {
+        Ok(response) => Ok(response),
+        Err(err) => Ok(passkey_finish_error(&settings, flow.as_deref(), err)),
+    }
+}
+
+async fn passkey_login_finish_inner(
+    req: &HttpRequest,
+    state: &web::Data<AppState>,
+    body: &PasskeyFinishIn,
+) -> Result<HttpResponse, AppError> {
+    let settings = (*state.settings()).clone();
     let flow = finish_flow(&body.flow)?;
-    let raw_challenge = passkey::read_cookie(&req, passkey::CHALLENGE_COOKIE, flow, &settings);
+    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, &settings);
     if raw_challenge.is_empty() {
         return Err(AppError::bad_request("登录会话已过期，请重试"));
     }
-    let state_cookie = passkey::read_cookie(&req, passkey::STATE_COOKIE, flow, &settings);
+    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, &settings);
     if state_cookie.is_empty() {
         return Err(AppError::bad_request("登录会话已过期，请重试"));
     }
@@ -1477,9 +1541,9 @@ async fn passkey_login_finish(
     )
     .await?;
 
-    let ip = state.client_ip(&req);
+    let ip = state.client_ip(req);
     audit_auth(
-        &state,
+        state,
         Some(user.id),
         "auth.login_passkey",
         Some("passkey"),
@@ -1493,7 +1557,7 @@ async fn passkey_login_finish(
         &user,
         settings.session_ttl_hours(),
         ip.as_deref(),
-        user_agent(&req),
+        user_agent(req),
     )
     .await?;
     let cookie = sessions::session_cookie(
@@ -1509,6 +1573,26 @@ async fn passkey_login_finish(
         response.cookie(cookie);
     }
     Ok(response.json(json!({ "ok": true })))
+}
+
+/// finish 的失败出口：保持错误状态码与响应体，并按 flow 清掉 ceremony Cookie。
+///
+/// 失败后前端会重新走 begin；旧 Cookie 留着只会让同一个 challenge 在有效期内被
+/// 反复提交，把「单次使用」降级成「每 5 分钟一次」。
+fn passkey_finish_error(
+    settings: &RuntimeSettings,
+    flow: Option<&str>,
+    err: AppError,
+) -> HttpResponse {
+    use actix_web::ResponseError;
+
+    let mut response = err.error_response();
+    if let Some(flow) = flow {
+        for cookie in passkey::clear_passkey_cookies(settings, flow) {
+            response.add_cookie(&cookie).ok();
+        }
+    }
+    response
 }
 
 /// 校验 finish 请求体里的 flow，通过则原样返回。
@@ -1599,6 +1683,12 @@ fn code_response(settings: &RuntimeSettings) -> Value {
         "expires_in": settings.email_code_ttl_minutes().saturating_mul(60),
         "resend_after": settings.email_code_resend_seconds(),
     })
+}
+
+/// 发码来源限速未通过时统一的 429 形状；`Retry-After` 由 `rate_limited` 写入。
+fn issue_limiter_error(wait: std::time::Duration) -> AppError {
+    let seconds = wait.as_secs().max(1);
+    AppError::rate_limited(format!("发码请求过于频繁，请 {seconds} 秒后再试"), seconds)
 }
 
 /// 签发并发送验证码；邮件失败时作废刚签发的验证码，允许立即重试。
@@ -1780,12 +1870,15 @@ mod passkey_store {
     }
 
     /// 凭据数量。
-    pub async fn count_for_user(pool: &MySqlPool, user_id: i64) -> Result<i64, sqlx::Error> {
+    pub async fn count_for_user<'e, E>(executor: E, user_id: i64) -> Result<i64, sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::MySql>,
+    {
         sqlx::query_scalar(
             "SELECT CAST(COUNT(*) AS SIGNED) FROM webauthn_credentials WHERE user_id = ?",
         )
         .bind(user_id)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await
     }
 
@@ -1871,10 +1964,13 @@ mod passkey_store {
     }
 
     /// 删除凭据。
-    pub async fn delete(pool: &MySqlPool, id: i64) -> Result<(), sqlx::Error> {
+    pub async fn delete<'e, E>(executor: E, id: i64) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::MySql>,
+    {
         sqlx::query("DELETE FROM webauthn_credentials WHERE id = ?")
             .bind(id)
-            .execute(pool)
+            .execute(executor)
             .await?;
         Ok(())
     }

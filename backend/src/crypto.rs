@@ -1,7 +1,8 @@
 //! 敏感字段的落库加密（Fernet）与随机 token 的入库哈希。
 //!
 //!
-//! - `APP_SECRET_KEY` 缺失时降级为明文存储（带 `plain1:` 前缀）；
+//! - 缺少 `APP_SECRET_KEY` 默认拒绝启动；仅 `ALLOW_PLAINTEXT_SECRETS=true` 时降级为
+//!   明文存储（带 `plain1:` 前缀）；
 //! - 密文带 `enc1:` 前缀；
 //! - 解密结果不得写回 ORM 实体，否则会把明文写回库。
 //! - 高熵随机 token（会话、Webhook 凭据）只存 [`hash_token`] 的 SHA-256 哈希，

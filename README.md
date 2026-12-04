@@ -190,7 +190,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `ALLOW_PLAINTEXT_SECRETS` | 仅本地调试使用：设为 `true` 时允许缺少主密钥并以明文保存敏感字段 | `false` |
 | `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` | 初始超级管理员；账号已存在时仅在密码匹配且系统无启用的超管时提升，不改密码 | 空 |
 | `QQ_APPID` / `QQ_APP_SECRET` / `OPENID` | 首启导入的机器人凭据与默认推送目标 | 空 |
-| `TRUST_PROXY` | 是否信任上游反向代理的 `X-Forwarded-For`；直连部署保持 `false`，由 Nginx/Caddy 转发时设 `true`（取最右侧一跳） | `false` |
+| `TRUST_PROXY` | 是否信任上游反向代理的 `X-Forwarded-For`；直连部署保持 `false`，由 Nginx/Caddy 转发时**必须**设 `true`（取最右侧一跳），否则所有用户共用一个来源 IP 额度 | `false` |
 | `PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER` | 推送队列总积压上限 / 单用户积压上限；单用户超额时仅该用户的新投递返回忙 | `200` / `20` |
 | `RETENTION_*_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 推送日志 / 日志预览的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` |
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
@@ -360,7 +360,7 @@ bun run build
 - 生产环境务必设置 `APP_SECRET_KEY`（缺失时默认拒绝启动），密钥丢失将无法解密已入库的敏感字段。仅本地调试可显式设置 `ALLOW_PLAINTEXT_SECRETS=true` 降级明文。
 - 使用 HTTPS，并在「系统设置」中开启 Cookie 仅限 HTTPS、填写真实对外地址，保证 OAuth 回调与 Webhook 地址正确。HTTPS 下会话 Cookie 自动使用 `__Host-` 前缀；响应下发带 `includeSubDomains` 的 HSTS，并按页面内联脚本哈希生成 CSP，不使用 `script-src 'unsafe-inline'`。
 - 过期会话、验证码、审计与推送日志由 worker 定期清理；推送日志的内容预览默认 7 天后清空，可通过 `RETENTION_*` 环境变量调整或关闭。
-- 部署在反向代理之后时设置 `TRUST_PROXY=true`，否则登录限速只能看到代理地址。
+- 部署在反向代理之后必须设置 `TRUST_PROXY=true`：不设时后端看到的是代理地址，所有用户共用一个 IP 桶，一个人就能打满全站的登录失败与验证码发码额度。
 - 应用容器只启用 HTTP/1.1；需要 HTTP/2 时由前置反向代理终止 TLS 并提供。
 - 只有在提供方确实验证过邮箱归属时才开启 OAuth2 提供方的「信任邮箱」，否则同邮箱的本地账号可能被冒名登录接管。
 - 不要将 MySQL 端口暴露到公网（compose 未映射 3306）。

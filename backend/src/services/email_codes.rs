@@ -120,9 +120,23 @@ pub async fn issue_code(
     .fetch_one(&mut *tx)
     .await?;
     if sent >= hourly_limit.max(0) {
+        let earliest: Option<(NaiveDateTime,)> = sqlx::query_as(
+            "SELECT created_at FROM email_verification_codes \
+             WHERE email = ? AND purpose = ? AND created_at >= ? \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(email)
+        .bind(purpose)
+        .bind(now - Duration::hours(1))
+        .fetch_optional(&mut *tx)
+        .await?;
         return Err(AppError::rate_limited(
             "发送次数过多，请稍后再试",
-            resend_seconds,
+            hourly_retry_seconds(
+                earliest.map(|(created_at,)| created_at),
+                now,
+                resend_seconds,
+            ),
         ));
     }
 
@@ -155,6 +169,70 @@ pub async fn issue_code(
 
     tx.commit().await?;
     Ok(code)
+}
+
+/// 只读检查冷却与小时配额，命中时返回与 [`issue_code`] 相同的 429。
+///
+/// 供「不实际发信也要给出相同响应」的静默分支使用（如邮箱已注册、账号不存在），
+/// 否则静默路径的 200 与真实路径的 429 之差本身就是账号枚举信道。
+/// 这里不加行锁也不写库，只做判定；真正的签发仍以 [`issue_code`] 事务内的判定为准。
+pub async fn check_issue_allowed(
+    pool: &MySqlPool,
+    email: &str,
+    purpose: &str,
+    resend_seconds: u64,
+    hourly_limit: i64,
+) -> Result<(), AppError> {
+    let now = Utc::now().naive_utc();
+    let latest: Option<(NaiveDateTime,)> = sqlx::query_as(
+        "SELECT created_at FROM email_verification_codes \
+         WHERE email = ? AND purpose = ? AND consumed_at IS NULL \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(email)
+    .bind(purpose)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((created_at,)) = latest {
+        let wait = too_frequent_wait(created_at, now, resend_seconds);
+        if wait > 0 {
+            return Err(AppError::rate_limited(
+                format!("发送过于频繁，请 {wait} 秒后再试"),
+                wait as u64,
+            ));
+        }
+    }
+
+    let sent: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes \
+         WHERE email = ? AND purpose = ? AND created_at >= ?",
+    )
+    .bind(email)
+    .bind(purpose)
+    .bind(now - Duration::hours(1))
+    .fetch_one(pool)
+    .await?;
+    if sent >= hourly_limit.max(0) {
+        let earliest: Option<(NaiveDateTime,)> = sqlx::query_as(
+            "SELECT created_at FROM email_verification_codes \
+             WHERE email = ? AND purpose = ? AND created_at >= ? \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(email)
+        .bind(purpose)
+        .bind(now - Duration::hours(1))
+        .fetch_optional(pool)
+        .await?;
+        return Err(AppError::rate_limited(
+            "发送次数过多，请稍后再试",
+            hourly_retry_seconds(
+                earliest.map(|(created_at,)| created_at),
+                now,
+                resend_seconds,
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// 校验并一次性消费验证码；失败会累计尝试次数。
@@ -254,6 +332,21 @@ fn too_frequent_wait(created_at: NaiveDateTime, now: NaiveDateTime, resend_secon
     (created_at + Duration::seconds(resend_seconds) - now).num_seconds()
 }
 
+/// 小时配额命中时的重试秒数：窗口内最早一条记录滑出 1 小时窗口的剩余时间。
+///
+/// 配额按最近 1 小时计数，等 `resend_seconds` 再试通常仍会命中，客户端会反复
+/// 429；窗口内查不到记录（如配额被设为 0 的边界）时退回 `resend_seconds`。
+fn hourly_retry_seconds(
+    earliest: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    resend_seconds: u64,
+) -> u64 {
+    let Some(earliest) = earliest else {
+        return resend_seconds;
+    };
+    (earliest + Duration::hours(1) - now).num_seconds().max(1) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -308,6 +401,23 @@ mod tests {
         );
         // 更早的记录不会产生负数
         assert!(too_frequent_wait(now - Duration::seconds(120), now, 60) < 0);
+    }
+
+    #[test]
+    fn hourly_retry_counts_down_from_oldest_record() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
+            .unwrap()
+            .naive_utc();
+        // 取窗口内最早一条滑出的剩余秒数，而不是固定的 resend_seconds
+        assert_eq!(
+            hourly_retry_seconds(Some(now - Duration::seconds(1800)), now, 60),
+            1800
+        );
+        // 窗口内查不到记录时退回 resend_seconds
+        assert_eq!(hourly_retry_seconds(None, now, 60), 60);
+        // 刚写入的记录仍需等满 1 小时
+        assert_eq!(hourly_retry_seconds(Some(now), now, 60), 3600);
     }
 
     #[test]

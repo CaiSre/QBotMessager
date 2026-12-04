@@ -4,6 +4,8 @@
 //! 可选的分片 worker 模式下每个进程只消费固定分片，进程内限流器仍按机器人账号级
 //! 生效（同一机器人只落在一个分片，故不会跨进程共享频控）。
 
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use actix_web::HttpRequest;
@@ -111,6 +113,61 @@ impl AppState {
                 return Some(last.to_string());
             }
         }
-        req.peer_addr().map(|addr| addr.ip().to_string())
+        let peer = req.peer_addr().map(|addr| addr.ip().to_string());
+        if !self.config.trust_proxy
+            && let Some(peer) = peer.as_deref()
+            && is_private_peer(peer)
+        {
+            warn_shared_private_peer(peer);
+        }
+        peer
+    }
+}
+
+/// 是否为私网 IPv4 地址（10/8、172.16/12、192.168/16）。
+///
+/// 容器与同宿反向代理的对端地址都落在这里，用它识别「请求其实经过了转发」的常见形态。
+fn is_private_peer(ip: &str) -> bool {
+    match ip.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            let octets = v4.octets();
+            octets[0] == 10
+                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 168)
+        }
+        _ => false,
+    }
+}
+
+/// 「未信任代理 + 私网对端」只告警一次。
+///
+/// `client_ip` 每个请求都会调用，重复告警会淹没日志；只看地址无法区分「前置反代没开」
+/// 与「内网直连」，所以文案把 `TRUST_PROXY` 和两种可能都点出来。
+fn warn_shared_private_peer(peer: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::warn!(
+        "请求来自私网地址 {peer} 且 TRUST_PROXY=false：所有客户端会共用同一个来源限流额度。\
+         若前面有反向代理，请设置 TRUST_PROXY=true；若为内网直连可忽略此提示"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_private_peer;
+
+    #[test]
+    fn private_peer_ranges() {
+        assert!(is_private_peer("10.1.2.3"));
+        assert!(is_private_peer("172.16.0.1"));
+        assert!(is_private_peer("172.31.255.254"));
+        assert!(is_private_peer("192.168.1.1"));
+        assert!(!is_private_peer("172.15.0.1"));
+        assert!(!is_private_peer("172.32.0.1"));
+        assert!(!is_private_peer("127.0.0.1"));
+        assert!(!is_private_peer("8.8.8.8"));
+        assert!(!is_private_peer("::1"));
     }
 }
