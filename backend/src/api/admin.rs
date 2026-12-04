@@ -2097,6 +2097,7 @@ async fn create_oauth_provider(
 
     ensure_min_length("key", &data.key, 1)?;
     ensure_max_length("key", &data.key, 64)?;
+    validate_oauth_key(&data.key)?;
     ensure_min_length("display_name", &data.display_name, 1)?;
     ensure_max_length("display_name", &data.display_name, 128)?;
     ensure_min_length("client_id", &data.client_id, 1)?;
@@ -2407,6 +2408,20 @@ async fn delete_oauth_provider(
     tx.commit().await?;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
+}
+
+/// 提供方 key 会拼进登录路由 `/api/auth/oauth/{key}/...` 与前端路径。
+///
+/// 只接受 URL 路径安全字符：`/`、`.`、空白等会让路由永远匹配不到该提供方，
+/// 而表单能创建成功。只校验新提交的值，库里既有的 key 读取时不报错。
+fn validate_oauth_key(key: &str) -> Result<(), AppError> {
+    let safe = key
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
+    if !safe {
+        return Err(AppError::validation("key 只能包含小写字母、数字、- 与 _"));
+    }
+    Ok(())
 }
 
 /// 提供方 URL 必须是 https（本地开发允许 localhost/回环地址的 http）。
