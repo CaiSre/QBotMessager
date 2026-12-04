@@ -531,7 +531,7 @@ pub static CATALOG: [SettingSpec; 31] = [
         group: GROUP_QQ,
         kind: SettingKind::Str,
         default: SettingDefault::Str(qq::DEFAULT_HOST),
-        description: "机器人未单独配置域名时使用的默认地址",
+        description: "仅对引导创建的机器人以及历史上 QQ API 域名留空的机器人生效；在「机器人」页面创建或保存的机器人总是写入显式域名，不受此项影响",
         minimum: None,
         maximum: None,
         options: &[],
