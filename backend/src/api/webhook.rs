@@ -304,7 +304,6 @@ async fn receive(
                 return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
             }
             Ok(true) => {
-                remember_delivery(delivery_key, Instant::now());
                 return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
             }
             Err(QueueError::Full(_) | QueueError::OwnerFull(_)) => {
@@ -559,10 +558,10 @@ fn deliveries() -> &'static DashMap<(i64, String), Instant> {
 
 /// 该投递在窗口内是否已经成功处理过；不写入记录。
 ///
-/// 投递 ID 由插件 [`HookPlugin::delivery_id`] 统一给出。判定放在处理之前、
-/// 记录放在处理成功之后：同时到达的重投由队列去重键、同步降级的投递占位与
-/// `sent_guards` 兜住，不会重复推送；处理失败的投递则不占位，提供方
-/// redeliver 时仍会被正常接收。
+/// 投递 ID 由插件 [`HookPlugin::delivery_id`] 统一给出。入队成功的异步路径不写
+/// 记录，去重由 `jobs.idempotency_key` 承担：同一投递的唯一键冲突返回已存在，
+/// 失败终态被清理后可以重新入队。这里只给「队列判重」「事件未订阅」与同步降级
+/// 路径占位；处理失败的投递不占位，提供方 redeliver 仍会被正常接收。
 fn is_replayed_delivery(key: &(i64, String), now: Instant) -> bool {
     deliveries()
         .get(key)
