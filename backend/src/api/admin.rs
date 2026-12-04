@@ -2216,11 +2216,7 @@ async fn patch_oauth_provider(
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
     let provider_id = path.into_inner();
-    let Some(row) = queries::oauth::list_all(&state.pool)
-        .await?
-        .into_iter()
-        .find(|row| row.id == provider_id)
-    else {
+    let Some(row) = queries::oauth::find_by_id(&state.pool, provider_id).await? else {
         return Err(AppError::not_found("提供方不存在"));
     };
     let data = body.into_inner();
@@ -2388,11 +2384,7 @@ async fn delete_oauth_provider(
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
     let provider_id = path.into_inner();
-    let Some(row) = queries::oauth::list_all(&state.pool)
-        .await?
-        .into_iter()
-        .find(|row| row.id == provider_id)
-    else {
+    let Some(row) = queries::oauth::find_by_id(&state.pool, provider_id).await? else {
         return Err(AppError::not_found("提供方不存在"));
     };
     let ip = state.client_ip(&req);
