@@ -475,10 +475,11 @@ fn spawn_retention(state: Arc<AppState>) -> JoinHandle<()> {
     tokio::spawn(retention::run(state.pool.clone(), policy))
 }
 
-/// 等待 SIGTERM（类 Unix）或 Ctrl-C。
+/// 等待 SIGINT（Ctrl-C）或（类 Unix 上的）SIGTERM；HTTP 与 worker 共用。
 ///
 /// `worker.run_until` 收到该信号后会停止拉取新任务，并等待在跑任务完成。
-async fn shutdown_signal() -> std::io::Result<()> {
+/// 返回值是 Ctrl-C 的监听结果，HTTP 关停只关心信号本身，忽略它。
+pub async fn shutdown_signal() -> std::io::Result<()> {
     let ctrl_c = tokio::signal::ctrl_c();
 
     #[cfg(unix)]
@@ -494,8 +495,13 @@ async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
-    tokio::select! {
+    let result = tokio::select! {
         result = ctrl_c => result,
         _ = terminate => Ok(()),
+    };
+    match &result {
+        Ok(()) => tracing::info!("收到关停信号，正在优雅退出"),
+        Err(err) => tracing::warn!(error = %err, "监听 Ctrl-C 失败，按关停处理"),
     }
+    result
 }

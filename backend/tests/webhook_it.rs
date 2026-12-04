@@ -266,6 +266,8 @@ async fn setup_with_queue_limits(
         retention: Default::default(),
         trust_proxy: false,
         static_dir: PathBuf::from("./web/out"),
+        http_port: 3000,
+        actix_workers: 2,
     };
     let runtime = RuntimeSettings::new(Some(fernet_key.clone()));
     let http = reqwest::Client::builder()
@@ -1403,7 +1405,7 @@ async fn queued_push_rechecks_bot_and_channel_state() {
     )
     .await;
     assert!(!outcome.is_success());
-    assert!(!outcome.retryable);
+    assert!(!outcome.any_retryable(), "停用后不应重试");
     assert!(fixture.mock.calls().is_empty(), "停用后不应请求 QQ");
     let (status, code, bot_ref, channel_ref): (String, Option<String>, Option<i64>, Option<i64>) =
         sqlx::query_as(

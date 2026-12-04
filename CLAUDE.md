@@ -75,7 +75,7 @@ Dockerfile 是多阶段构建：Bun 构建 `web/out` → Rust musl 静态二进�
 - worker 异常退出时进程以非零码退出（交给容器重启），避免「HTTP 还在、队列无人消费」的半死状态。`/readyz` 也会检查 `workers` 表心跳。
 - 插件安装与首次引导只在 `all` / `web` 模式执行，避免多个 worker 进程重复执行。
 - HTTP 路由注册顺序：`health` → `auth` → `admin` → `webhook`，最后由 `web::default_service` 做静态资源与 SPA 回退。`admin::configure` 同时挂载用户级 `/api/bot-profiles`、`/api/channels`、`/api/logs`、`/api/stats` 与超管级 `/api/admin/*`。
-- 关停时先停 HTTP，再最多等 25s 让 worker 收尾，与 compose 的 30s `stop_grace_period` 对齐。
+- 关停时先停 HTTP（优雅关闭最多 5s），再最多等 worker 收尾 20s，合计 25s，与 compose 的 30s `stop_grace_period` 对齐；`worker` 模式不绑端口，收到信号后最多等 25s。
 
 ### 两层配置
 

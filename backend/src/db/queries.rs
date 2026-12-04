@@ -22,6 +22,9 @@ use crate::db::models::{
 pub const DEFAULT_PAGE_SIZE: i64 = 20;
 /// 单页上限（与管理端日志接口一致）。
 pub const MAX_PAGE_SIZE: i64 = 200;
+/// 页码上限：offset 随页码线性增长，大页码会让索引扫描退化为长距离跳跃。
+/// 默认页大小下约 200 万行、上限页大小下约 400 万行，超出正常部署的数据量。
+pub const MAX_PAGE: i64 = 10_000;
 /// 无分页列表（用户、邀请码、通道、OAuth 提供方等）的硬上限。
 ///
 /// 这些接口一次返回全部行且前端未分页；设置上限避免异常数据规模把响应与内存
@@ -43,10 +46,10 @@ fn warn_if_list_truncated<T>(list: &str, rows: &[T]) {
 
 /// 规范化分页参数，返回 `(page_size, offset)`。
 ///
-/// 页码至少为 1；页大小非正数时取默认值，超过上限时截断，
-/// 避免调用方传入超大 offset 造成无界扫描。
+/// 页码限制在 1..=[`MAX_PAGE`]，页大小非正数时取默认值、超过上限时截断。
+/// 页码封顶决定 offset 的量级，避免调用方传入超大 offset 触发长距离索引扫描。
 pub fn normalize_pagination(page: i64, page_size: i64) -> (i64, i64) {
-    let page = page.max(1);
+    let page = page.clamp(1, MAX_PAGE);
     let page_size = if page_size <= 0 {
         DEFAULT_PAGE_SIZE
     } else {
@@ -431,16 +434,20 @@ pub mod invites {
         Ok(rows)
     }
 
-    /// 撤销邀请码。
+    /// 撤销邀请码；返回受影响行数，0 表示此前已经撤销过。
+    ///
+    /// 撤销时间是一次性事件：重复撤销不应改写它，调用方据受影响行数提示已撤销。
     pub async fn revoke<'e, E>(executor: E, id: i64, now: NaiveDateTime) -> Result<u64, sqlx::Error>
     where
         E: Executor<'e, Database = MySql>,
     {
-        let result = sqlx::query("UPDATE invite_codes SET revoked_at = ? WHERE id = ?")
-            .bind(now)
-            .bind(id)
-            .execute(executor)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE invite_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
         Ok(result.rows_affected())
     }
 }
@@ -502,37 +509,6 @@ pub mod bots {
         .bind(id)
         .fetch_optional(executor)
         .await
-    }
-
-    /// 机器人列表；`owner_user_id` 为 `None` 时返回全部。
-    pub async fn list<'e, E>(
-        executor: E,
-        owner_user_id: Option<i64>,
-    ) -> Result<Vec<BotProfile>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        match owner_user_id {
-            Some(owner_user_id) => {
-                sqlx::query_as::<_, BotProfile>(
-                    "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, \
-                     default_openids, default_group_openid, enabled, created_at \
-                     FROM bot_profiles WHERE owner_user_id = ? ORDER BY id",
-                )
-                .bind(owner_user_id)
-                .fetch_all(executor)
-                .await
-            }
-            None => {
-                sqlx::query_as::<_, BotProfile>(
-                    "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, \
-                     default_openids, default_group_openid, enabled, created_at \
-                     FROM bot_profiles ORDER BY id",
-                )
-                .fetch_all(executor)
-                .await
-            }
-        }
     }
 
     /// 机器人列表与所属用户邮箱；`owner_user_id` 为 `None` 时返回全部。
@@ -633,19 +609,6 @@ pub mod bots {
         Ok(result.last_insert_id() as i64)
     }
 
-    /// 启停用机器人。
-    pub async fn set_enabled<'e, E>(executor: E, id: i64, enabled: bool) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query("UPDATE bot_profiles SET enabled = ? WHERE id = ?")
-            .bind(enabled)
-            .bind(id)
-            .execute(executor)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
     /// 删除机器人配置。
     pub async fn delete<'e, E>(executor: E, id: i64) -> Result<u64, sqlx::Error>
     where
@@ -712,23 +675,6 @@ pub mod channels {
         .bind(webhook_token_hash)
         .bind(hook_type)
         .fetch_optional(executor)
-        .await
-    }
-
-    /// 某个机器人下的全部通道。
-    pub async fn list_for_bot<'e, E>(
-        executor: E,
-        bot_profile_id: i64,
-    ) -> Result<Vec<Channel>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, Channel>(
-            "SELECT id, bot_profile_id, hook_type, push_source, webhook_token_hash, enabled, extra, created_at \
-             FROM channels WHERE bot_profile_id = ? ORDER BY id",
-        )
-        .bind(bot_profile_id)
-        .fetch_all(executor)
         .await
     }
 
@@ -827,19 +773,6 @@ pub mod channels {
         .execute(executor)
         .await?;
         Ok(result.last_insert_id() as i64)
-    }
-
-    /// 启停用通道。
-    pub async fn set_enabled<'e, E>(executor: E, id: i64, enabled: bool) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query("UPDATE channels SET enabled = ? WHERE id = ?")
-            .bind(enabled)
-            .bind(id)
-            .execute(executor)
-            .await?;
-        Ok(result.rows_affected())
     }
 
     /// 停用某个钩子类型下的全部通道；返回受影响行数。
@@ -1571,10 +1504,6 @@ pub mod push_logs {
         pub status: Option<&'a str>,
         /// 内容关键词。
         pub keyword: Option<&'a str>,
-        /// 起始时间（含）。
-        pub since: Option<NaiveDateTime>,
-        /// 结束时间（不含）。
-        pub until: Option<NaiveDateTime>,
     }
 
     /// 插入推送日志，返回自增主键。
@@ -1624,12 +1553,6 @@ pub mod push_logs {
         if let Some(keyword) = filter.keyword {
             qb.push(" AND p.content_preview LIKE ")
                 .push_bind(like_contains(keyword));
-        }
-        if let Some(since) = filter.since {
-            qb.push(" AND p.created_at >= ").push_bind(since);
-        }
-        if let Some(until) = filter.until {
-            qb.push(" AND p.created_at < ").push_bind(until);
         }
     }
 
@@ -1780,13 +1703,14 @@ mod tests {
         assert_eq!(normalize_pagination(-5, -1), (DEFAULT_PAGE_SIZE, 0));
         // 超过上限时截断
         assert_eq!(normalize_pagination(2, 10_000), (MAX_PAGE_SIZE, 200));
-        // 极端页码不会溢出
+        // 页码封顶：offset 不再随极端页码无界增长
         assert_eq!(
             normalize_pagination(i64::MAX, MAX_PAGE_SIZE),
-            (
-                MAX_PAGE_SIZE,
-                i64::MAX.saturating_sub(1).saturating_mul(MAX_PAGE_SIZE)
-            )
+            (MAX_PAGE_SIZE, (MAX_PAGE - 1) * MAX_PAGE_SIZE)
+        );
+        assert_eq!(
+            normalize_pagination(MAX_PAGE + 1, DEFAULT_PAGE_SIZE),
+            (DEFAULT_PAGE_SIZE, (MAX_PAGE - 1) * DEFAULT_PAGE_SIZE)
         );
     }
 

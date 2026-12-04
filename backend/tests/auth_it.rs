@@ -161,6 +161,8 @@ async fn setup() -> Fixture {
         retention: Default::default(),
         trust_proxy: false,
         static_dir: PathBuf::from("./web/out"),
+        http_port: 3000,
+        actix_workers: 2,
     };
     let runtime = RuntimeSettings::new(Some(fernet_key.clone()));
     let http = reqwest::Client::builder()

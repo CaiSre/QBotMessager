@@ -250,8 +250,8 @@ pub struct PushLog {
     pub error_code: Option<String>,
     /// 错误信息。
     pub error_message: Option<String>,
-    /// 耗时（毫秒）。
-    pub duration_ms: f32,
+    /// 耗时（毫秒）；列类型是 DOUBLE，读取侧同样用 f64，避免截断成单精度。
+    pub duration_ms: f64,
     /// 请求 ID。
     pub request_id: String,
     /// 创建时间。
@@ -310,19 +310,6 @@ pub struct OAuthProvider {
     pub enabled: bool,
     /// 提供方是否已验证邮箱所有权。
     pub email_verified: bool,
-    /// 创建时间。
-    pub created_at: NaiveDateTime,
-}
-
-/// 全局开关（注册开关等）。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct SystemSetting {
-    /// 键（主键）。
-    pub key: String,
-    /// 值。
-    pub value: String,
-    /// 更新时间。
-    pub updated_at: NaiveDateTime,
     /// 创建时间。
     pub created_at: NaiveDateTime,
 }

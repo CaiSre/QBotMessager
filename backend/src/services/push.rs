@@ -140,6 +140,21 @@ impl PushBlock {
     }
 }
 
+/// 目标是否已在上一轮送达；读不到标记时按未发送处理（宁可重发，也不丢消息）。
+async fn already_sent(sent: Option<&SentGuard>, request_id: &str, target: &QqTarget) -> bool {
+    let Some(sent) = sent else {
+        return false;
+    };
+    let guard_key = format!("{request_id}:{}", target.label());
+    match sent.done(&guard_key).await {
+        Ok(done) => done,
+        Err(err) => {
+            tracing::warn!(error = %err, guard_key = %guard_key, "读取推送完成标记失败");
+            false
+        }
+    }
+}
+
 /// 发送前回查机器人/通道；管理员在任务入队后停用或删除配置时不再发送。
 async fn push_block(pool: &MySqlPool, job: &PushJob) -> Result<Option<PushBlock>, sqlx::Error> {
     let Some(bot) = bots::find_by_id(pool, job.bot_id).await? else {
@@ -170,11 +185,6 @@ async fn push_block(pool: &MySqlPool, job: &PushJob) -> Result<Option<PushBlock>
 pub struct PushOutcome {
     /// 与 [`PushJob::targets`] 一一对应的错误信息。
     pub errors: Vec<Option<String>>,
-    /// 全部目标失败且错误都标记为可重试。
-    ///
-    /// 仅供测试/预留：生产路径没有消费者——worker 用 [`Self::any_retryable`]，
-    /// 同步回退路径按 `failures` 数量返回结果、不据此重试。
-    pub retryable: bool,
     /// 与目标一一对应的可重试标记；成功（含上一轮已发送）的目标为 `false`。
     retryable_flags: Vec<bool>,
 }
@@ -184,7 +194,6 @@ impl PushOutcome {
     fn uniform(targets: usize, message: &str, retryable: bool) -> Self {
         Self {
             errors: vec![Some(message.to_string()); targets],
-            retryable,
             retryable_flags: vec![retryable; targets],
         }
     }
@@ -241,8 +250,14 @@ pub async fn execute_push(
     // 入队超时的任务直接终结：服务停摆或长时间积压后恢复时不应集中补发旧推送。
     let age = Utc::now().timestamp().saturating_sub(job.enqueued_at);
     if age > JOB_EXPIRES_SECONDS as i64 {
-        // 与其它失败分支一致，为每个目标留一条审计记录，便于在日志页排查。
+        // 与正常发送循环一致：已送达的目标不再补失败日志，否则同一 request_id
+        // 下同一目标会同时出现 success 与 failed。
+        let mut errors: Vec<Option<String>> = Vec::with_capacity(job.targets.len());
         for target in &job.targets {
+            if already_sent(sent, &job.request_id, target).await {
+                errors.push(None);
+                continue;
+            }
             let target_label = target.to_db_value();
             let entry = NewPushLog {
                 owner_user_id: job.owner_user_id,
@@ -269,13 +284,17 @@ pub async fn execute_push(
                     "写入过期推送日志失败"
                 );
             }
+            errors.push(Some("任务已过期".to_string()));
         }
         tracing::warn!(
             request_id = %job.request_id,
             age_seconds = age,
             "推送任务入队超时，已丢弃"
         );
-        return PushOutcome::uniform(job.targets.len(), "任务已过期", false);
+        return PushOutcome {
+            errors,
+            retryable_flags: vec![false; job.targets.len()],
+        };
     }
 
     // 任务可能已在队列中停留一段时间；执行前以数据库当前状态为准。
@@ -288,7 +307,13 @@ pub async fn execute_push(
     };
     if let Some(block) = block {
         let (bot_profile_id, channel_id) = block.log_ids(job);
+        // 同过期分支：已送达的目标只跳过日志，不再补一条 failed。
+        let mut errors: Vec<Option<String>> = Vec::with_capacity(job.targets.len());
         for target in &job.targets {
+            if already_sent(sent, &job.request_id, target).await {
+                errors.push(None);
+                continue;
+            }
             let target_label = target.to_db_value();
             let entry = NewPushLog {
                 owner_user_id: job.owner_user_id,
@@ -315,6 +340,7 @@ pub async fn execute_push(
                     "写入跳过推送日志失败"
                 );
             }
+            errors.push(Some(block.message().to_string()));
         }
         tracing::warn!(
             bot_id = job.bot_id,
@@ -322,7 +348,10 @@ pub async fn execute_push(
             reason = block.code(),
             "推送任务上下文已失效，跳过发送"
         );
-        return PushOutcome::uniform(job.targets.len(), block.message(), false);
+        return PushOutcome {
+            errors,
+            retryable_flags: vec![false; job.targets.len()],
+        };
     }
 
     let app_secret = match decrypt_secret(&job.app_secret_cipher, settings.secret_key()) {
@@ -368,7 +397,7 @@ pub async fn execute_push(
         let mut error_code: Option<String> = None;
         let mut retryable = false;
 
-        // 频控许可在 QqClient 内部于取 token 之前获取（含重试）。
+        // 频控许可在 QqClient 内部于每次实际请求前获取（含 401 刷新与退避重试）。
         match client
             .send(
                 &token_key,
@@ -439,15 +468,8 @@ pub async fn execute_push(
         retryable_flags.push(retryable);
     }
 
-    // retryable 只保留全或无语义供测试/预留：生产同步回退路径只看 failures，
-    // worker 路径用 any_retryable，二者不能共用一个布尔来决定重试。
-    let failure_count = errors.iter().filter(|error| error.is_some()).count();
-    let retryable = failure_count > 0
-        && failure_count == errors.len()
-        && retryable_flags.iter().all(|flag| *flag);
     PushOutcome {
         errors,
-        retryable,
         retryable_flags,
     }
 }
@@ -463,22 +485,18 @@ mod tests {
         // 同步回退路径则保持全或无，不能据此重试。
         let outcome = PushOutcome {
             errors: vec![None, Some("暂时失败".to_string())],
-            retryable: false,
             retryable_flags: vec![false, true],
         };
         assert!(!outcome.is_success());
         assert_eq!(outcome.failure_count(), 1);
         assert!(outcome.any_retryable());
-        assert!(!outcome.retryable);
     }
 
     #[test]
-    fn uniform_retryable_failure_sets_both_flags() {
+    fn uniform_failure_marks_every_target_retryable() {
         let outcome = PushOutcome::uniform(2, "暂时失败", true);
-        assert!(outcome.retryable);
         assert!(outcome.any_retryable());
         let terminal = PushOutcome::uniform(2, "已过期", false);
-        assert!(!terminal.retryable);
         assert!(!terminal.any_retryable());
     }
 
@@ -531,7 +549,6 @@ mod tests {
             .await;
             assert!(!outcome.is_success());
             assert!(!outcome.any_retryable(), "过期任务不得重试");
-            assert!(!outcome.retryable);
             assert_eq!(outcome.failed(), vec!["任务已过期"]);
         }
     }

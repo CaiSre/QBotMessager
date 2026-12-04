@@ -123,8 +123,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `web` 模式：只提供 HTTP，推送由独立 worker 进程消费。
 async fn run_http_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
-    let port = parse_port();
-    let workers = parse_actix_workers();
+    let server = build_server(state)?;
+
+    let handle = server.handle();
+    tokio::spawn(async move {
+        let _ = qbotmessager::worker::shutdown_signal().await;
+        handle.stop(true).await;
+    });
+
+    server.await?;
+    tracing::info!("QBotMessager 后端已停止");
+    Ok(())
+}
+
+/// 构造 HTTP 服务：`web` 与 `all` 模式的路由、worker 数与关停预算完全一致。
+///
+/// HTTP 优雅关闭 5s；`all` 模式下调用方在停止 HTTP 后最多再等 worker 收尾 20s，
+/// 合计 25s，在 compose 的 30s `stop_grace_period` 内留 5s 余量。
+fn build_server(state: Arc<AppState>) -> std::io::Result<actix_web::dev::Server> {
+    let port = state.config.http_port;
+    let workers = state.config.actix_workers;
+    let mode = state.config.app_mode;
     let shared = web::Data::from(state);
     let server = HttpServer::new(move || {
         let shared = shared.clone();
@@ -139,24 +158,12 @@ async fn run_http_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::E
     .bind(("0.0.0.0", port))?
     .run();
 
-    tracing::info!(address = %format!("0.0.0.0:{port}"), "HTTP 服务已监听（web 模式）");
-
-    let handle = server.handle();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        handle.stop(true).await;
-    });
-
-    server.await?;
-    tracing::info!("QBotMessager 后端已停止");
-    Ok(())
+    tracing::info!(address = %format!("0.0.0.0:{port}"), ?mode, "HTTP 服务已监听");
+    Ok(server)
 }
 
 /// `all` 模式：同进程提供 HTTP 并按分片消费推送队列（默认，行为与旧版一致）。
 async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
-    let port = parse_port();
-    let workers = parse_actix_workers();
-
     // 任何绑定之前拉起 worker；它自行监听关停信号并等待在跑任务完成。
     let worker_handle = tokio::spawn(qbotmessager::worker::run(state.clone()));
     // 收尾超时时主动中止 worker，确保释放租约后不再有心跳写入。
@@ -187,27 +194,11 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
     });
 
     let release_state = state.clone();
-    let shared = web::Data::from(state);
-    let server = HttpServer::new(move || {
-        let shared = shared.clone();
-        App::new()
-            .wrap(site::SecurityHeaders)
-            .app_data(shared)
-            .configure(api::configure)
-            .configure(site::configure)
-    })
-    .workers(workers)
-    // 关停预算：HTTP 优雅关闭 5s，随后最多等 worker 收尾 20s，合计 25s，
-    // 在 compose 的 30s stop_grace_period 内留 5s 余量。
-    .shutdown_timeout(5)
-    .bind(("0.0.0.0", port))?
-    .run();
-
-    tracing::info!(address = %format!("0.0.0.0:{port}"), "HTTP 服务已监听");
+    let server = build_server(state)?;
 
     let handle = server.handle();
     tokio::spawn(async move {
-        shutdown_signal().await;
+        let _ = qbotmessager::worker::shutdown_signal().await;
         handle.stop(true).await;
     });
 
@@ -240,7 +231,7 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
 
     let completed = tokio::select! {
         outcome = &mut worker_handle => Some(outcome),
-        _ = shutdown_signal() => None,
+        _ = qbotmessager::worker::shutdown_signal() => None,
     };
     let outcome = match completed {
         Some(outcome) => outcome,
@@ -275,96 +266,8 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// 解析 HTTP 端口；非法值记录原值并回退默认端口。
-fn parse_port() -> u16 {
-    const DEFAULT_PORT: u16 = 3000;
-    match std::env::var("PORT") {
-        Ok(value) if !value.trim().is_empty() => match value.trim().parse::<u16>() {
-            Ok(0) => {
-                tracing::warn!(value = %value, "PORT=0 将绑定随机端口，实际监听地址需从日志确认");
-                0
-            }
-            Ok(port) => port,
-            Err(err) => {
-                tracing::warn!(
-                    value = %value,
-                    error = %err,
-                    fallback = DEFAULT_PORT,
-                    "PORT 非法，使用默认端口"
-                );
-                DEFAULT_PORT
-            }
-        },
-        _ => DEFAULT_PORT,
-    }
-}
-
-/// Actix worker 数默认值：按 CPU 核数但在容器内压到最多 2 个以降低内存占用。
-fn default_actix_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(2)
-}
-
-/// 解析 Actix worker 数；非法值或 0 记录原值并回退默认值。
-fn parse_actix_workers() -> usize {
-    let fallback = default_actix_workers();
-    match std::env::var("WORKERS") {
-        Ok(value) if !value.trim().is_empty() => match value.trim().parse::<usize>() {
-            Ok(count) if count > 0 => count,
-            Ok(_) => {
-                tracing::warn!(
-                    value = %value,
-                    fallback,
-                    "WORKERS 必须大于 0，使用默认 worker 数"
-                );
-                fallback
-            }
-            Err(err) => {
-                tracing::warn!(
-                    value = %value,
-                    error = %err,
-                    fallback,
-                    "WORKERS 非法，使用默认 worker 数"
-                );
-                fallback
-            }
-        },
-        _ => fallback,
-    }
-}
-
 /// 初始化 tracing：`RUST_LOG` 优先，缺省 INFO。
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-}
-
-/// 等待 SIGINT 或（类 Unix 上的）SIGTERM。
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::warn!(error = %err, "监听 Ctrl-C 失败");
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(err) => tracing::warn!(error = %err, "监听 SIGTERM 失败"),
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
-    tracing::info!("收到关停信号，正在优雅退出");
 }
