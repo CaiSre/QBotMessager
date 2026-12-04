@@ -702,7 +702,12 @@ impl RuntimeSettings {
             let Ok(raw) = env::var(item.key.to_ascii_uppercase()) else {
                 continue;
             };
-            let raw = raw.trim();
+            // 敏感项与 `coerce_string` 一致：保留首尾空白，避免一次性导入时改写密码。
+            let raw = if item.secret {
+                raw.as_str()
+            } else {
+                raw.trim()
+            };
             if raw.is_empty() {
                 continue;
             }
@@ -1240,7 +1245,8 @@ fn coerce_json(item: &SettingSpec, raw: &Value) -> Result<SettingValue, String> 
 
 /// 文本/枚举校验。
 fn coerce_string(item: &SettingSpec, raw: &str) -> Result<SettingValue, String> {
-    let value = raw.trim();
+    // 密码可能以空格开头或结尾，静默 trim 会让入库值与用户输入不一致；其余文本项去掉首尾空白。
+    let value = if item.secret { raw } else { raw.trim() };
     if value.chars().count() > item.max_length {
         return Err(format!(
             "「{}」不能超过 {} 个字符",
@@ -1444,6 +1450,24 @@ mod tests {
         assert!(coerce_text(item, "https://example.com/app").is_ok());
         let item = spec("timezone").unwrap();
         assert!(coerce_text(item, "Mars/Olympus").is_ok());
+    }
+
+    #[test]
+    fn secrets_keep_surrounding_spaces() {
+        let item = spec("smtp_password").unwrap();
+        assert_eq!(
+            coerce_json(item, &Value::String("  pass  ".to_string()))
+                .unwrap()
+                .as_str(),
+            "  pass  "
+        );
+        let item = spec("smtp_host").unwrap();
+        assert_eq!(
+            coerce_json(item, &Value::String(" smtp.example.com ".to_string()))
+                .unwrap()
+                .as_str(),
+            "smtp.example.com"
+        );
     }
 
     #[test]
