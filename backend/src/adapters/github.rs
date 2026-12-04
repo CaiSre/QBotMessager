@@ -8,7 +8,10 @@ use serde_json::{Map, Value};
 
 use crate::markdown::markdown_link;
 
-use super::base::{Adapter, AdapterError, FMT_MARKDOWN, UnifiedMessage, truthy, value_text};
+use super::base::{
+    Adapter, AdapterError, FMT_MARKDOWN, UnifiedMessage, first_truthy_str, object_field, raw_str,
+    stripped, stripped_field, truthy, value_text,
+};
 
 /// 推送事件最多展示的提交数。
 const PUSH_COMMIT_LIMIT: usize = 5;
@@ -533,7 +536,7 @@ fn workflow_run_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, 
     } else {
         name
     };
-    let conclusion = stripped_map(run, "conclusion");
+    let conclusion = stripped_field(run, "conclusion");
     let conclusion = if conclusion.is_empty() {
         "unknown".to_string()
     } else {
@@ -542,8 +545,8 @@ fn workflow_run_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, 
     let label = lookup(CONCLUSIONS, &conclusion)
         .map(str::to_string)
         .unwrap_or_else(|| conclusion.clone());
-    let branch = stripped_map(run, "head_branch");
-    let url = stripped_map(run, "html_url");
+    let branch = stripped_field(run, "head_branch");
+    let url = stripped_field(run, "html_url");
 
     let mut body = if branch.is_empty() {
         format!("运行{label}")
@@ -573,8 +576,8 @@ fn workflow_job_message(payload: &Map<String, Value>) -> UnifiedMessage {
     } else {
         name
     };
-    let conclusion = stripped_map(job, "conclusion");
-    let status = stripped_map(job, "status");
+    let conclusion = stripped_field(job, "conclusion");
+    let status = stripped_field(job, "status");
     let label = if !conclusion.is_empty() {
         lookup(CONCLUSIONS, &conclusion)
             .map(str::to_string)
@@ -589,8 +592,8 @@ fn workflow_job_message(payload: &Map<String, Value>) -> UnifiedMessage {
             .map(str::to_string)
             .unwrap_or_else(|| action_or_update(&action))
     };
-    let branch = stripped_map(job, "head_branch");
-    let url = stripped_map(job, "html_url");
+    let branch = stripped_field(job, "head_branch");
+    let url = stripped_field(job, "html_url");
 
     let mut body = if branch.is_empty() {
         format!("任务{label}")
@@ -798,34 +801,6 @@ fn lookup_action(action: &str) -> Option<String> {
         .or_else(|| lookup(RELEASE_ACTIONS, action))
         .or_else(|| lookup(EXTRA_ACTION_LABELS, action))
         .map(str::to_string)
-}
-
-fn object_field<'a>(payload: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
-    payload.get(key).and_then(Value::as_object)
-}
-
-fn raw_str<'a>(payload: &'a Map<String, Value>, key: &str) -> &'a str {
-    payload.get(key).and_then(Value::as_str).unwrap_or_default()
-}
-
-fn stripped(payload: &Map<String, Value>, key: &str) -> String {
-    raw_str(payload, key).trim().to_string()
-}
-
-fn stripped_map(map: Option<&Map<String, Value>>, key: &str) -> String {
-    map.and_then(|map| map.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn first_truthy_str<'a>(map: Option<&'a Map<String, Value>>, keys: &[&str]) -> Option<&'a str> {
-    let map = map?;
-    keys.iter()
-        .filter_map(|key| map.get(*key))
-        .find(|value| truthy(value))
-        .and_then(Value::as_str)
 }
 
 fn take_chars(text: &str, limit: usize) -> String {
