@@ -1726,6 +1726,12 @@ async fn list_logs(
     if page < 1 {
         return Err(AppError::validation("page 必须大于等于 1"));
     }
+    if page > queries::MAX_PAGE {
+        return Err(AppError::validation(format!(
+            "page 不能超过 {}",
+            queries::MAX_PAGE
+        )));
+    }
     if !(1..=200).contains(&page_size) {
         return Err(AppError::validation("page_size 需在 1 到 200 之间"));
     }
@@ -1771,8 +1777,14 @@ async fn list_audit_logs(
     let params = query_params(&req);
     let page = parse_query_int(&params, "page", 1)?;
     let page_size = parse_query_int(&params, "page_size", 50)?;
-    // 统一走共享分页规范化：页码至少 1，页大小上限 200；
+    // 统一走共享分页规范化：页码 1..=queries::MAX_PAGE，页大小上限 200；
     // 前端传 page_size=50 时保持原值不变。
+    if !(1..=queries::MAX_PAGE).contains(&page) {
+        return Err(AppError::validation(format!(
+            "page 需在 1 到 {} 之间",
+            queries::MAX_PAGE
+        )));
+    }
     let (page_size, _offset) = queries::normalize_pagination(page, page_size);
     let actor_user_id = match params.get("actor_user_id").filter(|v| !v.is_empty()) {
         Some(raw) => Some(

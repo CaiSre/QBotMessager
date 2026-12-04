@@ -22,6 +22,9 @@ use crate::db::models::{
 pub const DEFAULT_PAGE_SIZE: i64 = 20;
 /// 单页上限（与管理端日志接口一致）。
 pub const MAX_PAGE_SIZE: i64 = 200;
+/// 页码上限：offset 随页码线性增长，大页码会让索引扫描退化为长距离跳跃。
+/// 默认页大小下约 200 万行、上限页大小下约 400 万行，超出正常部署的数据量。
+pub const MAX_PAGE: i64 = 10_000;
 /// 无分页列表（用户、邀请码、通道、OAuth 提供方等）的硬上限。
 ///
 /// 这些接口一次返回全部行且前端未分页；设置上限避免异常数据规模把响应与内存
@@ -43,10 +46,10 @@ fn warn_if_list_truncated<T>(list: &str, rows: &[T]) {
 
 /// 规范化分页参数，返回 `(page_size, offset)`。
 ///
-/// 页码至少为 1；页大小非正数时取默认值，超过上限时截断，
-/// 避免调用方传入超大 offset 造成无界扫描。
+/// 页码限制在 1..=[`MAX_PAGE`]，页大小非正数时取默认值、超过上限时截断。
+/// 页码封顶决定 offset 的量级，避免调用方传入超大 offset 触发长距离索引扫描。
 pub fn normalize_pagination(page: i64, page_size: i64) -> (i64, i64) {
-    let page = page.max(1);
+    let page = page.clamp(1, MAX_PAGE);
     let page_size = if page_size <= 0 {
         DEFAULT_PAGE_SIZE
     } else {
@@ -1700,13 +1703,14 @@ mod tests {
         assert_eq!(normalize_pagination(-5, -1), (DEFAULT_PAGE_SIZE, 0));
         // 超过上限时截断
         assert_eq!(normalize_pagination(2, 10_000), (MAX_PAGE_SIZE, 200));
-        // 极端页码不会溢出
+        // 页码封顶：offset 不再随极端页码无界增长
         assert_eq!(
             normalize_pagination(i64::MAX, MAX_PAGE_SIZE),
-            (
-                MAX_PAGE_SIZE,
-                i64::MAX.saturating_sub(1).saturating_mul(MAX_PAGE_SIZE)
-            )
+            (MAX_PAGE_SIZE, (MAX_PAGE - 1) * MAX_PAGE_SIZE)
+        );
+        assert_eq!(
+            normalize_pagination(MAX_PAGE + 1, DEFAULT_PAGE_SIZE),
+            (DEFAULT_PAGE_SIZE, (MAX_PAGE - 1) * DEFAULT_PAGE_SIZE)
         );
     }
 

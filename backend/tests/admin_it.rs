@@ -1686,6 +1686,7 @@ async fn logs_pagination_and_filters() {
     // 非法分页参数。
     for query in [
         "page=0",
+        "page=10001",
         "page=abc",
         "page_size=0",
         "page_size=201",
