@@ -356,6 +356,11 @@ async fn request_email_change_code(
     if queries::users::email_taken(&state.pool, &email, Some(user.id)).await? {
         return Err(AppError::conflict("该邮箱已被使用"));
     }
+    // 与公开发码接口一致按来源限速：持有效账号的人不应能把改绑邮件发往任意地址。
+    state
+        .issue_limiter
+        .try_acquire(ip.as_deref())
+        .map_err(issue_limiter_error)?;
     let response = send_code(
         &state,
         &settings,
@@ -460,13 +465,10 @@ async fn request_email_code(
     // 按来源地址限速：未登录调用者不得对大量邮箱触发邮件发送。
     // 检查放在账号查询之前，限额内外响应一致，避免被用来枚举已注册邮箱。
     let ip = state.client_ip(&req);
-    if let Err(wait) = state.issue_limiter.try_acquire(ip.as_deref()) {
-        let seconds = wait.as_secs().max(1);
-        return Err(AppError::rate_limited(
-            format!("发码请求过于频繁，请 {seconds} 秒后再试"),
-            seconds,
-        ));
-    }
+    state
+        .issue_limiter
+        .try_acquire(ip.as_deref())
+        .map_err(issue_limiter_error)?;
 
     if body.purpose == email_codes::PURPOSE_REGISTER {
         // 邀请码校验先于邮箱查询：无邀请码时，无论邮箱是否已注册都返回同一错误，
@@ -1617,6 +1619,12 @@ fn code_response(settings: &RuntimeSettings) -> Value {
         "expires_in": settings.email_code_ttl_minutes().saturating_mul(60),
         "resend_after": settings.email_code_resend_seconds(),
     })
+}
+
+/// 发码来源限速未通过时统一的 429 形状；`Retry-After` 由 `rate_limited` 写入。
+fn issue_limiter_error(wait: std::time::Duration) -> AppError {
+    let seconds = wait.as_secs().max(1);
+    AppError::rate_limited(format!("发码请求过于频繁，请 {seconds} 秒后再试"), seconds)
 }
 
 /// 签发并发送验证码；邮件失败时作废刚签发的验证码，允许立即重试。
