@@ -476,13 +476,31 @@ async fn request_email_code(
             .await?
             .is_some()
         {
-            // 邮箱已注册时不发信，但返回相同结果，避免枚举账号。
+            // 邮箱已注册时不发信；冷却与配额命中时必须与真实路径返回相同的 429，
+            // 否则 200/429 的差异本身就是枚举信道。
+            email_codes::check_issue_allowed(
+                &state.pool,
+                &email,
+                &body.purpose,
+                settings.email_code_resend_seconds(),
+                settings.email_code_hourly_limit(),
+            )
+            .await?;
             return Ok(HttpResponse::Ok().json(code_response(&settings)));
         }
     } else {
         let existing = queries::users::find_by_email(&state.pool, &email).await?;
         if !existing.is_some_and(|user| user.status == STATUS_ACTIVE) {
-            // 用户不存在或已停用时同样静默返回，避免枚举账号。
+            // 用户不存在或已停用时同样静默返回；冷却与配额判定与真实路径一致，
+            // 避免用 200/429 的差异枚举账号。
+            email_codes::check_issue_allowed(
+                &state.pool,
+                &email,
+                &body.purpose,
+                settings.email_code_resend_seconds(),
+                settings.email_code_hourly_limit(),
+            )
+            .await?;
             return Ok(HttpResponse::Ok().json(code_response(&settings)));
         }
     }

@@ -171,6 +171,70 @@ pub async fn issue_code(
     Ok(code)
 }
 
+/// 只读检查冷却与小时配额，命中时返回与 [`issue_code`] 相同的 429。
+///
+/// 供「不实际发信也要给出相同响应」的静默分支使用（如邮箱已注册、账号不存在），
+/// 否则静默路径的 200 与真实路径的 429 之差本身就是账号枚举信道。
+/// 这里不加行锁也不写库，只做判定；真正的签发仍以 [`issue_code`] 事务内的判定为准。
+pub async fn check_issue_allowed(
+    pool: &MySqlPool,
+    email: &str,
+    purpose: &str,
+    resend_seconds: u64,
+    hourly_limit: i64,
+) -> Result<(), AppError> {
+    let now = Utc::now().naive_utc();
+    let latest: Option<(NaiveDateTime,)> = sqlx::query_as(
+        "SELECT created_at FROM email_verification_codes \
+         WHERE email = ? AND purpose = ? AND consumed_at IS NULL \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(email)
+    .bind(purpose)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((created_at,)) = latest {
+        let wait = too_frequent_wait(created_at, now, resend_seconds);
+        if wait > 0 {
+            return Err(AppError::rate_limited(
+                format!("发送过于频繁，请 {wait} 秒后再试"),
+                wait as u64,
+            ));
+        }
+    }
+
+    let sent: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes \
+         WHERE email = ? AND purpose = ? AND created_at >= ?",
+    )
+    .bind(email)
+    .bind(purpose)
+    .bind(now - Duration::hours(1))
+    .fetch_one(pool)
+    .await?;
+    if sent >= hourly_limit.max(0) {
+        let earliest: Option<(NaiveDateTime,)> = sqlx::query_as(
+            "SELECT created_at FROM email_verification_codes \
+             WHERE email = ? AND purpose = ? AND created_at >= ? \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(email)
+        .bind(purpose)
+        .bind(now - Duration::hours(1))
+        .fetch_optional(pool)
+        .await?;
+        return Err(AppError::rate_limited(
+            "发送次数过多，请稍后再试",
+            hourly_retry_seconds(
+                earliest.map(|(created_at,)| created_at),
+                now,
+                resend_seconds,
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// 校验并一次性消费验证码；失败会累计尝试次数。
 ///
 /// 尝试计数由数据库原子完成：失败分支用
