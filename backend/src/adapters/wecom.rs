@@ -70,19 +70,19 @@ fn double_space_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[ \t]{2,}").expect("连续空白正则"))
 }
 
-fn text_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, AdapterError> {
-    let text = object(payload.get("text"));
-    let raw = stripped_field(text, "content");
+/// 删除正文中的 `<@…>`，并压缩删除后留下的连续空白。
+fn strip_mentions(raw: &str) -> String {
+    let without_mentions = mention_regex().replace_all(raw, "");
+    double_space_regex()
+        .replace_all(&without_mentions, " ")
+        .trim()
+        .to_string()
+}
 
-    let without_mentions = mention_regex().replace_all(&raw, "");
-    let collapsed = double_space_regex().replace_all(&without_mentions, " ");
-    let cleaned = collapsed.trim().to_string();
-    if cleaned.is_empty() {
-        return Err(AdapterError::payload("text.content 不能为空"));
-    }
-
+/// 收集正文中的 `<@…>` 提及名，`all` 归一为「所有人」。
+fn collect_mentions(raw: &str) -> Vec<String> {
     let mut mentions: Vec<String> = Vec::new();
-    for captures in mention_regex().captures_iter(&raw) {
+    for captures in mention_regex().captures_iter(raw) {
         let matched = &captures[1];
         let name = if matched == "all" {
             "所有人"
@@ -93,6 +93,28 @@ fn text_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, AdapterE
             mentions.push(name.to_string());
         }
     }
+    mentions
+}
+
+/// 把提及以 `@名字` 追加到正文末尾；没有提及时原样返回。
+fn append_mentions(cleaned: String, mentions: &[String]) -> String {
+    if mentions.is_empty() {
+        return cleaned;
+    }
+    let tags: Vec<String> = mentions.iter().map(|name| format!("@{name}")).collect();
+    format!("{cleaned} {}", tags.join(" "))
+}
+
+fn text_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, AdapterError> {
+    let text = object(payload.get("text"));
+    let raw = stripped_field(text, "content");
+
+    let cleaned = strip_mentions(&raw);
+    if cleaned.is_empty() {
+        return Err(AdapterError::payload("text.content 不能为空"));
+    }
+
+    let mut mentions = collect_mentions(&raw);
     if let Some(values) = text
         .and_then(|map| map.get("mentioned_list"))
         .and_then(Value::as_array)
@@ -134,12 +156,7 @@ fn text_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, AdapterE
         }
     }
 
-    let body = if mentions.is_empty() {
-        cleaned
-    } else {
-        let tags: Vec<String> = mentions.iter().map(|name| format!("@{name}")).collect();
-        format!("{cleaned} {}", tags.join(" "))
-    };
+    let body = append_mentions(cleaned, &mentions);
     Ok(UnifiedMessage {
         fmt: FMT_TEXT.to_string(),
         body,
@@ -154,10 +171,18 @@ fn markdown_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, Adap
     if content.is_empty() {
         return Err(AdapterError::payload("markdown.content 不能为空"));
     }
-    let body = font_tag_regex().replace_all(&content, "").into_owned();
+    let without_font = font_tag_regex().replace_all(&content, "");
+    // 提及与 text 分支同样处理：转成 `@名字` 追加到正文，否则会被下游的
+    // strip_html 当成标签删掉，正文里的提及对象就丢了。
+    let cleaned = strip_mentions(&without_font);
+    if cleaned.is_empty() {
+        return Err(AdapterError::payload("markdown.content 不能为空"));
+    }
+    let mentions = collect_mentions(&without_font);
     Ok(UnifiedMessage {
         fmt: FMT_MARKDOWN.to_string(),
-        body,
+        body: append_mentions(cleaned, &mentions),
+        mentions,
         source_msgtype: "markdown".to_string(),
         ..UnifiedMessage::default()
     })
@@ -383,6 +408,19 @@ mod tests {
             "- [发布](https://example.com/1)\n  第一行\n- 无链接"
         );
         assert_eq!(message.source_msgtype, "news");
+    }
+
+    #[test]
+    fn markdown_mention_is_kept_as_tag() {
+        let message = parse(json!({
+            "msgtype": "markdown",
+            "markdown": {"content": "<@all> **服务** 异常"}
+        }))
+        .expect("解析成功");
+        // 提及不能被下游 strip_html 连正文一起吞掉，应转成 @名字 保留。
+        assert_eq!(message.body, "**服务** 异常 @所有人");
+        assert_eq!(message.mentions, ["所有人"]);
+        assert_eq!(message.source_msgtype, "markdown");
     }
 
     #[test]

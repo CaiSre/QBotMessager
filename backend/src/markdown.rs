@@ -58,7 +58,15 @@ fn bound(text: &str, max_len: Option<usize>) -> String {
     if text.chars().count() <= cap {
         return text.to_string();
     }
-    text.chars().take(cap).collect()
+    // 超过扫描上限时显式标注截断，避免大段正文静默消失；后缀计入上限，
+    // 保证截断后长度不变（正好不超限时不会出现标记）。
+    let suffix_len = TRUNCATION_SUFFIX.chars().count();
+    if cap <= suffix_len {
+        return text.chars().take(cap).collect();
+    }
+    let mut out: String = text.chars().take(cap - suffix_len).collect();
+    out.push_str(TRUNCATION_SUFFIX);
+    out
 }
 
 /// 构造安全的 Markdown 链接。
@@ -145,59 +153,79 @@ pub fn strip_html(text: &str) -> String {
 
 /// 把 Markdown 表格降级为「- **列**：值」列表（QQ Markdown 不支持表格）。
 ///
-/// 以第一行为表头，第二行分隔线被丢弃，其后每一行渲染成一条列表项。
+/// 首行只有在下一行是分隔行时才当表头，否则它只是普通文本；分隔线被丢弃，
+/// 表头之后每一行渲染成一条列表项。
 pub fn degrade_tables(content: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut header: Option<Vec<String>> = None;
-    for line in content.split('\n') {
-        let stripped = line.trim();
-        // 首尾都是 ASCII 的 '|'，按字节切片必定落在字符边界上。
-        let is_row = if stripped.len() >= 2 && stripped.starts_with('|') && stripped.ends_with('|')
-        {
-            let inner = &stripped[1..stripped.len() - 1];
-            inner.contains('|')
-        } else {
-            false
+    let lines: Vec<&str> = content.split('\n').collect();
+    for (line_index, line) in lines.iter().enumerate() {
+        let Some(cells) = table_cells(line) else {
+            header = None;
+            out.push(line.to_string());
+            continue;
         };
-        if is_row {
-            let cells: Vec<String> = stripped
-                .trim_matches('|')
-                .split('|')
-                .map(|cell| cell.trim().to_string())
-                .collect();
-            if cells
-                .iter()
-                .all(|cell| !cell.is_empty() && cell.chars().all(|c| "-: ".contains(c)))
-            {
-                // 分隔行
-                continue;
-            }
-            if header.is_none() {
+        if is_separator(&cells) {
+            continue;
+        }
+        if header.is_none() {
+            // 没有分隔行的「|a|b|」只是正文，不能把整行当表头丢掉。
+            let next_is_separator = lines
+                .get(line_index + 1)
+                .and_then(|next| table_cells(next))
+                .is_some_and(|next| is_separator(&next));
+            if next_is_separator {
                 header = Some(cells);
-                continue;
-            }
-            let header_cells = header.as_ref().expect("表头已存在");
-            let pairs: Vec<String> = cells
-                .iter()
-                .enumerate()
-                .filter(|(_, value)| !value.is_empty())
-                .map(|(index, value)| {
-                    let name = match header_cells.get(index) {
-                        Some(name) => name.clone(),
-                        None => format!("列{}", index + 1),
-                    };
-                    format!("**{name}**：{value}")
-                })
-                .collect();
-            if !pairs.is_empty() {
-                out.push(format!("- {}", pairs.join("，")));
+            } else {
+                out.push(line.to_string());
             }
             continue;
         }
-        header = None;
-        out.push(line.to_string());
+        let header_cells = header.as_ref().expect("表头已存在");
+        let pairs: Vec<String> = cells
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(index, value)| {
+                let name = match header_cells.get(index) {
+                    Some(name) => name.clone(),
+                    None => format!("列{}", index + 1),
+                };
+                format!("**{name}**：{value}")
+            })
+            .collect();
+        if !pairs.is_empty() {
+            out.push(format!("- {}", pairs.join("，")));
+        }
     }
     out.join("\n")
+}
+
+/// 把一行解析为表格单元格；首尾不是竖线或不足两列时返回 None。
+fn table_cells(line: &str) -> Option<Vec<String>> {
+    let stripped = line.trim();
+    // 首尾都是 ASCII 的 '|'，按字节切片必定落在字符边界上。
+    if stripped.len() < 2 || !stripped.starts_with('|') || !stripped.ends_with('|') {
+        return None;
+    }
+    let inner = &stripped[1..stripped.len() - 1];
+    if !inner.contains('|') {
+        return None;
+    }
+    Some(
+        stripped
+            .trim_matches('|')
+            .split('|')
+            .map(|cell| cell.trim().to_string())
+            .collect(),
+    )
+}
+
+/// 分隔行：每个单元格非空且只含连字符、冒号与空格。
+fn is_separator(cells: &[String]) -> bool {
+    cells
+        .iter()
+        .all(|cell| !cell.is_empty() && cell.chars().all(|c| "-: ".contains(c)))
 }
 
 /// 清洗 Markdown 并按需截断。
@@ -432,5 +460,23 @@ mod tests {
         let long = "a".repeat(50_000);
         let cleaned = sanitize_markdown(&long, None);
         assert_eq!(cleaned.chars().count(), 20_000);
+        // 超过扫描上限时必须留下截断标记，不能静默丢弃尾部。
+        assert!(cleaned.ends_with("（内容过长已截断）"));
+    }
+
+    #[test]
+    fn scan_limit_marker_absent_when_within_limit() {
+        let exact = sanitize_markdown(&"a".repeat(20_000), None);
+        assert_eq!(exact.chars().count(), 20_000);
+        assert!(!exact.contains("已截断"));
+    }
+
+    #[test]
+    fn table_row_without_separator_is_not_a_header() {
+        // 没有分隔行的竖线行是普通正文，不能被当成表头丢掉。
+        let plain = "|a|b|\n|1|2|";
+        assert_eq!(degrade_tables(plain), plain);
+        let mixed = "说明\n|a|b|\n|-|-|\n|1|2|";
+        assert_eq!(degrade_tables(mixed), "说明\n- **a**：1，**b**：2");
     }
 }
