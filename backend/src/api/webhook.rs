@@ -26,7 +26,7 @@ use crate::crypto::{decrypt_secret, hash_token};
 use crate::db::models::BotProfile;
 use crate::db::queries;
 use crate::error::AppError;
-use crate::markdown::truncate;
+use crate::markdown::{strip_html, truncate};
 use crate::plugins::{self, HookPlugin, Inbound, QueueFullPolicy};
 use crate::renderer::{MSG_TYPE_MARKDOWN, QqPayload, render_qq_with_limits};
 use crate::services::push::{PushJob, execute_push};
@@ -424,8 +424,10 @@ fn with_push_source(
     markdown_max_len: usize,
     text_max_len: usize,
 ) -> QqPayload {
-    // 来源为用户自填，压平换行避免破坏头部结构。
+    // 来源为用户自填，压平换行避免破坏头部结构；标签与正文一样要剥离，
+    // 否则 <@!everyone> 之类的标记会绕过正文清洗进入消息头。
     let source = push_source.replace(['\r', '\n'], " ");
+    let source = strip_html(source.trim());
     let source = source.trim();
     if source.is_empty() {
         return payload;
@@ -614,6 +616,20 @@ fn prune_deliveries(map: &DashMap<(i64, String), Instant>, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_source_strips_tags() {
+        let payload = QqPayload {
+            msg_type: crate::renderer::MSG_TYPE_TEXT,
+            content: "正文".to_string(),
+            markdown: None,
+        };
+        // 来源只剩标记时不能产出空头部。
+        let out = with_push_source(payload.clone(), "<@!everyone>", 100, 100);
+        assert_eq!(out.content, "正文");
+        let out = with_push_source(payload, "<b>来源</b>", 100, 100);
+        assert_eq!(out.content, "「消息来源」来源\n正文");
+    }
 
     // 投递表是进程级静态状态，多个用例并发操作会互相淘汰记录，因此合并成一个用例。
     #[test]
