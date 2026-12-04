@@ -284,6 +284,10 @@ function SecurityPageInner() {
           error ??
           settings.error ??
           providers.error ??
+          // 接口失败与功能被关闭外观相同，必须单独提示，否则用户会以为入口不存在
+          (providerMeta.error
+            ? `读取登录方式配置失败（${providerMeta.error}），第三方登录与通行密钥入口可能暂时不显示`
+            : null) ??
           passkeys.error ??
           identities.error
         }

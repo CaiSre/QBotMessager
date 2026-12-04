@@ -166,7 +166,8 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
 
         <main className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-8 lg:py-8">
           <div className="mx-auto w-full max-w-[1400px]">
-            <ErrorAlert message={logoutError} />
+            {/* load() 刷新失败（含刷新 me）也必须提示，否则只剩一个空白控制台 */}
+            <ErrorAlert message={logoutError ?? error} />
             {children}
           </div>
         </main>
