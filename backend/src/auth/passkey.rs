@@ -113,7 +113,7 @@ pub struct AuthenticationBegin {
 pub struct RegistrationResult {
     /// 凭据 ID（原始字节）。
     pub credential_id: Vec<u8>,
-    /// COSE 公钥原始字节（attestationObject 内原样格式，不二次编码）。
+    /// COSE 公钥的 CBOR 编码（从 attestationObject 解析后重新编码，统一存储格式）。
     pub public_key: Vec<u8>,
     /// 签名计数。
     pub sign_count: i64,
