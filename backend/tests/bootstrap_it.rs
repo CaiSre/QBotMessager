@@ -230,11 +230,11 @@ async fn creates_admin_bot() {
         "引导写入的密码无法校验"
     );
 
-    let bots = queries::bots::list(&pool, Some(user.id))
+    let bots = queries::bots::list_with_owner(&pool, Some(user.id))
         .await
         .expect("查询机器人失败");
     assert_eq!(bots.len(), 1);
-    let bot = &bots[0];
+    let bot = &bots[0].0;
     assert_eq!(bot.name, "默认机器人");
     assert_eq!(bot.qq_appid, "102000001");
     assert_eq!(bot.qq_host, runtime.qq_host());
@@ -251,7 +251,7 @@ async fn creates_admin_bot() {
     );
 
     // 接入通道不在引导里创建：令牌只存哈希，明文只能在控制台创建时交付一次。
-    let channels = queries::channels::list_for_bot(&pool, bot.id)
+    let channels = queries::channels::list_with_bot(&pool, Some(user.id))
         .await
         .expect("查询通道失败");
     assert!(channels.is_empty(), "引导不应创建接入通道");
@@ -374,7 +374,7 @@ async fn promotes_existing_user_without_active_super_admin() {
     assert!(verify_password_async(OLD_PASSWORD, &original_hash).await);
     assert!(!verify_password_async(ADMIN_PASSWORD, &original_hash).await);
 
-    let bots = queries::bots::list(&pool, Some(user_id))
+    let bots = queries::bots::list_with_owner(&pool, Some(user_id))
         .await
         .expect("查询机器人失败");
     assert_eq!(bots.len(), 1);

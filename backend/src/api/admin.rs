@@ -1745,8 +1745,6 @@ async fn list_logs(
         hook_type: hook_type.map(String::as_str),
         status: status.map(String::as_str),
         keyword: keyword.map(String::as_str),
-        since: None,
-        until: None,
     };
     let total = queries::push_logs::count(&state.pool, &filter).await?;
     let rows = queries::push_logs::list(&state.pool, &filter, page_size, offset).await?;

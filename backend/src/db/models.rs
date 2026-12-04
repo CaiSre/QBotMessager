@@ -314,19 +314,6 @@ pub struct OAuthProvider {
     pub created_at: NaiveDateTime,
 }
 
-/// 全局开关（注册开关等）。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct SystemSetting {
-    /// 键（主键）。
-    pub key: String,
-    /// 值。
-    pub value: String,
-    /// 更新时间。
-    pub updated_at: NaiveDateTime,
-    /// 创建时间。
-    pub created_at: NaiveDateTime,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
