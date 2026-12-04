@@ -11,17 +11,11 @@ import {
   type ChannelResultState,
 } from "@/components/bots/channel-result-dialog";
 import { ChannelsCard } from "@/components/bots/channels-card";
+import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
 import type { BotProfile, Channel, ChannelSecretResult, PluginInfo } from "@/lib/types";
-
-interface ConfirmState {
-  title: string;
-  description: string;
-  confirmLabel?: string;
-  action: () => Promise<void>;
-}
 
 export default function BotsPage() {
   const me = useMe();
@@ -38,7 +32,7 @@ export default function BotsPage() {
   const [channelOpen, setChannelOpen] = useState(false);
   const [channelResult, setChannelResult] = useState<ChannelResultState | null>(null);
 
-  const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+  const confirmDialog = useConfirm(setError);
 
   const botList = bots.data ?? [];
   const channelList = channels.data ?? [];
@@ -72,7 +66,7 @@ export default function BotsPage() {
   }
 
   function confirmDeleteBot(bot: BotProfile) {
-    setConfirm({
+    confirmDialog.ask({
       title: "删除机器人",
       description: `将同时删除「${bot.name}」关联的所有通道，操作不可恢复。`,
       action: async () => {
@@ -116,7 +110,7 @@ export default function BotsPage() {
   }
 
   function confirmDeleteChannel(channel: Channel) {
-    setConfirm({
+    confirmDialog.ask({
       title: "删除通道",
       description: "删除后该钩子类型的推送会立即失败。",
       action: async () => {
@@ -156,7 +150,7 @@ export default function BotsPage() {
           canCreate={botList.length > 0 && availablePlugins.length > 0}
           onCreate={openCreateChannel}
           onRotate={(channel) =>
-            setConfirm({
+            confirmDialog.ask({
               title: "轮换通道凭据",
               confirmLabel: "轮换",
               description:
@@ -199,26 +193,7 @@ export default function BotsPage() {
         onClose={() => setChannelResult(null)}
       />
 
-      <ConfirmDialog
-        confirmLabel={confirm?.confirmLabel ?? "确认删除"}
-        description={confirm?.description ?? ""}
-        onConfirm={async () => {
-          if (!confirm) return;
-          const action = confirm.action;
-          setConfirm(null);
-          setError(null);
-          try {
-            await action();
-          } catch (err) {
-            setError(messageOf(err));
-          }
-        }}
-        onOpenChange={(open) => {
-          if (!open) setConfirm(null);
-        }}
-        open={confirm !== null}
-        title={confirm?.title ?? ""}
-      />
+      <ConfirmDialog {...confirmDialog.dialogProps} />
     </div>
   );
 }

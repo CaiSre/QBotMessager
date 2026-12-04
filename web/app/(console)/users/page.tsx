@@ -38,6 +38,7 @@ import {
 } from "@/components/ui";
 import { PageState } from "@/components/page-state";
 import { SelectField, type SelectOption } from "@/components/select-field";
+import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
 import { formatDateTime, parseUtcDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
@@ -80,11 +81,7 @@ export default function UsersPage() {
   const [inviteUses, setInviteUses] = useState("1");
   const [inviteDays, setInviteDays] = useState("7");
 
-  const [confirm, setConfirm] = useState<{
-    title: string;
-    description: string;
-    action: () => Promise<void>;
-  } | null>(null);
+  const confirmDialog = useConfirm(setError);
 
   const userList = users.data ?? [];
   const inviteList = invites.data ?? [];
@@ -293,7 +290,7 @@ export default function UsersPage() {
                               size="sm"
                               variant="ghost"
                               onClick={() =>
-                                setConfirm({
+                                confirmDialog.ask({
                                   title: "作废邀请码",
                                   description: "作废后该邀请码无法再用于注册。",
                                   action: async () => {
@@ -420,25 +417,7 @@ export default function UsersPage() {
         </DialogContent>
       </Dialog>
 
-      <ConfirmDialog
-        description={confirm?.description ?? ""}
-        onConfirm={async () => {
-          if (!confirm) return;
-          const action = confirm.action;
-          setConfirm(null);
-          setError(null);
-          try {
-            await action();
-          } catch (err) {
-            setError(messageOf(err));
-          }
-        }}
-        onOpenChange={(open) => {
-          if (!open) setConfirm(null);
-        }}
-        open={confirm !== null}
-        title={confirm?.title ?? ""}
-      />
+      <ConfirmDialog {...confirmDialog.dialogProps} />
     </div>
   );
 }
