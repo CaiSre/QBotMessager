@@ -1195,6 +1195,24 @@ pub mod oauth {
         .await
     }
 
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<OAuthProvider>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, OAuthProvider>(
+            "SELECT id, `key`, display_name, client_id, client_secret, authorization_url, \
+             token_url, userinfo_url, scopes, email_field, id_field, name_field, enabled, \
+             email_verified, created_at FROM oauth_providers WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
     /// 按标识查询启用中的提供方。
     pub async fn find_enabled_by_key<'e, E>(
         executor: E,

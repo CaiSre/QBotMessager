@@ -950,6 +950,12 @@ async fn delete_bot(
     let ip = state.client_ip(&req);
 
     let mut tx = state.pool.begin().await?;
+    // 级联删除的通道一并记入审计：通道凭据随机器人消失后，这是唯一的追溯线索。
+    let channel_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM channels WHERE bot_profile_id = ?")
+            .bind(bot.id)
+            .fetch_all(&mut *tx)
+            .await?;
     // 与旧实现一致：先删通道，再删机器人（push_logs 的外键会置空）。
     sqlx::query("DELETE FROM channels WHERE bot_profile_id = ?")
         .bind(bot.id)
@@ -962,7 +968,7 @@ async fn delete_bot(
         "bot.delete",
         "bot_profile",
         Some(bot.id.to_string()),
-        None,
+        Some(json!({"channel_ids": channel_ids})),
         ip.as_deref(),
     )
     .await?;
@@ -1141,6 +1147,7 @@ async fn patch_channel(
 
     let ip = state.client_ip(&req);
     let mut tx = state.pool.begin().await?;
+    let mut fields: Vec<&'static str> = Vec::new();
     if bot_profile_id.is_some() || enabled.is_some() {
         let mut update = QueryBuilder::<MySql>::new("UPDATE channels SET ");
         let mut separator = "";
@@ -1150,9 +1157,11 @@ async fn patch_channel(
                 .push("bot_profile_id = ")
                 .push_bind(value);
             separator = ", ";
+            fields.push("bot_profile_id");
         }
         if let Some(value) = enabled {
             update.push(separator).push("enabled = ").push_bind(value);
+            fields.push("enabled");
         }
         update.push(" WHERE id = ").push_bind(channel.id);
         update.build().execute(&mut *tx).await?;
@@ -1163,7 +1172,7 @@ async fn patch_channel(
         "channel.update",
         "channel",
         Some(channel.id.to_string()),
-        None,
+        Some(json!({"fields": fields})),
         ip.as_deref(),
     )
     .await?;
@@ -1978,10 +1987,19 @@ async fn create_invite(
     let now = Utc::now().naive_utc();
     let code = random_token(16);
     let expires_at = now + ChronoDuration::days(data.expires_in_days);
+    // 与注册同一条路径规范化：核销时拿规范化后的登录邮箱比对，创建时只转小写会生成
+    // 谁都绑定不上的邀请码。
     let email = data
         .email
+        .as_deref()
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.to_lowercase());
+        .map(|value| {
+            let normalized = users::normalize_email(value);
+            users::validate_email(&normalized)?;
+            Ok::<_, AppError>(normalized)
+        })
+        .transpose()?;
     let ip = state.client_ip(&req);
 
     let mut tx = state.pool.begin().await?;
@@ -2002,8 +2020,8 @@ async fn create_invite(
         &actor,
         "invite.create",
         "invite",
-        Some(code.clone()),
-        Some(json!({"max_uses": data.max_uses})),
+        Some(invite_id.to_string()),
+        Some(json!({"max_uses": data.max_uses, "email": email.as_deref()})),
         ip.as_deref(),
     )
     .await?;
@@ -2097,6 +2115,7 @@ async fn create_oauth_provider(
 
     ensure_min_length("key", &data.key, 1)?;
     ensure_max_length("key", &data.key, 64)?;
+    validate_oauth_key(&data.key)?;
     ensure_min_length("display_name", &data.display_name, 1)?;
     ensure_max_length("display_name", &data.display_name, 128)?;
     ensure_min_length("client_id", &data.client_id, 1)?;
@@ -2216,11 +2235,7 @@ async fn patch_oauth_provider(
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
     let provider_id = path.into_inner();
-    let Some(row) = queries::oauth::list_all(&state.pool)
-        .await?
-        .into_iter()
-        .find(|row| row.id == provider_id)
-    else {
+    let Some(row) = queries::oauth::find_by_id(&state.pool, provider_id).await? else {
         return Err(AppError::not_found("提供方不存在"));
     };
     let data = body.into_inner();
@@ -2388,11 +2403,7 @@ async fn delete_oauth_provider(
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
     let provider_id = path.into_inner();
-    let Some(row) = queries::oauth::list_all(&state.pool)
-        .await?
-        .into_iter()
-        .find(|row| row.id == provider_id)
-    else {
+    let Some(row) = queries::oauth::find_by_id(&state.pool, provider_id).await? else {
         return Err(AppError::not_found("提供方不存在"));
     };
     let ip = state.client_ip(&req);
@@ -2415,6 +2426,20 @@ async fn delete_oauth_provider(
     tx.commit().await?;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
+}
+
+/// 提供方 key 会拼进登录路由 `/api/auth/oauth/{key}/...` 与前端路径。
+///
+/// 只接受 URL 路径安全字符：`/`、`.`、空白等会让路由永远匹配不到该提供方，
+/// 而表单能创建成功。只校验新提交的值，库里既有的 key 读取时不报错。
+fn validate_oauth_key(key: &str) -> Result<(), AppError> {
+    let safe = key
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
+    if !safe {
+        return Err(AppError::validation("key 只能包含小写字母、数字、- 与 _"));
+    }
+    Ok(())
 }
 
 /// 提供方 URL 必须是 https（本地开发允许 localhost/回环地址的 http）。

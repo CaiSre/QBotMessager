@@ -2338,10 +2338,15 @@ async fn settings_catalog_patch_and_secret() {
     assert_eq!(qps["kind"], json!("int"));
     assert_eq!(qps["value"], json!(5));
     assert_eq!(qps["source"], json!("default"));
-    let log_level = find_setting(&payload, "log_level");
-    assert_eq!(log_level["kind"], json!("select"));
-    assert_eq!(log_level["options"][0], json!("DEBUG"));
-    assert_eq!(log_level["default"], json!("INFO"));
+    // 日志级别由启动时的 RUST_LOG 决定，设置目录里不再有这一项。
+    assert!(
+        payload["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["items"].as_array().unwrap())
+            .all(|item| item["key"] != json!("log_level"))
+    );
     assert_eq!(
         find_setting(&payload, "smtp_password")["secret"],
         json!(true)
@@ -2354,7 +2359,6 @@ async fn settings_catalog_patch_and_secret() {
             "/api/admin/settings",
             &json!({
                 "qq_qps": 9,
-                "log_level": "DEBUG",
                 "webhook_allow_query_token": true,
                 "smtp_password": plaintext,
             }),
@@ -2370,7 +2374,6 @@ async fn settings_catalog_patch_and_secret() {
     let qps = find_setting(&patched, "qq_qps");
     assert_eq!(qps["value"], json!(9));
     assert_eq!(qps["source"], json!("database"));
-    assert_eq!(find_setting(&patched, "log_level")["value"], json!("DEBUG"));
     assert_eq!(
         find_setting(&patched, "webhook_allow_query_token")["value"],
         json!(true)
@@ -2402,7 +2405,6 @@ async fn settings_catalog_patch_and_secret() {
         .await
         .expect("重新加载设置失败");
     assert_eq!(reloaded.get("qq_qps").unwrap().as_i64(), 9);
-    assert_eq!(reloaded.get("log_level").unwrap().as_str(), "DEBUG");
     assert_eq!(reloaded.get("smtp_password").unwrap().as_str(), plaintext);
     assert_eq!(reloaded.source_of("qq_qps").as_str(), "database");
 }
@@ -2447,7 +2449,7 @@ async fn settings_invalid_values_are_rejected() {
 
     let cases = [
         json!({"qq_qps": 0}),
-        json!({"log_level": "TRACE"}),
+        json!({"smtp_security": "plain"}),
         json!({"session_ttl_hours": "abc"}),
         json!({"unknown_key": 1}),
         json!({"qq_min_interval": 61}),

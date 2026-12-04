@@ -1,7 +1,7 @@
 //! 系统设置：非敏感运行配置持久化到数据库，并通过内存缓存即时生效。
 //!
 //! 运行期系统设置（库表持久化 + 环境变量首启导入）：
-//! - 32 项设置以 `system_settings` 表为准；
+//! - 31 项设置以 `system_settings` 表为准；
 //! - 启动时若库中缺少某项，而同名环境变量的值与默认值不同，则**一次性**写入库
 //!   （来源标记 `environment`），此后运行期只读数据库；
 //! - 敏感项（`smtp_password`）用 Fernet 密文入库，缓存里保留明文供服务使用；
@@ -199,7 +199,7 @@ pub struct SettingSpec {
 }
 
 /// 全部设置项，顺序即管理页展示顺序。
-pub static CATALOG: [SettingSpec; 32] = [
+pub static CATALOG: [SettingSpec; 31] = [
     SettingSpec {
         key: "public_base_url",
         label: "对外访问地址",
@@ -224,19 +224,6 @@ pub static CATALOG: [SettingSpec; 32] = [
         maximum: None,
         options: &[],
         max_length: 64,
-        secret: false,
-    },
-    SettingSpec {
-        key: "log_level",
-        label: "日志级别",
-        group: GROUP_SITE,
-        kind: SettingKind::Select,
-        default: SettingDefault::Str("INFO"),
-        description: "保存后立即调整后端日志输出",
-        minimum: None,
-        maximum: None,
-        options: &["DEBUG", "INFO", "WARNING", "ERROR"],
-        max_length: 512,
         secret: false,
     },
     SettingSpec {
@@ -544,7 +531,7 @@ pub static CATALOG: [SettingSpec; 32] = [
         group: GROUP_QQ,
         kind: SettingKind::Str,
         default: SettingDefault::Str(qq::DEFAULT_HOST),
-        description: "机器人未单独配置域名时使用的默认地址",
+        description: "仅对引导创建的机器人以及历史上 QQ API 域名留空的机器人生效；在「机器人」页面创建或保存的机器人总是写入显式域名，不受此项影响",
         minimum: None,
         maximum: None,
         options: &[],
@@ -715,7 +702,12 @@ impl RuntimeSettings {
             let Ok(raw) = env::var(item.key.to_ascii_uppercase()) else {
                 continue;
             };
-            let raw = raw.trim();
+            // 敏感项与 `coerce_string` 一致：保留首尾空白，避免一次性导入时改写密码。
+            let raw = if item.secret {
+                raw.as_str()
+            } else {
+                raw.trim()
+            };
             if raw.is_empty() {
                 continue;
             }
@@ -860,10 +852,7 @@ impl RuntimeSettings {
         }
     }
 
-    /// 让日志级别与进程内限速器立即采用新值。
-    ///
-    /// 日志级别由 `main` 的 tracing 订阅器在启动时读取 `RUST_LOG`；运行期调整日志级别
-    /// 需要 `tracing-subscriber` 的 registry 特性，本 crate 未启用，故此处只更新频控。
+    /// 让进程内限速器立即采用新值。
     pub fn apply_side_effects(
         &self,
         limiters: &LimiterRegistry,
@@ -955,11 +944,6 @@ impl RuntimeSettings {
     /// 统计时区。
     pub fn timezone(&self) -> &str {
         self.str_value("timezone")
-    }
-
-    /// 日志级别。
-    pub fn log_level(&self) -> &str {
-        self.str_value("log_level")
     }
 
     /// 普通请求体上限。
@@ -1261,7 +1245,8 @@ fn coerce_json(item: &SettingSpec, raw: &Value) -> Result<SettingValue, String> 
 
 /// 文本/枚举校验。
 fn coerce_string(item: &SettingSpec, raw: &str) -> Result<SettingValue, String> {
-    let value = raw.trim();
+    // 密码可能以空格开头或结尾，静默 trim 会让入库值与用户输入不一致；其余文本项去掉首尾空白。
+    let value = if item.secret { raw } else { raw.trim() };
     if value.chars().count() > item.max_length {
         return Err(format!(
             "「{}」不能超过 {} 个字符",
@@ -1465,6 +1450,24 @@ mod tests {
         assert!(coerce_text(item, "https://example.com/app").is_ok());
         let item = spec("timezone").unwrap();
         assert!(coerce_text(item, "Mars/Olympus").is_ok());
+    }
+
+    #[test]
+    fn secrets_keep_surrounding_spaces() {
+        let item = spec("smtp_password").unwrap();
+        assert_eq!(
+            coerce_json(item, &Value::String("  pass  ".to_string()))
+                .unwrap()
+                .as_str(),
+            "  pass  "
+        );
+        let item = spec("smtp_host").unwrap();
+        assert_eq!(
+            coerce_json(item, &Value::String(" smtp.example.com ".to_string()))
+                .unwrap()
+                .as_str(),
+            "smtp.example.com"
+        );
     }
 
     #[test]

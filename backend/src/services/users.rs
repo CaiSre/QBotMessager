@@ -5,7 +5,10 @@
 //! 都不改变。密码哈希统一走 [`crate::auth::passwords`]（PBKDF2 600000 轮，
 //! 异步变体内部使用 `spawn_blocking`）。
 
+use std::sync::OnceLock;
+
 use chrono::Utc;
+use regex::Regex;
 use serde_json::json;
 use sqlx::MySqlPool;
 
@@ -135,7 +138,25 @@ pub fn validate_name(raw: &str) -> Result<String, AppError> {
     if name.is_empty() {
         return Err(AppError::validation("用户名不能为空"));
     }
+    validate_display_name(name)?;
     Ok(name.to_string())
+}
+
+/// 拒绝用户名里的不可见格式字符（Unicode `Cf`）。
+///
+/// 零宽空格与 RTL 覆盖符在界面上不占位置，`admin\u{200B}` 与 `admin` 肉眼无法区分，
+/// 这类字符只服务于仿冒他人显示名；其余字符（含各语种文字与 emoji）放行。
+fn validate_display_name(name: &str) -> Result<(), AppError> {
+    if format_char_regex().is_match(name) {
+        return Err(AppError::validation("用户名不能包含不可见格式字符"));
+    }
+    Ok(())
+}
+
+/// 匹配 Unicode 格式字符（`Cf`）的正则。
+fn format_char_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\p{Cf}").expect("格式字符正则恒定合法"))
 }
 
 /// 是否超级管理员（只看角色）。
@@ -264,6 +285,7 @@ pub async fn register(
             "用户名最长 {NAME_MAX} 个字符"
         )));
     }
+    validate_display_name(input.name)?;
     if input.invite_code.is_empty() || input.invite_code.chars().count() > INVITE_CODE_MAX {
         return Err(AppError::validation(format!(
             "邀请码长度需在 1 到 {INVITE_CODE_MAX} 个字符之间"
@@ -493,6 +515,9 @@ pub async fn admin_update_user(
         .name
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    if let Some(name) = new_name.as_deref() {
+        validate_display_name(name)?;
+    }
     if let Some(name) = new_name.as_deref()
         && queries::users::name_taken(&mut *tx, name, Some(target.id)).await?
     {
@@ -508,7 +533,13 @@ pub async fn admin_update_user(
     .await
     .map_err(map_name_duplicate)?;
 
-    let detail = json!({ "role": patch.role, "status": patch.status });
+    let previous_name = new_name.as_ref().map(|_| target.name.clone());
+    let detail = json!({
+        "role": patch.role,
+        "status": patch.status,
+        "previous_name": previous_name,
+        "name": new_name.as_deref(),
+    });
     crate::services::audit::record_audit_on(
         &mut *tx,
         crate::services::audit::AuditEntry {
@@ -901,6 +932,16 @@ mod tests {
             validate_name(&"a".repeat(NAME_MAX)).unwrap().len(),
             NAME_MAX
         );
+        // 零宽空格与 RTL 覆盖符在界面上不可见，只能用于仿冒显示名。
+        assert_eq!(
+            validate_name("admin\u{200B}").unwrap_err().detail(),
+            "用户名不能包含不可见格式字符"
+        );
+        assert_eq!(
+            validate_name("ali\u{202E}ce").unwrap_err().detail(),
+            "用户名不能包含不可见格式字符"
+        );
+        assert!(validate_name("张三·李四").is_ok());
     }
 
     #[test]
