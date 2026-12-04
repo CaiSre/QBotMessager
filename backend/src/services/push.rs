@@ -140,6 +140,21 @@ impl PushBlock {
     }
 }
 
+/// 目标是否已在上一轮送达；读不到标记时按未发送处理（宁可重发，也不丢消息）。
+async fn already_sent(sent: Option<&SentGuard>, request_id: &str, target: &QqTarget) -> bool {
+    let Some(sent) = sent else {
+        return false;
+    };
+    let guard_key = format!("{request_id}:{}", target.label());
+    match sent.done(&guard_key).await {
+        Ok(done) => done,
+        Err(err) => {
+            tracing::warn!(error = %err, guard_key = %guard_key, "读取推送完成标记失败");
+            false
+        }
+    }
+}
+
 /// 发送前回查机器人/通道；管理员在任务入队后停用或删除配置时不再发送。
 async fn push_block(pool: &MySqlPool, job: &PushJob) -> Result<Option<PushBlock>, sqlx::Error> {
     let Some(bot) = bots::find_by_id(pool, job.bot_id).await? else {
@@ -241,8 +256,14 @@ pub async fn execute_push(
     // 入队超时的任务直接终结：服务停摆或长时间积压后恢复时不应集中补发旧推送。
     let age = Utc::now().timestamp().saturating_sub(job.enqueued_at);
     if age > JOB_EXPIRES_SECONDS as i64 {
-        // 与其它失败分支一致，为每个目标留一条审计记录，便于在日志页排查。
+        // 与正常发送循环一致：已送达的目标不再补失败日志，否则同一 request_id
+        // 下同一目标会同时出现 success 与 failed。
+        let mut errors: Vec<Option<String>> = Vec::with_capacity(job.targets.len());
         for target in &job.targets {
+            if already_sent(sent, &job.request_id, target).await {
+                errors.push(None);
+                continue;
+            }
             let target_label = target.to_db_value();
             let entry = NewPushLog {
                 owner_user_id: job.owner_user_id,
@@ -269,13 +290,18 @@ pub async fn execute_push(
                     "写入过期推送日志失败"
                 );
             }
+            errors.push(Some("任务已过期".to_string()));
         }
         tracing::warn!(
             request_id = %job.request_id,
             age_seconds = age,
             "推送任务入队超时，已丢弃"
         );
-        return PushOutcome::uniform(job.targets.len(), "任务已过期", false);
+        return PushOutcome {
+            errors,
+            retryable: false,
+            retryable_flags: vec![false; job.targets.len()],
+        };
     }
 
     // 任务可能已在队列中停留一段时间；执行前以数据库当前状态为准。
@@ -288,7 +314,13 @@ pub async fn execute_push(
     };
     if let Some(block) = block {
         let (bot_profile_id, channel_id) = block.log_ids(job);
+        // 同过期分支：已送达的目标只跳过日志，不再补一条 failed。
+        let mut errors: Vec<Option<String>> = Vec::with_capacity(job.targets.len());
         for target in &job.targets {
+            if already_sent(sent, &job.request_id, target).await {
+                errors.push(None);
+                continue;
+            }
             let target_label = target.to_db_value();
             let entry = NewPushLog {
                 owner_user_id: job.owner_user_id,
@@ -315,6 +347,7 @@ pub async fn execute_push(
                     "写入跳过推送日志失败"
                 );
             }
+            errors.push(Some(block.message().to_string()));
         }
         tracing::warn!(
             bot_id = job.bot_id,
@@ -322,7 +355,11 @@ pub async fn execute_push(
             reason = block.code(),
             "推送任务上下文已失效，跳过发送"
         );
-        return PushOutcome::uniform(job.targets.len(), block.message(), false);
+        return PushOutcome {
+            errors,
+            retryable: false,
+            retryable_flags: vec![false; job.targets.len()],
+        };
     }
 
     let app_secret = match decrypt_secret(&job.app_secret_cipher, settings.secret_key()) {
