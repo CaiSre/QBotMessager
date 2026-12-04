@@ -185,11 +185,6 @@ async fn push_block(pool: &MySqlPool, job: &PushJob) -> Result<Option<PushBlock>
 pub struct PushOutcome {
     /// 与 [`PushJob::targets`] 一一对应的错误信息。
     pub errors: Vec<Option<String>>,
-    /// 全部目标失败且错误都标记为可重试。
-    ///
-    /// 仅供测试/预留：生产路径没有消费者——worker 用 [`Self::any_retryable`]，
-    /// 同步回退路径按 `failures` 数量返回结果、不据此重试。
-    pub retryable: bool,
     /// 与目标一一对应的可重试标记；成功（含上一轮已发送）的目标为 `false`。
     retryable_flags: Vec<bool>,
 }
@@ -199,7 +194,6 @@ impl PushOutcome {
     fn uniform(targets: usize, message: &str, retryable: bool) -> Self {
         Self {
             errors: vec![Some(message.to_string()); targets],
-            retryable,
             retryable_flags: vec![retryable; targets],
         }
     }
@@ -299,7 +293,6 @@ pub async fn execute_push(
         );
         return PushOutcome {
             errors,
-            retryable: false,
             retryable_flags: vec![false; job.targets.len()],
         };
     }
@@ -357,7 +350,6 @@ pub async fn execute_push(
         );
         return PushOutcome {
             errors,
-            retryable: false,
             retryable_flags: vec![false; job.targets.len()],
         };
     }
@@ -476,15 +468,8 @@ pub async fn execute_push(
         retryable_flags.push(retryable);
     }
 
-    // retryable 只保留全或无语义供测试/预留：生产同步回退路径只看 failures，
-    // worker 路径用 any_retryable，二者不能共用一个布尔来决定重试。
-    let failure_count = errors.iter().filter(|error| error.is_some()).count();
-    let retryable = failure_count > 0
-        && failure_count == errors.len()
-        && retryable_flags.iter().all(|flag| *flag);
     PushOutcome {
         errors,
-        retryable,
         retryable_flags,
     }
 }
@@ -500,22 +485,18 @@ mod tests {
         // 同步回退路径则保持全或无，不能据此重试。
         let outcome = PushOutcome {
             errors: vec![None, Some("暂时失败".to_string())],
-            retryable: false,
             retryable_flags: vec![false, true],
         };
         assert!(!outcome.is_success());
         assert_eq!(outcome.failure_count(), 1);
         assert!(outcome.any_retryable());
-        assert!(!outcome.retryable);
     }
 
     #[test]
-    fn uniform_retryable_failure_sets_both_flags() {
+    fn uniform_failure_marks_every_target_retryable() {
         let outcome = PushOutcome::uniform(2, "暂时失败", true);
-        assert!(outcome.retryable);
         assert!(outcome.any_retryable());
         let terminal = PushOutcome::uniform(2, "已过期", false);
-        assert!(!terminal.retryable);
         assert!(!terminal.any_retryable());
     }
 
@@ -568,7 +549,6 @@ mod tests {
             .await;
             assert!(!outcome.is_success());
             assert!(!outcome.any_retryable(), "过期任务不得重试");
-            assert!(!outcome.retryable);
             assert_eq!(outcome.failed(), vec!["任务已过期"]);
         }
     }

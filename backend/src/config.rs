@@ -16,6 +16,8 @@ pub const DEFAULT_APP_NAME: &str = "QBotMessager";
 pub const DEFAULT_COOKIE_NAME: &str = "sid";
 /// 默认允许的 QQ 接口主机白名单。
 pub const DEFAULT_QQ_ALLOWED_HOSTS: &str = "api.bot.qq.com";
+/// HTTP 监听端口默认值。
+pub const DEFAULT_PORT: u16 = 3000;
 /// 最大 worker 分片数。
 pub const MAX_WORKER_SHARDS: u32 = crate::services::queue::MAX_SHARDS;
 
@@ -35,11 +37,6 @@ impl AppMode {
     /// 是否启动 HTTP 服务。
     pub fn runs_http(self) -> bool {
         matches!(self, Self::All | Self::Web)
-    }
-
-    /// 是否启动推送 worker。
-    pub fn runs_worker(self) -> bool {
-        matches!(self, Self::All | Self::Worker)
     }
 }
 
@@ -181,6 +178,10 @@ pub struct Config {
     pub trust_proxy: bool,
     /// 前端静态资源目录。
     pub static_dir: PathBuf,
+    /// HTTP 监听端口；非法值告警后回退 3000。
+    pub http_port: u16,
+    /// Actix worker 线程数；0 或非法值回退按 CPU 核数计算（容器内最多 2）。
+    pub actix_workers: usize,
 }
 
 impl Config {
@@ -230,10 +231,10 @@ impl Config {
                 openids
             },
             qq_allowed_hosts: split_list(&env_or("QQ_ALLOWED_HOSTS", DEFAULT_QQ_ALLOWED_HOSTS)),
-            db_pool_size: parse_env("DB_POOL_SIZE", 10)?,
+            db_pool_size: parse_positive_env("DB_POOL_SIZE", 10u32)?,
             db_max_overflow: parse_env("DB_MAX_OVERFLOW", 20)?,
-            db_pool_timeout: parse_env("DB_POOL_TIMEOUT", 10)?,
-            push_queue_max: parse_env("PUSH_QUEUE_MAX", 200)?,
+            db_pool_timeout: parse_positive_env("DB_POOL_TIMEOUT", 10u32)?,
+            push_queue_max: parse_positive_env("PUSH_QUEUE_MAX", 200usize)?,
             push_queue_max_per_user: parse_env(
                 "PUSH_QUEUE_MAX_PER_USER",
                 crate::services::queue::DEFAULT_MAX_PENDING_PER_USER,
@@ -244,6 +245,8 @@ impl Config {
             retention: RetentionPolicy::from_env()?,
             trust_proxy: parse_bool_env("TRUST_PROXY", false)?,
             static_dir,
+            http_port: parse_http_port(),
+            actix_workers: parse_actix_workers(),
         })
     }
 }
@@ -289,6 +292,22 @@ where
             .map_err(|err| ConfigError::Invalid(key, format!("{value}（{err}）"))),
         _ => Ok(default),
     }
+}
+
+/// 读取正整数环境变量。
+///
+/// 0 会让连接池或队列上限直接不可用（例如连接池大小为 0 时无法取连接），
+/// 按非法值报错而不是静默回落默认值，避免把配置错误藏起来。
+fn parse_positive_env<T>(key: &'static str, default: T) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr + PartialEq + From<u8>,
+    T::Err: std::fmt::Display,
+{
+    let value = parse_env(key, default)?;
+    if value == T::from(0) {
+        return Err(ConfigError::Invalid(key, "必须大于 0".to_string()));
+    }
+    Ok(value)
 }
 
 /// 读取保留天数：最多 100 年，避免极端值在日期运算中溢出。
@@ -400,6 +419,68 @@ fn parse_shard_indices(raw: &str, shards: u32) -> Result<Vec<u32>, String> {
         return Err("至少需要一个分片序号".to_string());
     }
     Ok(indices)
+}
+
+/// 解析 HTTP 监听端口；非法值记录原值并回退默认端口。
+///
+/// 端口写错不至于让服务完全不可用：bind 失败本来就会把真实原因打出来，
+/// 而本地调试时回退默认值比直接退出更好用。
+fn parse_http_port() -> u16 {
+    match env::var("PORT") {
+        Ok(value) if !value.trim().is_empty() => match value.trim().parse::<u16>() {
+            Ok(0) => {
+                tracing::warn!(value = %value, "PORT=0 将绑定随机端口，实际监听地址需从日志确认");
+                0
+            }
+            Ok(port) => port,
+            Err(err) => {
+                tracing::warn!(
+                    value = %value,
+                    error = %err,
+                    fallback = DEFAULT_PORT,
+                    "PORT 非法，使用默认端口"
+                );
+                DEFAULT_PORT
+            }
+        },
+        _ => DEFAULT_PORT,
+    }
+}
+
+/// Actix worker 数默认值：按 CPU 核数但在容器内压到最多 2 个以降低内存占用。
+fn default_actix_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(2)
+}
+
+/// 解析 Actix worker 数；非法值或 0 记录原值并回退默认值。
+fn parse_actix_workers() -> usize {
+    let fallback = default_actix_workers();
+    match env::var("WORKERS") {
+        Ok(value) if !value.trim().is_empty() => match value.trim().parse::<usize>() {
+            Ok(count) if count > 0 => count,
+            Ok(_) => {
+                tracing::warn!(
+                    value = %value,
+                    fallback,
+                    "WORKERS 必须大于 0，使用默认 worker 数"
+                );
+                fallback
+            }
+            Err(err) => {
+                tracing::warn!(
+                    value = %value,
+                    error = %err,
+                    fallback,
+                    "WORKERS 非法，使用默认 worker 数"
+                );
+                fallback
+            }
+        },
+        _ => fallback,
+    }
 }
 
 /// 解析静态资源目录。

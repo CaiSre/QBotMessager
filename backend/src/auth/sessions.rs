@@ -362,6 +362,8 @@ mod tests {
             retention: Default::default(),
             trust_proxy: false,
             static_dir: std::path::PathBuf::new(),
+            http_port: 3000,
+            actix_workers: 1,
         }
     }
 

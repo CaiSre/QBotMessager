@@ -113,6 +113,8 @@ fn test_config(fernet_key: Option<String>) -> Config {
         retention: Default::default(),
         trust_proxy: false,
         static_dir: PathBuf::from("./web/out"),
+        http_port: 3000,
+        actix_workers: 2,
     }
 }
 
