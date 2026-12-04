@@ -20,6 +20,8 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
   BUN_VERSION: "1.4.5"
+  # 与 Dockerfile 的 ARG RUST_VERSION 保持一致：门禁与发布用同一编译器，结果才可比
+  RUST_VERSION: "1.100"
 
 jobs:
   # 质量门禁：Rust 与前端检查全绿才允许出镜像
@@ -68,8 +70,9 @@ jobs:
             FLUSH PRIVILEGES;"
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
 
       - name: Cache Rust
@@ -177,8 +180,9 @@ jobs:
             FLUSH PRIVILEGES;"
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
 
       - name: Cache Rust
