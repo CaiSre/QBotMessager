@@ -1963,10 +1963,19 @@ async fn create_invite(
     let now = Utc::now().naive_utc();
     let code = random_token(16);
     let expires_at = now + ChronoDuration::days(data.expires_in_days);
+    // 与注册同一条路径规范化：核销时拿规范化后的登录邮箱比对，创建时只转小写会生成
+    // 谁都绑定不上的邀请码。
     let email = data
         .email
+        .as_deref()
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.to_lowercase());
+        .map(|value| {
+            let normalized = users::normalize_email(value);
+            users::validate_email(&normalized)?;
+            Ok::<_, AppError>(normalized)
+        })
+        .transpose()?;
     let ip = state.client_ip(&req);
 
     let mut tx = state.pool.begin().await?;
