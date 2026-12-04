@@ -431,16 +431,20 @@ pub mod invites {
         Ok(rows)
     }
 
-    /// 撤销邀请码。
+    /// 撤销邀请码；返回受影响行数，0 表示此前已经撤销过。
+    ///
+    /// 撤销时间是一次性事件：重复撤销不应改写它，调用方据受影响行数提示已撤销。
     pub async fn revoke<'e, E>(executor: E, id: i64, now: NaiveDateTime) -> Result<u64, sqlx::Error>
     where
         E: Executor<'e, Database = MySql>,
     {
-        let result = sqlx::query("UPDATE invite_codes SET revoked_at = ? WHERE id = ?")
-            .bind(now)
-            .bind(id)
-            .execute(executor)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE invite_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
         Ok(result.rows_affected())
     }
 }

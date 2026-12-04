@@ -2025,7 +2025,10 @@ async fn revoke_invite(
     if exists.is_none() {
         return Err(AppError::not_found("邀请码不存在"));
     }
-    queries::invites::revoke(&mut *tx, invite_id, now).await?;
+    if queries::invites::revoke(&mut *tx, invite_id, now).await? == 0 {
+        // 已撤销的邀请码保留原始撤销时间，也不再写一条重复审计。
+        return Ok(HttpResponse::Ok().json(json!({"ok": true, "already_revoked": true})));
+    }
     audit_tx(
         &mut tx,
         &actor,
