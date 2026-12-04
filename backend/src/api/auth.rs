@@ -1169,16 +1169,24 @@ async fn unlink_oauth(
         return Err(AppError::not_found("绑定不存在"));
     }
 
-    let has_password = user.password_hash.is_some();
-    let passkey_count = passkey_store::count_for_user(&state.pool, user.id).await?;
-    let identity_count = queries::oauth::count_identities_for_user(&state.pool, user.id).await?;
-    if !has_password && passkey_count == 0 && identity_count <= 1 {
+    // 检查与删除必须在同一事务里并锁住用户行：否则并发解绑唯一的 OAuth 身份与
+    // 删除唯一的通行密钥会各自通过检查，最终账号一条登录方式都不剩。
+    let mut tx = state.pool.begin().await?;
+    let has_password: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? FOR UPDATE")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let passkey_count = passkey_store::count_for_user(&mut *tx, user.id).await?;
+    let identity_count = queries::oauth::count_identities_for_user(&mut *tx, user.id).await?;
+    if has_password.is_none() && passkey_count == 0 && identity_count <= 1 {
         return Err(AppError::conflict(
             "解绑后账号将没有任何登录方式，请先设置密码或通行密钥",
         ));
     }
 
-    queries::oauth::delete_identity(&state.pool, identity_id).await?;
+    queries::oauth::delete_identity(&mut *tx, identity_id).await?;
+    tx.commit().await?;
     let ip = state.client_ip(&req);
     audit_auth(
         &state,
@@ -1376,17 +1384,23 @@ async fn delete_passkey(
         return Err(AppError::not_found("凭证不存在"));
     }
 
-    // 与 OAuth 解绑一致：不允许删掉之后没有任何登录方式的最后凭据。
-    let has_password = user.password_hash.is_some();
-    let passkey_count = passkey_store::count_for_user(&state.pool, user.id).await?;
-    let identity_count = queries::oauth::count_identities_for_user(&state.pool, user.id).await?;
-    if !has_password && passkey_count <= 1 && identity_count == 0 {
+    // 与 OAuth 解绑一致：检查与删除同一事务并锁住用户行，避免并发删掉最后两种凭据。
+    let mut tx = state.pool.begin().await?;
+    let has_password: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? FOR UPDATE")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let passkey_count = passkey_store::count_for_user(&mut *tx, user.id).await?;
+    let identity_count = queries::oauth::count_identities_for_user(&mut *tx, user.id).await?;
+    if has_password.is_none() && passkey_count <= 1 && identity_count == 0 {
         return Err(AppError::conflict(
             "删除后账号将没有任何登录方式，请先设置密码或绑定第三方账号",
         ));
     }
 
-    passkey_store::delete(&state.pool, credential_id).await?;
+    passkey_store::delete(&mut *tx, credential_id).await?;
+    tx.commit().await?;
     let ip = state.client_ip(&req);
     audit_auth(
         &state,
@@ -1856,12 +1870,15 @@ mod passkey_store {
     }
 
     /// 凭据数量。
-    pub async fn count_for_user(pool: &MySqlPool, user_id: i64) -> Result<i64, sqlx::Error> {
+    pub async fn count_for_user<'e, E>(executor: E, user_id: i64) -> Result<i64, sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::MySql>,
+    {
         sqlx::query_scalar(
             "SELECT CAST(COUNT(*) AS SIGNED) FROM webauthn_credentials WHERE user_id = ?",
         )
         .bind(user_id)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await
     }
 
@@ -1947,10 +1964,13 @@ mod passkey_store {
     }
 
     /// 删除凭据。
-    pub async fn delete(pool: &MySqlPool, id: i64) -> Result<(), sqlx::Error> {
+    pub async fn delete<'e, E>(executor: E, id: i64) -> Result<(), sqlx::Error>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::MySql>,
+    {
         sqlx::query("DELETE FROM webauthn_credentials WHERE id = ?")
             .bind(id)
-            .execute(pool)
+            .execute(executor)
             .await?;
         Ok(())
     }
