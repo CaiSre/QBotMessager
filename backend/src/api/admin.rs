@@ -447,6 +447,10 @@ fn ensure_optional_length(
 }
 
 /// 校验并规范化 QQ 接口地址。
+///
+/// 返回小写主机、无尾斜杠、无默认端口的规范形式：写库的是规范值，
+/// `account_key`（token 缓存与频控键）与 `shard_of`（分片键）才不会因为
+/// 大小写或 `:443` 把同一个机器人拆成两份。
 fn validate_qq_host(value: &str, allowed_hosts: &[String]) -> Result<String, AppError> {
     let value = value.trim().trim_end_matches('/');
     if value.is_empty() {
@@ -466,7 +470,8 @@ fn validate_qq_host(value: &str, allowed_hosts: &[String]) -> Result<String, App
     if !allowed {
         return Err(AppError::validation("QQ 接口地址不在允许的主机列表中"));
     }
-    Ok(value.to_string())
+    // 上面的校验已限定 https、默认端口与根路径，规范形式只剩 scheme + 主机。
+    Ok(format!("https://{}", hostname.to_ascii_lowercase()))
 }
 
 /// 校验单个推送目标（默认群 openid 等）。
@@ -3239,5 +3244,28 @@ mod tests {
         assert_eq!(local_midnight_utc_with(date, ny_offset), at(date, 5, 0));
         let after = NaiveDate::from_ymd_opt(2024, 3, 11).unwrap();
         assert_eq!(local_midnight_utc_with(after, ny_offset), at(after, 4, 0));
+    }
+
+    #[test]
+    fn qq_host_is_stored_in_canonical_form() {
+        let allowed = vec!["api.bot.qq.com".to_string()];
+        for input in [
+            "HTTPS://API.BOT.QQ.COM",
+            "https://api.bot.qq.com/",
+            "https://api.bot.qq.com:443",
+            "https://API.Bot.QQ.Com:443/",
+            "  https://api.bot.qq.com  ",
+        ] {
+            assert_eq!(
+                validate_qq_host(input, &allowed).expect("白名单主机应通过"),
+                "https://api.bot.qq.com",
+                "{input}"
+            );
+        }
+        // 空值回落到默认域名，同样是规范形式。
+        assert_eq!(validate_qq_host("  ", &allowed).unwrap(), qq::DEFAULT_HOST);
+        // 非默认端口与白名单外的主机仍然拒绝。
+        assert!(validate_qq_host("https://api.bot.qq.com:8443", &allowed).is_err());
+        assert!(validate_qq_host("https://evil.example.com", &allowed).is_err());
     }
 }
