@@ -405,7 +405,7 @@ pub async fn execute_push(
         let mut error_code: Option<String> = None;
         let mut retryable = false;
 
-        // 频控许可在 QqClient 内部于取 token 之前获取（含重试）。
+        // 频控许可在 QqClient 内部于每次实际请求前获取（含 401 刷新与退避重试）。
         match client
             .send(
                 &token_key,

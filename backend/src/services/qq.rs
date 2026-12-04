@@ -343,6 +343,16 @@ impl QqClient {
             .retain(|cache_key, _| !cache_key.starts_with(&prefix));
     }
 
+    /// 仅在缓存里仍是 `stale_token` 时清掉这条缓存。
+    ///
+    /// 并发任务可能先后收到 401：后到者手里的是已被别人刷新掉的旧 token，
+    /// 无条件清空会误删刚写入的新 token，让下一轮请求再次冷启动。
+    pub fn invalidate_if_current(&self, key: &str, app_secret: &str, stale_token: &str) {
+        let cache_key = token_cache_key(key, app_secret);
+        self.tokens
+            .retain(|cached_key, cached| cached_key != &cache_key || cached.token != stale_token);
+    }
+
     /// 发送消息；`limiter` 在每次实际请求（含重试）前获取频控许可。
     #[allow(clippy::too_many_arguments)]
     pub async fn send(
@@ -365,9 +375,10 @@ impl QqClient {
         let mut backoff = INITIAL_BACKOFF;
 
         loop {
-            // 频控许可在取 token 之前获取（含 401 刷新与退避重试）。
-            limiter.acquire().await;
+            // 先取 token 再取频控许可：token 冷启动时并发任务都先去刷新，
+            // 不会在真正发出请求之前就占掉配额。
             let token = self.get_access_token(key, host, app_id, app_secret).await?;
+            limiter.acquire().await;
 
             let response = self
                 .client
@@ -401,7 +412,8 @@ impl QqClient {
 
             if status.as_u16() == 401 && !token_refreshed {
                 token_refreshed = true;
-                self.invalidate(key);
+                // 只失效自己用过的 token：别的任务可能已经刷新并写入了新 token。
+                self.invalidate_if_current(key, app_secret, &token);
                 continue;
             }
 
@@ -706,6 +718,30 @@ mod tests {
         assert_eq!(next_backoff(8.0), 8.0);
         assert_eq!(backoff_duration(-1.0), Duration::ZERO);
         assert_eq!(backoff_duration(0.5), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn invalidate_only_removes_the_token_this_task_used() {
+        // 构造 reqwest 客户端需要进程级 CryptoProvider，否则 panic。
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = QqClient::new(reqwest::Client::new());
+        let key = account_key("https://api.bot.qq.com", "123");
+        let cache_key = token_cache_key(&key, "secret-a");
+        client.tokens.insert(
+            cache_key.clone(),
+            CachedToken {
+                token: "fresh".to_string(),
+                expires_at: expires_at_from_now(Duration::from_secs(60)),
+            },
+        );
+
+        // 后到者拿的是已被别人刷新掉的旧 token：不能清掉缓存里的新 token。
+        client.invalidate_if_current(&key, "secret-a", "stale");
+        assert_eq!(client.cached_token(&cache_key).as_deref(), Some("fresh"));
+
+        // 自己用过的 token 仍然可以失效。
+        client.invalidate_if_current(&key, "secret-a", "fresh");
+        assert!(client.cached_token(&cache_key).is_none());
     }
 
     #[test]
