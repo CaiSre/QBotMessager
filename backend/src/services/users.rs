@@ -508,7 +508,13 @@ pub async fn admin_update_user(
     .await
     .map_err(map_name_duplicate)?;
 
-    let detail = json!({ "role": patch.role, "status": patch.status });
+    let previous_name = new_name.as_ref().map(|_| target.name.clone());
+    let detail = json!({
+        "role": patch.role,
+        "status": patch.status,
+        "previous_name": previous_name,
+        "name": new_name.as_deref(),
+    });
     crate::services::audit::record_audit_on(
         &mut *tx,
         crate::services::audit::AuditEntry {
