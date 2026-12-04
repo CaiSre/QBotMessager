@@ -1258,21 +1258,36 @@ async fn passkey_register_begin(
 }
 
 /// `POST /api/auth/passkey/register/finish`
+///
+/// 统一出口：无论校验成败都清掉 ceremony Cookie，challenge 只允许提交一次。
 async fn passkey_register_finish(
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
-    let user = require_user(&state, &req).await?;
-    require_step_up(&state, &req).await?;
+    let settings = (*state.settings()).clone();
+    let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
+    match passkey_register_finish_inner(&req, &state, &body).await {
+        Ok(response) => Ok(response),
+        Err(err) => Ok(passkey_finish_error(&settings, flow.as_deref(), err)),
+    }
+}
+
+async fn passkey_register_finish_inner(
+    req: &HttpRequest,
+    state: &web::Data<AppState>,
+    body: &PasskeyFinishIn,
+) -> Result<HttpResponse, AppError> {
+    let user = require_user(state, req).await?;
+    require_step_up(state, req).await?;
     let settings = (*state.settings()).clone();
     let flow = finish_flow(&body.flow)?;
-    let raw_challenge = passkey::read_cookie(&req, passkey::CHALLENGE_COOKIE, flow, &settings);
-    let cookie_user = passkey::read_cookie(&req, passkey::USER_COOKIE, flow, &settings);
+    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, &settings);
+    let cookie_user = passkey::read_cookie(req, passkey::USER_COOKIE, flow, &settings);
     if raw_challenge.is_empty() || cookie_user != user.id.to_string() {
         return Err(AppError::bad_request("注册会话已过期，请重试"));
     }
-    let state_cookie = passkey::read_cookie(&req, passkey::STATE_COOKIE, flow, &settings);
+    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, &settings);
     if state_cookie.is_empty() {
         return Err(AppError::bad_request("注册会话已过期，请重试"));
     }
@@ -1324,9 +1339,9 @@ async fn passkey_register_finish(
         },
     )
     .await?;
-    let ip = state.client_ip(&req);
+    let ip = state.client_ip(req);
     audit_auth(
-        &state,
+        state,
         Some(user.id),
         "auth.passkey.add",
         Some("passkey"),
@@ -1418,18 +1433,33 @@ async fn passkey_login_begin(state: web::Data<AppState>) -> Result<HttpResponse,
 }
 
 /// `POST /api/auth/passkey/login/finish`
+///
+/// 统一出口：无论校验成败都清掉 ceremony Cookie，challenge 只允许提交一次。
 async fn passkey_login_finish(
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
+    let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
+    match passkey_login_finish_inner(&req, &state, &body).await {
+        Ok(response) => Ok(response),
+        Err(err) => Ok(passkey_finish_error(&settings, flow.as_deref(), err)),
+    }
+}
+
+async fn passkey_login_finish_inner(
+    req: &HttpRequest,
+    state: &web::Data<AppState>,
+    body: &PasskeyFinishIn,
+) -> Result<HttpResponse, AppError> {
+    let settings = (*state.settings()).clone();
     let flow = finish_flow(&body.flow)?;
-    let raw_challenge = passkey::read_cookie(&req, passkey::CHALLENGE_COOKIE, flow, &settings);
+    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, &settings);
     if raw_challenge.is_empty() {
         return Err(AppError::bad_request("登录会话已过期，请重试"));
     }
-    let state_cookie = passkey::read_cookie(&req, passkey::STATE_COOKIE, flow, &settings);
+    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, &settings);
     if state_cookie.is_empty() {
         return Err(AppError::bad_request("登录会话已过期，请重试"));
     }
@@ -1497,9 +1527,9 @@ async fn passkey_login_finish(
     )
     .await?;
 
-    let ip = state.client_ip(&req);
+    let ip = state.client_ip(req);
     audit_auth(
-        &state,
+        state,
         Some(user.id),
         "auth.login_passkey",
         Some("passkey"),
@@ -1513,7 +1543,7 @@ async fn passkey_login_finish(
         &user,
         settings.session_ttl_hours(),
         ip.as_deref(),
-        user_agent(&req),
+        user_agent(req),
     )
     .await?;
     let cookie = sessions::session_cookie(
@@ -1529,6 +1559,26 @@ async fn passkey_login_finish(
         response.cookie(cookie);
     }
     Ok(response.json(json!({ "ok": true })))
+}
+
+/// finish 的失败出口：保持错误状态码与响应体，并按 flow 清掉 ceremony Cookie。
+///
+/// 失败后前端会重新走 begin；旧 Cookie 留着只会让同一个 challenge 在有效期内被
+/// 反复提交，把「单次使用」降级成「每 5 分钟一次」。
+fn passkey_finish_error(
+    settings: &RuntimeSettings,
+    flow: Option<&str>,
+    err: AppError,
+) -> HttpResponse {
+    use actix_web::ResponseError;
+
+    let mut response = err.error_response();
+    if let Some(flow) = flow {
+        for cookie in passkey::clear_passkey_cookies(settings, flow) {
+            response.add_cookie(&cookie).ok();
+        }
+    }
+    response
 }
 
 /// 校验 finish 请求体里的 flow，通过则原样返回。
