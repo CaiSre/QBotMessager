@@ -30,6 +30,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
 import { ConfirmDialog, CopyButton, EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
@@ -365,8 +366,9 @@ export default function PluginsPage() {
               </Field>
               <Field>
                 <FieldLabel htmlFor="custom-headers">识别请求头</FieldLabel>
-                <Input
+                <Textarea
                   id="custom-headers"
+                  rows={3}
                   placeholder="X-Delivery-Id, X-Request-Id"
                   value={customForm.headers}
                   onChange={(event) => setCustomField("headers", event.target.value)}

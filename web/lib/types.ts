@@ -202,7 +202,6 @@ export interface OAuthIdentity {
 export interface SecuritySettings {
   register_enabled: boolean;
   register_enabled_source: "database" | "env";
-  env_default: boolean;
 }
 
 export type SettingKind = "bool" | "int" | "float" | "string" | "select";

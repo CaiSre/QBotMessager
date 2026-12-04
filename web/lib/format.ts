@@ -30,12 +30,6 @@ export const STATUS_LABELS: Record<string, string> = {
   partial: "部分成功",
 };
 
-export const STATUS_COLORS: Record<string, "success" | "danger" | "warning" | "default"> = {
-  success: "success",
-  failed: "danger",
-  partial: "warning",
-};
-
 /** 推送状态映射到 shadcn Badge 的 variant。 */
 export const STATUS_VARIANTS: Record<string, "default" | "destructive" | "secondary" | "outline"> = {
   success: "default",
