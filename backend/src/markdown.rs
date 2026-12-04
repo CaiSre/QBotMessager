@@ -38,10 +38,15 @@ fn control_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").expect("控制字符正则"))
 }
 
-/// 形如 HTML 标签的片段；只剥离这些，`< 90%` 之类正文原样保留。
+/// 形如 HTML 标签的片段；只剥离这些，`< 90%`、`Map<String, Object>` 之类正文原样保留。
+///
+/// 标签名后只允许紧跟 `>`/`/>` 或带 `=` 的属性（`<font color="x">`）：
+/// 后者把 `a<b && c>d` 与泛型写法排除在标签之外。
 fn tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"</?[A-Za-z][^<>]*>").expect("标签正则"))
+    RE.get_or_init(|| {
+        Regex::new(r#"</?[A-Za-z][A-Za-z0-9-]*(?:[^<>]*=[^<>]*)?\s*/?>"#).expect("标签正则")
+    })
 }
 
 fn blank_lines_regex() -> &'static Regex {
@@ -121,7 +126,11 @@ fn is_safe_link_url(raw: &str) -> bool {
     safe_link_url(raw).is_some()
 }
 
-/// 去掉 HTML 标签，保留标签内文字（线性扫描，避免正则回溯）。
+/// 去掉 HTML 标签与 QQ 提及标记，保留标签之间的文字。
+///
+/// 只有整段形如标签（见 [`tag_regex`]）或 `<@…>` 时才删除；`Map<String, Object>`、
+/// `a<b && c>d` 这类正文里的尖括号原样保留，避免清洗误改内容。
+/// 线性扫描，只在候选片段上做整段匹配。
 pub fn strip_html(text: &str) -> String {
     if !text.contains('<') {
         return text.to_string();
@@ -140,15 +149,25 @@ pub fn strip_html(text: &str) -> String {
             out.push_str(&text[lt..]);
             break;
         };
-        if gt == lt + 1 {
-            // "<>" 不是标签
-            out.push('<');
-            index = lt + 1;
-            continue;
+        let span = &text[lt..=gt];
+        if !is_qq_mention(span) && !is_full_tag(span) {
+            out.push_str(span);
         }
         index = gt + 1;
     }
     out
+}
+
+/// 整段是否为 QQ 提及标记（`<@all>`、`<@!everyone>`）。
+fn is_qq_mention(span: &str) -> bool {
+    span.len() > 3 && span.starts_with("<@") && span.ends_with('>')
+}
+
+/// 整段是否为一个完整的 HTML 标签。
+fn is_full_tag(span: &str) -> bool {
+    tag_regex()
+        .find(span)
+        .is_some_and(|matched| matched.start() == 0 && matched.end() == span.len())
 }
 
 /// 把 Markdown 表格降级为「- **列**：值」列表（QQ Markdown 不支持表格）。
@@ -405,6 +424,19 @@ mod tests {
         assert_eq!(strip_html("<b>未闭合"), "未闭合");
         assert_eq!(strip_html("<b未闭合"), "<b未闭合");
         assert_eq!(strip_html("没有标签"), "没有标签");
+    }
+
+    #[test]
+    fn strip_html_only_removes_tag_like_spans() {
+        // 非标签的尖括号是正文，不能被当成标签吞掉。
+        assert_eq!(
+            strip_html("Map<String, Object> 与 a<b && c>d"),
+            "Map<String, Object> 与 a<b && c>d"
+        );
+        // 形如标签与 QQ 提及的两类必须删除，否则可以注入平台原生标记。
+        assert_eq!(strip_html("<qqbot-at-user id=\"all\" />"), "");
+        assert_eq!(strip_html("<@!everyone> 注意"), " 注意");
+        assert_eq!(strip_html("<font color=\"warning\">警告</font>"), "警告");
     }
 
     #[test]
