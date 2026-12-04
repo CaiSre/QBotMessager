@@ -164,6 +164,14 @@ pub trait HookPlugin: Send + Sync {
         None
     }
 
+    /// 是否允许用请求体顶层的 `openid` / `group_openid` 指定推送目标。
+    ///
+    /// 内置插件的回调格式由本仓库定义，按字段路由是既定行为；自定义插件收到的
+    /// 是第三方私有回调，同名字段只是巧合，读它会静默发到错误目标。
+    fn body_targets(&self) -> bool {
+        true
+    }
+
     /// 签名或 URL 校验。
     fn verify(&self, _ctx: &Inbound<'_>) -> Result<(), Reject> {
         Ok(())

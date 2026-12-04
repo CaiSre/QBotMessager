@@ -245,7 +245,7 @@ async fn receive(
         }
     };
 
-    let targets = resolve_targets(&payload, &bot);
+    let targets = resolve_targets(&payload, &bot, plugin.body_targets());
     if targets.is_empty() {
         return Ok(plugin.respond(
             StatusCode::BAD_REQUEST,
@@ -491,8 +491,11 @@ fn extract_token(req: &HttpRequest, path_token: Option<&str>, allow_query: bool)
 }
 
 /// 请求体优先，缺省使用机器人的默认目标。
-fn resolve_targets(payload: &Value, bot: &BotProfile) -> Vec<QqTarget> {
-    if let Some(object) = payload.as_object() {
+///
+/// `body_targets` 为 false 的插件（自定义插件）不读请求体字段：它的回调来自
+/// 第三方，同名 `openid` 只是巧合，误读会把消息静默发到错误目标。
+fn resolve_targets(payload: &Value, bot: &BotProfile, body_targets: bool) -> Vec<QqTarget> {
+    if body_targets && let Some(object) = payload.as_object() {
         let group_openid = object
             .get("group_openid")
             .and_then(Value::as_str)

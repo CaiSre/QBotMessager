@@ -148,6 +148,11 @@ impl HookPlugin for CustomPlugin {
         first_header_value(ctx.req.headers(), &self.delivery_headers)
     }
 
+    /// 第三方回调里的 openid 不代表 QQ 目标，一律使用机器人默认目标。
+    fn body_targets(&self) -> bool {
+        false
+    }
+
     /// 自定义插件凭据位于路径第二段，必须覆盖默认实现（默认实现不含 token）。
     fn webhook_url(&self, base: &str, token: &str) -> String {
         format!("{base}/webhook/{}/{token}", self.meta.id)
@@ -491,6 +496,8 @@ mod tests {
             updated_at: chrono::Utc::now().naive_utc(),
         });
         assert!(plugin.meta().replay_guard);
+        // 自定义插件不按请求体字段路由，避免第三方回调里的 openid 把消息发错目标。
+        assert!(!plugin.body_targets());
         let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
         assert_eq!(plugin.body_limit(&settings), 4096);
     }
