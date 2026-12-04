@@ -26,7 +26,7 @@ use crate::crypto::{decrypt_secret, hash_token};
 use crate::db::models::BotProfile;
 use crate::db::queries;
 use crate::error::AppError;
-use crate::markdown::truncate;
+use crate::markdown::{strip_html, truncate};
 use crate::plugins::{self, HookPlugin, Inbound, QueueFullPolicy};
 use crate::renderer::{MSG_TYPE_MARKDOWN, QqPayload, render_qq_with_limits};
 use crate::services::push::{PushJob, execute_push};
@@ -245,7 +245,7 @@ async fn receive(
         }
     };
 
-    let targets = resolve_targets(&payload, &bot);
+    let targets = resolve_targets(&payload, &bot, plugin.body_targets());
     if targets.is_empty() {
         return Ok(plugin.respond(
             StatusCode::BAD_REQUEST,
@@ -304,7 +304,6 @@ async fn receive(
                 return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
             }
             Ok(true) => {
-                remember_delivery(delivery_key, Instant::now());
                 return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
             }
             Err(QueueError::Full(_) | QueueError::OwnerFull(_)) => {
@@ -425,8 +424,10 @@ fn with_push_source(
     markdown_max_len: usize,
     text_max_len: usize,
 ) -> QqPayload {
-    // 来源为用户自填，压平换行避免破坏头部结构。
+    // 来源为用户自填，压平换行避免破坏头部结构；标签与正文一样要剥离，
+    // 否则 <@!everyone> 之类的标记会绕过正文清洗进入消息头。
     let source = push_source.replace(['\r', '\n'], " ");
+    let source = strip_html(source.trim());
     let source = source.trim();
     if source.is_empty() {
         return payload;
@@ -490,8 +491,11 @@ fn extract_token(req: &HttpRequest, path_token: Option<&str>, allow_query: bool)
 }
 
 /// 请求体优先，缺省使用机器人的默认目标。
-fn resolve_targets(payload: &Value, bot: &BotProfile) -> Vec<QqTarget> {
-    if let Some(object) = payload.as_object() {
+///
+/// `body_targets` 为 false 的插件（自定义插件）不读请求体字段：它的回调来自
+/// 第三方，同名 `openid` 只是巧合，误读会把消息静默发到错误目标。
+fn resolve_targets(payload: &Value, bot: &BotProfile, body_targets: bool) -> Vec<QqTarget> {
+    if body_targets && let Some(object) = payload.as_object() {
         let group_openid = object
             .get("group_openid")
             .and_then(Value::as_str)
@@ -559,10 +563,10 @@ fn deliveries() -> &'static DashMap<(i64, String), Instant> {
 
 /// 该投递在窗口内是否已经成功处理过；不写入记录。
 ///
-/// 投递 ID 由插件 [`HookPlugin::delivery_id`] 统一给出。判定放在处理之前、
-/// 记录放在处理成功之后：同时到达的重投由队列去重键、同步降级的投递占位与
-/// `sent_guards` 兜住，不会重复推送；处理失败的投递则不占位，提供方
-/// redeliver 时仍会被正常接收。
+/// 投递 ID 由插件 [`HookPlugin::delivery_id`] 统一给出。入队成功的异步路径不写
+/// 记录，去重由 `jobs.idempotency_key` 承担：同一投递的唯一键冲突返回已存在，
+/// 失败终态被清理后可以重新入队。这里只给「队列判重」「事件未订阅」与同步降级
+/// 路径占位；处理失败的投递不占位，提供方 redeliver 仍会被正常接收。
 fn is_replayed_delivery(key: &(i64, String), now: Instant) -> bool {
     deliveries()
         .get(key)
@@ -615,6 +619,20 @@ fn prune_deliveries(map: &DashMap<(i64, String), Instant>, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_source_strips_tags() {
+        let payload = QqPayload {
+            msg_type: crate::renderer::MSG_TYPE_TEXT,
+            content: "正文".to_string(),
+            markdown: None,
+        };
+        // 来源只剩标记时不能产出空头部。
+        let out = with_push_source(payload.clone(), "<@!everyone>", 100, 100);
+        assert_eq!(out.content, "正文");
+        let out = with_push_source(payload, "<b>来源</b>", 100, 100);
+        assert_eq!(out.content, "「消息来源」来源\n正文");
+    }
 
     // 投递表是进程级静态状态，多个用例并发操作会互相淘汰记录，因此合并成一个用例。
     #[test]

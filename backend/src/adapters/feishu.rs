@@ -11,7 +11,7 @@ use crate::markdown::markdown_link;
 
 use super::base::{
     Adapter, AdapterError, Attachment, FMT_MARKDOWN, FMT_TEXT, UnifiedMessage, first_truthy,
-    non_empty, object, stripped_field, truthy, value_text,
+    first_truthy_str, non_empty, object, stripped, stripped_field, truthy, value_text,
 };
 
 /// 飞书适配器。
@@ -99,7 +99,14 @@ fn post_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, AdapterE
     let content = object(payload.get("content"));
     let post = object(content.and_then(|map| map.get("post")));
     let locale = non_empty_object(post.and_then(|map| map.get("zh_cn")))
-        .or_else(|| non_empty_object(post.and_then(|map| map.get("en_us"))));
+        .or_else(|| non_empty_object(post.and_then(|map| map.get("en_us"))))
+        .or_else(|| {
+            // 其它 locale（如 ja_jp）只有一个非空分支时同样要渲染，而不是直接报错。
+            post.and_then(|map| {
+                map.values()
+                    .find_map(|value| value.as_object().filter(|locale| !locale.is_empty()))
+            })
+        });
 
     let title = locale
         .and_then(|map| map.get("title"))
@@ -187,7 +194,7 @@ fn interactive_message(payload: &Map<String, Value>) -> Result<UnifiedMessage, A
     let header = object(card.and_then(|map| map.get("header")));
     match header.and_then(|map| map.get("title")) {
         Some(Value::Object(title_map)) => {
-            let raw = first_truthy_str(title_map, &["content", "text"]).unwrap_or_default();
+            let raw = first_truthy_str(Some(title_map), &["content", "text"]).unwrap_or_default();
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 title = Some(trimmed.to_string());
@@ -242,8 +249,8 @@ fn render_paragraph(paragraph: &Value) -> String {
                     .unwrap_or_default()
                     .to_string(),
                 "a" => {
-                    let text = field_trim(map, "text");
-                    let href = field_trim(map, "href");
+                    let text = stripped(map, "text");
+                    let href = stripped(map, "href");
                     if !text.is_empty() && !href.is_empty() {
                         markdown_link(&text, &href)
                     } else if !text.is_empty() {
@@ -253,7 +260,7 @@ fn render_paragraph(paragraph: &Value) -> String {
                     }
                 }
                 "at" => {
-                    let user_id = field_trim(map, "user_id");
+                    let user_id = stripped(map, "user_id");
                     let name = match map.get("user_name").and_then(Value::as_str) {
                         Some(name) if !name.is_empty() => name.trim().to_string(),
                         _ => user_id,
@@ -265,7 +272,7 @@ fn render_paragraph(paragraph: &Value) -> String {
                     }
                 }
                 "img" => {
-                    let key = field_trim(map, "image_key");
+                    let key = stripped(map, "image_key");
                     if key.is_empty() {
                         "[图片]".to_string()
                     } else {
@@ -339,18 +346,6 @@ fn non_empty_object(value: Option<&Value>) -> Option<&Map<String, Value>> {
         .filter(|map| !map.is_empty())
 }
 
-fn field_trim(map: &Map<String, Value>, key: &str) -> String {
-    map.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn first_truthy_str<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    first_truthy(map, keys).and_then(Value::as_str)
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -419,6 +414,19 @@ mod tests {
         .expect("解析成功");
         assert_eq!(message.title.as_deref(), Some("Build"));
         assert_eq!(message.body, "done");
+    }
+
+    #[test]
+    fn post_falls_back_to_first_non_empty_locale() {
+        let message = parse(json!({
+            "msg_type": "post",
+            "content": {"post": {
+                "ja_jp": {"title": "ビルド", "content": [[{"tag": "text", "text": "成功"}]]}
+            }}
+        }))
+        .expect("解析成功");
+        assert_eq!(message.title.as_deref(), Some("ビルド"));
+        assert_eq!(message.body, "成功");
     }
 
     #[test]

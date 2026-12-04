@@ -7,7 +7,7 @@
 //! 统一消息 → 目标钩子类型文案渲染。
 
 use crate::markdown::{
-    escape_markdown, sanitize_markdown, sanitize_text, sanitize_title, truncate,
+    escape_markdown, sanitize_markdown, sanitize_text, sanitize_title, strip_html, truncate,
 };
 
 /// 纯文本格式。
@@ -203,6 +203,9 @@ pub fn render_qq_with_limits(
         };
     }
 
+    // 纯文本分支的标题同样要剥离标签：调用方可以借标题注入 <@!everyone> 等
+    // 平台标记，Markdown 分支已由 escape_markdown 覆盖同一点。
+    let title = strip_html(&title);
     let mut cleaned_text = sanitize_text(body, Some(text_max_len));
     if !title.is_empty() {
         cleaned_text = if cleaned_text.is_empty() {
@@ -319,5 +322,14 @@ mod tests {
     fn title_control_chars_are_stripped() {
         let payload = render_qq(&UnifiedMessage::text("内容").with_title("标\x00题"));
         assert_eq!(payload.content, "标题\n内容");
+    }
+
+    #[test]
+    fn text_title_strips_tags() {
+        let payload = render_qq(&UnifiedMessage::text("内容").with_title("<b>告警</b>"));
+        assert_eq!(payload.content, "告警\n内容");
+        // 只剩提及标记的标题被剥空后不再输出空标题行。
+        let payload = render_qq(&UnifiedMessage::text("内容").with_title("<@!everyone>"));
+        assert_eq!(payload.content, "内容");
     }
 }
