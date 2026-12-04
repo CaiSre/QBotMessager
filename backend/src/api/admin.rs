@@ -1675,7 +1675,7 @@ struct PushLogView {
     status: String,
     error_code: Option<String>,
     error_message: Option<String>,
-    duration_ms: f32,
+    duration_ms: f64,
     request_id: String,
     created_at: String,
 }

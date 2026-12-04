@@ -250,8 +250,8 @@ pub struct PushLog {
     pub error_code: Option<String>,
     /// 错误信息。
     pub error_message: Option<String>,
-    /// 耗时（毫秒）。
-    pub duration_ms: f32,
+    /// 耗时（毫秒）；列类型是 DOUBLE，读取侧同样用 f64，避免截断成单精度。
+    pub duration_ms: f64,
     /// 请求 ID。
     pub request_id: String,
     /// 创建时间。
