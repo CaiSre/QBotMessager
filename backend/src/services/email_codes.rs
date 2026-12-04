@@ -120,9 +120,23 @@ pub async fn issue_code(
     .fetch_one(&mut *tx)
     .await?;
     if sent >= hourly_limit.max(0) {
+        let earliest: Option<(NaiveDateTime,)> = sqlx::query_as(
+            "SELECT created_at FROM email_verification_codes \
+             WHERE email = ? AND purpose = ? AND created_at >= ? \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(email)
+        .bind(purpose)
+        .bind(now - Duration::hours(1))
+        .fetch_optional(&mut *tx)
+        .await?;
         return Err(AppError::rate_limited(
             "发送次数过多，请稍后再试",
-            resend_seconds,
+            hourly_retry_seconds(
+                earliest.map(|(created_at,)| created_at),
+                now,
+                resend_seconds,
+            ),
         ));
     }
 
@@ -254,6 +268,21 @@ fn too_frequent_wait(created_at: NaiveDateTime, now: NaiveDateTime, resend_secon
     (created_at + Duration::seconds(resend_seconds) - now).num_seconds()
 }
 
+/// 小时配额命中时的重试秒数：窗口内最早一条记录滑出 1 小时窗口的剩余时间。
+///
+/// 配额按最近 1 小时计数，等 `resend_seconds` 再试通常仍会命中，客户端会反复
+/// 429；窗口内查不到记录（如配额被设为 0 的边界）时退回 `resend_seconds`。
+fn hourly_retry_seconds(
+    earliest: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    resend_seconds: u64,
+) -> u64 {
+    let Some(earliest) = earliest else {
+        return resend_seconds;
+    };
+    (earliest + Duration::hours(1) - now).num_seconds().max(1) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -308,6 +337,23 @@ mod tests {
         );
         // 更早的记录不会产生负数
         assert!(too_frequent_wait(now - Duration::seconds(120), now, 60) < 0);
+    }
+
+    #[test]
+    fn hourly_retry_counts_down_from_oldest_record() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
+            .unwrap()
+            .naive_utc();
+        // 取窗口内最早一条滑出的剩余秒数，而不是固定的 resend_seconds
+        assert_eq!(
+            hourly_retry_seconds(Some(now - Duration::seconds(1800)), now, 60),
+            1800
+        );
+        // 窗口内查不到记录时退回 resend_seconds
+        assert_eq!(hourly_retry_seconds(None, now, 60), 60);
+        // 刚写入的记录仍需等满 1 小时
+        assert_eq!(hourly_retry_seconds(Some(now), now, 60), 3600);
     }
 
     #[test]
