@@ -55,7 +55,10 @@ services:
       # WORKER_SHARDS: 1
       # WORKER_SHARD_INDEX: 0
     ports:
-      - "${APP_PORT:-3000}:3000"
+      # 默认只发布到宿主机回环地址：后端不提供 TLS，绑到 0.0.0.0 等于把会话 Cookie、
+      # 管理员密码与 Webhook token 以明文暴露在公网网卡上。需要直连时设 APP_BIND=0.0.0.0，
+      # 生产环境应前置 HTTPS 反向代理并设 TRUST_PROXY=true。
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-3000}:3000"
     # 与后端关停预算对齐：HTTP 5s + worker 收尾 20s = 25s，留 5s 余量
     stop_grace_period: 30s
 

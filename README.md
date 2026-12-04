@@ -164,6 +164,8 @@ docker compose up -d --build
 
 compose 默认以只读根文件系统、移除全部 Linux capabilities 并启用 `no-new-privileges` 运行应用，仅 `/tmp` 可写。
 
+> 端口默认只发布到宿主机 `127.0.0.1`。后端不提供 TLS，需要从其他机器直连时设 `APP_BIND=0.0.0.0`，生产环境应在此之前加 HTTPS 反向代理；此前用 `IP:3000` 直连的部署升级后需显式补上该变量，否则外部无法访问。
+
 > 构建阶段依次使用 `oven/bun` 与 `rust:alpine` 镜像；国内网络可先把基础镜像同步到本地仓库，再通过 `ALPINE_VERSION` / `BUN_VERSION` / `RUST_VERSION` 构建参数锁定版本。
 
 ### 3. 首次登录
@@ -197,6 +199,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `WORKER_SHARDS` / `WORKER_SHARD_INDEX` | 消费分片数与本进程分片索引（1~64，索引可逗号分隔多个）；拆分部署时各 worker 分片数需一致，索引需全覆盖且不重叠 | `1` / `0` |
 | `WORKERS` | Actix worker 线程数；留空按 CPU 核数但最多 2，降低容器常驻内存 | 最多 2 |
 | `PORT` / `APP_PORT` | 容器内监听端口 / 宿主机映射端口 | `3000` / `3000` |
+| `APP_BIND` | compose 发布端口时绑定的宿主机地址；默认只绑回环，需要从其他机器直连时设为 `0.0.0.0`（后端无 TLS，生产应前置 HTTPS 反代） | `127.0.0.1` |
 | `ALPINE_VERSION` / `BUN_VERSION` / `RUST_VERSION` | 构建阶段基础镜像版本（compose 构建参数） | `3.24` / `1.4.5` / `1.100` |
 
 ### 系统设置（数据库内持久化）
