@@ -1,7 +1,7 @@
 //! 系统设置：非敏感运行配置持久化到数据库，并通过内存缓存即时生效。
 //!
 //! 运行期系统设置（库表持久化 + 环境变量首启导入）：
-//! - 32 项设置以 `system_settings` 表为准；
+//! - 31 项设置以 `system_settings` 表为准；
 //! - 启动时若库中缺少某项，而同名环境变量的值与默认值不同，则**一次性**写入库
 //!   （来源标记 `environment`），此后运行期只读数据库；
 //! - 敏感项（`smtp_password`）用 Fernet 密文入库，缓存里保留明文供服务使用；
@@ -199,7 +199,7 @@ pub struct SettingSpec {
 }
 
 /// 全部设置项，顺序即管理页展示顺序。
-pub static CATALOG: [SettingSpec; 32] = [
+pub static CATALOG: [SettingSpec; 31] = [
     SettingSpec {
         key: "public_base_url",
         label: "对外访问地址",
@@ -224,19 +224,6 @@ pub static CATALOG: [SettingSpec; 32] = [
         maximum: None,
         options: &[],
         max_length: 64,
-        secret: false,
-    },
-    SettingSpec {
-        key: "log_level",
-        label: "日志级别",
-        group: GROUP_SITE,
-        kind: SettingKind::Select,
-        default: SettingDefault::Str("INFO"),
-        description: "保存后立即调整后端日志输出",
-        minimum: None,
-        maximum: None,
-        options: &["DEBUG", "INFO", "WARNING", "ERROR"],
-        max_length: 512,
         secret: false,
     },
     SettingSpec {
@@ -860,10 +847,7 @@ impl RuntimeSettings {
         }
     }
 
-    /// 让日志级别与进程内限速器立即采用新值。
-    ///
-    /// 日志级别由 `main` 的 tracing 订阅器在启动时读取 `RUST_LOG`；运行期调整日志级别
-    /// 需要 `tracing-subscriber` 的 registry 特性，本 crate 未启用，故此处只更新频控。
+    /// 让进程内限速器立即采用新值。
     pub fn apply_side_effects(
         &self,
         limiters: &LimiterRegistry,
@@ -955,11 +939,6 @@ impl RuntimeSettings {
     /// 统计时区。
     pub fn timezone(&self) -> &str {
         self.str_value("timezone")
-    }
-
-    /// 日志级别。
-    pub fn log_level(&self) -> &str {
-        self.str_value("log_level")
     }
 
     /// 普通请求体上限。
