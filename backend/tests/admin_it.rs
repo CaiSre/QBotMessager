@@ -1228,7 +1228,7 @@ async fn plugin_metadata_is_user_readable_and_toggle_super_admin_only() {
         rows.iter()
             .filter(|row| row["source"] == json!("builtin"))
             .count(),
-        4
+        5
     );
     // 普通用户看不到全站通道数；该用户没有通道，所有计数应为 0。
     assert!(
