@@ -43,7 +43,13 @@ import {
 
 const PAGE_SIZE = 20;
 
-const BUILTIN_HOOK_TYPES: BuiltinHookType[] = ["dingtalk", "wecom", "feishu", "github"];
+const BUILTIN_HOOK_TYPES: BuiltinHookType[] = [
+  "dingtalk",
+  "wecom",
+  "feishu",
+  "github",
+  "rustfs",
+];
 
 const STATUS_OPTIONS: SelectOption[] = [
   { value: "all", label: "全部状态" },

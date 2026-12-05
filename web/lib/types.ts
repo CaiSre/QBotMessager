@@ -3,7 +3,7 @@ export type AccountStatus = "active" | "disabled";
 /** 后端允许内置插件与自定义插件（`custom-{slug}`），钩子类型是开放字符串。 */
 export type HookType = string;
 /** 调试页只覆盖内置且支持消息类型选择的平台。 */
-export type BuiltinHookType = "dingtalk" | "wecom" | "feishu" | "github";
+export type BuiltinHookType = "dingtalk" | "wecom" | "feishu" | "github" | "rustfs";
 
 export const ROLE_LABELS: Record<Role, string> = {
   super_admin: "超级管理员",
@@ -15,6 +15,7 @@ export const HOOK_TYPE_LABELS: Record<BuiltinHookType, string> = {
   wecom: "企业微信",
   feishu: "飞书",
   github: "GitHub",
+  rustfs: "RustFS",
 };
 
 /** 内置平台显示名；自定义插件（`custom-{slug}`）回退展示原始钩子类型。 */

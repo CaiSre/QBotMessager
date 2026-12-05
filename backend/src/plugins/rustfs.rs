@@ -1,0 +1,96 @@
+//! RustFS 入站插件：Authorization 凭据、内容哈希去重与桶事件推送。
+//!
+//! RustFS 的桶通知没有签名能力，只会在请求里带上配置好的 Authorization 头；
+//! 凭据因此复用 Webhook 主流程的 token 提取（Authorization: Bearer），本插件不做
+//! 签名校验。事件类型与对象筛选全部在 RustFS 侧配置，插件侧不再二次过滤。
+//!
+//! RustFS 也不发送投递 ID，去重改用原始请求体哈希：存储转发重投的字节一致，
+//! 哈希因此稳定。
+
+use std::borrow::Cow;
+
+use actix_web::HttpResponse;
+use actix_web::http::StatusCode;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{HookPlugin, Inbound, PluginMeta, QueueFullPolicy};
+use crate::adapters::{Adapter, AdapterError, RustFSAdapter, UnifiedMessage};
+use crate::crypto::hex_lower;
+
+static META: PluginMeta = PluginMeta {
+    id: Cow::Borrowed("rustfs"),
+    name: Cow::Borrowed("RustFS"),
+    description: Cow::Borrowed("接收 RustFS 桶事件通知，按事件转换为 Markdown 推送到 QQ。"),
+    version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
+    token_in_path: false,
+    replay_guard: true,
+    queue_full: QueueFullPolicy::Reject503,
+    default_enabled: true,
+    channel_fields: Cow::Borrowed(&[]),
+    path_hint: None,
+};
+
+/// RustFS 入站插件。
+pub struct RustFSPlugin;
+
+impl HookPlugin for RustFSPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &META
+    }
+
+    /// 事件负载里的 openid 等字段只是对象内容，不是推送目标。
+    fn body_targets(&self) -> bool {
+        false
+    }
+
+    fn parse(&self, payload: &Value, event: &str) -> Result<UnifiedMessage, AdapterError> {
+        RustFSAdapter.parse(payload, event)
+    }
+
+    fn delivery_id(&self, ctx: &Inbound<'_>, _payload: &Value) -> Option<String> {
+        Some(content_delivery_id(ctx.raw))
+    }
+
+    fn respond(&self, status: StatusCode, errcode: u16, errmsg: &str) -> HttpResponse {
+        let body = if errcode == 0 {
+            json!({"ok": true})
+        } else {
+            json!({"ok": false, "error": errmsg})
+        };
+        HttpResponse::build(status).json(body)
+    }
+}
+
+/// 原始请求体的内容哈希，取 SHA-256 十六进制前 32 位。
+fn content_delivery_id(raw: &[u8]) -> String {
+    let hex = hex_lower(&Sha256::digest(raw));
+    hex[..32].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::registry;
+
+    #[test]
+    fn content_delivery_id_is_stable_and_short() {
+        let id = content_delivery_id(b"{\"Records\":[]}");
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(id, content_delivery_id(b"{\"Records\":[]}"));
+        assert_ne!(id, content_delivery_id(b"{\"Records\":[1]}"));
+    }
+
+    #[test]
+    fn meta_declares_header_token_and_reject_policy() {
+        let plugin = registry().get("rustfs").expect("内置插件可查");
+        let meta = plugin.meta();
+        assert_eq!(meta.name, "RustFS");
+        assert!(!meta.token_in_path);
+        assert!(meta.replay_guard);
+        assert_eq!(meta.queue_full, QueueFullPolicy::Reject503);
+        assert!(meta.channel_fields.is_empty());
+        assert!(!plugin.body_targets());
+    }
+}

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-QBotMessager 是插件化的 Webhook → QQ 机器人推送服务：外部平台（钉钉 / 企业微信 / 飞书 / GitHub）以入站插件接入，消息经统一转换后推送到 QQ。仓库分两部分：
+QBotMessager 是插件化的 Webhook → QQ 机器人推送服务：外部平台（钉钉 / 企业微信 / 飞书 / GitHub / RustFS）以入站插件接入，消息经统一转换后推送到 QQ。仓库分两部分：
 
 - `backend/`：Rust 2024 + Actix Web 4 + sqlx 0.9 + apalis（MySQL 队列），单二进制。
 - `web/`：Next.js 16（App Router、`output: "export"` 静态导出）+ React 19 + Tailwind v4 + shadcn/ui，用 Bun 构建。
@@ -85,16 +85,16 @@ Dockerfile 是多阶段构建：Bun 构建 `web/out` → Rust musl 静态二进�
 
 ### Webhook 入站与插件模型
 
-`plugins/mod.rs` 定义 `HookPlugin` trait 与注册表；四个内置插件在 HTTP 模式启动时自动安装，插件元数据来自代码；`plugins` 表只保存内置与自定义插件的安装/启停状态。自定义插件定义存于 `custom_plugins` 表，启动时安装，管理端增删改后热重载注册表。
+`plugins/mod.rs` 定义 `HookPlugin` trait 与注册表；五个内置插件在 HTTP 模式启动时自动安装，插件元数据来自代码；`plugins` 表只保存内置与自定义插件的安装/启停状态。自定义插件定义存于 `custom_plugins` 表，启动时安装，管理端增删改后热重载注册表。
 
 **自定义插件**（`plugins/custom.rs`）ID 固定为 `custom-{slug}`，与内置插件共用同一条 Webhook 主流程：凭据在路径第二段，仅接受 JSON，按 `delivery_headers` 中首个非空请求头作为投递 ID 并启用防重放，用 `message_rules` 做字段映射；首版不做签名校验，也不支持非 JSON 请求体。管理接口为 `/api/admin/custom-plugins`（超管）。
 
 `api/webhook.rs` 的主流程只做通用部分：
 
 1. 按 `plugin_id` 查注册表 → 检查 `plugins` 表是否启用。
-2. 提取 token（路径 > `X-Webhook-Token` > `Authorization: Bearer` > 可选的 `?token=`），用 SHA-256 哈希查通道；GitHub 的凭据在路径第二段。
+2. 提取 token（路径 > `X-Webhook-Token` > `Authorization: Bearer` > 可选的 `?token=`），用 SHA-256 哈希查通道；GitHub 的凭据在路径第二段，RustFS 的凭据由 `Authorization` 头携带。
 3. 读体前检查 `Content-Length`，再按插件 `body_limit` 限流读取。
-4. 调用插件的 `verify`（GitHub 校验 `X-Hub-Signature-256`）、投递防重放（内存窗口 1h）、`parse`。
+4. 调用插件的 `verify`（GitHub 校验 `X-Hub-Signature-256`，RustFS 不做签名校验）、投递防重放（内存窗口 1h）、`parse`。
 5. 解析目标（请求体 `openid` / `group_openid`，否则机器人默认目标），渲染成 QQ 消息体。
 6. 入队；队列满时按插件策略返回 503 或同步发送；队列不可用也同步降级。
 
@@ -124,7 +124,7 @@ Dockerfile 是多阶段构建：Bun 构建 `web/out` → Rust musl 静态二进�
 - OAuth 登录的邀请码不再放 URL：登录页先 `POST /api/auth/oauth/{provider_key}/prepare` 写入短时 HttpOnly Cookie，`/start` 消费后清除。
 - 高风险账号操作要求最近 10 分钟内完成过身份验证（step-up）。
 - Webhook token 只存 SHA-256 哈希，明文仅在创建/轮换时展示一次。
-- 认证与管理 API 的错误响应统一为 `{"detail": "<中文信息>"}`（`error.rs`）；前端 `lib/api.ts` 的 `detailOf()` 依赖该结构。Webhook 响应形状由插件决定（钉钉/企业微信为 `errcode`/`errmsg`，GitHub 为 `{"ok": true}`）。
+- 认证与管理 API 的错误响应统一为 `{"detail": "<中文信息>"}`（`error.rs`）；前端 `lib/api.ts` 的 `detailOf()` 依赖该结构。Webhook 响应形状由插件决定（钉钉/企业微信为 `errcode`/`errmsg`，GitHub 与 RustFS 为 `{"ok": true}`）。
 
 ### 前端（`web/`）
 

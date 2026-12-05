@@ -27,12 +27,14 @@ pub mod custom;
 pub mod dingtalk;
 pub mod feishu;
 pub mod github;
+pub mod rustfs;
 pub mod wecom;
 
 pub use custom::CustomPlugin;
 pub use dingtalk::DingTalkPlugin;
 pub use feishu::FeishuPlugin;
 pub use github::GitHubPlugin;
+pub use rustfs::RustFSPlugin;
 pub use wecom::WeComPlugin;
 
 /// 通道级密钥长度上限。
@@ -308,6 +310,7 @@ pub fn registry() -> &'static PluginRegistry {
             Arc::new(WeComPlugin),
             Arc::new(FeishuPlugin),
             Arc::new(GitHubPlugin),
+            Arc::new(RustFSPlugin),
         ])
     });
     &REGISTRY
@@ -403,7 +406,7 @@ mod tests {
             .iter()
             .map(|p| p.meta().id.as_ref())
             .collect();
-        assert_eq!(ids, ["dingtalk", "wecom", "feishu", "github"]);
+        assert_eq!(ids, ["dingtalk", "wecom", "feishu", "github", "rustfs"]);
         for id in &ids {
             let plugin = registry().get(id).expect("内置插件必须可查");
             assert!(plugin.meta().default_enabled);
