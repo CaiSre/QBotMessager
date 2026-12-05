@@ -34,13 +34,14 @@
 ## 功能特性
 
 - **可插拔外部接口**：`HookPlugin` 负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；主流程只做通道鉴权、目标解析、入队与 QQ 推送。新增平台只需实现契约并注册。
-- **内置插件**：钉钉、企业微信、飞书、GitHub 四个插件随首次启动自动安装，超级管理员可在「插件管理」页独立启停；停用只阻止新请求，不删除通道与历史日志。入口分别为 `/webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu` 与 `/webhook/github/{token}`，GitHub 强制校验 `X-Hub-Signature-256`。
+- **内置插件**：钉钉、企业微信、飞书、GitHub、RustFS 五个插件随首次启动自动安装，超级管理员可在「插件管理」页独立启停；停用只阻止新请求，不删除通道与历史日志。入口分别为 `/webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu`、`/webhook/github/{token}` 与 `/webhook/rustfs`：GitHub 强制校验 `X-Hub-Signature-256`，RustFS 以 `Authorization` 头中的通道 token 鉴权。
 - **自定义插件**：超级管理员可在「插件管理」页创建插件，填写 slug、名称、请求体上限与用于去重的请求头，并用 JSON Pointer 规则映射请求体字段；入口为 `/webhook/custom-{slug}/{token}`，仅接受 JSON，首版不做签名校验。
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
   - 企业微信：text / markdown / markdown_v2 / news / image / file / voice / template_card
   - 飞书：text / post / image / share_chat / interactive
   - GitHub：全部事件类型；ping / push / pull_request / issues / release / workflow_run / workflow_job 使用专门格式，其余事件使用通用格式
+  - RustFS：桶事件通知（上传 / 删除 / 读取 / 生命周期等），统一转换为 Markdown
 - **QQ 推送**：支持 `msg_type=0` 纯文本与 `msg_type=2` Markdown，支持用户与群目标、账号级频控、401 自动刷新、5xx 与超频退避重试。
 - **推送队列**：队列与业务库内嵌在同一 MySQL（apalis），Webhook 入队即确认，worker 按频控节奏发送，推送方不会因等待 QQ 响应而超时重投；重复投递按插件、通道与投递 ID 去重。
 - **轻量单进程**：后端全 Rust 原生实现，单二进制同时托管 API、Webhook 与 Next.js 静态产物；默认 `APP_MODE=all` 单副本运行，也可拆分为仅 HTTP 与仅消费队列的进程；无需 Node、Redis 或 supervisord，Alpine 运行时内存占用低，启动即就绪。
@@ -234,8 +235,8 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 1. 在「插件管理」页确认目标插件已启用；停用只阻止该类型的新请求，重新启用后立即恢复。自定义插件由超级管理员在此页创建，创建后同样需要保持启用。
 2. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控与 token 按 AppID 共享。
-3. 在同一页新增通道，选择插件（钩子类型）并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token 与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；自定义插件同样使用 `/webhook/custom-{slug}/{token}` 完整地址。GitHub 创建时还会生成 Secret，需填到 GitHub 的 Secret 字段。
-4. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置。
+3. 在同一页新增通道，选择插件（钩子类型）并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token 与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；自定义插件同样使用 `/webhook/custom-{slug}/{token}` 完整地址。GitHub 创建时还会生成 Secret，需填到 GitHub 的 Secret 字段。RustFS 没有独立的 token 字段：把通道的 Webhook Token 填到 RustFS 的 `RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_PRIMARY`，RustFS 会以 `Authorization` 头发出。
+4. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置；RustFS 通道轮换后需同步更新 RustFS 的 auth token。
 
 ### 发送 Webhook
 
@@ -251,6 +252,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 - **推送目标**：请求体顶层可选 `openid` 或 `group_openid`，缺省使用机器人配置的默认目标。
 - **响应格式**：钉钉 / 企业微信返回 `errcode` / `errmsg`，飞书返回 `code` / `msg` / `data`。
 - **GitHub**：token 只在 URL 路径中传递，并强制校验 `X-Hub-Signature-256`；成功返回 `{"ok": true}`。所有事件类型都会处理，已知事件使用专门格式、其余使用通用格式；`workflow_run` 仅推送 completed，其余动作返回 200 以免 GitHub 判定投递失败并重试。
+- **RustFS**：token 通过 `Authorization: Bearer` 传递，成功返回 `{"ok": true}`；事件类型与对象筛选在 RustFS 桶通知侧配置，插件不做二次过滤，投递按原始请求体哈希去重。
 - **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。
 - **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失或消息不支持返回 400；QQ 侧失败返回 502，并写入推送日志。
 
@@ -271,7 +273,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | 分组 | 路径 | 说明 |
 |---|---|---|
 | 健康检查 | `GET /healthz`、`GET /readyz` | 存活与就绪探针（含数据库连通性） |
-| 数据面 | `POST /webhook/{plugin_id}` | 插件化入站；内置 `dingtalk` / `wecom` / `feishu` |
+| 数据面 | `POST /webhook/{plugin_id}` | 插件化入站；内置 `dingtalk` / `wecom` / `feishu` / `rustfs` |
 | | `POST /webhook/{plugin_id}/{token}` | 路径凭据插件；内置 GitHub（校验 `X-Hub-Signature-256`）与 `custom-{slug}` |
 | 认证 | `GET /api/auth/providers` | 注册开关、可用登录方式与邮件验证码开关（公开） |
 | | `POST /api/auth/login`、`/logout`、`/register` | 用户名或邮箱密码登录、退出、邀请码注册（配置 SMTP 后需邮箱验证码） |
@@ -342,7 +344,7 @@ bun run build
 ├── backend/                Rust 后端（Actix Web）
 │   ├── src/api/            路由：auth / admin / webhook / health
 │   ├── src/auth/           会话、密码、OAuth2、WebAuthn
-│   ├── src/adapters/       钉钉 / 企业微信 / 飞书 / GitHub 消息解析
+│   ├── src/adapters/       钉钉 / 企业微信 / 飞书 / GitHub / RustFS 消息解析
 │   ├── src/plugins/        入站插件契约、注册表、内置与自定义插件
 │   ├── src/services/       QQ 客户端、邮件、频控、推送队列与执行
 │   ├── src/worker.rs       apalis 推送 worker 与定时任务
@@ -377,7 +379,8 @@ bun run build
 - 飞书新版 schema 2.0 卡片的 `card.body.elements` 未解析（旧版 `card.elements` 正常）。
 - 钉钉 `audio` / `file` / `picture` 类型未支持。
 - 除 GitHub 外，入站使用自建 token（`X-Webhook-Token` 或 `Authorization: Bearer`），不校验钩子签名（钉钉 sign、飞书 sign / verification token）；适合由用户侧将钩子格式请求转发到本服务。
-- GitHub 通道仅接受 `application/json` 投递，且不支持在「推送调试」页构造事件；调试请直接使用 GitHub 的 Webhook 测试投递。
+- RustFS 通知没有签名能力，仅以 `Authorization` 头中的通道 token 鉴权；私网部署需在 `RUSTFS_OUTBOUND_ALLOW_ORIGINS` 放行本服务源，RustFS 对端点源根路径的健康检查（`HEAD /`）依赖已构建的静态产物。
+- GitHub 与 RustFS 通道仅接受 `application/json` 投递，且不支持在「推送调试」页构造事件；GitHub 调试请直接用其 Webhook 测试投递，RustFS 调试请由桶通知触发真实事件。
 - 真实 QQ 推送与 OAuth2 第三方登录需要有效凭据，自动化测试仅覆盖到打桩层。
 
 ## 社区支持

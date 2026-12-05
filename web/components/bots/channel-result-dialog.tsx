@@ -71,6 +71,13 @@ export function ChannelResultDialog({
               选择 application/json，SSL verification 保持启用，再选择要订阅的事件。
             </p>
           ) : null}
+          {result?.hookType === "rustfs" ? (
+            <p className="text-muted-foreground">
+              请在 RustFS 桶通知中填写下面的 Webhook 地址，并把 Webhook Token 设为
+              RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_PRIMARY 的值；私网部署时需在
+              RUSTFS_OUTBOUND_ALLOW_ORIGINS 中放行本服务源。
+            </p>
+          ) : null}
           <CopyField label="Webhook 地址" value={result?.webhookUrl ?? ""} />
           <CopyField label="Webhook Token" value={result?.token ?? ""} />
           {result?.secret ? <CopyField label="Secret" value={result.secret} /> : null}

@@ -63,7 +63,8 @@ export function ChannelsCard({
         <CardDescription>
           接入地址由插件决定：例如钉钉 /webhook/dingtalk、企业微信 /webhook/wecom、飞书
           /webhook/feishu；GitHub 使用 /webhook/github/{"{token}"}，token 已包含在 Payload URL
-          中，并需在 GitHub 侧配置 Secret。令牌只在创建/轮换时展示一次，请及时保存。
+          中，并需在 GitHub 侧配置 Secret；RustFS 使用 /webhook/rustfs，Token 通过
+          Authorization 头传递。令牌只在创建/轮换时展示一次，请及时保存。
         </CardDescription>
         <CardAction>
           <Button disabled={!canCreate} size="sm" onClick={onCreate}>
