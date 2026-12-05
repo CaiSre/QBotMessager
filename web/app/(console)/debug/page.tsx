@@ -127,9 +127,25 @@ const MSG_TYPES: Record<BuiltinHookType, MsgTypeDef[]> = {
   rustfs: [],
 };
 
-type DebugHookType = Exclude<BuiltinHookType, "github" | "rustfs">;
+type DebugHookType = "dingtalk" | "wecom" | "feishu";
 
-const DEBUG_HOOK_TYPES: DebugHookType[] = ["dingtalk", "wecom", "feishu"];
+/** 调试页可构造模板的内置类型：MSG_TYPES 中消息类型非空的三项。 */
+const DEBUG_HOOK_TYPES = (Object.keys(MSG_TYPES) as BuiltinHookType[]).filter(
+  (hookType): hookType is DebugHookType => MSG_TYPES[hookType].length > 0,
+);
+
+/** 只能投递真实事件的内置类型：各自说明，不共用判定。 */
+const EVENT_ONLY_HINTS: Partial<Record<BuiltinHookType, { title: string; description: string }>> = {
+  github: {
+    title: "GitHub 插件",
+    description:
+      "GitHub 请使用真实事件调试，需通过 X-Hub-Signature-256 校验，调试页不构造模板请求。",
+  },
+  rustfs: {
+    title: "RustFS 插件",
+    description: "RustFS 请由桶通知直接投递真实事件，调试页不构造模板请求。",
+  },
+};
 
 /** 五个内置类型，含需要真实事件的 GitHub 与 RustFS。 */
 function isBuiltinHookType(value: string): value is BuiltinHookType {
@@ -142,12 +158,12 @@ function isBuiltinHookType(value: string): value is BuiltinHookType {
   );
 }
 
-/** 调试页可构造模板的三个内置类型。 */
+/** 调试页可构造模板的内置类型。 */
 function isDebugHookType(value: string): value is DebugHookType {
-  return value === "dingtalk" || value === "wecom" || value === "feishu";
+  return (DEBUG_HOOK_TYPES as readonly string[]).includes(value);
 }
 
-// GitHub / RustFS 不参与调试页，其消息类型列表为空；兜底常量保证取默认类型时不会越界。
+// 无消息类型的内置插件不参与调试页，其列表为空；兜底常量保证取默认类型时不会越界。
 const FALLBACK_MSG_TYPE: MsgTypeDef = { value: "text", label: "文本 text" };
 
 /** 取该钩子类型的默认消息类型（各列表的首项）。 */
@@ -306,9 +322,11 @@ export default function DebugPage() {
   const isCustomChannel = Boolean(
     selectedChannel && !isBuiltinHookType(selectedChannel.hook_type),
   );
-  // GitHub 与 RustFS 需要真实事件，不能套用其他内置插件的模板。
-  const isEventOnlyChannel =
-    selectedChannel?.hook_type === "github" || selectedChannel?.hook_type === "rustfs";
+  // 只能投递真实事件的内置类型不给模板，提示由该类型自己的说明提供。
+  const eventOnlyHint =
+    selectedChannel && isBuiltinHookType(selectedChannel.hook_type)
+      ? EVENT_ONLY_HINTS[selectedChannel.hook_type]
+      : undefined;
 
   const typeDef =
     MSG_TYPES[hookType].find((item) => item.value === msgType) ?? defaultMsgType(hookType);
@@ -484,16 +502,10 @@ export default function DebugPage() {
           </AlertDescription>
         </Alert>
       ) : null}
-      {isEventOnlyChannel ? (
+      {eventOnlyHint ? (
         <Alert className="mb-4">
-          <AlertTitle>
-            {selectedChannel?.hook_type === "rustfs" ? "RustFS 插件" : "GitHub 插件"}
-          </AlertTitle>
-          <AlertDescription>
-            {selectedChannel?.hook_type === "rustfs"
-              ? "RustFS 请由桶通知直接投递真实事件，调试页不构造模板请求。"
-              : "GitHub 请使用真实事件调试，需通过 X-Hub-Signature-256 校验，调试页不构造模板请求。"}
-          </AlertDescription>
+          <AlertTitle>{eventOnlyHint.title}</AlertTitle>
+          <AlertDescription>{eventOnlyHint.description}</AlertDescription>
         </Alert>
       ) : null}
 
@@ -562,7 +574,7 @@ export default function DebugPage() {
 
       <div
         className={
-          isCustomChannel || isEventOnlyChannel ? "hidden" : "grid gap-6 lg:grid-cols-2"
+          isCustomChannel || eventOnlyHint ? "hidden" : "grid gap-6 lg:grid-cols-2"
         }
       >
         {/* 左侧：参数表单 */}
