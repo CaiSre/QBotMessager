@@ -630,6 +630,26 @@ pub mod bots {
         .await
     }
 
+    /// 按主键查询并加行锁（`FOR UPDATE`）。
+    ///
+    /// 用于「读出整列后在内存合并再整列写回」的更新：行锁让同一行的并发事务
+    /// 串行化，后进入的事务读到的是前一个事务已提交的列值。
+    pub async fn find_by_id_for_update<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<BotProfile>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, BotProfile>(
+            "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, default_openids, \
+             default_group_openid, enabled, created_at FROM bot_profiles WHERE id = ? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
     /// 按主键查询启用的机器人配置（Webhook 用）。
     pub async fn find_enabled_by_id<'e, E>(
         executor: E,
