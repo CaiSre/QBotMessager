@@ -23,6 +23,7 @@ use crate::state::AppState;
 pub mod admin;
 pub mod auth;
 pub mod health;
+pub mod qqbot;
 pub mod webhook;
 
 /// 注册全部 API 路由。
@@ -31,6 +32,7 @@ pub fn configure(cfg: &mut actix_web::web::ServiceConfig) {
     auth::configure(cfg);
     admin::configure(cfg);
     webhook::configure(cfg);
+    qqbot::configure(cfg);
 }
 
 /// 路由层已验证的会话用户；由鉴权中间件写入请求扩展。

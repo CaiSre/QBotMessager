@@ -45,6 +45,7 @@ use crate::error::AppError;
 use crate::plugins::{self, HookPlugin};
 use crate::services::audit::{self, AuditEntry};
 use crate::services::qq;
+use crate::services::qq_bind;
 use crate::services::runtime_settings::{
     self, RuntimeSettings, SettingKind, SettingSource, SettingValue,
 };
@@ -85,6 +86,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                 web::resource("/{bot_id}")
                     .route(web::patch().to(patch_bot))
                     .route(web::delete().to(delete_bot)),
+            )
+            .service(web::resource("/{bot_id}/bind-codes").route(web::post().to(create_bind_code)))
+            .service(
+                web::resource("/{bot_id}/bind-codes/{code}").route(web::get().to(get_bind_code)),
             ),
     )
     .service(
@@ -975,6 +980,116 @@ async fn delete_bot(
     tx.commit().await?;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
+}
+
+/// `POST /api/bot-profiles/{bot_id}/bind-codes`
+///
+/// 生成一次性绑定码，并向 QQ 换取带 `callback_data` 的分享链接。二维码由
+/// 前端渲染；后端只返回官方链接，避免把任意 URL 当作可扫码内容。
+async fn create_bind_code(
+    actor: AuthUser,
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<i64>,
+) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
+    let bot = owned_bot(&state, &actor, path.into_inner()).await?;
+    let now = Utc::now().naive_utc();
+    let expires_at = now + ChronoDuration::seconds(qq_bind::BIND_CODE_TTL_SECONDS);
+    let secret = decrypt_bot_secret(&bot.qq_app_secret, state.config.app_secret_key.as_deref())?;
+
+    // 清理该机器人的过期会话，控制表规模。
+    queries::qq_bind::delete_expired_for_bot(&state.pool, bot.id, now).await?;
+
+    let mut session_id = None;
+    let mut code = String::new();
+    for _ in 0..3 {
+        let candidate = qq_bind::generate_code();
+        match queries::qq_bind::insert(
+            &state.pool,
+            &queries::qq_bind::NewBindSession {
+                code: &candidate,
+                bot_profile_id: bot.id,
+                created_by: actor.id,
+                created_at: now,
+                expires_at,
+            },
+        )
+        .await
+        {
+            Ok(id) => {
+                code = candidate;
+                session_id = Some(id);
+                break;
+            }
+            Err(err) if is_duplicate(&err) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let Some(session_id) = session_id else {
+        return Err(AppError::Internal("生成绑定码失败，请重试".to_string()));
+    };
+
+    let key = qq::account_key(&bot.qq_host, &bot.qq_appid);
+    let url = match state
+        .qq
+        .generate_url_link(&key, &bot.qq_host, &bot.qq_appid, &secret, &code)
+        .await
+    {
+        Ok(url) => url,
+        Err(err) => {
+            // 链接没生成成功时不能留下可被回调消费的会话。
+            let _ = queries::qq_bind::delete_by_id(&state.pool, session_id).await;
+            return Err(AppError::ExternalService(err.message));
+        }
+    };
+
+    audit::record_audit(
+        &state.pool,
+        AuditEntry {
+            actor_user_id: Some(actor.id),
+            action: "bot.bind_code",
+            target_type: Some("bot_profile"),
+            target_id: Some(bot.id.to_string()),
+            detail: Some(json!({"expires_at": expires_at})),
+            ip: state.client_ip(&req).as_deref(),
+        },
+    )
+    .await?;
+
+    Ok(HttpResponse::Ok().json(json!({
+        "code": code,
+        "url": url,
+        "expires_at": expires_at,
+    })))
+}
+
+/// `GET /api/bot-profiles/{bot_id}/bind-codes/{code}`
+async fn get_bind_code(
+    actor: AuthUser,
+    state: web::Data<AppState>,
+    path: web::Path<(i64, String)>,
+) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
+    let (bot_id, code) = path.into_inner();
+    let bot = owned_bot(&state, &actor, bot_id).await?;
+    let now = Utc::now().naive_utc();
+    let Some(status) = qq_bind::binding_status(&state.pool, bot.id, &code, now).await? else {
+        return Err(AppError::not_found("绑定码不存在或已失效"));
+    };
+    Ok(HttpResponse::Ok().json(status))
+}
+
+/// 唯一键冲突（绑定码碰撞）返回 true。
+fn is_duplicate(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(|error| error.is_unique_violation())
+}
+
+/// 还原机器人 AppSecret 明文；未配置加密主密钥时与入库逻辑一致地按明文处理。
+fn decrypt_bot_secret(stored: &str, key: Option<&str>) -> Result<String, AppError> {
+    crate::crypto::decrypt_secret(stored, key)
+        .map_err(|err| AppError::Internal(format!("机器人 AppSecret 解密失败：{err}")))
 }
 
 // ------------------------------------------------------------------------- 通道

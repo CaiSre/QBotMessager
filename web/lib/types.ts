@@ -62,6 +62,20 @@ export interface BotProfile {
   enabled: boolean;
 }
 
+/** 扫码绑定码；`url` 为 QQ 官方分享链接，`code` 同时用于单聊兜底。 */
+export interface QqBindCode {
+  code: string;
+  url: string;
+  expires_at: string;
+}
+
+/** 扫码绑定状态；`openid` 仅在 `bound` 时有值。 */
+export interface QqBindStatus {
+  status: "pending" | "bound" | "expired";
+  openid: string | null;
+  expires_at: string;
+}
+
 export interface Channel {
   id: number;
   owner_user_id: number;

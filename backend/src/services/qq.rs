@@ -449,6 +449,80 @@ impl QqClient {
             return Err(QqError::new(code, message, retryable));
         }
     }
+
+    /// 生成机器人分享链接（`POST /v2/generate_url_link`）。
+    ///
+    /// `callback_data` 会经 `FRIEND_ADD` 的 `scene_param` 原样回传，用于把扫码
+    /// 用户与发起绑定的机器人、管理员关联起来。返回值必须是 qq.com 域名的
+    /// HTTPS 链接，避免把平台异常响应渲染成可扫码的任意地址。
+    pub async fn generate_url_link(
+        &self,
+        key: &str,
+        host: &str,
+        app_id: &str,
+        app_secret: &str,
+        callback_data: &str,
+    ) -> Result<String, QqError> {
+        let mut token_refreshed = false;
+        loop {
+            let token = self.get_access_token(key, host, app_id, app_secret).await?;
+            let response = self
+                .client
+                .post(format!("{host}/v2/generate_url_link"))
+                .header(reqwest::header::AUTHORIZATION, format!("QQBot {token}"))
+                .json(&serde_json::json!({ "callback_data": callback_data }))
+                .send()
+                .await
+                .map_err(|err| {
+                    QqError::new("network", format!("生成分享链接网络错误：{err}"), true)
+                })?;
+
+            let status = response.status();
+            if status.as_u16() == 401 && !token_refreshed {
+                token_refreshed = true;
+                self.invalidate_if_current(key, app_secret, &token);
+                continue;
+            }
+            if status.as_u16() != 200 {
+                let body = safe_json(response).await;
+                let code =
+                    extract_code(&body).unwrap_or_else(|| format!("http_{}", status.as_u16()));
+                let message =
+                    extract_message(&body).unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                return Err(QqError::new(code, message, status.is_server_error()));
+            }
+
+            let body = safe_json(response).await;
+            let url = body
+                .get("data")
+                .and_then(|data| data.get("url"))
+                .and_then(Value::as_str)
+                .filter(|url| is_safe_share_url(url))
+                .ok_or_else(|| {
+                    QqError::new(
+                        "invalid_share_url",
+                        "生成分享链接失败：响应中的链接不是 qq.com 地址",
+                        false,
+                    )
+                })?;
+            return Ok(url.to_string());
+        }
+    }
+}
+
+/// 分享链接是否安全：必须是 HTTPS 且域名属于 qq.com。
+pub fn is_safe_share_url(value: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "qq.com" || host.ends_with(".qq.com")
 }
 
 /// `expires_in` 秒数；缺失、为零或非法时回退 7200，超过一天时按一天封顶。
@@ -751,5 +825,22 @@ mod tests {
         // 去重视为成功、超频可重试的错误码字符串与平台返回一致
         assert_eq!(ERR_DUPLICATE.to_string(), "40054005");
         assert_eq!(ERR_RATE_LIMIT.to_string(), "40034100");
+    }
+
+    #[test]
+    fn share_url_must_be_https_qq_domain() {
+        assert!(is_safe_share_url(
+            "https://qun.qq.com/qunpro/robot/qunshare?robot_appid=1&robot_uin=2&data=x"
+        ));
+        assert!(is_safe_share_url("https://bot.q.qq.com/share"));
+        for invalid in [
+            "http://qun.qq.com/qunpro/robot/qunshare",
+            "https://qq.com.evil.test/share",
+            "https://evil.test/?next=qun.qq.com",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            assert!(!is_safe_share_url(invalid), "{invalid}");
+        }
     }
 }

@@ -63,10 +63,12 @@ jobs:
             CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
             CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
             CREATE DATABASE IF NOT EXISTS qbot_test_retention CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS qbot_test_qqbot CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
             GRANT ALL PRIVILEGES ON qbot_test_admin.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_webhook.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_bootstrap.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_retention.* TO 'qbotmessager'@'%';
+            GRANT ALL PRIVILEGES ON qbot_test_qqbot.* TO 'qbotmessager'@'%';
             FLUSH PRIVILEGES;"
 
       - name: Set up Rust
@@ -121,6 +123,11 @@ jobs:
         env:
           MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_retention
         run: cargo test --test retention_it --all-features --locked
+      - name: Rust test (qqbot)
+        working-directory: backend
+        env:
+          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_qqbot
+        run: cargo test --test qqbot_it --all-features --locked
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -173,10 +180,12 @@ jobs:
             CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
             CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
             CREATE DATABASE IF NOT EXISTS qbot_test_retention CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE DATABASE IF NOT EXISTS qbot_test_qqbot CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
             GRANT ALL PRIVILEGES ON qbot_test_admin.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_webhook.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_bootstrap.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_retention.* TO 'qbotmessager'@'%';
+            GRANT ALL PRIVILEGES ON qbot_test_qqbot.* TO 'qbotmessager'@'%';
             FLUSH PRIVILEGES;"
 
       - name: Set up Rust
@@ -219,6 +228,11 @@ jobs:
         env:
           MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_retention
         run: cargo test --test retention_it --all-features --locked
+      - name: Rust test (qqbot)
+        working-directory: backend
+        env:
+          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_qqbot
+        run: cargo test --test qqbot_it --all-features --locked
 
   build:
     needs: [test-mysql, test-mariadb]

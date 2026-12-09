@@ -14,6 +14,10 @@ pub const ROLES: [&str; 2] = [ROLE_SUPER_ADMIN, ROLE_USER];
 pub const STATUS_ACTIVE: &str = "active";
 pub const STATUS_DISABLED: &str = "disabled";
 
+/// 扫码绑定会话状态。
+pub const BIND_STATUS_PENDING: &str = "pending";
+pub const BIND_STATUS_BOUND: &str = "bound";
+
 /// 账号。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct User {
@@ -154,6 +158,27 @@ pub struct BotProfile {
     pub enabled: bool,
     /// 创建时间。
     pub created_at: NaiveDateTime,
+}
+
+/// 用户 openid 扫码绑定会话。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct QqBindSession {
+    /// 主键。
+    pub id: i64,
+    /// 一次性绑定码（同时作为分享链接的 `callback_data`）。
+    pub code: String,
+    /// 发起绑定的机器人配置。
+    pub bot_profile_id: i64,
+    /// 发起绑定的用户。
+    pub created_by: i64,
+    /// `pending` / `bound`。
+    pub status: String,
+    /// 绑定完成后的用户 openid。
+    pub bound_openid: Option<String>,
+    /// 创建时间。
+    pub created_at: NaiveDateTime,
+    /// 过期时间。
+    pub expires_at: NaiveDateTime,
 }
 
 /// 钩子类型接入通道；webhook_token_hash 用于反查所属机器人。

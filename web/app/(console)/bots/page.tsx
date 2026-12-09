@@ -11,6 +11,7 @@ import {
   type ChannelResultState,
 } from "@/components/bots/channel-result-dialog";
 import { ChannelsCard } from "@/components/bots/channels-card";
+import { QrBindDialog } from "@/components/bots/qr-bind-dialog";
 import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
@@ -28,6 +29,7 @@ export default function BotsPage() {
 
   const [botOpen, setBotOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<BotProfile | null>(null);
+  const [bindingBot, setBindingBot] = useState<BotProfile | null>(null);
 
   const [channelOpen, setChannelOpen] = useState(false);
   const [channelResult, setChannelResult] = useState<ChannelResultState | null>(null);
@@ -137,6 +139,7 @@ export default function BotsPage() {
           superAdmin={superAdmin}
           onCreate={openCreateBot}
           onEdit={openEditBot}
+          onBind={setBindingBot}
           onToggle={(bot) => void toggleBot(bot)}
           onDelete={confirmDeleteBot}
         />
@@ -173,6 +176,17 @@ export default function BotsPage() {
           await bots.reload();
         }}
         onError={setError}
+      />
+
+      <QrBindDialog
+        open={bindingBot !== null}
+        bot={bindingBot}
+        onOpenChange={(open) => {
+          if (!open) setBindingBot(null);
+        }}
+        onBound={async () => {
+          await bots.reload();
+        }}
       />
 
       <ChannelDialog
