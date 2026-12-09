@@ -12,6 +12,7 @@ pub mod http;
 pub mod mail;
 pub mod push;
 pub mod qq;
+pub mod qq_bind;
 pub mod queue;
 pub mod retention;
 pub mod runtime_settings;

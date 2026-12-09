@@ -27,6 +27,7 @@ export function BotsCard({
   superAdmin,
   onCreate,
   onEdit,
+  onBind,
   onToggle,
   onDelete,
 }: {
@@ -35,6 +36,7 @@ export function BotsCard({
   superAdmin: boolean;
   onCreate: () => void;
   onEdit: (bot: BotProfile) => void;
+  onBind: (bot: BotProfile) => void;
   onToggle: (bot: BotProfile) => void;
   onDelete: (bot: BotProfile) => void;
 }) {
@@ -110,6 +112,9 @@ export function BotsCard({
                     <div className="flex gap-1">
                       <Button size="sm" variant="ghost" onClick={() => onEdit(bot)}>
                         编辑
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => onBind(bot)}>
+                        扫码绑定
                       </Button>
                       <Button size="sm" variant="ghost" onClick={() => onToggle(bot)}>
                         {bot.enabled ? "停用" : "启用"}

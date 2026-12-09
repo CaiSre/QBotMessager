@@ -452,6 +452,143 @@ pub mod invites {
     }
 }
 
+/// 用户 openid 扫码绑定会话。
+pub mod qq_bind {
+    use super::*;
+    use crate::db::models::{BIND_STATUS_BOUND, BIND_STATUS_PENDING, QqBindSession};
+
+    /// 新建绑定会话的插入参数。
+    #[derive(Debug, Clone)]
+    pub struct NewBindSession<'a> {
+        /// 一次性绑定码。
+        pub code: &'a str,
+        /// 机器人配置。
+        pub bot_profile_id: i64,
+        /// 发起绑定的用户。
+        pub created_by: i64,
+        /// 创建时间。
+        pub created_at: NaiveDateTime,
+        /// 过期时间。
+        pub expires_at: NaiveDateTime,
+    }
+
+    /// 插入绑定会话，返回自增主键。
+    pub async fn insert<'e, E>(
+        executor: E,
+        session: &NewBindSession<'_>,
+    ) -> Result<i64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "INSERT INTO qq_bind_sessions \
+             (code, bot_profile_id, created_by, status, created_at, expires_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(session.code)
+        .bind(session.bot_profile_id)
+        .bind(session.created_by)
+        .bind(BIND_STATUS_PENDING)
+        .bind(session.created_at)
+        .bind(session.expires_at)
+        .execute(executor)
+        .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    /// 按绑定码查询会话。
+    pub async fn find_by_code<'e, E>(
+        executor: E,
+        code: &str,
+    ) -> Result<Option<QqBindSession>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, QqBindSession>(
+            "SELECT id, code, bot_profile_id, created_by, status, bound_openid, \
+             created_at, expires_at FROM qq_bind_sessions WHERE code = ?",
+        )
+        .bind(code)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按机器人与绑定码查询会话（管理台轮询，同时校验归属）。
+    pub async fn find_for_bot<'e, E>(
+        executor: E,
+        bot_profile_id: i64,
+        code: &str,
+    ) -> Result<Option<QqBindSession>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, QqBindSession>(
+            "SELECT id, code, bot_profile_id, created_by, status, bound_openid, \
+             created_at, expires_at FROM qq_bind_sessions \
+             WHERE bot_profile_id = ? AND code = ?",
+        )
+        .bind(bot_profile_id)
+        .bind(code)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 标记绑定完成；仅当会话仍为 `pending` 且未过期时生效。
+    pub async fn mark_bound<'e, E>(
+        executor: E,
+        id: i64,
+        openid: &str,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE qq_bind_sessions SET status = ?, bound_openid = ? \
+             WHERE id = ? AND status = ? AND expires_at > ?",
+        )
+        .bind(BIND_STATUS_BOUND)
+        .bind(openid)
+        .bind(id)
+        .bind(BIND_STATUS_PENDING)
+        .bind(now)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 删除指定会话（分享链接生成失败时回滚）。
+    pub async fn delete_by_id<'e, E>(executor: E, id: i64) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query("DELETE FROM qq_bind_sessions WHERE id = ?")
+            .bind(id)
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 清理指定机器人的过期会话，避免每次扫码都留下长期残留行。
+    pub async fn delete_expired_for_bot<'e, E>(
+        executor: E,
+        bot_profile_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "DELETE FROM qq_bind_sessions WHERE bot_profile_id = ? AND expires_at <= ?",
+        )
+        .bind(bot_profile_id)
+        .bind(now)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+}
+
 /// 机器人配置。
 pub mod bots {
     use super::*;
@@ -508,6 +645,27 @@ pub mod bots {
         )
         .bind(id)
         .fetch_optional(executor)
+        .await
+    }
+
+    /// 按 AppID 查询机器人配置（QQ 回调按 `X-Bot-Appid` 路由）。
+    ///
+    /// 正常情况下同一个 AppID 只属于一个用户；保留多条并限制数量，是为了兼容
+    /// 历史数据里不同用户绑定同一 AppID 的极端情况，验签时逐条尝试。
+    pub async fn find_by_appid<'e, E>(
+        executor: E,
+        app_id: &str,
+    ) -> Result<Vec<BotProfile>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, BotProfile>(
+            "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, default_openids, \
+             default_group_openid, enabled, created_at FROM bot_profiles \
+             WHERE qq_appid = ? ORDER BY id LIMIT 8",
+        )
+        .bind(app_id)
+        .fetch_all(executor)
         .await
     }
 
@@ -607,6 +765,23 @@ pub mod bots {
         .execute(executor)
         .await?;
         Ok(result.last_insert_id() as i64)
+    }
+
+    /// 更新机器人的默认用户 openid 列表。
+    pub async fn update_default_openids<'e, E>(
+        executor: E,
+        id: i64,
+        default_openids: &Value,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query("UPDATE bot_profiles SET default_openids = ? WHERE id = ?")
+            .bind(default_openids)
+            .bind(id)
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected())
     }
 
     /// 删除机器人配置。

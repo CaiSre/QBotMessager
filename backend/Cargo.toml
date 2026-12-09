@@ -34,6 +34,8 @@ reqwest = { version = "0.13", default-features = false, features = [
     "charset",
     "http2",
 ] }
+# 复用 rustls 已锁定的 ring：QQ 回调验签使用其中的 Ed25519。
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_cbor_2 = "0.13.0"

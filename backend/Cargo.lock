@@ -2643,6 +2643,7 @@ dependencies = [
  "rand",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_cbor_2",
