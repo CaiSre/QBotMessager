@@ -16,7 +16,7 @@ use sqlx::MySqlPool;
 use crate::db::models::AdminAuditLog;
 use crate::db::queries::{self, DEFAULT_PAGE_SIZE, normalize_pagination};
 use crate::error::AppError;
-use crate::plugins::{self, HookPlugin};
+use crate::plugins;
 
 /// 一条审计记录的入参。
 #[derive(Debug, Clone, Default)]
@@ -178,7 +178,10 @@ struct TargetNames {
 
 impl TargetNames {
     /// 批量解析一页记录涉及的目标名称；每种类型至多查询一次。
-    async fn load(pool: &MySqlPool, rows: &[AdminAuditLog]) -> Result<Self, AppError> {
+    async fn load<'a>(
+        pool: &MySqlPool,
+        rows: impl Iterator<Item = &'a AdminAuditLog>,
+    ) -> Result<Self, AppError> {
         let mut user_ids = Vec::new();
         let mut bot_ids = Vec::new();
         let mut channel_ids = Vec::new();
@@ -305,7 +308,7 @@ fn parse_id(target_id: &str) -> Option<i64> {
 }
 
 /// 排序去重，避免批量查询重复绑定同一参数。
-fn sorted_unique<T: Ord>(items: &mut [T]) {
+fn sorted_unique<T: Ord>(items: &mut Vec<T>) {
     items.sort_unstable();
     items.dedup();
 }
