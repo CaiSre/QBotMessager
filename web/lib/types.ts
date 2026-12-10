@@ -275,9 +275,13 @@ export interface Stats {
 export interface AuditLog {
   id: number;
   actor_user_id: number | null;
+  /** 操作者用户名；系统操作为 null。 */
+  actor_name: string | null;
   action: string;
   target_type: string | null;
   target_id: string | null;
+  /** 目标的可读描述，例如「机器人 MyBot（#3）」。 */
+  target_label: string;
   detail: unknown;
   ip: string | null;
   created_at: string;
