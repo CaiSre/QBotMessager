@@ -1533,6 +1533,8 @@ pub mod oauth {
 
 /// 后台审计日志。
 pub mod audit {
+    use std::collections::HashMap;
+
     use super::*;
 
     /// 一条审计记录的插入参数。
@@ -1598,34 +1600,34 @@ pub mod audit {
     fn push_filters(qb: &mut QueryBuilder<MySql>, filter: &AuditFilter<'_>) {
         qb.push(" WHERE 1 = 1");
         if let Some(action) = filter.action {
-            qb.push(" AND action = ").push_bind(action);
+            qb.push(" AND l.action = ").push_bind(action);
         }
         if let Some(actor_user_id) = filter.actor_user_id {
-            qb.push(" AND actor_user_id = ").push_bind(actor_user_id);
+            qb.push(" AND l.actor_user_id = ").push_bind(actor_user_id);
         }
         if let Some(target_type) = filter.target_type {
-            qb.push(" AND target_type = ").push_bind(target_type);
+            qb.push(" AND l.target_type = ").push_bind(target_type);
         }
         if let Some(target_id) = filter.target_id {
-            qb.push(" AND target_id = ").push_bind(target_id);
+            qb.push(" AND l.target_id = ").push_bind(target_id);
         }
         if let Some(keyword) = filter.keyword {
             let pattern = like_contains(keyword);
-            qb.push(" AND (action LIKE ")
+            qb.push(" AND (l.action LIKE ")
                 .push_bind(pattern.clone())
-                .push(" OR target_type LIKE ")
+                .push(" OR l.target_type LIKE ")
                 .push_bind(pattern.clone())
-                .push(" OR target_id LIKE ")
+                .push(" OR l.target_id LIKE ")
                 .push_bind(pattern.clone())
-                .push(" OR ip LIKE ")
+                .push(" OR l.ip LIKE ")
                 .push_bind(pattern)
                 .push(")");
         }
         if let Some(since) = filter.since {
-            qb.push(" AND created_at >= ").push_bind(since);
+            qb.push(" AND l.created_at >= ").push_bind(since);
         }
         if let Some(until) = filter.until {
-            qb.push(" AND created_at < ").push_bind(until);
+            qb.push(" AND l.created_at < ").push_bind(until);
         }
     }
 
@@ -1635,33 +1637,178 @@ pub mod audit {
         E: Executor<'e, Database = MySql>,
     {
         let mut qb =
-            QueryBuilder::<MySql>::new("SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs");
+            QueryBuilder::<MySql>::new("SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs l");
         push_filters(&mut qb, filter);
         qb.build_query_scalar::<i64>().fetch_one(executor).await
     }
 
-    /// 分页查询审计记录（按 id 倒序）。
+    /// 分页查询审计记录与操作者用户名（按 id 倒序）。
+    ///
+    /// 操作者为系统时用户名为 `None`；用户名为空的账号回退到邮箱。
     pub async fn list<'e, E>(
         executor: E,
         filter: &AuditFilter<'_>,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<AdminAuditLog>, sqlx::Error>
+    ) -> Result<Vec<(AdminAuditLog, Option<String>)>, sqlx::Error>
     where
         E: Executor<'e, Database = MySql>,
     {
         let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT id, actor_user_id, action, target_type, target_id, detail, ip, created_at \
-             FROM admin_audit_logs",
+            "SELECT l.id, l.actor_user_id, l.action, l.target_type, l.target_id, l.detail, l.ip, \
+             l.created_at, COALESCE(NULLIF(u.name, ''), u.email) AS actor_name \
+             FROM admin_audit_logs l LEFT JOIN users u ON u.id = l.actor_user_id",
         );
         push_filters(&mut qb, filter);
-        qb.push(" ORDER BY id DESC LIMIT ")
+        qb.push(" ORDER BY l.id DESC LIMIT ")
             .push_bind(limit)
             .push(" OFFSET ")
             .push_bind(offset);
-        qb.build_query_as::<AdminAuditLog>()
-            .fetch_all(executor)
-            .await
+        let rows = qb.build().fetch_all(executor).await?;
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let log = AdminAuditLog::from_row(&row)?;
+            let actor_name: Option<String> = row.try_get("actor_name")?;
+            result.push((log, actor_name));
+        }
+        Ok(result)
+    }
+
+    /// 批量取用户显示名（用户名为空时回退邮箱），供目标描述使用。
+    pub async fn user_names<'e, E>(
+        executor: E,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, String>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb = QueryBuilder::<MySql>::new(
+            "SELECT id, COALESCE(NULLIF(name, ''), email) AS label FROM users WHERE id IN (",
+        );
+        let mut separated = qb.separated(", ");
+        for id in ids {
+            separated.push_bind(id);
+        }
+        qb.push(")");
+        let rows = qb.build().fetch_all(executor).await?;
+        let mut result = HashMap::with_capacity(rows.len());
+        for row in rows {
+            result.insert(row.try_get("id")?, row.try_get("label")?);
+        }
+        Ok(result)
+    }
+
+    /// 批量取机器人名称。
+    pub async fn bot_names<'e, E>(
+        executor: E,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, String>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb =
+            QueryBuilder::<MySql>::new("SELECT id, name AS label FROM bot_profiles WHERE id IN (");
+        let mut separated = qb.separated(", ");
+        for id in ids {
+            separated.push_bind(id);
+        }
+        qb.push(")");
+        let rows = qb.build().fetch_all(executor).await?;
+        let mut result = HashMap::with_capacity(rows.len());
+        for row in rows {
+            result.insert(row.try_get("id")?, row.try_get("label")?);
+        }
+        Ok(result)
+    }
+
+    /// 批量取通道的接入平台与所属机器人 ID。
+    pub async fn channel_refs<'e, E>(
+        executor: E,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, (String, i64)>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb = QueryBuilder::<MySql>::new(
+            "SELECT id, hook_type, bot_profile_id FROM channels WHERE id IN (",
+        );
+        let mut separated = qb.separated(", ");
+        for id in ids {
+            separated.push_bind(id);
+        }
+        qb.push(")");
+        let rows = qb.build().fetch_all(executor).await?;
+        let mut result = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let hook_type: String = row.try_get("hook_type")?;
+            let bot_profile_id: i64 = row.try_get("bot_profile_id")?;
+            result.insert(id, (hook_type, bot_profile_id));
+        }
+        Ok(result)
+    }
+
+    /// 批量取自定义插件名称（按 slug）。
+    pub async fn custom_plugin_names<'e, E>(
+        executor: E,
+        slugs: &[&str],
+    ) -> Result<HashMap<String, String>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        if slugs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb = QueryBuilder::<MySql>::new(
+            "SELECT slug, name AS label FROM custom_plugins WHERE slug IN (",
+        );
+        let mut separated = qb.separated(", ");
+        for slug in slugs {
+            separated.push_bind(slug);
+        }
+        qb.push(")");
+        let rows = qb.build().fetch_all(executor).await?;
+        let mut result = HashMap::with_capacity(rows.len());
+        for row in rows {
+            result.insert(row.try_get("slug")?, row.try_get("label")?);
+        }
+        Ok(result)
+    }
+
+    /// 批量取 OAuth 提供方展示名（按 key）。
+    pub async fn oauth_provider_names<'e, E>(
+        executor: E,
+        keys: &[&str],
+    ) -> Result<HashMap<String, String>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb = QueryBuilder::<MySql>::new(
+            "SELECT `key`, display_name AS label FROM oauth_providers WHERE `key` IN (",
+        );
+        let mut separated = qb.separated(", ");
+        for key in keys {
+            separated.push_bind(key);
+        }
+        qb.push(")");
+        let rows = qb.build().fetch_all(executor).await?;
+        let mut result = HashMap::with_capacity(rows.len());
+        for row in rows {
+            result.insert(row.try_get("key")?, row.try_get("label")?);
+        }
+        Ok(result)
     }
 }
 

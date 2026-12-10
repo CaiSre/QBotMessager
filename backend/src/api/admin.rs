@@ -1940,13 +1940,16 @@ async fn list_audit_logs(
     let items: Vec<Value> = page
         .items
         .into_iter()
-        .map(|row| {
+        .map(|view| {
+            let row = view.row;
             json!({
                 "id": row.id,
                 "actor_user_id": row.actor_user_id,
+                "actor_name": view.actor_name,
                 "action": row.action,
                 "target_type": row.target_type,
                 "target_id": row.target_id,
+                "target_label": view.target_label,
                 "detail": row.detail,
                 "ip": row.ip,
                 "created_at": isoformat(row.created_at),
