@@ -160,6 +160,7 @@ async fn setup() -> Fixture {
         worker_shard_indices: vec![0],
         retention: Default::default(),
         trust_proxy: false,
+        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         actix_workers: 2,

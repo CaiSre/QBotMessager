@@ -19,6 +19,8 @@ use crate::services::throttle::{AttemptLimiter, IssueLimiter, LimiterRegistry};
 
 /// `X-Forwarded-For` 请求头。
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
+/// `X-Forwarded-Proto` 请求头。
+const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 
 /// 应用共享状态。
 pub struct AppState {
@@ -97,30 +99,54 @@ impl AppState {
 
     /// 客户端 IP。
     ///
-    /// `TRUST_PROXY=false`（默认）时取直连对端地址，忽略一切转发头
-    /// （等价于旧 `web/proxy.ts` 剥离 `X-Forwarded-*` 的行为）；
-    /// `TRUST_PROXY=true` 时取 `X-Forwarded-For` 最右侧一跳，缺失则退回直连地址。
+    /// 只有直连对端命中 `TRUSTED_PROXIES` 时才读取转发头；
+    /// 外网直连伪造 `X-Forwarded-For` 不会影响来源限流。
     pub fn client_ip(&self, req: &HttpRequest) -> Option<String> {
-        if self.config.trust_proxy
+        let peer = req.peer_addr().map(|addr| addr.ip().to_string());
+        if self.trusted_proxy(req)
             && let Some(raw) = req
                 .headers()
                 .get(X_FORWARDED_FOR)
                 .and_then(|value| value.to_str().ok())
             && let Some(last) = raw.rsplit(',').next()
+            && !last.trim().is_empty()
         {
-            let last = last.trim();
-            if !last.is_empty() {
-                return Some(last.to_string());
-            }
+            return Some(last.trim().to_string());
         }
-        let peer = req.peer_addr().map(|addr| addr.ip().to_string());
-        if !self.config.trust_proxy
+        if self.config.trust_proxy
+            && !self.trusted_proxy(req)
             && let Some(peer) = peer.as_deref()
             && is_private_peer(peer)
         {
-            warn_shared_private_peer(peer);
+            warn_untrusted_private_proxy(peer);
         }
         peer
+    }
+
+    /// 直连对端是否属于可信代理 CIDR。
+    pub fn trusted_proxy(&self, req: &HttpRequest) -> bool {
+        req.peer_addr().is_some_and(|addr| {
+            self.config
+                .trusted_proxies
+                .iter()
+                .any(|cidr| cidr.contains(addr.ip()))
+        })
+    }
+
+    /// 仅从可信代理读取 `X-Forwarded-Proto`，防止外网直连伪造 HTTPS。
+    pub fn forwarded_https(&self, req: &HttpRequest) -> bool {
+        self.trusted_proxy(req)
+            && req
+                .headers()
+                .get(X_FORWARDED_PROTO)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit(',').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+    }
+
+    /// 当前请求应使用的 Cookie `Secure` 属性。
+    pub fn cookie_secure(&self, req: &HttpRequest) -> bool {
+        self.settings().secure_cookies() || self.forwarded_https(req)
     }
 }
 
@@ -143,14 +169,14 @@ fn is_private_peer(ip: &str) -> bool {
 ///
 /// `client_ip` 每个请求都会调用，重复告警会淹没日志；只看地址无法区分「前置反代没开」
 /// 与「内网直连」，所以文案把 `TRUST_PROXY` 和两种可能都点出来。
-fn warn_shared_private_peer(peer: &str) {
+fn warn_untrusted_private_proxy(peer: &str) {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if WARNED.swap(true, Ordering::Relaxed) {
         return;
     }
     tracing::warn!(
-        "请求来自私网地址 {peer} 且 TRUST_PROXY=false：所有客户端会共用同一个来源限流额度。\
-         若前面有反向代理，请设置 TRUST_PROXY=true；若为内网直连可忽略此提示"
+        "请求来自私网地址 {peer}，但不在 TRUSTED_PROXIES：转发头将被忽略。\
+         若前面有反向代理，请把代理 CIDR 加入 TRUSTED_PROXIES；若为内网直连可忽略此提示"
     );
 }
 

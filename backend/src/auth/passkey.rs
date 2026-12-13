@@ -45,7 +45,6 @@ use webauthn_rs_core::proto::{
 use crate::auth::cookies;
 use crate::crypto::hex_lower;
 use crate::error::AppError;
-use crate::services::runtime_settings::RuntimeSettings;
 
 /// challenge Cookie 名基准；实际签发名追加 `_{flow}` 后缀。
 pub const CHALLENGE_COOKIE: &str = "webauthn_challenge";
@@ -437,83 +436,71 @@ pub fn resolve_origin(public_base_url: &str) -> Option<String> {
 }
 
 /// challenge Cookie（名带 flow 后缀，隔离并行流程）。
-pub fn challenge_cookie(
-    settings: &RuntimeSettings,
-    flow: &str,
-    challenge: &str,
-) -> Cookie<'static> {
+pub fn challenge_cookie(secure: bool, flow: &str, challenge: &str) -> Cookie<'static> {
     passkey_cookie(
-        cookies::preferred_name(CHALLENGE_COOKIE, flow, settings),
+        cookies::preferred_name(CHALLENGE_COOKIE, flow, secure),
         challenge.to_string(),
-        settings,
+        secure,
     )
 }
 
 /// 注册用户 Cookie（名带 flow 后缀，隔离并行流程）。
-pub fn user_cookie(settings: &RuntimeSettings, flow: &str, user_id: i64) -> Cookie<'static> {
+pub fn user_cookie(secure: bool, flow: &str, user_id: i64) -> Cookie<'static> {
     passkey_cookie(
-        cookies::preferred_name(USER_COOKIE, flow, settings),
+        cookies::preferred_name(USER_COOKIE, flow, secure),
         user_id.to_string(),
-        settings,
+        secure,
     )
 }
 
 /// ceremony state Cookie（名带 flow 后缀，隔离并行流程）。
-pub fn state_cookie(settings: &RuntimeSettings, flow: &str, state: &str) -> Cookie<'static> {
+pub fn state_cookie(secure: bool, flow: &str, state: &str) -> Cookie<'static> {
     passkey_cookie(
-        cookies::preferred_name(STATE_COOKIE, flow, settings),
+        cookies::preferred_name(STATE_COOKIE, flow, secure),
         state.to_string(),
-        settings,
+        secure,
     )
 }
 
 /// 删除当前 flow 的三个 Passkey 临时 Cookie（属性与签发时保持一致）。
 ///
 /// 其它 flow 的残留 Cookie 不在此清理，依赖 Max-Age 自然过期。
-pub fn clear_passkey_cookies(settings: &RuntimeSettings, flow: &str) -> Vec<Cookie<'static>> {
+pub fn clear_passkey_cookies(secure: bool, flow: &str) -> Vec<Cookie<'static>> {
     [CHALLENGE_COOKIE, USER_COOKIE, STATE_COOKIE]
         .into_iter()
         .flat_map(|base| {
-            cookies::names(base, flow, settings)
+            cookies::names(base, flow, secure)
                 .into_iter()
-                .map(move |name| clear_cookie(name, settings))
+                .map(move |name| clear_cookie(name, secure))
         })
         .collect()
 }
 
 /// 读取当前 flow 的临时 Cookie；只认当前设置下的规范名，不回退旧名。
-pub fn read_cookie(
-    req: &actix_web::HttpRequest,
-    base: &str,
-    flow: &str,
-    settings: &RuntimeSettings,
-) -> String {
-    cookies::read(req, base, flow, settings)
+pub fn read_cookie(req: &actix_web::HttpRequest, base: &str, flow: &str, secure: bool) -> String {
+    cookies::read(req, base, flow, secure)
 }
 
 /// 构造删除指定 Cookie 的指令。
 ///
 /// 名放宽为动态 Cookie 名（flow 后缀拼接结果由调用方传入）。
-pub fn clear_cookie(
-    name: impl Into<Cow<'static, str>>,
-    settings: &RuntimeSettings,
-) -> Cookie<'static> {
+pub fn clear_cookie(name: impl Into<Cow<'static, str>>, secure: bool) -> Cookie<'static> {
     Cookie::build(name, String::new())
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(CookieDuration::seconds(0))
-        .secure(settings.secure_cookies())
+        .secure(secure)
         .finish()
 }
 
-fn passkey_cookie(name: String, value: String, settings: &RuntimeSettings) -> Cookie<'static> {
+fn passkey_cookie(name: String, value: String, secure: bool) -> Cookie<'static> {
     Cookie::build(name, value)
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(CookieDuration::seconds(COOKIE_MAX_AGE_SECONDS))
-        .secure(settings.secure_cookies())
+        .secure(secure)
         .finish()
 }
 

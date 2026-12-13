@@ -111,7 +111,7 @@ async fn receive(
                 meta.path_hint.as_deref().unwrap_or("缺少 webhook token"),
             ));
         }
-    } else if path_token.is_some() {
+    } else if path_token.is_some() && !plugin.accepts_path_token() {
         return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "该插件不接受路径凭据"));
     }
 
@@ -180,6 +180,7 @@ async fn receive(
         req,
         raw: &raw,
         channel: &channel,
+        path_token,
         settings: &settings,
         secret_key: state.config.app_secret_key.as_deref(),
     };

@@ -21,7 +21,6 @@ use crate::auth::cookies;
 use crate::config::Config;
 use crate::db::models::{Session, User};
 use crate::error::AppError;
-use crate::services::runtime_settings::RuntimeSettings;
 
 /// token 的随机字节数。
 pub const TOKEN_BYTES: usize = 32;
@@ -56,8 +55,8 @@ pub fn step_up_valid(verified_at: Option<NaiveDateTime>, now: NaiveDateTime) -> 
 ///
 /// HTTPS 使用 `__Host-` 前缀，浏览器会强制该 Cookie 必须 `Secure`、`Path=/`
 /// 且不带 `Domain`，降低子域覆盖风险。
-pub fn session_cookie_name(config: &Config, settings: &RuntimeSettings) -> String {
-    if settings.secure_cookies() && !config.cookie_name.starts_with(cookies::HOST_PREFIX) {
+pub fn session_cookie_name(config: &Config, secure: bool) -> String {
+    if secure && !config.cookie_name.starts_with(cookies::HOST_PREFIX) {
         format!("{}{}", cookies::HOST_PREFIX, config.cookie_name)
     } else {
         config.cookie_name.clone()
@@ -68,8 +67,8 @@ pub fn session_cookie_name(config: &Config, settings: &RuntimeSettings) -> Strin
 ///
 /// 覆盖开启/关闭 HTTPS 前后的旧 Cookie：登出时两者都清理，避免残留；
 /// 读取只认签发时的规范名（见 [`read_session_token`]）。
-pub fn session_cookie_names(config: &Config, settings: &RuntimeSettings) -> Vec<String> {
-    let primary = session_cookie_name(config, settings);
+pub fn session_cookie_names(config: &Config, secure: bool) -> Vec<String> {
+    let primary = session_cookie_name(config, secure);
     if primary == config.cookie_name {
         vec![primary]
     } else {
@@ -78,14 +77,10 @@ pub fn session_cookie_names(config: &Config, settings: &RuntimeSettings) -> Vec<
 }
 
 /// 从请求中读取会话 token；没有 Cookie 时返回空串。
-pub fn read_session_token(
-    req: &HttpRequest,
-    config: &Config,
-    settings: &RuntimeSettings,
-) -> String {
+pub fn read_session_token(req: &HttpRequest, config: &Config, secure: bool) -> String {
     // 只读规范名：HTTPS 下即 `__Host-` 名。旧无前缀名仍会被清理，但不再参与认证，
     // 否则同站子域可投毒旧名，绕过 `__Host-` 的 Secure/Path/无 Domain 约束。
-    req.cookie(&session_cookie_name(config, settings))
+    req.cookie(&session_cookie_name(config, secure))
         .map(|cookie| cookie.value().to_string())
         .unwrap_or_default()
 }
@@ -93,42 +88,42 @@ pub fn read_session_token(
 /// 构造会话 Cookie。
 pub fn session_cookie(
     config: &Config,
-    settings: &RuntimeSettings,
     token: &str,
     ttl_hours: i64,
+    secure: bool,
 ) -> Cookie<'static> {
-    Cookie::build(session_cookie_name(config, settings), token.to_string())
+    Cookie::build(session_cookie_name(config, secure), token.to_string())
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(CookieDuration::seconds(ttl_hours.saturating_mul(3600)))
-        .secure(settings.secure_cookies())
+        .secure(secure)
         .finish()
 }
 
 /// 构造删除当前会话 Cookie 的指令（过期时间设为 0，属性与签发时保持一致）。
-pub fn clear_session_cookie(config: &Config, settings: &RuntimeSettings) -> Cookie<'static> {
-    clear_cookie_named(session_cookie_name(config, settings), settings)
+pub fn clear_session_cookie(config: &Config, secure: bool) -> Cookie<'static> {
+    clear_cookie_named(session_cookie_name(config, secure), secure)
 }
 
 /// 删除当前与旧命名的会话 Cookie。
 ///
 /// 从 HTTP 切到 HTTPS（或反向）后，浏览器里可能同时存在 `sid` 与 `__Host-sid`；
 /// 退出登录必须都清掉，避免遗留 Cookie 继续被服务端接受。
-pub fn clear_session_cookies(config: &Config, settings: &RuntimeSettings) -> Vec<Cookie<'static>> {
-    session_cookie_names(config, settings)
+pub fn clear_session_cookies(config: &Config, secure: bool) -> Vec<Cookie<'static>> {
+    session_cookie_names(config, secure)
         .into_iter()
-        .map(|name| clear_cookie_named(name, settings))
+        .map(|name| clear_cookie_named(name, secure))
         .collect()
 }
 
-fn clear_cookie_named(name: String, settings: &RuntimeSettings) -> Cookie<'static> {
+fn clear_cookie_named(name: String, secure: bool) -> Cookie<'static> {
     Cookie::build(name, String::new())
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(CookieDuration::seconds(0))
-        .secure(settings.secure_cookies())
+        .secure(secure)
         .finish()
 }
 
@@ -361,38 +356,29 @@ mod tests {
             worker_shard_indices: vec![0],
             retention: Default::default(),
             trust_proxy: false,
+            trusted_proxies: Vec::new(),
             static_dir: std::path::PathBuf::new(),
             http_port: 3000,
             actix_workers: 1,
         }
     }
 
-    fn settings(values: serde_json::Value) -> RuntimeSettings {
-        let mut settings = RuntimeSettings::new(None);
-        let object = values.as_object().unwrap();
-        let values = settings.validate(object).unwrap();
-        settings.apply(&values);
-        settings
-    }
-
     #[test]
     fn secure_session_cookie_uses_host_prefix() {
         let config = config();
-        let plain = settings(serde_json::json!({}));
-        let secure = settings(serde_json::json!({"cookie_secure": true}));
-        assert_eq!(session_cookie_name(&config, &plain), "sid");
-        assert_eq!(session_cookie_name(&config, &secure), "__Host-sid");
+        assert_eq!(session_cookie_name(&config, false), "sid");
+        assert_eq!(session_cookie_name(&config, true), "__Host-sid");
         assert_eq!(
-            session_cookie_names(&config, &secure),
+            session_cookie_names(&config, true),
             vec!["__Host-sid".to_string(), "sid".to_string()]
         );
-        let cookie = session_cookie(&config, &secure, "token", 1);
+        let cookie = session_cookie(&config, "token", 1, true);
         assert_eq!(cookie.name(), "__Host-sid");
         assert_eq!(cookie.path(), Some("/"));
         assert!(cookie.secure().unwrap_or(false));
         assert!(cookie.http_only().unwrap_or(false));
-        assert_eq!(clear_session_cookie(&config, &secure).name(), "__Host-sid");
-        let cleared: Vec<String> = clear_session_cookies(&config, &secure)
+        assert_eq!(clear_session_cookie(&config, true).name(), "__Host-sid");
+        let cleared: Vec<String> = clear_session_cookies(&config, true)
             .into_iter()
             .map(|cookie| cookie.name().to_string())
             .collect();

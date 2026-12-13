@@ -5,8 +5,6 @@
 
 use actix_web::HttpRequest;
 
-use crate::services::runtime_settings::RuntimeSettings;
-
 /// `__Host-` Cookie 前缀。
 pub const HOST_PREFIX: &str = "__Host-";
 
@@ -23,9 +21,9 @@ pub fn plain_name(base: &str, flow: &str) -> String {
 ///
 /// 只用于清理；读取只用 [`preferred_name`]，避免子域投毒的无前缀 Cookie
 /// 被当作认证凭据。
-pub fn names(base: &str, flow: &str, settings: &RuntimeSettings) -> Vec<String> {
+pub fn names(base: &str, flow: &str, secure: bool) -> Vec<String> {
     let plain = plain_name(base, flow);
-    if settings.secure_cookies() {
+    if secure {
         vec![format!("{HOST_PREFIX}{plain}"), plain]
     } else {
         vec![plain]
@@ -33,8 +31,8 @@ pub fn names(base: &str, flow: &str, settings: &RuntimeSettings) -> Vec<String> 
 }
 
 /// 当前设置下应当签发的 Cookie 名。
-pub fn preferred_name(base: &str, flow: &str, settings: &RuntimeSettings) -> String {
-    names(base, flow, settings)
+pub fn preferred_name(base: &str, flow: &str, secure: bool) -> String {
+    names(base, flow, secure)
         .into_iter()
         .next()
         .expect("Cookie 名列表至少有一个元素")
@@ -43,8 +41,8 @@ pub fn preferred_name(base: &str, flow: &str, settings: &RuntimeSettings) -> Str
 /// 读取当前规范名的 Cookie；缺失时返回空串。
 ///
 /// 不回退旧名：无前缀 Cookie 可由同站子域写入，参与认证即可被投毒。
-pub fn read(req: &HttpRequest, base: &str, flow: &str, settings: &RuntimeSettings) -> String {
-    req.cookie(&preferred_name(base, flow, settings))
+pub fn read(req: &HttpRequest, base: &str, flow: &str, secure: bool) -> String {
+    req.cookie(&preferred_name(base, flow, secure))
         .map(|cookie| cookie.value().to_string())
         .unwrap_or_default()
 }
