@@ -14,6 +14,7 @@ use actix_web::body::{BoxBody, MessageBody};
 use actix_web::dev::{Payload, ServiceRequest, ServiceResponse};
 use actix_web::middleware::Next;
 use actix_web::{FromRequest, HttpMessage, HttpRequest, ResponseError, web};
+use chrono::Utc;
 
 use crate::auth::sessions;
 use crate::db::models::{STATUS_ACTIVE, User};
@@ -55,7 +56,7 @@ impl FromRequest for AuthUser {
 
 /// 解析会话；未登录 401，停用 403。
 async fn authenticate(state: &AppState, req: &HttpRequest) -> Result<User, AppError> {
-    let token = sessions::read_session_token(req, &state.config, &state.settings());
+    let token = sessions::read_session_token(req, &state.config, state.cookie_secure(req));
     match sessions::resolve_session(&state.pool, &token).await? {
         None => Err(AppError::unauthorized("未登录")),
         Some(user) if user.status != STATUS_ACTIVE => Err(AppError::forbidden("账号已停用")),
@@ -93,6 +94,40 @@ pub async fn require_super_admin_mw(
     };
     if let Err(err) = crate::services::users::require_super_admin(&user) {
         return Ok(req.into_response(err.error_response().map_into_boxed_body()));
+    }
+    req.extensions_mut().insert(AuthUser(user));
+    Ok(next.call(req).await?.map_into_boxed_body())
+}
+
+/// 超管高影响写操作要求最近完成身份验证。
+///
+/// 读取操作仍只要求超管角色；非 GET/HEAD 请求统一复用账号安全模块的
+/// step-up 窗口，避免被窃取的长期会话直接修改系统配置或用户权限。
+pub async fn require_super_admin_step_up_mw(
+    state: web::Data<AppState>,
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    let user = match authenticate(&state, req.request()).await {
+        Ok(user) => user,
+        Err(err) => return Ok(req.into_response(err.error_response().map_into_boxed_body())),
+    };
+    if let Err(err) = crate::services::users::require_super_admin(&user) {
+        return Ok(req.into_response(err.error_response().map_into_boxed_body()));
+    }
+    if !matches!(req.method().as_str(), "GET" | "HEAD") {
+        let token = sessions::read_session_token(
+            req.request(),
+            &state.config,
+            state.cookie_secure(req.request()),
+        );
+        let verified = sessions::verified_at(&state.pool, &token)
+            .await
+            .map_err(actix_web::Error::from)?;
+        if !sessions::step_up_valid(verified, Utc::now().naive_utc()) {
+            let err = AppError::forbidden("请重新验证身份后再操作");
+            return Ok(req.into_response(err.error_response().map_into_boxed_body()));
+        }
     }
     req.extensions_mut().insert(AuthUser(user));
     Ok(next.call(req).await?.map_into_boxed_body())

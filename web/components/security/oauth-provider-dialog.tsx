@@ -75,12 +75,14 @@ export function OAuthProviderDialog({
   onOpenChange,
   onSaved,
   onError,
+  withStepUp,
 }: {
   open: boolean;
   provider: OAuthProvider | null;
   onOpenChange: (open: boolean) => void;
   onSaved: () => Promise<void>;
   onError: (message: string | null) => void;
+  withStepUp: <T>(run: () => Promise<T>) => Promise<T>;
 }) {
   const [form, setForm] = useState<OAuthForm>(EMPTY_OAUTH);
   const [errors, setErrors] = useState<{
@@ -90,6 +92,7 @@ export function OAuthProviderDialog({
     clientSecret?: string;
   }>({});
   const [saving, setSaving] = useState(false);
+  const [showClientSecret, setShowClientSecret] = useState(false);
 
   // 打开时按当前提供方重置表单；关闭期间的编辑不保留。
   useEffect(() => {
@@ -130,11 +133,15 @@ export function OAuthProviderDialog({
       };
       if (form.clientSecret.trim()) body.client_secret = form.clientSecret.trim();
       if (provider) {
-        await api(`/api/admin/oauth-providers/${provider.id}`, { method: "PATCH", body });
+        await withStepUp(() =>
+          api(`/api/admin/oauth-providers/${provider.id}`, { method: "PATCH", body }),
+        );
       } else {
         body.key = form.key.trim();
         body.use_github_preset = form.useGithubPreset;
-        await api("/api/admin/oauth-providers", { method: "POST", body });
+        await withStepUp(() =>
+          api("/api/admin/oauth-providers", { method: "POST", body }),
+        );
       }
       onOpenChange(false);
       await onSaved();
@@ -205,6 +212,7 @@ export function OAuthProviderDialog({
                 aria-invalid={Boolean(errors.clientSecret) || undefined}
                 autoComplete="new-password"
                 id="oauth-client-secret"
+                type={showClientSecret ? "text" : "password"}
                 placeholder={provider ? "留空表示不修改" : ""}
                 value={form.clientSecret}
                 onChange={(event) => {
@@ -214,6 +222,16 @@ export function OAuthProviderDialog({
                   }
                 }}
               />
+              <Button
+                aria-label={showClientSecret ? "隐藏 Client Secret" : "显示 Client Secret"}
+                className="mt-1"
+                size="sm"
+                type="button"
+                variant="ghost"
+                onClick={() => setShowClientSecret((value) => !value)}
+              >
+                {showClientSecret ? "隐藏" : "显示"}
+              </Button>
               <FieldError>{errors.clientSecret}</FieldError>
             </Field>
             {provider ? null : (

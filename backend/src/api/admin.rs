@@ -21,7 +21,7 @@
 //! - `GET/PATCH  /api/admin/settings`
 //!
 //! 鉴权在路由层完成：用户级作用域挂 [`require_user_mw`]，超管资源挂
-//! [`require_super_admin_mw`]；处理器从 [`AuthUser`] 读取已认证用户。
+//! [`require_super_admin_step_up_mw`]；处理器从 [`AuthUser`] 读取已认证用户。
 
 use std::collections::HashMap;
 
@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{MySql, QueryBuilder};
 
-use super::{AuthUser, require_super_admin_mw, require_user_mw};
+use super::{AuthUser, require_super_admin_step_up_mw, require_user_mw};
 
 use crate::crypto::{encrypt_secret, hash_token, mask_stored_secret, random_token};
 use crate::db::models::{BotProfile, Channel, CustomPluginRow, PluginRow, PushLog, User};
@@ -127,73 +127,44 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("", web::get().to(list_plugins)),
     );
 
-    // 超级管理员资源。
+    // 超级管理员资源：读取仅要求角色；写操作统一要求 step-up。
     cfg.service(
         web::scope("/api/admin")
             .app_data(json_config())
-            .service(
-                web::resource("/plugins")
-                    .wrap(from_fn(require_super_admin_mw))
-                    .route(web::get().to(list_plugins)),
-            )
-            .service(
-                web::resource("/plugins/{plugin_id}")
-                    .wrap(from_fn(require_super_admin_mw))
-                    .route(web::patch().to(patch_plugin)),
-            )
+            .wrap(from_fn(require_super_admin_step_up_mw))
+            .service(web::resource("/plugins").route(web::get().to(list_plugins)))
+            .service(web::resource("/plugins/{plugin_id}").route(web::patch().to(patch_plugin)))
             .service(
                 web::resource("/custom-plugins")
-                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(list_custom_plugins))
                     .route(web::post().to(create_custom_plugin)),
             )
             .service(
                 web::resource("/custom-plugins/{slug}")
-                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::patch().to(patch_custom_plugin))
                     .route(web::delete().to(delete_custom_plugin)),
             )
-            .service(
-                web::resource("/audit")
-                    .wrap(from_fn(require_super_admin_mw))
-                    .route(web::get().to(list_audit_logs)),
-            )
-            .service(
-                web::resource("/users")
-                    .wrap(from_fn(require_super_admin_mw))
-                    .route(web::get().to(list_users)),
-            )
-            .service(
-                web::resource("/users/{user_id}")
-                    .wrap(from_fn(require_super_admin_mw))
-                    .route(web::patch().to(patch_user)),
-            )
+            .service(web::resource("/audit").route(web::get().to(list_audit_logs)))
+            .service(web::resource("/users").route(web::get().to(list_users)))
+            .service(web::resource("/users/{user_id}").route(web::patch().to(patch_user)))
             .service(
                 web::resource("/invites")
-                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(list_invites))
                     .route(web::post().to(create_invite)),
             )
-            .service(
-                web::resource("/invites/{invite_id}")
-                    .wrap(from_fn(require_super_admin_mw))
-                    .route(web::delete().to(revoke_invite)),
-            )
+            .service(web::resource("/invites/{invite_id}").route(web::delete().to(revoke_invite)))
             .service(
                 web::resource("/oauth-providers")
-                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(list_oauth_providers))
                     .route(web::post().to(create_oauth_provider)),
             )
             .service(
                 web::resource("/oauth-providers/{provider_id}")
-                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::patch().to(patch_oauth_provider))
                     .route(web::delete().to(delete_oauth_provider)),
             )
             .service(
                 web::resource("/settings")
-                    .wrap(from_fn(require_super_admin_mw))
                     .route(web::get().to(get_settings))
                     .route(web::patch().to(patch_settings)),
             ),
@@ -1759,8 +1730,8 @@ fn custom_plugin_view(row: &CustomPluginRow, base: &str) -> Value {
         "delivery_headers": row.delivery_headers,
         "message_rules": row.message_rules,
         "hook_type": hook_type,
-        // 令牌只在创建/轮换通道时展示一次，这里只给出地址模板。
-        "webhook_url": format!("{base}/webhook/{hook_type}/{{token}}"),
+        // 新地址不含凭据；令牌与签名密钥只在创建/轮换通道时展示一次。
+        "webhook_url": format!("{base}/webhook/{hook_type}"),
         "created_at": isoformat(row.created_at),
         "updated_at": isoformat(row.updated_at),
     })
@@ -1940,13 +1911,16 @@ async fn list_audit_logs(
     let items: Vec<Value> = page
         .items
         .into_iter()
-        .map(|row| {
+        .map(|view| {
+            let row = view.row;
             json!({
                 "id": row.id,
                 "actor_user_id": row.actor_user_id,
+                "actor_name": view.actor_name,
                 "action": row.action,
                 "target_type": row.target_type,
                 "target_id": row.target_id,
+                "target_label": view.target_label,
                 "detail": row.detail,
                 "ip": row.ip,
                 "created_at": isoformat(row.created_at),

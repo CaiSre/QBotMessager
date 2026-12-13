@@ -65,6 +65,7 @@ export function SuccessAlert({ message }: { message: string | null | undefined }
 
 export function CopyButton({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -76,12 +77,13 @@ export function CopyButton({ value }: { value: string }) {
 
   return (
     <Button
-      aria-label="复制"
+      aria-label={failed ? "复制失败" : copied ? "已复制" : "复制"}
       size="icon-xs"
       type="button"
       variant="ghost"
       onClick={async () => {
         try {
+          setFailed(false);
           await navigator.clipboard.writeText(value);
           setCopied(true);
           if (timer.current) clearTimeout(timer.current);
@@ -91,10 +93,14 @@ export function CopyButton({ value }: { value: string }) {
           }, 1500);
         } catch {
           setCopied(false);
+          setFailed(true);
         }
       }}
     >
       {copied ? <CheckIcon /> : <CopyIcon />}
+      <span aria-live="polite" className="sr-only">
+        {copied ? "已复制" : failed ? "复制失败" : ""}
+      </span>
     </Button>
   );
 }

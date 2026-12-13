@@ -181,6 +181,9 @@ pub enum BindOutcome {
 /// `app_id` 取自回调请求头，用于确认绑定会话确实属于该机器人；`openid` 由
 /// 平台事件给出，不接受任何客户端输入。写入与状态更新在同一事务内完成，
 /// 并通过 `status = pending AND expires_at > now` 保证幂等。
+///
+/// 机器人行以 `FOR UPDATE` 读取：默认目标是整列写回，不加锁时不同绑定码的
+/// 并发回调会各自基于旧快照合并，后提交者覆盖先提交者。
 pub async fn complete_binding(
     pool: &MySqlPool,
     app_id: &str,
@@ -192,7 +195,8 @@ pub async fn complete_binding(
     let Some(session) = queries::qq_bind::find_by_code(&mut *tx, code).await? else {
         return Ok(BindOutcome::Unavailable);
     };
-    let Some(bot) = queries::bots::find_by_id(&mut *tx, session.bot_profile_id).await? else {
+    let Some(bot) = queries::bots::find_by_id_for_update(&mut *tx, session.bot_profile_id).await?
+    else {
         return Ok(BindOutcome::Unavailable);
     };
     // 绑定码只对生成它的机器人有效：回调头里的 AppID 必须与机器人一致。

@@ -65,7 +65,6 @@ export default function AuditPage() {
   }, [page, applied]);
 
   const { data, error, loading } = useApi<AuditPage>(superAdmin ? query : null);
-  const currentPage = data?.page ?? page;
 
   function applyFilters() {
     setApplied({ action: action.trim(), actorId: actorId.trim(), keyword: keyword.trim() });
@@ -172,7 +171,7 @@ export default function AuditPage() {
                   {data.items.map((row) => (
                     <TableRow key={row.id}>
                       <TableCell>{formatDateTime(row.created_at)}</TableCell>
-                      <TableCell>{row.actor_user_id ?? "系统"}</TableCell>
+                      <TableCell>{row.actor_name ?? "系统"}</TableCell>
                       <TableCell>
                         <Badge variant={row.action.startsWith("auth.") ? "secondary" : "outline"}>
                           {row.action}
@@ -180,8 +179,7 @@ export default function AuditPage() {
                       </TableCell>
                       <TableCell>
                         <span className="text-sm">
-                          {row.target_type ?? "—"}
-                          {row.target_id ? ` / ${truncate(row.target_id, 28)}` : ""}
+                          {truncate(row.target_label, 28)}
                         </span>
                       </TableCell>
                       <TableCell>
@@ -207,7 +205,8 @@ export default function AuditPage() {
           </div>
 
           <ListPagination
-            page={currentPage}
+            disabled={loading}
+            page={page}
             pageSize={data?.page_size ?? PAGE_SIZE}
             total={data?.total ?? 0}
             onPageChange={setPage}
@@ -226,13 +225,21 @@ export default function AuditPage() {
                 <dt className="text-muted-foreground">时间</dt>
                 <dd>{formatDateTime(detail.created_at)}</dd>
                 <dt className="text-muted-foreground">操作者</dt>
-                <dd>{detail.actor_user_id ?? "系统"}</dd>
+                <dd>
+                  {detail.actor_name ?? "系统"}
+                  {detail.actor_user_id != null ? `（#${detail.actor_user_id}）` : ""}
+                </dd>
                 <dt className="text-muted-foreground">动作</dt>
                 <dd className="break-all">{detail.action}</dd>
                 <dt className="text-muted-foreground">目标</dt>
                 <dd className="break-all">
-                  {detail.target_type ?? "—"}
-                  {detail.target_id ? ` / ${detail.target_id}` : ""}
+                  {detail.target_label}
+                  {detail.target_type ? (
+                    <span className="text-muted-foreground">
+                      （{detail.target_type}
+                      {detail.target_id ? ` / ${detail.target_id}` : ""}）
+                    </span>
+                  ) : null}
                 </dd>
                 <dt className="text-muted-foreground">IP</dt>
                 <dd className="break-all">{detail.ip ?? "—"}</dd>

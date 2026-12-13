@@ -28,13 +28,16 @@ use actix_web::test::{self, TestRequest};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
+use hmac::{Hmac, Mac};
 use qbotmessager::auth::{passwords, sessions};
 use qbotmessager::config::Config;
 use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
+use qbotmessager::plugins::custom;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 /// 测试账号统一密码。
@@ -126,6 +129,7 @@ async fn setup() -> Fixture {
         worker_shard_indices: vec![0],
         retention: Default::default(),
         trust_proxy: false,
+        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         worker_health_addr: None,
@@ -269,6 +273,62 @@ fn delete_with(uri: &str, cookies: &[(&str, &str)]) -> TestRequest {
 
 fn cookies(token: &str) -> Vec<(&str, &str)> {
     vec![("sid", token)]
+}
+
+fn custom_signature(
+    secret: &str,
+    uri: &str,
+    body: &Value,
+    timestamp: &str,
+    nonce: &str,
+    delivery_id: &str,
+) -> String {
+    let raw = serde_json::to_vec(body).expect("序列化自定义 Webhook 失败");
+    let body_hash = Sha256::digest(&raw);
+    let canonical = format!(
+        "POST\n{uri}\n{timestamp}\n{nonce}\n{}\nx-delivery-id:{delivery_id}\nx-request-id:request-id",
+        hex_lower(&body_hash)
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC 接受任意长度密钥");
+    mac.update(canonical.as_bytes());
+    format!("sha256={}", hex_lower(&mac.finalize().into_bytes()))
+}
+
+fn custom_webhook_request(
+    plugin_id: &str,
+    body: &Value,
+    token: &str,
+    secret: &str,
+    signature: Option<&str>,
+) -> TestRequest {
+    let uri = format!("/webhook/{plugin_id}");
+    let timestamp = Utc::now().timestamp().to_string();
+    let nonce = format!("nonce-{}", uuid::Uuid::new_v4().simple());
+    let delivery_id = format!("delivery-{}", uuid::Uuid::new_v4().simple());
+    let signature = signature
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| custom_signature(secret, &uri, body, &timestamp, &nonce, &delivery_id));
+    TestRequest::default()
+        .method(Method::POST)
+        .uri(&uri)
+        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header(("X-Webhook-Token", token))
+        .insert_header((custom::TIMESTAMP_HEADER, timestamp))
+        .insert_header((custom::NONCE_HEADER, nonce))
+        .insert_header((custom::SIGNATURE_HEADER, signature))
+        .insert_header(("X-Delivery-Id", delivery_id))
+        .insert_header(("x-request-id", "request-id"))
+        .set_payload(serde_json::to_vec(body).expect("序列化自定义 Webhook 失败"))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 // --------------------------------------------------------------------------- 账号
@@ -548,6 +608,42 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     );
     let reply = assert_status!(reply, StatusCode::FORBIDDEN);
     assert_eq!(reply.detail(), "账号已停用");
+}
+
+#[actix_web::test]
+async fn super_admin_writes_require_recent_step_up() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, token) = make_admin(&fixture, "stepup").await;
+    let auth = cookies(&token);
+
+    let read = send!(app, get_with("/api/admin/users", &auth));
+    assert_status!(read, StatusCode::OK);
+
+    sqlx::query("UPDATE sessions SET verified_at = ? WHERE token_hash = ?")
+        .bind(Utc::now().naive_utc() - ChronoDuration::minutes(11))
+        .bind(sessions::hash_token(&token))
+        .execute(&fixture.pool)
+        .await
+        .expect("过期 step-up 失败");
+    let stale = send!(
+        app,
+        post_json_with("/api/admin/invites", &json!({"max_uses": 1}), &auth)
+    );
+    let stale = assert_status!(stale, StatusCode::FORBIDDEN);
+    assert_eq!(stale.detail(), "请重新验证身份后再操作");
+
+    let verified = send!(
+        app,
+        post_json_with("/api/auth/me/verify", &json!({"password": PASSWORD}), &auth)
+    );
+    assert_status!(verified, StatusCode::OK);
+    let fresh = send!(
+        app,
+        post_json_with("/api/admin/invites", &json!({"max_uses": 1}), &auth)
+    );
+    assert_status!(fresh, StatusCode::CREATED);
 }
 
 // ------------------------------------------------------------------------- 机器人
@@ -1403,10 +1499,7 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     );
     assert_eq!(created["message_rules"]["content"], json!("$.content"));
     let url = created["webhook_url"].as_str().expect("缺少 webhook_url");
-    assert!(
-        url.ends_with(&format!("/webhook/{plugin_id}/{{token}}")),
-        "{url}"
-    );
+    assert!(url.ends_with(&format!("/webhook/{plugin_id}")), "{url}");
 
     // 重复 slug 映射为 409。
     assert_status!(
@@ -1480,11 +1573,24 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     let channel = assert_status!(channel, StatusCode::CREATED).json();
     let channel_id = channel["id"].as_i64().unwrap();
     let token = channel["webhook_token"].as_str().unwrap().to_string();
+    let secret = channel["secret"]
+        .as_str()
+        .expect("自定义通道缺少签名密钥")
+        .to_string();
     let channel_url = channel["webhook_url"].as_str().unwrap();
     assert!(
-        channel_url.ends_with(&format!("/webhook/{plugin_id}/{token}")),
+        channel_url.ends_with(&format!("/webhook/{plugin_id}")),
         "{channel_url}"
     );
+
+    let body = json!({"title": "自定义签名", "content": "验签通过"});
+    let missing = custom_webhook_request(&plugin_id, &body, &token, &secret, Some("sha256=bad"));
+    let missing = send!(app, missing);
+    assert_status!(missing, StatusCode::UNAUTHORIZED);
+    let valid = custom_webhook_request(&plugin_id, &body, &token, &secret, None);
+    let valid = send!(app, valid);
+    let valid = assert_status!(valid, StatusCode::BAD_REQUEST);
+    assert!(valid.text().contains("默认目标"));
 
     // 停用后从插件注册表移除，重新启用后恢复。
     let disabled = send!(

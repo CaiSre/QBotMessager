@@ -581,9 +581,9 @@ async fn login(
 
     let cookie = sessions::session_cookie(
         &state.config,
-        &settings,
         &session.token,
         settings.session_ttl_hours(),
+        state.cookie_secure(&req),
     );
     Ok(HttpResponse::Ok()
         .cookie(cookie)
@@ -592,7 +592,6 @@ async fn login(
 
 /// `POST /api/auth/logout`
 async fn logout(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let settings = (*state.settings()).clone();
     let token = session_token(&state, &req);
     let actor = sessions::resolve_session(&state.pool, &token).await?;
     sessions::revoke_session(&state.pool, &token).await?;
@@ -608,7 +607,7 @@ async fn logout(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
     )
     .await;
     let mut response = HttpResponse::Ok();
-    for cookie in sessions::clear_session_cookies(&state.config, &settings) {
+    for cookie in sessions::clear_session_cookies(&state.config, state.cookie_secure(&req)) {
         response.cookie(cookie);
     }
     Ok(response.json(json!({ "ok": true })))
@@ -667,9 +666,9 @@ async fn register(
 
     let cookie = sessions::session_cookie(
         &state.config,
-        &settings,
         &session.token,
         settings.session_ttl_hours(),
+        state.cookie_secure(&req),
     );
     Ok(HttpResponse::Ok()
         .cookie(cookie)
@@ -683,6 +682,7 @@ async fn register(
 /// 把首次注册邀请码写入短时 HttpOnly Cookie，随后前端再跳转 `start`，
 /// 避免邀请码出现在可被历史/日志记录的 URL 中。
 async fn oauth_prepare(
+    req: HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<String>,
     body: web::Json<OAuthPrepareIn>,
@@ -706,13 +706,13 @@ async fn oauth_prepare(
         ));
     }
 
-    let settings = (*state.settings()).clone();
+    let secure = state.cookie_secure(&req);
     let mut response = HttpResponse::Ok();
     if invite_code.is_empty() {
-        response.cookie(oauth::clear_pending_invite(&settings));
+        response.cookie(oauth::clear_pending_invite(secure));
     } else {
         response.cookie(oauth::pending_invite_cookie(
-            &settings,
+            secure,
             &provider_key,
             invite_code,
         ));
@@ -735,7 +735,8 @@ async fn oauth_start(
     let _client_secret = oauth::client_secret(&provider, state.config.app_secret_key.as_deref())?;
     let settings = (*state.settings()).clone();
     // 只认 prepare 写入、且与当前 provider 绑定的短时 Cookie；邀请码绝不从 URL 读取。
-    let invite_code = oauth::read_pending_invite(&req, &provider_key, &settings);
+    let secure = state.cookie_secure(&req);
+    let invite_code = oauth::read_pending_invite(&req, &provider_key, secure);
 
     let origin = request_origin(&settings)?;
     let redirect_uri = oauth::redirect_uri(&origin, &provider.key);
@@ -761,13 +762,11 @@ async fn oauth_start(
         .append_header((LOCATION, url))
         .finish();
     let cookie_result = response
-        .add_cookie(&oauth::state_cookie(&settings, &flow, &state_value))
-        .and_then(|()| {
-            response.add_cookie(&oauth::provider_cookie(&settings, &flow, &provider.key))
-        })
+        .add_cookie(&oauth::state_cookie(secure, &flow, &state_value))
+        .and_then(|()| response.add_cookie(&oauth::provider_cookie(secure, &flow, &provider.key)))
         .and_then(|()| {
             if session_user.is_some() {
-                response.add_cookie(&oauth::link_cookie(&settings, &flow))
+                response.add_cookie(&oauth::link_cookie(secure, &flow))
             } else {
                 Ok(())
             }
@@ -776,11 +775,11 @@ async fn oauth_start(
             if invite_code.is_empty() {
                 Ok(())
             } else {
-                response.add_cookie(&oauth::invite_cookie(&settings, &flow, &invite_code))
+                response.add_cookie(&oauth::invite_cookie(secure, &flow, &invite_code))
             }
         })
         // 邀请码已转移到本次 flow 的 Cookie，pending 是一次性凭据，立即失效。
-        .and_then(|()| response.add_cookie(&oauth::clear_pending_invite(&settings)));
+        .and_then(|()| response.add_cookie(&oauth::clear_pending_invite(secure)));
     cookie_result.map_err(|_| AppError::internal("响应构造失败"))?;
     Ok(response)
 }
@@ -795,7 +794,6 @@ async fn oauth_callback(
     path: web::Path<String>,
     query: web::Query<OAuthCallbackQuery>,
 ) -> HttpResponse {
-    let settings = (*state.settings()).clone();
     let provider_key_path = path.into_inner();
     // 失败路径的 Cookie 清理以 query.state 解析出的 flow 为准；
     // 能解析则清对应流程的三个 Cookie，解析不出则不清。
@@ -803,7 +801,7 @@ async fn oauth_callback(
     let result = oauth_callback_inner(&req, &state, &provider_key_path, &query).await;
     match result {
         Ok(response) => response,
-        Err(err) => oauth_failure_redirect(&settings, &failure_flow, &err),
+        Err(err) => oauth_failure_redirect(state.cookie_secure(&req), &failure_flow, &err),
     }
 }
 
@@ -819,8 +817,9 @@ async fn oauth_callback_inner(
     // 缺 '.' 时 flow 为空，回退到不带后缀的名，校验自然失败而非 panic。
     let (flow, state_body) = oauth::split_state_param(&query.state);
     let settings = (*state.settings()).clone();
-    let cookie_state = oauth::read_cookie(req, oauth::STATE_COOKIE, &flow, &settings);
-    let cookie_provider = oauth::read_cookie(req, oauth::PROVIDER_COOKIE, &flow, &settings);
+    let secure = state.cookie_secure(req);
+    let cookie_state = oauth::read_cookie(req, oauth::STATE_COOKIE, &flow, secure);
+    let cookie_provider = oauth::read_cookie(req, oauth::PROVIDER_COOKIE, &flow, secure);
     oauth::validate_state(state_body, &cookie_state, &cookie_provider, &provider_key)?;
     if query.code.is_empty() {
         return Err(AppError::bad_request("缺少授权码"));
@@ -857,7 +856,7 @@ async fn oauth_callback_inner(
     let email_verified = provider.email_verified && profile.email_verified;
 
     // 绑定分支：start 时带会话、且回调时仍能解析出有效会话。
-    let link_user = if oauth::read_cookie(req, oauth::LINK_COOKIE, &flow, &settings).is_empty() {
+    let link_user = if oauth::read_cookie(req, oauth::LINK_COOKIE, &flow, secure).is_empty() {
         None
     } else {
         sessions::resolve_session(&state.pool, &session_token(state, req)).await?
@@ -869,7 +868,7 @@ async fn oauth_callback_inner(
         return match identity {
             // 已绑定在当前用户名下：视为成功，直接回用户中心。
             Some(found) if found.user_id == current.id => Ok(oauth_done_redirect(
-                &settings,
+                secure,
                 &flow,
                 false,
                 "该账号已绑定，无需重复操作",
@@ -900,7 +899,7 @@ async fn oauth_callback_inner(
                     state.client_ip(req).as_deref(),
                 )
                 .await;
-                Ok(oauth_done_redirect(&settings, &flow, true, "绑定成功"))
+                Ok(oauth_done_redirect(secure, &flow, true, "绑定成功"))
             }
         };
     }
@@ -943,7 +942,7 @@ async fn oauth_callback_inner(
                 let Some(email) = profile.email.as_deref() else {
                     return Err(AppError::bad_request("提供方未返回邮箱，无法创建账号"));
                 };
-                let invite_code = oauth::read_cookie(req, oauth::INVITE_COOKIE, &flow, &settings);
+                let invite_code = oauth::read_cookie(req, oauth::INVITE_COOKIE, &flow, secure);
                 if invite_code.is_empty() {
                     return Err(AppError::forbidden(
                         "首次通过 OAuth 登录需要邀请码，请返回登录页填写",
@@ -1064,16 +1063,16 @@ async fn oauth_callback_inner(
     .await?;
     let cookie = sessions::session_cookie(
         &state.config,
-        &settings,
         &token,
         settings.session_ttl_hours(),
+        state.cookie_secure(req),
     );
 
     let mut response = HttpResponse::Found()
         .append_header((LOCATION, "/"))
         .cookie(cookie)
         .finish();
-    for cookie in oauth::clear_flow_cookies(&settings, &flow) {
+    for cookie in oauth::clear_flow_cookies(secure, &flow) {
         response
             .add_cookie(&cookie)
             .map_err(|_| AppError::internal("响应构造失败"))?;
@@ -1084,12 +1083,7 @@ async fn oauth_callback_inner(
 /// 绑定流程结束后的跳转：带结果参数跳回安全设置页。
 ///
 /// 只清除当前 flow 对应的临时 Cookie；其它并行流程的残留按 Max-Age 自然过期。
-fn oauth_done_redirect(
-    settings: &RuntimeSettings,
-    flow: &str,
-    ok: bool,
-    message: &str,
-) -> HttpResponse {
+fn oauth_done_redirect(secure: bool, flow: &str, ok: bool, message: &str) -> HttpResponse {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("oauth", if ok { "ok" } else { "fail" })
         .append_pair("message", message)
@@ -1097,7 +1091,7 @@ fn oauth_done_redirect(
     let mut response = HttpResponse::Found()
         .append_header((LOCATION, format!("/security?{query}")))
         .finish();
-    for cookie in oauth::clear_flow_cookies(settings, flow) {
+    for cookie in oauth::clear_flow_cookies(secure, flow) {
         // 清除指令不合法只影响本次跳转的 Cookie 清理，不改变登录结果。
         let _ = response.add_cookie(&cookie);
     }
@@ -1108,7 +1102,7 @@ fn oauth_done_redirect(
 ///
 /// flow 为空（state 无法解析出 flow）时不下发任何清除指令，
 /// 避免误清其它并行流程仍在使用的 Cookie。
-fn oauth_failure_redirect(settings: &RuntimeSettings, flow: &str, err: &AppError) -> HttpResponse {
+fn oauth_failure_redirect(secure: bool, flow: &str, err: &AppError) -> HttpResponse {
     // 内部错误串可能包含 token_url、提供方响应等细节，只写日志；
     // 跳转 URL 仅携带固定的中文提示，避免把内部信息带进浏览器历史/日志。
     let query = url::form_urlencoded::Serializer::new(String::new())
@@ -1120,7 +1114,7 @@ fn oauth_failure_redirect(settings: &RuntimeSettings, flow: &str, err: &AppError
     let mut builder = HttpResponse::Found();
     let mut response = builder.append_header((LOCATION, location));
     if !flow.is_empty() {
-        for cookie in oauth::clear_flow_cookies(settings, flow) {
+        for cookie in oauth::clear_flow_cookies(secure, flow) {
             response = response.cookie(cookie);
         }
     }
@@ -1237,6 +1231,7 @@ async fn passkey_register_begin(
     let user = require_user(&state, &req).await?;
     require_step_up(&state, &req).await?;
     let settings = (*state.settings()).clone();
+    let secure = state.cookie_secure(&req);
     let rp_id = request_rp_id(&settings)?;
     let origin = request_origin(&settings)?;
     let begin = passkey::registration_options(
@@ -1255,13 +1250,9 @@ async fn passkey_register_begin(
     }
 
     Ok(HttpResponse::Ok()
-        .cookie(passkey::challenge_cookie(
-            &settings,
-            &flow,
-            &begin.challenge,
-        ))
-        .cookie(passkey::user_cookie(&settings, &flow, user.id))
-        .cookie(passkey::state_cookie(&settings, &flow, &begin.state))
+        .cookie(passkey::challenge_cookie(secure, &flow, &begin.challenge))
+        .cookie(passkey::user_cookie(secure, &flow, user.id))
+        .cookie(passkey::state_cookie(secure, &flow, &begin.state))
         .json(body))
 }
 
@@ -1273,11 +1264,11 @@ async fn passkey_register_finish(
     state: web::Data<AppState>,
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
-    let settings = (*state.settings()).clone();
+    let secure = state.cookie_secure(&req);
     let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
     match passkey_register_finish_inner(&req, &state, &body).await {
         Ok(response) => Ok(response),
-        Err(err) => Ok(passkey_finish_error(&settings, flow.as_deref(), err)),
+        Err(err) => Ok(passkey_finish_error(secure, flow.as_deref(), err)),
     }
 }
 
@@ -1289,13 +1280,14 @@ async fn passkey_register_finish_inner(
     let user = require_user(state, req).await?;
     require_step_up(state, req).await?;
     let settings = (*state.settings()).clone();
+    let secure = state.cookie_secure(req);
     let flow = finish_flow(&body.flow)?;
-    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, &settings);
-    let cookie_user = passkey::read_cookie(req, passkey::USER_COOKIE, flow, &settings);
+    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, secure);
+    let cookie_user = passkey::read_cookie(req, passkey::USER_COOKIE, flow, secure);
     if raw_challenge.is_empty() || cookie_user != user.id.to_string() {
         return Err(AppError::bad_request("注册会话已过期，请重试"));
     }
-    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, &settings);
+    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, secure);
     if state_cookie.is_empty() {
         return Err(AppError::bad_request("注册会话已过期，请重试"));
     }
@@ -1360,7 +1352,7 @@ async fn passkey_register_finish_inner(
     .await;
 
     let mut response = HttpResponse::Ok();
-    for cookie in passkey::clear_passkey_cookies(&settings, flow) {
+    for cookie in passkey::clear_passkey_cookies(secure, flow) {
         response.cookie(cookie);
     }
     Ok(response.json(json!({ "ok": true })))
@@ -1419,8 +1411,12 @@ async fn delete_passkey(
 }
 
 /// `POST /api/auth/passkey/login/begin`
-async fn passkey_login_begin(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+async fn passkey_login_begin(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
+    let secure = state.cookie_secure(&req);
     let rp_id = request_rp_id(&settings)?;
     let origin = request_origin(&settings)?;
     let begin = passkey::authentication_options(
@@ -1437,12 +1433,8 @@ async fn passkey_login_begin(state: web::Data<AppState>) -> Result<HttpResponse,
     }
 
     Ok(HttpResponse::Ok()
-        .cookie(passkey::challenge_cookie(
-            &settings,
-            &flow,
-            &begin.challenge,
-        ))
-        .cookie(passkey::state_cookie(&settings, &flow, &begin.state))
+        .cookie(passkey::challenge_cookie(secure, &flow, &begin.challenge))
+        .cookie(passkey::state_cookie(secure, &flow, &begin.state))
         .json(body))
 }
 
@@ -1454,11 +1446,11 @@ async fn passkey_login_finish(
     state: web::Data<AppState>,
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
-    let settings = (*state.settings()).clone();
+    let secure = state.cookie_secure(&req);
     let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
     match passkey_login_finish_inner(&req, &state, &body).await {
         Ok(response) => Ok(response),
-        Err(err) => Ok(passkey_finish_error(&settings, flow.as_deref(), err)),
+        Err(err) => Ok(passkey_finish_error(secure, flow.as_deref(), err)),
     }
 }
 
@@ -1468,12 +1460,13 @@ async fn passkey_login_finish_inner(
     body: &PasskeyFinishIn,
 ) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
+    let secure = state.cookie_secure(req);
     let flow = finish_flow(&body.flow)?;
-    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, &settings);
+    let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, secure);
     if raw_challenge.is_empty() {
         return Err(AppError::bad_request("登录会话已过期，请重试"));
     }
-    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, &settings);
+    let state_cookie = passkey::read_cookie(req, passkey::STATE_COOKIE, flow, secure);
     if state_cookie.is_empty() {
         return Err(AppError::bad_request("登录会话已过期，请重试"));
     }
@@ -1562,14 +1555,14 @@ async fn passkey_login_finish_inner(
     .await?;
     let cookie = sessions::session_cookie(
         &state.config,
-        &settings,
         &token,
         settings.session_ttl_hours(),
+        state.cookie_secure(req),
     );
 
     let mut response = HttpResponse::Ok();
     response.cookie(cookie);
-    for cookie in passkey::clear_passkey_cookies(&settings, flow) {
+    for cookie in passkey::clear_passkey_cookies(secure, flow) {
         response.cookie(cookie);
     }
     Ok(response.json(json!({ "ok": true })))
@@ -1579,16 +1572,12 @@ async fn passkey_login_finish_inner(
 ///
 /// 失败后前端会重新走 begin；旧 Cookie 留着只会让同一个 challenge 在有效期内被
 /// 反复提交，把「单次使用」降级成「每 5 分钟一次」。
-fn passkey_finish_error(
-    settings: &RuntimeSettings,
-    flow: Option<&str>,
-    err: AppError,
-) -> HttpResponse {
+fn passkey_finish_error(secure: bool, flow: Option<&str>, err: AppError) -> HttpResponse {
     use actix_web::ResponseError;
 
     let mut response = err.error_response();
     if let Some(flow) = flow {
-        for cookie in passkey::clear_passkey_cookies(settings, flow) {
+        for cookie in passkey::clear_passkey_cookies(secure, flow) {
             response.add_cookie(&cookie).ok();
         }
     }
@@ -1654,7 +1643,7 @@ async fn audit_auth(
 
 /// 从请求中读取会话 token（Cookie 名来自环境变量配置）。
 fn session_token(state: &AppState, req: &HttpRequest) -> String {
-    sessions::read_session_token(req, &state.config, &state.settings())
+    sessions::read_session_token(req, &state.config, state.cookie_secure(req))
 }
 
 /// 请求头中的 User-Agent。
