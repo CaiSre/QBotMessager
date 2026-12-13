@@ -508,8 +508,21 @@ fn parse_worker_health_addr(
     mode: AppMode,
     http_port: u16,
 ) -> Result<Option<SocketAddr>, ConfigError> {
-    match env::var("WORKER_HEALTH_BIND") {
-        Ok(value) if !value.trim().is_empty() => {
+    worker_health_addr_from_raw(
+        mode,
+        http_port,
+        env::var("WORKER_HEALTH_BIND").ok().as_deref(),
+    )
+}
+
+/// 从原始配置值解析 worker-only 本地健康探针地址。
+fn worker_health_addr_from_raw(
+    mode: AppMode,
+    http_port: u16,
+    raw: Option<&str>,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    match raw {
+        Some(value) if !value.trim().is_empty() => {
             if mode != AppMode::Worker {
                 return Err(ConfigError::Invalid(
                     "WORKER_HEALTH_BIND",
@@ -691,5 +704,32 @@ mod tests {
         // 0 与超过上限非法。
         assert!(validate_worker_shards(0).is_err());
         assert!(validate_worker_shards(MAX_WORKER_SHARDS + 1).is_err());
+    }
+
+    #[test]
+    fn worker_health_bind_parses_worker_mode_only() {
+        let explicit = worker_health_addr_from_raw(AppMode::Worker, 3000, Some("127.0.0.1:3001"))
+            .expect("合法地址应解析成功");
+        assert_eq!(
+            explicit,
+            Some("127.0.0.1:3001".parse::<SocketAddr>().unwrap())
+        );
+
+        let default = worker_health_addr_from_raw(AppMode::Worker, 3100, None)
+            .expect("worker 默认地址应生成");
+        assert_eq!(
+            default,
+            Some("127.0.0.1:3100".parse::<SocketAddr>().unwrap())
+        );
+
+        assert!(worker_health_addr_from_raw(AppMode::Worker, 3000, Some("bad")).is_err());
+        assert!(matches!(
+            worker_health_addr_from_raw(AppMode::All, 3000, Some("127.0.0.1:3001")),
+            Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))
+        ));
+        assert_eq!(
+            worker_health_addr_from_raw(AppMode::All, 3000, None).unwrap(),
+            None
+        );
     }
 }

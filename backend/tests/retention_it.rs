@@ -9,7 +9,11 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use qbotmessager::config::RetentionPolicy;
-use qbotmessager::services::queue::{self, PushTopologyError, RegistrationRecoveryError};
+use qbotmessager::services::push::PushJob;
+use qbotmessager::services::qq::QqTarget;
+use qbotmessager::services::queue::{
+    self, PushQueue, PushTopologyError, QueueError, RegistrationRecoveryError,
+};
 use qbotmessager::services::retention;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
@@ -362,6 +366,26 @@ async fn count_push_job(pool: &MySqlPool, id: &str) -> i64 {
         .expect("统计推送任务失败")
 }
 
+fn topology_push_job(id: &str) -> PushJob {
+    PushJob {
+        request_id: id.to_string(),
+        hook_type: "dingtalk".to_string(),
+        push_source: "拓扑测试".to_string(),
+        channel_id: None,
+        bot_id: 1,
+        owner_user_id: 1,
+        bot_host: "https://api.bot.qq.com".to_string(),
+        bot_appid: "topology-test".to_string(),
+        app_secret_cipher: "cipher".to_string(),
+        source_msgtype: "text".to_string(),
+        msg_type: 0,
+        content: "拓扑 fencing".to_string(),
+        markdown: None,
+        targets: vec![QqTarget::user("u")],
+        enqueued_at: Utc::now().timestamp(),
+    }
+}
+
 /// 分片拓扑是单行状态，相关用例串行执行并自行复位。
 #[tokio::test]
 async fn push_topology_change_rejects_live_worker_and_active_jobs() {
@@ -375,8 +399,8 @@ async fn push_topology_change_rejects_live_worker_and_active_jobs() {
         .await
         .expect_err("活跃 worker 存在时不应切换分片拓扑");
     assert!(
-        matches!(&err, PushTopologyError::ActiveWorker { worker: name, .. } if name == worker),
-        "期望 ActiveWorker，实际 {err:?}"
+        matches!(&err, PushTopologyError::StaleWorker { worker: name, .. } if name == worker),
+        "期望 StaleWorker，实际 {err:?}"
     );
     remove_worker(&pool, worker).await;
 
@@ -387,8 +411,8 @@ async fn push_topology_change_rejects_live_worker_and_active_jobs() {
         .await
         .expect_err("未终结任务存在时不应切换分片拓扑");
     assert!(
-        matches!(&err, PushTopologyError::ActiveJobs { active_jobs: 1 }),
-        "期望 ActiveJobs(1)，实际 {err:?}"
+        matches!(&err, PushTopologyError::StaleJobs { active_jobs: 1 }),
+        "期望 StaleJobs(1)，实际 {err:?}"
     );
 
     remove_push_job(&pool, &job_id).await;
@@ -427,19 +451,159 @@ async fn push_topology_change_allows_drained_queue_and_keeps_active_jobs() {
         .await
         .expect_err("Queued 任务存在时不应切换分片拓扑");
     assert!(
-        matches!(&err, PushTopologyError::ActiveJobs { active_jobs: 1 }),
-        "期望 ActiveJobs(1)，实际 {err:?}"
+        matches!(&err, PushTopologyError::StaleJobs { active_jobs: 1 }),
+        "期望 StaleJobs(1)，实际 {err:?}"
     );
 
     remove_push_job(&pool, &active_id).await;
     let changed = queue::activate_push_topology(&pool, 4, 30)
         .await
         .expect("排空后应允许切换分片拓扑");
-    assert!(changed, "首次切换应更新拓扑");
+    assert_eq!(changed.shards, 4, "首次切换应更新分片数");
     let changed_again = queue::activate_push_topology(&pool, 4, 30)
         .await
         .expect("相同拓扑应允许启动");
-    assert!(!changed_again, "相同拓扑不应重复标记变更");
+    assert_eq!(
+        changed_again.generation, changed.generation,
+        "相同拓扑不应递增 generation"
+    );
+
+    set_push_topology(&pool, 1).await;
+}
+
+/// 相同分片数也必须拒绝旧队列名下的活跃任务与旧 worker 租约。
+#[tokio::test]
+async fn push_topology_same_shards_rejects_stale_queue_and_worker() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 4).await;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let stale_job_id = format!("it-stale-{}", &suffix[..20]);
+    insert_push_job(&pool, &stale_job_id, "push-8-0", "Pending").await;
+    let err = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect_err("相同分片数下旧队列活跃任务仍应拒绝激活");
+    assert!(
+        matches!(&err, PushTopologyError::StaleJobs { active_jobs: 1 }),
+        "期望 StaleJobs(1)，实际 {err:?}"
+    );
+    remove_push_job(&pool, &stale_job_id).await;
+
+    let stale_worker = "push-worker-8-0";
+    insert_live_lease_worker(&pool, stale_worker).await;
+    let err = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect_err("相同分片数下旧 worker 活跃租约仍应拒绝激活");
+    assert!(
+        matches!(&err, PushTopologyError::StaleWorker { worker, .. } if worker == stale_worker),
+        "期望 StaleWorker，实际 {err:?}"
+    );
+    remove_worker(&pool, stale_worker).await;
+
+    let current_id = format!("it-cur-{}", &suffix[..20]);
+    insert_push_job(&pool, &current_id, "push-4-0", "Pending").await;
+    let topology = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect("当前队列的正常积压不应被误判为异常");
+    assert_eq!(topology.shards, 4);
+    remove_push_job(&pool, &current_id).await;
+
+    set_push_topology(&pool, 1).await;
+}
+
+/// 不同分片数并发激活时，当前队列的正常积压会阻止另一个拓扑切换。
+#[tokio::test]
+async fn push_topology_concurrent_change_keeps_only_one_topology() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 1).await;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let current_id = format!("it-race-{}", &suffix[..20]);
+    insert_push_job(&pool, &current_id, "push", "Pending").await;
+    let (same, different) = tokio::join!(
+        queue::activate_push_topology(&pool, 1, 30),
+        queue::activate_push_topology(&pool, 4, 30),
+    );
+    let same = same.expect("当前拓扑应允许激活");
+    let err = different.expect_err("旧队列仍有活跃任务时不应切换拓扑");
+    assert!(
+        matches!(&err, PushTopologyError::StaleJobs { active_jobs: 1 }),
+        "期望 StaleJobs(1)，实际 {err:?}"
+    );
+    assert_eq!(same.shards, 1);
+
+    remove_push_job(&pool, &current_id).await;
+    set_push_topology(&pool, 1).await;
+}
+
+/// 旧 Web 进程在拓扑提交后继续入队必须被数据库 fencing 拒绝。
+#[tokio::test]
+async fn push_queue_rejects_old_web_after_topology_commit() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 1).await;
+    let old_queue = PushQueue::connect(pool.clone(), 10, 10, 1)
+        .await
+        .expect("旧 Web 队列应连接成功");
+
+    let topology = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect("排空后应允许切换拓扑");
+    assert_eq!(topology.shards, 4);
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let job_id = format!("it-fence-{}", &suffix[..19]);
+    let err = old_queue
+        .enqueue(topology_push_job(&job_id), &job_id)
+        .await
+        .expect_err("旧 Web 进程在拓扑切换后不应继续写入旧队列");
+    assert!(matches!(err, QueueError::TopologyChanged), "实际 {err:?}");
+    assert_eq!(
+        count_push_job(&pool, &job_id).await,
+        0,
+        "失败入队不得写入库"
+    );
+
+    set_push_topology(&pool, 1).await;
+}
+
+/// 旧 Web 入队与新拓扑切换并发时，两者只允许一个成功。
+#[tokio::test]
+async fn push_queue_topology_fence_serializes_commit_and_enqueue() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 1).await;
+    let old_queue = PushQueue::connect(pool.clone(), 10, 10, 1)
+        .await
+        .expect("旧 Web 队列应连接成功");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let job_id = format!("it-lock-{}", &suffix[..20]);
+    let (enqueue, activation) = tokio::join!(
+        old_queue.enqueue(topology_push_job(&job_id), &job_id),
+        queue::activate_push_topology(&pool, 4, 30),
+    );
+    match (enqueue, activation) {
+        (Ok(true), Err(err)) => {
+            assert!(
+                matches!(&err, PushTopologyError::StaleJobs { active_jobs: 1 }),
+                "旧任务先写入时拓扑切换应失败，实际 {err:?}"
+            );
+            remove_push_job(&pool, &job_id).await;
+        }
+        (Err(err), Ok(topology)) => {
+            assert!(
+                matches!(err, QueueError::TopologyChanged),
+                "拓扑先提交时旧入队应失败，实际 {err:?}"
+            );
+            assert_eq!(topology.shards, 4);
+        }
+        (enqueue, activation) => {
+            panic!("入队与拓扑切换不允许同时成功：{enqueue:?}, {activation:?}")
+        }
+    }
 
     set_push_topology(&pool, 1).await;
 }
