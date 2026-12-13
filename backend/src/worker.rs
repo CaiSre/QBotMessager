@@ -10,8 +10,8 @@
 //!   即时生效，worker 不做周期 reload（避免整体覆盖共享 `RwLock` 与 PATCH 竞争）；
 //!   `worker` 拆分模式进程收不到 PATCH，因此每 60s 重新 load 并重建限流器；
 //! - 定期清理 `sent_guards` 过期行、入队过期任务与 jobs 表终态行；
-//! - 启动时清理不属于当前分片队列的历史 `push*` 任务行，并按租约回收崩溃残留的
-//!   worker 注册行与在跑任务，租约未过期则拒绝启动。
+//! - 启动时先校验数据库中的分片拓扑与活跃租约，未排空前拒绝切换；只清理历史
+//!   终态任务，并按租约回收崩溃残留的 worker 注册行与在跑任务。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,9 +28,9 @@ use crate::config::AppMode;
 use crate::error::AppError;
 use crate::services::push::{PushJob, execute_push};
 use crate::services::queue::{
-    JOB_RETRIES, RegistrationRecoveryError, job_retry_delay, job_timeout, purge_expired_pending,
-    purge_stale_shard_jobs, queue_name, recover_worker_registration, release_worker_registration,
-    vacuum_finished, worker_name,
+    JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, job_retry_delay, job_timeout,
+    purge_expired_pending, purge_stale_shard_jobs, queue_name, recover_worker_registration,
+    release_worker_registration, vacuum_finished, worker_name,
 };
 use crate::services::retention;
 use crate::state::AppState;
@@ -119,6 +119,11 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     let shards = state.config.worker_shards.max(1);
     let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
 
+    if let Err(err) = activate_push_topology(&state.pool, shards, heartbeat_seconds).await {
+        tracing::error!(error = %err, shards, "推送分片拓扑校验失败，拒绝启动");
+        return Err(AppError::internal("推送分片拓扑校验失败，拒绝启动"));
+    }
+
     // 多分片部署需要每个 worker 进程显式声明自己负责的分片，且跨进程全覆盖；
     // 未显式设置时只消费分片 0，这里只提示不报错（多容器部署时单进程覆盖子集是正常的）。
     if shards > 1 {
@@ -134,14 +139,16 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
         }
     }
 
-    // 分片数变更后，旧队列名下的任务行不会再被消费或清理；启动时一次性删除
-    // 所有不属于当前分片队列集合的 `push*` 行（不触碰其他 job_type）。
+    // 拓扑校验已保证旧队列没有活跃任务；这里只清理终态行，防线独立于启动校验。
     match purge_stale_shard_jobs(&state.pool, shards).await {
         Ok(removed) if removed > 0 => {
             tracing::info!(removed, "已清理不属于当前分片的历史推送任务行");
         }
         Ok(_) => {}
-        Err(err) => tracing::warn!(error = %err, "清理历史分片任务行失败"),
+        Err(err) => {
+            tracing::error!(error = %err, "清理历史分片终态任务行失败，拒绝启动");
+            return Err(AppError::internal("清理历史分片终态任务行失败"));
+        }
     }
 
     // 每个分片使用独立的 worker 名与队列；先按租约回收旧进程的注册与在跑任务。
@@ -167,13 +174,17 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
                     "推送 worker 的租约仍被占用，拒绝重复启动",
                 ));
             }
-            Err(err) => tracing::warn!(error = %err, "回收崩溃残留的 worker 注册失败"),
+            Err(err) => {
+                tracing::error!(error = %err, "回收崩溃残留的 worker 注册失败，拒绝启动");
+                return Err(AppError::internal("回收崩溃残留的 worker 注册失败"));
+            }
         }
     }
 
     // 服务停摆期间积压的旧任务不应在重启后集中补发（清理覆盖全部分片）。
     if let Err(err) = purge_expired_pending(&state.pool, shards).await {
-        tracing::warn!(error = %err, "清理过期的排队推送任务失败");
+        tracing::error!(error = %err, "清理过期的排队推送任务失败，拒绝启动");
+        return Err(AppError::internal("清理过期的排队推送任务失败"));
     }
 
     // 定时任务每个进程只启动一份，避免因多分片重复执行清理造成竞争。

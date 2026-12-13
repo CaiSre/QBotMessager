@@ -4,6 +4,7 @@
 //! 其余运行期配置放在数据库 `system_settings` 表里，由运行时设置服务读取。
 
 use std::env;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -180,6 +181,8 @@ pub struct Config {
     pub static_dir: PathBuf,
     /// HTTP 监听端口；非法值告警后回退 3000。
     pub http_port: u16,
+    /// worker-only 模式本地健康探针地址；其他模式为 `None`。
+    pub worker_health_addr: Option<SocketAddr>,
     /// Actix worker 线程数；0 或非法值回退按 CPU 核数计算（容器内最多 2）。
     pub actix_workers: usize,
 }
@@ -207,6 +210,8 @@ impl Config {
         let worker_shards = parse_worker_shards("WORKER_SHARDS")?;
         let worker_shard_indices = parse_worker_shard_indices("WORKER_SHARD_INDEX", worker_shards)?;
         let static_dir = parse_static_dir(app_mode);
+        let http_port = parse_http_port();
+        let worker_health_addr = parse_worker_health_addr(app_mode, http_port)?;
 
         Ok(Self {
             mysql_url,
@@ -245,7 +250,8 @@ impl Config {
             retention: RetentionPolicy::from_env()?,
             trust_proxy: parse_bool_env("TRUST_PROXY", false)?,
             static_dir,
-            http_port: parse_http_port(),
+            http_port,
+            worker_health_addr,
             actix_workers: parse_actix_workers(),
         })
     }
@@ -491,6 +497,31 @@ fn parse_static_dir(mode: AppMode) -> PathBuf {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
         _ if mode == AppMode::Worker => PathBuf::new(),
         _ => PathBuf::from(DEFAULT_STATIC_DIR),
+    }
+}
+
+/// 解析 worker-only 本地健康探针地址。
+///
+/// 缺省绑定 `127.0.0.1:$PORT`，让镜像内建 `HEALTHCHECK` 继续生效；
+/// host network 多进程部署可用 `WORKER_HEALTH_BIND` 指定独立地址。
+fn parse_worker_health_addr(
+    mode: AppMode,
+    http_port: u16,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    match env::var("WORKER_HEALTH_BIND") {
+        Ok(value) if !value.trim().is_empty() => {
+            if mode != AppMode::Worker {
+                return Err(ConfigError::Invalid(
+                    "WORKER_HEALTH_BIND",
+                    "仅在 APP_MODE=worker 时允许配置".to_string(),
+                ));
+            }
+            value.trim().parse::<SocketAddr>().map(Some).map_err(|err| {
+                ConfigError::Invalid("WORKER_HEALTH_BIND", format!("{value}（{err}）"))
+            })
+        }
+        _ if mode == AppMode::Worker => Ok(Some(([127, 0, 0, 1], http_port).into())),
+        _ => Ok(None),
     }
 }
 

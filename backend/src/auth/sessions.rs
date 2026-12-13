@@ -363,6 +363,7 @@ mod tests {
             trust_proxy: false,
             static_dir: std::path::PathBuf::new(),
             http_port: 3000,
+            worker_health_addr: None,
             actix_workers: 1,
         }
     }

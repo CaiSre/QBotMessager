@@ -128,6 +128,7 @@ async fn setup() -> Fixture {
         trust_proxy: false,
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
+        worker_health_addr: None,
         actix_workers: 2,
     };
     let runtime = RuntimeSettings::new(Some(fernet_key.clone()));

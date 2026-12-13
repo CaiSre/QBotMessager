@@ -92,10 +92,14 @@ services:
   #     APP_MODE: worker
   #     WORKER_SHARDS: ${WORKER_SHARDS:-1}
   #     WORKER_SHARD_INDEX: ${WORKER_SHARD_INDEX:-0}
-  #   # worker 不绑定 HTTP 端口，Dockerfile 中的 /readyz 健康检查会持续失败，
-  #   # 这里必须禁用健康检查。
+  #   # worker-only 模式会在 127.0.0.1:$PORT 提供独立 /readyz 探针；
+  #   # 如设置 WORKER_HEALTH_BIND，请同步调整健康检查地址。
   #   healthcheck:
-  #     disable: true
+  #     test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:$$PORT/readyz || exit 1"]
+  #     interval: 30s
+  #     timeout: 3s
+  #     retries: 3
+  #     start_period: 5s
   #   stop_grace_period: 30s
 
 volumes:

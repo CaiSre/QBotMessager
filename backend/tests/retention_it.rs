@@ -9,7 +9,7 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use qbotmessager::config::RetentionPolicy;
-use qbotmessager::services::queue::{self, RegistrationRecoveryError};
+use qbotmessager::services::queue::{self, PushTopologyError, RegistrationRecoveryError};
 use qbotmessager::services::retention;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
@@ -277,6 +277,7 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
 /// `cargo test` 默认并行执行用例；apalis 迁移不能并发跑，否则会在
 /// `_sqlx_migrations` 主键上冲突，因此整个测试进程只初始化一次。
 static QUEUE_SETUP: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static TOPOLOGY_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn queue_pool() -> MySqlPool {
     let pool = test_pool().await;
@@ -320,6 +321,127 @@ async fn remove_worker(pool: &MySqlPool, worker: &str) {
         .execute(pool)
         .await
         .expect("清理 worker 注册行失败");
+}
+
+async fn set_push_topology(pool: &MySqlPool, shards: u32) {
+    sqlx::query("UPDATE push_topology SET shards = ? WHERE id = 1")
+        .bind(shards)
+        .execute(pool)
+        .await
+        .expect("设置推送分片拓扑失败");
+}
+
+async fn insert_push_job(pool: &MySqlPool, id: &str, job_type: &str, status: &str) {
+    sqlx::query(
+        "INSERT INTO jobs \
+         (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+         VALUES (X'7B7D', ?, ?, ?, 0, 1, NOW(), ?)",
+    )
+    .bind(id)
+    .bind(job_type)
+    .bind(status)
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("插入推送任务失败");
+}
+
+async fn remove_push_job(pool: &MySqlPool, id: &str) {
+    sqlx::query("DELETE FROM jobs WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("清理推送任务失败");
+}
+
+async fn count_push_job(pool: &MySqlPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("统计推送任务失败")
+}
+
+/// 分片拓扑是单行状态，相关用例串行执行并自行复位。
+#[tokio::test]
+async fn push_topology_change_rejects_live_worker_and_active_jobs() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 1).await;
+
+    let worker = "push-worker";
+    insert_live_lease_worker(&pool, worker).await;
+    let err = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect_err("活跃 worker 存在时不应切换分片拓扑");
+    assert!(
+        matches!(&err, PushTopologyError::ActiveWorker { worker: name, .. } if name == worker),
+        "期望 ActiveWorker，实际 {err:?}"
+    );
+    remove_worker(&pool, worker).await;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let job_id = format!("it-topo-{}", &suffix[..20]);
+    insert_push_job(&pool, &job_id, "push", "Pending").await;
+    let err = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect_err("未终结任务存在时不应切换分片拓扑");
+    assert!(
+        matches!(&err, PushTopologyError::ActiveJobs { active_jobs: 1 }),
+        "期望 ActiveJobs(1)，实际 {err:?}"
+    );
+
+    remove_push_job(&pool, &job_id).await;
+    set_push_topology(&pool, 1).await;
+}
+
+/// 历史分片清理只能删除终态任务；活跃任务必须在排空后才能切换拓扑。
+#[tokio::test]
+async fn push_topology_change_allows_drained_queue_and_keeps_active_jobs() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 1).await;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let active_id = format!("it-active-{}", &suffix[..20]);
+    let finished_id = format!("it-done-{}", &suffix[..24]);
+    insert_push_job(&pool, &active_id, "push", "Queued").await;
+    insert_push_job(&pool, &finished_id, "push", "Done").await;
+
+    let removed = queue::purge_stale_shard_jobs(&pool, 4)
+        .await
+        .expect("清理历史分片终态任务失败");
+    assert_eq!(removed, 1, "只应清理 Done 任务");
+    assert_eq!(
+        count_push_job(&pool, &active_id).await,
+        1,
+        "Queued 任务不能被删除"
+    );
+    assert_eq!(
+        count_push_job(&pool, &finished_id).await,
+        0,
+        "Done 任务应被清理"
+    );
+
+    let err = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect_err("Queued 任务存在时不应切换分片拓扑");
+    assert!(
+        matches!(&err, PushTopologyError::ActiveJobs { active_jobs: 1 }),
+        "期望 ActiveJobs(1)，实际 {err:?}"
+    );
+
+    remove_push_job(&pool, &active_id).await;
+    let changed = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect("排空后应允许切换分片拓扑");
+    assert!(changed, "首次切换应更新拓扑");
+    let changed_again = queue::activate_push_topology(&pool, 4, 30)
+        .await
+        .expect("相同拓扑应允许启动");
+    assert!(!changed_again, "相同拓扑不应重复标记变更");
+
+    set_push_topology(&pool, 1).await;
 }
 
 /// 同一 worker 名第二次启动必须被 `started_at` 认领标记拒绝。

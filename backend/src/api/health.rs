@@ -8,7 +8,7 @@
 use actix_web::{HttpResponse, web};
 use serde_json::json;
 
-use crate::services::queue::all_worker_names;
+use crate::services::queue::{all_worker_names, worker_name};
 use crate::state::AppState;
 
 /// worker 心跳新鲜窗口（秒）＝ 2 × apalis 默认心跳间隔 30s。
@@ -30,6 +30,23 @@ pub async fn healthz(state: web::Data<AppState>) -> HttpResponse {
 
 /// 就绪探针；数据库或推送 worker 不可用时返回 503。
 pub async fn readyz(state: web::Data<AppState>) -> HttpResponse {
+    let names = all_worker_names(state.config.worker_shards.max(1));
+    readyz_for_names(&state, &names).await
+}
+
+/// worker-only 进程的就绪探针：只检查本进程负责的分片心跳。
+pub async fn worker_readyz(state: web::Data<AppState>) -> HttpResponse {
+    let names = state
+        .config
+        .worker_shard_indices
+        .iter()
+        .map(|shard| worker_name(state.config.worker_shards.max(1), *shard))
+        .collect::<Vec<_>>();
+    readyz_for_names(&state, &names).await
+}
+
+/// 按指定 worker 名检查数据库与心跳新鲜度。
+async fn readyz_for_names(state: &AppState, names: &[String]) -> HttpResponse {
     match sqlx::query("SELECT 1").execute(&state.pool).await {
         Ok(_) => {}
         Err(err) => {
@@ -44,13 +61,12 @@ pub async fn readyz(state: web::Data<AppState>) -> HttpResponse {
     // worker 注册行心跳过期即视为不可用：半死状态下 HTTP 依然应答，
     // 但队列无人消费，必须让编排层看到 unhealthy 才能触发重建。
     // 多分片时每个分片各有一个 worker 名，必须全部在新鲜窗口内才算就绪。
-    let names = all_worker_names(state.config.worker_shards.max(1));
     let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM workers WHERE id IN (",
     );
     {
         let mut separated = query.separated(", ");
-        for name in &names {
+        for name in names {
             separated.push_bind(name.as_str());
         }
     }
