@@ -265,6 +265,7 @@ async fn setup_with_queue_limits(
         worker_shard_indices: vec![0],
         retention: Default::default(),
         trust_proxy: false,
+        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         actix_workers: 2,
@@ -516,6 +517,56 @@ async fn make_channel(
     .expect("插入测试通道失败")
     .last_insert_id() as i64;
     (id, token, secret)
+}
+
+#[actix_web::test]
+async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-custom-legacy"], None).await;
+    let slug = format!("{}-legacy", fixture.prefix);
+    let plugin_id = format!("custom-{slug}");
+
+    queries::custom_plugins::insert(
+        &fixture.pool,
+        &queries::custom_plugins::NewCustomPlugin {
+            slug: &slug,
+            name: "旧版自定义插件",
+            description: "兼容未轮换通道",
+            enabled: true,
+            body_limit: None,
+            delivery_headers: &json!([]),
+            message_rules: &json!({"title": "$.title", "content": "$.content"}),
+            created_by: owner,
+            created_at: Utc::now().naive_utc(),
+        },
+    )
+    .await
+    .expect("插入自定义插件失败");
+    qbotmessager::plugins::install_custom(&fixture.pool)
+        .await
+        .expect("加载自定义插件失败");
+
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, &plugin_id).await;
+    assert!(secret.is_none(), "未轮换通道不应生成签名密钥");
+    let uri = format!("/webhook/{plugin_id}/{token}");
+    let body = json!({"title": "旧版自定义", "content": "未配置投递头"});
+
+    let first = send!(app, json_request(&uri, &body));
+    let first = assert_status!(first, StatusCode::OK);
+    assert_eq!(first.json(), json!({"ok": true}));
+    assert_eq!(fixture.mock.calls().len(), 1);
+
+    let replay = send!(app, json_request(&uri, &body));
+    let replay = assert_status!(replay, StatusCode::OK);
+    assert_eq!(replay.json(), json!({"ok": true}));
+    assert_eq!(
+        fixture.mock.calls().len(),
+        2,
+        "未轮换且未配置投递头的旧通道必须保持可重放行为"
+    );
 }
 
 async fn session_for(fixture: &Fixture, user_id: i64) -> String {

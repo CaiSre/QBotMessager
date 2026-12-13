@@ -4,6 +4,7 @@
 //! 其余运行期配置放在数据库 `system_settings` 表里，由运行时设置服务读取。
 
 use std::env;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -20,6 +21,86 @@ pub const DEFAULT_QQ_ALLOWED_HOSTS: &str = "api.bot.qq.com";
 pub const DEFAULT_PORT: u16 = 3000;
 /// 最大 worker 分片数。
 pub const MAX_WORKER_SHARDS: u32 = crate::services::queue::MAX_SHARDS;
+
+/// IP/CIDR；单 IP 会归一化为 `/32` 或 `/128`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl IpCidr {
+    /// 解析单 IP 或 CIDR。
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        let (ip_raw, prefix_raw) = raw.split_once('/').unwrap_or((raw, ""));
+        let ip: IpAddr = ip_raw
+            .parse()
+            .map_err(|_| format!("{raw} 不是合法 IP 或 CIDR"))?;
+        let prefix = if prefix_raw.is_empty() {
+            match ip {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            }
+        } else {
+            prefix_raw
+                .parse::<u8>()
+                .map_err(|_| format!("{raw} 的前缀长度非法"))?
+        };
+        if prefix > Self::max_prefix(ip) {
+            return Err(format!("{raw} 的前缀长度超过地址族上限"));
+        }
+        Ok(Self {
+            network: Self::mask_network(ip, prefix),
+            prefix,
+        })
+    }
+
+    /// 是否包含目标 IP。
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            (IpAddr::V4(network), IpAddr::V4(ip)) => {
+                let mask = Self::v4_mask(self.prefix);
+                (u32::from(network) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(network), IpAddr::V6(ip)) => {
+                let mask = Self::v6_mask(self.prefix);
+                (u128::from(network) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+
+    fn max_prefix(ip: IpAddr) -> u8 {
+        match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        }
+    }
+
+    fn mask_network(ip: IpAddr, prefix: u8) -> IpAddr {
+        match ip {
+            IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from(u32::from(ip) & Self::v4_mask(prefix))),
+            IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & Self::v6_mask(prefix))),
+        }
+    }
+
+    fn v4_mask(prefix: u8) -> u32 {
+        if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - u32::from(prefix))
+        }
+    }
+
+    fn v6_mask(prefix: u8) -> u128 {
+        if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (128 - u32::from(prefix))
+        }
+    }
+}
 
 /// 进程运行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -176,6 +257,8 @@ pub struct Config {
     pub retention: RetentionPolicy,
     /// 是否信任 `X-Forwarded-For` 最右一跳。
     pub trust_proxy: bool,
+    /// 允许提供转发头的直连代理 CIDR。
+    pub trusted_proxies: Vec<IpCidr>,
     /// 前端静态资源目录。
     pub static_dir: PathBuf,
     /// HTTP 监听端口；非法值告警后回退 3000。
@@ -204,6 +287,8 @@ impl Config {
             resolve_app_secret_key(env::var("APP_SECRET_KEY").ok().as_deref(), allow_plaintext)?;
 
         let app_mode = parse_app_mode("APP_MODE", AppMode::All)?;
+        let trust_proxy = parse_bool_env("TRUST_PROXY", false)?;
+        let trusted_proxies = parse_trusted_proxies(trust_proxy)?;
         let worker_shards = parse_worker_shards("WORKER_SHARDS")?;
         let worker_shard_indices = parse_worker_shard_indices("WORKER_SHARD_INDEX", worker_shards)?;
         let static_dir = parse_static_dir(app_mode);
@@ -243,7 +328,8 @@ impl Config {
             worker_shards,
             worker_shard_indices,
             retention: RetentionPolicy::from_env()?,
-            trust_proxy: parse_bool_env("TRUST_PROXY", false)?,
+            trust_proxy,
+            trusted_proxies,
             static_dir,
             http_port: parse_http_port(),
             actix_workers: parse_actix_workers(),
@@ -503,6 +589,45 @@ fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// 从环境变量读取并解析可信代理 CIDR。
+fn parse_trusted_proxies(trust_proxy: bool) -> Result<Vec<IpCidr>, ConfigError> {
+    let raw = env::var("TRUSTED_PROXIES").unwrap_or_default();
+    parse_trusted_proxy_list(trust_proxy, &raw)
+}
+
+/// 解析可信代理 CIDR；启用转发头时未配置则信任回环与常见私网代理地址，
+/// 关闭转发头时配置 CIDR 直接报错。
+fn parse_trusted_proxy_list(trust_proxy: bool, raw: &str) -> Result<Vec<IpCidr>, ConfigError> {
+    if raw.trim().is_empty() {
+        if !trust_proxy {
+            return Ok(Vec::new());
+        }
+        let defaults = [
+            "127.0.0.0/8",
+            "::1/128",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+        ];
+        return defaults
+            .iter()
+            .map(|item| IpCidr::parse(item))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| ConfigError::Invalid("TRUSTED_PROXIES", err));
+    }
+    if !trust_proxy {
+        return Err(ConfigError::Invalid(
+            "TRUSTED_PROXIES",
+            "TRUST_PROXY=false 时必须留空 TRUSTED_PROXIES".to_string(),
+        ));
+    }
+    raw.split(',')
+        .map(IpCidr::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| ConfigError::Invalid("TRUSTED_PROXIES", err))
+}
+
 /// 从 `OPENID` 读取 openid 列表：JSON 数组（字符串元素）或逗号分隔单值。
 pub fn load_openids(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw else {
@@ -537,6 +662,41 @@ pub fn load_openids(raw: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_proxy_list_fails_closed_when_proxy_disabled() {
+        assert!(parse_trusted_proxy_list(false, "").unwrap().is_empty());
+        assert!(parse_trusted_proxy_list(false, "127.0.0.1").is_err());
+        assert_eq!(
+            parse_trusted_proxy_list(true, "127.0.0.1,10.0.0.0/8")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn ip_cidr_parses_and_matches_ranges() {
+        let cidr = IpCidr::parse("192.168.1.10/24").unwrap();
+        assert!(cidr.contains("192.168.1.0".parse().unwrap()));
+        assert!(cidr.contains("192.168.1.255".parse().unwrap()));
+        assert!(!cidr.contains("192.168.2.1".parse().unwrap()));
+
+        let single = IpCidr::parse("127.0.0.1").unwrap();
+        assert!(single.contains("127.0.0.1".parse().unwrap()));
+        assert!(!single.contains("127.0.0.2".parse().unwrap()));
+
+        let ipv6 = IpCidr::parse("fc00::/7").unwrap();
+        assert!(ipv6.contains("fd00::1".parse().unwrap()));
+        assert!(!ipv6.contains("fe00::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ip_cidr_rejects_invalid_values() {
+        assert!(IpCidr::parse("192.168.1.1/33").is_err());
+        assert!(IpCidr::parse("192.168.1.1/not-number").is_err());
+        assert!(IpCidr::parse("not-an-ip/24").is_err());
+    }
 
     #[test]
     fn openids_accept_json_array() {

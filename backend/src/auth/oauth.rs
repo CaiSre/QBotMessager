@@ -26,7 +26,6 @@ use crate::auth::passkey::is_valid_flow;
 use crate::crypto::{decrypt_secret, hex_lower};
 use crate::db::models::OAuthProvider;
 use crate::error::AppError;
-use crate::services::runtime_settings::RuntimeSettings;
 
 /// state Cookie 名。
 pub const STATE_COOKIE: &str = "oauth_state";
@@ -90,13 +89,8 @@ pub fn flow_cookie_name(base: &str, flow: &str) -> String {
 }
 
 /// 读取 OAuth 临时 Cookie；只认当前设置下的规范名，不回退旧名。
-pub fn read_cookie(
-    req: &actix_web::HttpRequest,
-    base: &str,
-    flow: &str,
-    settings: &RuntimeSettings,
-) -> String {
-    cookies::read(req, base, flow, settings)
+pub fn read_cookie(req: &actix_web::HttpRequest, base: &str, flow: &str, secure: bool) -> String {
+    cookies::read(req, base, flow, secure)
 }
 
 /// 从回调 state 参数解析 (flow, state 主体)。
@@ -346,42 +340,38 @@ pub async fn fetch_profile(
 /// 构造 state Cookie（HttpOnly、SameSite=Lax、Path=/、Max-Age=600）。
 ///
 /// Cookie 名带 flow 后缀隔离并行流程；值仍为 state 主体（不含 flow 前缀）。
-pub fn state_cookie(settings: &RuntimeSettings, flow: &str, state: &str) -> Cookie<'static> {
+pub fn state_cookie(secure: bool, flow: &str, state: &str) -> Cookie<'static> {
     oauth_cookie(
-        cookies::preferred_name(STATE_COOKIE, flow, settings),
+        cookies::preferred_name(STATE_COOKIE, flow, secure),
         state.to_string(),
-        settings,
+        secure,
     )
 }
 
 /// 构造提供方 Cookie。Cookie 名带 flow 后缀隔离并行流程。
-pub fn provider_cookie(
-    settings: &RuntimeSettings,
-    flow: &str,
-    provider_key: &str,
-) -> Cookie<'static> {
+pub fn provider_cookie(secure: bool, flow: &str, provider_key: &str) -> Cookie<'static> {
     oauth_cookie(
-        cookies::preferred_name(PROVIDER_COOKIE, flow, settings),
+        cookies::preferred_name(PROVIDER_COOKIE, flow, secure),
         provider_key.to_string(),
-        settings,
+        secure,
     )
 }
 
 /// 构造绑定用途 Cookie；值只是意图标记，回调以解析出的会话为准。
-pub fn link_cookie(settings: &RuntimeSettings, flow: &str) -> Cookie<'static> {
+pub fn link_cookie(secure: bool, flow: &str) -> Cookie<'static> {
     oauth_cookie(
-        cookies::preferred_name(LINK_COOKIE, flow, settings),
+        cookies::preferred_name(LINK_COOKIE, flow, secure),
         "1".to_string(),
-        settings,
+        secure,
     )
 }
 
 /// 构造首次注册所需邀请码 Cookie；只在本次 flow 内有效。
-pub fn invite_cookie(settings: &RuntimeSettings, flow: &str, invite_code: &str) -> Cookie<'static> {
+pub fn invite_cookie(secure: bool, flow: &str, invite_code: &str) -> Cookie<'static> {
     oauth_cookie(
-        cookies::preferred_name(INVITE_COOKIE, flow, settings),
+        cookies::preferred_name(INVITE_COOKIE, flow, secure),
         invite_code.to_string(),
-        settings,
+        secure,
     )
 }
 
@@ -403,14 +393,14 @@ fn provider_binding(provider_key: &str) -> String {
 /// 值形如 `{provider_key_hex}:{invite_code}`，读取时校验 provider 绑定，
 /// 防止把为提供方 A 准备的邀请码用于提供方 B。
 pub fn pending_invite_cookie(
-    settings: &RuntimeSettings,
+    secure: bool,
     provider_key: &str,
     invite_code: &str,
 ) -> Cookie<'static> {
     oauth_cookie(
-        cookies::preferred_name(PENDING_INVITE_COOKIE, "", settings),
+        cookies::preferred_name(PENDING_INVITE_COOKIE, "", secure),
         format!("{}:{}", provider_binding(provider_key), invite_code),
-        settings,
+        secure,
     )
 }
 
@@ -418,9 +408,9 @@ pub fn pending_invite_cookie(
 pub fn read_pending_invite(
     req: &actix_web::HttpRequest,
     provider_key: &str,
-    settings: &RuntimeSettings,
+    secure: bool,
 ) -> String {
-    let raw = read_cookie(req, PENDING_INVITE_COOKIE, "", settings);
+    let raw = read_cookie(req, PENDING_INVITE_COOKIE, "", secure);
     let Some((bound, invite_code)) = raw.split_once(':') else {
         return String::new();
     };
@@ -434,23 +424,23 @@ pub fn read_pending_invite(
 }
 
 /// 构造待消费邀请码 Cookie 的删除指令。
-pub fn clear_pending_invite(settings: &RuntimeSettings) -> Cookie<'static> {
+pub fn clear_pending_invite(secure: bool) -> Cookie<'static> {
     clear_cookie(
-        &cookies::preferred_name(PENDING_INVITE_COOKIE, "", settings),
-        settings,
+        &cookies::preferred_name(PENDING_INVITE_COOKIE, "", secure),
+        secure,
     )
 }
 
 /// 删除当前 flow 的四个 OAuth 临时 Cookie。
 ///
 /// 同时覆盖 `__Host-` 版本与旧名，升级中的浏览器不会残留旧 Cookie。
-pub fn clear_flow_cookies(settings: &RuntimeSettings, flow: &str) -> Vec<Cookie<'static>> {
+pub fn clear_flow_cookies(secure: bool, flow: &str) -> Vec<Cookie<'static>> {
     [STATE_COOKIE, PROVIDER_COOKIE, LINK_COOKIE, INVITE_COOKIE]
         .into_iter()
         .flat_map(|base| {
-            cookies::names(base, flow, settings)
+            cookies::names(base, flow, secure)
                 .into_iter()
-                .map(move |name| clear_cookie(&name, settings))
+                .map(move |name| clear_cookie(&name, secure))
         })
         .collect()
 }
@@ -458,23 +448,23 @@ pub fn clear_flow_cookies(settings: &RuntimeSettings, flow: &str) -> Vec<Cookie<
 /// 构造删除 OAuth 临时 Cookie 的指令（属性与签发时保持一致）。
 ///
 /// name 接受运行期拼接的带 flow 后缀名，因此放宽为 `&str`。
-pub fn clear_cookie(name: &str, settings: &RuntimeSettings) -> Cookie<'static> {
+pub fn clear_cookie(name: &str, secure: bool) -> Cookie<'static> {
     Cookie::build(name.to_string(), String::new())
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(CookieDuration::seconds(0))
-        .secure(settings.secure_cookies())
+        .secure(secure)
         .finish()
 }
 
-fn oauth_cookie(name: String, value: String, settings: &RuntimeSettings) -> Cookie<'static> {
+fn oauth_cookie(name: String, value: String, secure: bool) -> Cookie<'static> {
     Cookie::build(name, value)
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(CookieDuration::seconds(COOKIE_MAX_AGE_SECONDS))
-        .secure(settings.secure_cookies())
+        .secure(secure)
         .finish()
 }
 
@@ -531,7 +521,6 @@ mod tests {
 
     #[test]
     fn cookie_names_carry_flow_suffix() {
-        let settings = RuntimeSettings::new(None);
         let flow = new_flow();
         assert_eq!(
             flow_cookie_name(STATE_COOKIE, &flow),
@@ -540,29 +529,22 @@ mod tests {
         // flow 为空时退回回退名，回调解析失败也能拿到默认名查询。
         assert_eq!(flow_cookie_name(STATE_COOKIE, ""), "oauth_state");
 
-        let cookie = state_cookie(&settings, &flow, "state-body");
+        let cookie = state_cookie(false, &flow, "state-body");
         assert_eq!(cookie.name(), format!("oauth_state_{flow}"));
         assert_eq!(cookie.value(), "state-body");
-        let cookie = provider_cookie(&settings, &flow, "github");
+        let cookie = provider_cookie(false, &flow, "github");
         assert_eq!(cookie.name(), format!("oauth_provider_{flow}"));
         assert_eq!(cookie.value(), "github");
-        let cookie = link_cookie(&settings, &flow);
+        let cookie = link_cookie(false, &flow);
         assert_eq!(cookie.name(), format!("oauth_link_{flow}"));
         assert_eq!(cookie.value(), "1");
-        let cookie = invite_cookie(&settings, &flow, "invite-code");
+        let cookie = invite_cookie(false, &flow, "invite-code");
         assert_eq!(cookie.name(), format!("oauth_invite_{flow}"));
         assert_eq!(cookie.value(), "invite-code");
-        let mut secure = RuntimeSettings::new(None);
-        let changes = serde_json::json!({"public_base_url": "https://app.example.com"});
-        secure.apply(
-            &secure
-                .validate(changes.as_object().expect("对象"))
-                .expect("设置校验失败"),
-        );
-        let secure_name = state_cookie(&secure, &flow, "state-body");
+        let secure_name = state_cookie(true, &flow, "state-body");
         assert_eq!(secure_name.name(), format!("__Host-oauth_state_{flow}"));
         assert!(secure_name.secure().unwrap_or(false));
-        let cleared = clear_flow_cookies(&secure, &flow);
+        let cleared = clear_flow_cookies(true, &flow);
         assert!(
             cleared
                 .iter()
@@ -575,7 +557,7 @@ mod tests {
         );
 
         // 清除指令同样落在带后缀的名上。
-        let cookie = clear_cookie(&format!("oauth_state_{flow}"), &settings);
+        let cookie = clear_cookie(&format!("oauth_state_{flow}"), false);
         assert_eq!(cookie.name(), format!("oauth_state_{flow}"));
     }
 

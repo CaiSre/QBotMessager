@@ -1,20 +1,27 @@
 //! 用户自定义入站插件：按管理台配置的请求头与字段映射接收 JSON 请求。
 //!
 //! 自定义插件与内置插件共用同一条 Webhook 主流程，ID 固定为 `custom-{slug}`：
-//! 凭据位于路径第二段，投递 ID 按配置的请求头顺序取第一个非空值。首版不做签名
-//! 校验，也不支持非 JSON 请求体。
+//! 凭据通过 `X-Webhook-Token` 传递，签名密钥保存在通道 `extra`；存量路径凭据
+//! 在通道轮换前保持兼容，轮换后强制校验 HMAC。投递 ID 优先取配置的请求头；
+//! 未配置投递头的未轮换通道保持旧行为，轮换后使用签名 nonce 防重放。
 
 use std::borrow::Cow;
 
 use actix_web::HttpResponse;
 use actix_web::http::StatusCode;
 use actix_web::http::header::HeaderMap;
+use chrono::Utc;
+use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
-use super::{HookPlugin, Inbound, PluginMeta, QueueFullPolicy};
+use super::{HookPlugin, Inbound, PluginMeta, PreparedChannel, QueueFullPolicy, Reject};
 use crate::adapters::base::value_text;
 use crate::adapters::{AdapterError, FMT_TEXT, UnifiedMessage};
+use crate::crypto::{decrypt_secret, hex_lower, random_token, try_encrypt_secret};
 use crate::db::models::CustomPluginRow;
+use crate::error::AppError;
 
 /// 自定义插件 ID 前缀。
 pub const ID_PREFIX: &str = "custom-";
@@ -34,6 +41,14 @@ pub const MESSAGE_RULES_MAX_BYTES: usize = 8 * 1024;
 pub const BODY_LIMIT_MIN: i64 = 1024;
 /// 自定义请求体上限的最大值（与运行设置的全局上限一致）。
 pub const BODY_LIMIT_MAX: i64 = 10_485_760;
+/// HMAC 时间戳允许的时钟偏差（秒）。
+pub const SIGNATURE_CLOCK_SKEW_SECONDS: i64 = 300;
+/// 签名时间戳头。
+pub const TIMESTAMP_HEADER: &str = "X-QBot-Timestamp";
+/// 签名 nonce 头。
+pub const NONCE_HEADER: &str = "X-QBot-Nonce";
+/// HMAC-SHA256 签名头。
+pub const SIGNATURE_HEADER: &str = "X-QBot-Signature";
 
 /// 自定义插件定义。
 pub struct CustomPlugin {
@@ -56,15 +71,18 @@ impl CustomPlugin {
             .body_limit
             .and_then(|value| usize::try_from(value).ok())
             .filter(|value| (BODY_LIMIT_MIN as usize..=BODY_LIMIT_MAX as usize).contains(value));
-        let path_hint = format!("请使用 /webhook/{ID_PREFIX}{}/{{token}}", row.slug);
+        let path_hint = format!(
+            "请使用 /webhook/{ID_PREFIX}{}，并通过 X-Webhook-Token 与 X-QBot-Signature 认证",
+            row.slug
+        );
         let meta = PluginMeta {
             id: Cow::Owned(format!("{ID_PREFIX}{}", row.slug)),
             name: Cow::Owned(row.name),
             description: Cow::Owned(row.description),
             version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
-            token_in_path: true,
-            // 配置了投递请求头才启用进程内防重放。
-            replay_guard: !delivery_headers.is_empty(),
+            token_in_path: false,
+            // nonce 与投递请求头都会进入 HMAC；任一项都能承担防重放键。
+            replay_guard: true,
             queue_full: QueueFullPolicy::Reject503,
             default_enabled: false,
             channel_fields: Cow::Owned(Vec::new()),
@@ -146,6 +164,12 @@ impl HookPlugin for CustomPlugin {
 
     fn delivery_id(&self, ctx: &Inbound<'_>, _payload: &Value) -> Option<String> {
         first_header_value(ctx.req.headers(), &self.delivery_headers)
+            .or_else(|| header_value(ctx.req.headers(), NONCE_HEADER))
+    }
+
+    /// 未轮换且未配置投递头的旧通道保持首版行为，不引入新的 nonce 硬性要求。
+    fn replay_guard(&self, ctx: &Inbound<'_>) -> bool {
+        !(stored_secret(ctx.channel).is_empty() && self.delivery_headers.is_empty())
     }
 
     /// 第三方回调里的 openid 不代表 QQ 目标，一律使用机器人默认目标。
@@ -155,7 +179,96 @@ impl HookPlugin for CustomPlugin {
 
     /// 自定义插件凭据位于路径第二段，必须覆盖默认实现（默认实现不含 token）。
     fn webhook_url(&self, base: &str, token: &str) -> String {
-        format!("{base}/webhook/{}/{token}", self.meta.id)
+        let _ = token;
+        format!("{base}/webhook/{}", self.meta.id)
+    }
+
+    fn accepts_path_token(&self) -> bool {
+        true
+    }
+
+    fn verify(&self, ctx: &Inbound<'_>) -> Result<(), Reject> {
+        let stored = stored_secret(ctx.channel);
+        if stored.is_empty() {
+            if ctx.path_token.is_some() {
+                return Ok(());
+            }
+            return Err(Reject::new(
+                StatusCode::UNAUTHORIZED,
+                401,
+                "旧版通道请先轮换凭据以启用签名",
+            ));
+        }
+
+        let timestamp = header_value(ctx.req.headers(), TIMESTAMP_HEADER)
+            .ok_or_else(|| missing_header(TIMESTAMP_HEADER))?;
+        valid_nonce(ctx.req.headers())?;
+        let signature = header_value(ctx.req.headers(), SIGNATURE_HEADER)
+            .ok_or_else(|| missing_header(SIGNATURE_HEADER))?;
+        let timestamp: i64 = timestamp
+            .parse()
+            .map_err(|_| Reject::new(StatusCode::UNAUTHORIZED, 401, "签名时间戳格式非法"))?;
+        let now = Utc::now().timestamp();
+        if timestamp.abs_diff(now) > u64::try_from(SIGNATURE_CLOCK_SKEW_SECONDS).unwrap_or(u64::MAX)
+        {
+            return Err(Reject::new(
+                StatusCode::UNAUTHORIZED,
+                401,
+                "签名时间戳已过期",
+            ));
+        }
+
+        let secret = decrypt_secret(&stored, ctx.secret_key).map_err(|_| {
+            Reject::new(
+                StatusCode::BAD_GATEWAY,
+                502,
+                "签名密钥无法解密，请检查 APP_SECRET_KEY",
+            )
+        })?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+            .map_err(|_| Reject::new(StatusCode::BAD_GATEWAY, 502, "签名密钥无法使用"))?;
+        mac.update(&canonical_bytes(&self.delivery_headers, ctx));
+        let expected = format!("sha256={}", hex_lower(&mac.finalize().into_bytes()));
+        if expected.as_bytes().ct_eq(signature.as_bytes()).unwrap_u8() != 1 {
+            return Err(Reject::new(StatusCode::UNAUTHORIZED, 401, "签名不匹配"));
+        }
+        Ok(())
+    }
+
+    fn prepare_channel(
+        &self,
+        secret: Option<&str>,
+        secret_key: Option<&str>,
+    ) -> Result<PreparedChannel, AppError> {
+        let secret = match secret.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) if value.len() < 16 => {
+                return Err(AppError::validation("签名密钥至少需要 16 个字符"));
+            }
+            Some(value) => value.to_string(),
+            None => random_token(32),
+        };
+        let secret_cipher = encrypt_secret_value(&secret, secret_key)?;
+        Ok(PreparedChannel {
+            extra: Some(json!({
+                "secret_cipher": secret_cipher,
+            })),
+            secret_plain: Some(secret),
+        })
+    }
+
+    fn rotate_channel(
+        &self,
+        _channel: &crate::db::models::Channel,
+        secret_key: Option<&str>,
+    ) -> Result<PreparedChannel, AppError> {
+        let secret = random_token(32);
+        let secret_cipher = encrypt_secret_value(&secret, secret_key)?;
+        Ok(PreparedChannel {
+            extra: Some(json!({
+                "secret_cipher": secret_cipher,
+            })),
+            secret_plain: Some(secret),
+        })
     }
 
     fn respond(&self, status: StatusCode, _errcode: u16, errmsg: &str) -> HttpResponse {
@@ -308,6 +421,72 @@ fn first_header_value(headers: &HeaderMap, names: &[String]) -> Option<String> {
     None
 }
 
+/// 读取通道中加密保存的自定义 Webhook 签名密钥。
+fn stored_secret(channel: &crate::db::models::Channel) -> String {
+    channel
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get("secret_cipher"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn missing_header(name: &str) -> Reject {
+    Reject::new(StatusCode::UNAUTHORIZED, 401, format!("缺少 {name} 签名头"))
+}
+
+fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 加密签名密钥；失败时让通道创建/轮换失败，不降级为明文。
+fn encrypt_secret_value(secret: &str, key: Option<&str>) -> Result<String, AppError> {
+    try_encrypt_secret(secret, key)
+        .map_err(|err| AppError::internal(format!("签名密钥加密失败：{err}")))
+}
+
+/// 构造 HMAC 覆盖的规范化请求内容。
+fn canonical_bytes(delivery_headers: &[String], ctx: &Inbound<'_>) -> Vec<u8> {
+    let body_hash = hex_lower(&Sha256::digest(ctx.raw));
+    let mut canonical = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        ctx.req.method(),
+        ctx.req.path(),
+        header_value(ctx.req.headers(), TIMESTAMP_HEADER).unwrap_or_default(),
+        header_value(ctx.req.headers(), NONCE_HEADER).unwrap_or_default(),
+        body_hash
+    )
+    .into_bytes();
+    for name in delivery_headers {
+        let value = header_value(ctx.req.headers(), name).unwrap_or_default();
+        canonical.push(b'\n');
+        canonical.extend_from_slice(name.to_ascii_lowercase().as_bytes());
+        canonical.push(b':');
+        canonical.extend_from_slice(value.as_bytes());
+    }
+    canonical
+}
+
+fn valid_nonce(headers: &HeaderMap) -> Result<String, Reject> {
+    let nonce = header_value(headers, NONCE_HEADER).ok_or_else(|| missing_header(NONCE_HEADER))?;
+    let valid = (16..=128).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'));
+    if valid {
+        Ok(nonce)
+    } else {
+        Err(Reject::new(StatusCode::UNAUTHORIZED, 401, "nonce 格式非法"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,12 +584,12 @@ mod tests {
             updated_at: chrono::Utc::now().naive_utc(),
         });
         assert_eq!(plugin.meta().id, "custom-demo");
-        assert!(plugin.meta().token_in_path);
+        assert!(!plugin.meta().token_in_path);
         assert!(plugin.meta().replay_guard);
-        // 路径凭据插件必须把 token 拼进地址，不能用 trait 默认实现。
+        // 新地址不含凭据；token 通过请求头传递，避免进入访问日志。
         assert_eq!(
             plugin.webhook_url("https://push.example.com", "abc"),
-            "https://push.example.com/webhook/custom-demo/abc"
+            "https://push.example.com/webhook/custom-demo"
         );
 
         let message = plugin
@@ -426,7 +605,7 @@ mod tests {
     #[test]
     fn empty_rules_use_whole_payload() {
         let plugin = CustomPlugin::for_test("raw", "原始", Vec::new());
-        assert!(!plugin.meta().replay_guard);
+        assert!(plugin.meta().replay_guard);
         let payload = json!({"hello": "world"});
         let message = plugin.parse(&payload, "").unwrap();
         assert_eq!(message.body, payload.to_string());
@@ -500,5 +679,136 @@ mod tests {
         assert!(!plugin.body_targets());
         let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
         assert_eq!(plugin.body_limit(&settings), 4096);
+    }
+
+    fn signed_request(
+        timestamp: &str,
+        nonce: &str,
+        raw: &[u8],
+        signature: &str,
+    ) -> actix_web::HttpRequest {
+        actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::POST)
+            .uri("/webhook/custom-demo")
+            .insert_header((TIMESTAMP_HEADER, timestamp))
+            .insert_header((NONCE_HEADER, nonce))
+            .insert_header((SIGNATURE_HEADER, signature))
+            .insert_header(("X-Delivery-Id", "delivery-1"))
+            .set_payload(raw.to_vec())
+            .to_http_request()
+    }
+
+    fn inbound<'a>(
+        req: &'a actix_web::HttpRequest,
+        raw: &'a [u8],
+        channel: &'a crate::db::models::Channel,
+        settings: &'a crate::services::runtime_settings::RuntimeSettings,
+        path_token: Option<&'a str>,
+    ) -> Inbound<'a> {
+        Inbound {
+            req,
+            raw,
+            channel,
+            path_token,
+            settings,
+            secret_key: None,
+        }
+    }
+
+    fn custom_channel(extra: Option<Value>) -> crate::db::models::Channel {
+        crate::db::models::Channel {
+            id: 1,
+            bot_profile_id: 1,
+            hook_type: "custom-demo".to_string(),
+            push_source: String::new(),
+            webhook_token_hash: String::new(),
+            enabled: true,
+            extra,
+            created_at: chrono::Utc::now().naive_utc(),
+        }
+    }
+
+    #[test]
+    fn custom_webhook_requires_hmac_after_rotation() {
+        let plugin = CustomPlugin::for_test("demo", "示例", vec!["X-Delivery-Id".to_string()]);
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let raw = r#"{"title":"标题"}"#.as_bytes().to_vec();
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let nonce = "nonce-0123456789abcdef";
+        let channel = custom_channel(Some(json!({"secret_cipher": "plain1:hmac-secret"})));
+
+        let request = signed_request(&timestamp, nonce, &raw, "placeholder");
+        let context = inbound(&request, &raw, &channel, &settings, None);
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"hmac-secret").unwrap();
+        mac.update(&canonical_bytes(&plugin.delivery_headers, &context));
+        let signature = format!("sha256={}", hex_lower(&mac.finalize().into_bytes()));
+        let request = signed_request(&timestamp, nonce, &raw, &signature);
+        let context = inbound(&request, &raw, &channel, &settings, None);
+        assert!(plugin.verify(&context).is_ok());
+
+        let tampered = r#"{"title":"篡改"}"#.as_bytes().to_vec();
+        let request = signed_request(&timestamp, nonce, &tampered, &signature);
+        let context = inbound(&request, &tampered, &channel, &settings, None);
+        assert_eq!(plugin.verify(&context).unwrap_err().message, "签名不匹配");
+
+        let expired =
+            (chrono::Utc::now().timestamp() - SIGNATURE_CLOCK_SKEW_SECONDS - 1).to_string();
+        let request = signed_request(&expired, nonce, &raw, &signature);
+        let context = inbound(&request, &raw, &channel, &settings, None);
+        assert_eq!(
+            plugin.verify(&context).unwrap_err().message,
+            "签名时间戳已过期"
+        );
+
+        for timestamp in [i64::MAX.to_string(), i64::MIN.to_string()] {
+            let request = signed_request(&timestamp, nonce, &raw, &signature);
+            let context = inbound(&request, &raw, &channel, &settings, None);
+            assert_eq!(
+                plugin.verify(&context).unwrap_err().message,
+                "签名时间戳已过期"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_path_token_stays_compatible_until_rotation() {
+        let plugin = CustomPlugin::for_test("demo", "示例", Vec::new());
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let raw = Vec::new();
+        let channel = custom_channel(None);
+        let request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::POST)
+            .uri("/webhook/custom-demo/legacy-token")
+            .to_http_request();
+        let context = inbound(&request, &raw, &channel, &settings, Some("legacy-token"));
+        assert!(plugin.verify(&context).is_ok());
+        assert_eq!(plugin.delivery_id(&context, &json!({})), None);
+        assert!(!plugin.replay_guard(&context));
+
+        let request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::POST)
+            .uri("/webhook/custom-demo")
+            .to_http_request();
+        let context = inbound(&request, &raw, &channel, &settings, None);
+        assert_eq!(
+            plugin.verify(&context).unwrap_err().message,
+            "旧版通道请先轮换凭据以启用签名"
+        );
+    }
+
+    #[test]
+    fn nonce_is_delivery_fallback_for_replay_guard() {
+        let plugin = CustomPlugin::for_test("demo", "示例", Vec::new());
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let nonce = "nonce-0123456789abcdef";
+        let request = actix_web::test::TestRequest::default()
+            .insert_header((NONCE_HEADER, nonce))
+            .to_http_request();
+        let channel = custom_channel(None);
+        let context = inbound(&request, &[], &channel, &settings, None);
+        assert_eq!(
+            plugin.delivery_id(&context, &json!({})),
+            Some(nonce.to_string())
+        );
     }
 }

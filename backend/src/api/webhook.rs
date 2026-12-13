@@ -111,7 +111,7 @@ async fn receive(
                 meta.path_hint.as_deref().unwrap_or("缺少 webhook token"),
             ));
         }
-    } else if path_token.is_some() {
+    } else if path_token.is_some() && !plugin.accepts_path_token() {
         return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "该插件不接受路径凭据"));
     }
 
@@ -180,6 +180,7 @@ async fn receive(
         req,
         raw: &raw,
         channel: &channel,
+        path_token,
         settings: &settings,
         secret_key: state.config.app_secret_key.as_deref(),
     };
@@ -201,15 +202,16 @@ async fn receive(
     // 投递 ID 由插件统一给出：GitHub 读请求头，钉钉/企业微信/飞书读消息体。
     // 同一份 ID 既用于防重放，也用于队列与同步降级的幂等。
     let delivery = plugin.delivery_id(&inbound, &payload);
+    let replay_guard = plugin.replay_guard(&inbound);
 
     // 投递 ID 可能来自未被签名覆盖的请求头，缺失时不能静默放行，否则删头即可重放。
-    if meta.replay_guard && delivery.is_none() {
+    if replay_guard && delivery.is_none() {
         return Ok(plugin.respond(StatusCode::BAD_REQUEST, 400, "缺少投递 ID，无法防重放"));
     }
 
     // 防重放：并发重投在真正开始处理前就被挡住，但记录只在处理后写入，
     // 处理失败的投递不占位，提供方 redeliver 不会因此被误判为重复。
-    let delivery_key = if meta.replay_guard {
+    let delivery_key = if replay_guard {
         delivery.as_ref().map(|id| (channel.id, id.clone()))
     } else {
         None
