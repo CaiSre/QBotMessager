@@ -115,6 +115,7 @@ fn test_config(fernet_key: Option<String>) -> Config {
         trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
+        worker_health_addr: None,
         actix_workers: 2,
     }
 }

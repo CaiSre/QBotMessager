@@ -62,6 +62,42 @@ pub enum QueueError {
     /// 队列后端不可用。
     #[error("推送队列不可用：{0}")]
     Backend(String),
+    /// 数据库中的分片拓扑已变化，当前进程持有旧配置。
+    #[error("推送分片拓扑已变化，拒绝写入旧队列")]
+    TopologyChanged,
+}
+
+/// 数据库中已激活的推送拓扑。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushTopology {
+    /// 分片总数。
+    pub shards: u32,
+    /// 拓扑代数；每次分片数变化递增。
+    pub generation: u64,
+}
+
+/// 推送分片拓扑激活错误。
+#[derive(Debug, thiserror::Error)]
+pub enum PushTopologyError {
+    /// 数据库操作失败。
+    #[error("数据库操作失败：{0}")]
+    Database(#[from] sqlx::Error),
+    /// 不属于当前拓扑的 worker 租约仍有效。
+    #[error(
+        "worker「{worker}」的租约仍有效（上次心跳 {heartbeat_age_seconds}s 前），拒绝激活分片拓扑"
+    )]
+    StaleWorker {
+        /// worker 名称。
+        worker: String,
+        /// 上次心跳距现在的秒数。
+        heartbeat_age_seconds: i64,
+    },
+    /// 不属于当前拓扑的队列仍有未终结任务。
+    #[error("推送队列中仍有 {active_jobs} 个不属于当前拓扑的未终结任务，拒绝激活分片拓扑")]
+    StaleJobs {
+        /// 未终结任务数量。
+        active_jobs: i64,
+    },
 }
 
 /// 入队通知广播的通道容量：worker 一次拾取批量 10，短期突发入队超过容量时
@@ -130,6 +166,8 @@ pub struct PushQueue {
     queue_names: Vec<String>,
     /// 分片总数。
     shards: u32,
+    /// 连接时激活的拓扑代数；入队前用于数据库侧 fencing。
+    topology_generation: u64,
     pool: MySqlPool,
     max_pending: usize,
     max_pending_per_user: usize,
@@ -157,6 +195,10 @@ impl PushQueue {
 
         // 队列名固定（单分片为 `push`），保证 Web 进程入队与 worker 消费的是同一个队列。
         let shards = shards.max(1);
+        let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
+        let topology = activate_push_topology(&pool, shards, heartbeat_seconds)
+            .await
+            .map_err(|err| QueueError::Backend(err.to_string()))?;
         let queue_names = all_queue_names(shards);
         let storages = queue_names
             .iter()
@@ -171,6 +213,7 @@ impl PushQueue {
             storages,
             queue_names,
             shards,
+            topology_generation: topology.generation,
             pool,
             max_pending,
             max_pending_per_user,
@@ -287,8 +330,14 @@ impl PushQueue {
             .max_attempts(1)
             .build();
 
+        // 数据库侧拓扑 fencing：锁定单行拓扑并保持到任务写入完成。新拓扑提交后，
+        // 旧 Web 进程在此读取到不同 shards/generation 即拒绝；旧进程先拿锁时，
+        // 新拓扑激活会等待，并随后看到刚写入的旧队列活跃任务而拒绝切换。
+        let topology_fence = self.lock_topology().await?;
         let mut storage = self.storages[shard as usize].lock().await;
-        match storage.push_task(task).await {
+        let push_result = storage.push_task(task).await;
+        let _ = topology_fence.rollback().await;
+        match push_result {
             Ok(()) => {
                 // 入队成功即唤醒 worker 立刻拾取；MySQL 没有 LISTEN/NOTIFY 类的
                 // 库级通知，跨 storage 实例只能靠共享通道把唤醒传出去。
@@ -299,6 +348,36 @@ impl PushQueue {
             Err(err) if is_duplicate_key(&err) => Ok(false),
             Err(err) => Err(QueueError::Backend(err.to_string())),
         }
+    }
+
+    /// 锁定数据库拓扑并校验本进程仍持有连接时的拓扑。
+    ///
+    /// 返回的事务必须保持到队列写入完成；回滚只释放行锁，不回滚由
+    /// `MySqlStorage::push_task` 在其他连接提交的任务。
+    async fn lock_topology(&self) -> Result<sqlx::Transaction<'_, MySql>, QueueError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| QueueError::Backend(format!("锁定推送分片拓扑失败：{err}")))?;
+        let topology = sqlx::query_as::<_, (Option<u32>, u64)>(
+            "SELECT shards, generation FROM push_topology WHERE id = 1 FOR UPDATE",
+        )
+        .fetch_one(&mut *transaction)
+        .await;
+        let (shards, generation) = match topology {
+            Ok(topology) => topology,
+            Err(err) => {
+                let _ = transaction.rollback().await;
+                return Err(QueueError::Backend(format!("读取推送分片拓扑失败：{err}")));
+            }
+        };
+
+        if shards != Some(self.shards) || generation != self.topology_generation {
+            let _ = transaction.rollback().await;
+            return Err(QueueError::TopologyChanged);
+        }
+        Ok(transaction)
     }
 }
 
@@ -323,15 +402,11 @@ pub async fn purge_expired_pending(pool: &MySqlPool, shards: u32) -> Result<u64,
     Ok(result.rows_affected())
 }
 
-/// 删除不属于当前分片队列集合的历史 `push*` 任务行，返回删除数量。
+/// 删除不属于当前分片队列集合的历史终态 `push*` 任务行，返回删除数量。
 ///
-/// 分片数变更（或从单分片切到多分片）后，旧队列名下的任务不会再被任何 worker
-/// 消费，也不会进入按当前分片名构造的清理条件。这里在 worker 启动时一次性删除，
-/// 只处理 `job_type LIKE 'push%'`，不触碰其他业务队列。默认单分片下当前队列名
-/// 为 `push`，仅会清掉其他 `push-*` 残留（正常部署为空操作）。
-///
-/// 注意：更换分片数时应先停掉全部旧进程、避免混版本滚动，否则新进程启动会删除
-/// 旧配置下仍处于 `Queued`/`Running` 的 `push*` 行。
+/// 防线独立于启动校验：即使拓扑状态被手工改动，也绝不删除 `Pending`、`Queued`
+/// 或 `Running` 任务。启动切换拓扑前由 [`activate_push_topology`] 先拒绝活跃租约
+/// 与未终结任务，只有全部排空后才允许进入这里清理终态残留。
 pub async fn purge_stale_shard_jobs(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
     let names = all_queue_names(shards);
     let mut query = QueryBuilder::<MySql>::new(
@@ -343,9 +418,103 @@ pub async fn purge_stale_shard_jobs(pool: &MySqlPool, shards: u32) -> Result<u64
             separated.push_bind(name.as_str());
         }
     }
-    query.push(")");
+    query.push(
+        ") AND (status = 'Done' OR status = 'Killed' \
+         OR (status = 'Failed' AND attempts >= max_attempts))",
+    );
     let result = query.build().execute(pool).await?;
     Ok(result.rows_affected())
+}
+
+/// 激活当前推送分片拓扑。
+///
+/// 单行 `push_topology` 是跨进程互斥点。首次启动时按当前配置初始化；之后配置
+/// 变化必须先证明没有活跃 worker 租约和未终结任务，再提交新拓扑。检查与更新
+/// 在同一事务内完成，避免新旧 Web/worker 进程并发提交不同分片数。
+pub async fn activate_push_topology(
+    pool: &MySqlPool,
+    shards: u32,
+    heartbeat_seconds: u64,
+) -> Result<PushTopology, PushTopologyError> {
+    let shards = shards.max(1);
+    let lease = lease_seconds(heartbeat_seconds);
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO push_topology (id, shards) VALUES (1, NULL) ON DUPLICATE KEY UPDATE id = id",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let (stored_shards, generation): (Option<u32>, u64) =
+        sqlx::query_as("SELECT shards, generation FROM push_topology WHERE id = 1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+    let changed = stored_shards != Some(shards);
+
+    let worker_names = all_worker_names(shards);
+    let mut active_worker_query = QueryBuilder::<MySql>::new(
+        "SELECT id, TIMESTAMPDIFF(SECOND, last_seen, NOW()) \
+         FROM workers WHERE id LIKE 'push-worker%' AND id NOT IN (",
+    );
+    {
+        let mut separated = active_worker_query.separated(", ");
+        for name in &worker_names {
+            separated.push_bind(name.as_str());
+        }
+    }
+    active_worker_query
+        .push(") AND (TIMESTAMPDIFF(SECOND, last_seen, NOW()) < ")
+        .push_bind(lease)
+        .push(" OR (started_at IS NOT NULL AND TIMESTAMPDIFF(SECOND, started_at, NOW()) < ")
+        .push_bind(lease)
+        .push(")) ORDER BY id LIMIT 1 FOR UPDATE");
+    let active_worker: Option<(String, i64)> = active_worker_query
+        .build_query_as()
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some((worker, heartbeat_age_seconds)) = active_worker {
+        tx.rollback().await?;
+        return Err(PushTopologyError::StaleWorker {
+            worker,
+            heartbeat_age_seconds: heartbeat_age_seconds.max(0),
+        });
+    }
+
+    let queue_names = all_queue_names(shards);
+    let mut active_jobs_query = QueryBuilder::<MySql>::new(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
+         WHERE job_type LIKE 'push%' AND job_type NOT IN (",
+    );
+    {
+        let mut separated = active_jobs_query.separated(", ");
+        for name in &queue_names {
+            separated.push_bind(name.as_str());
+        }
+    }
+    active_jobs_query.push(") AND status IN ('Pending', 'Queued', 'Running')");
+    let active_jobs: i64 = active_jobs_query
+        .build_query_scalar()
+        .fetch_one(&mut *tx)
+        .await?;
+    if active_jobs > 0 {
+        tx.rollback().await?;
+        return Err(PushTopologyError::StaleJobs { active_jobs });
+    }
+
+    let generation = if changed {
+        sqlx::query(
+            "UPDATE push_topology SET shards = ?, generation = generation + 1 WHERE id = 1",
+        )
+        .bind(shards)
+        .execute(&mut *tx)
+        .await?;
+        generation + 1
+    } else {
+        generation
+    };
+    tx.commit().await?;
+    Ok(PushTopology { shards, generation })
 }
 
 /// 清理已终结的任务行，返回删除数量。

@@ -162,6 +162,33 @@ fn build_server(state: Arc<AppState>) -> std::io::Result<actix_web::dev::Server>
     Ok(server)
 }
 
+/// 构造 worker-only 模式的本地健康服务。
+///
+/// 只暴露 `/healthz` 与检查本进程分片心跳的 `/readyz`，默认绑定回环地址；
+/// 不托管 API、控制台或 Webhook，避免 worker 容器变成第二个入口面。
+fn build_worker_health_server(state: Arc<AppState>) -> std::io::Result<actix_web::dev::Server> {
+    let address = state
+        .config
+        .worker_health_addr
+        .ok_or_else(|| std::io::Error::other("worker 模式缺少本地健康探针监听地址"))?;
+    let shared = web::Data::from(state);
+    let server = HttpServer::new(move || {
+        let shared = shared.clone();
+        App::new()
+            .wrap(site::SecurityHeaders)
+            .app_data(shared)
+            .route("/healthz", web::get().to(api::health::healthz))
+            .route("/readyz", web::get().to(api::health::worker_readyz))
+    })
+    .workers(1)
+    .shutdown_timeout(1)
+    .bind(address)?
+    .run();
+
+    tracing::info!(address = %address, "worker 本地健康服务已监听");
+    Ok(server)
+}
+
 /// `all` 模式：同进程提供 HTTP 并按分片消费推送队列（默认，行为与旧版一致）。
 async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
     // 任何绑定之前拉起 worker；它自行监听关停信号并等待在跑任务完成。
@@ -227,6 +254,9 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
 /// `worker` 模式：只消费推送队列，不绑定 HTTP 端口。
 async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("worker 模式启动，不绑定 HTTP 端口");
+    let health_server = build_worker_health_server(state.clone())?;
+    let health_handle = health_server.handle();
+    let health_task = tokio::spawn(health_server);
     let mut worker_handle = tokio::spawn(qbotmessager::worker::run(state.clone()));
 
     let completed = tokio::select! {
@@ -246,6 +276,8 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
                     worker_handle.abort();
                     let _ = tokio::time::timeout(Duration::from_secs(2), &mut worker_handle).await;
                     qbotmessager::worker::release_worker_leases(&state).await;
+                    health_handle.stop(true).await;
+                    let _ = health_task.await;
                     return Ok(());
                 }
             }
@@ -263,6 +295,8 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
             std::process::exit(1);
         }
     }
+    health_handle.stop(true).await;
+    let _ = health_task.await;
     Ok(())
 }
 

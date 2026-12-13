@@ -4,7 +4,7 @@
 //! 其余运行期配置放在数据库 `system_settings` 表里，由运行时设置服务读取。
 
 use std::env;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -263,6 +263,8 @@ pub struct Config {
     pub static_dir: PathBuf,
     /// HTTP 监听端口；非法值告警后回退 3000。
     pub http_port: u16,
+    /// worker-only 模式本地健康探针地址；其他模式为 `None`。
+    pub worker_health_addr: Option<SocketAddr>,
     /// Actix worker 线程数；0 或非法值回退按 CPU 核数计算（容器内最多 2）。
     pub actix_workers: usize,
 }
@@ -292,6 +294,8 @@ impl Config {
         let worker_shards = parse_worker_shards("WORKER_SHARDS")?;
         let worker_shard_indices = parse_worker_shard_indices("WORKER_SHARD_INDEX", worker_shards)?;
         let static_dir = parse_static_dir(app_mode);
+        let http_port = parse_http_port();
+        let worker_health_addr = parse_worker_health_addr(app_mode, http_port)?;
 
         Ok(Self {
             mysql_url,
@@ -331,7 +335,8 @@ impl Config {
             trust_proxy,
             trusted_proxies,
             static_dir,
-            http_port: parse_http_port(),
+            http_port,
+            worker_health_addr,
             actix_workers: parse_actix_workers(),
         })
     }
@@ -580,6 +585,44 @@ fn parse_static_dir(mode: AppMode) -> PathBuf {
     }
 }
 
+/// 解析 worker-only 本地健康探针地址。
+///
+/// 缺省绑定 `127.0.0.1:$PORT`，让镜像内建 `HEALTHCHECK` 继续生效；
+/// host network 多进程部署可用 `WORKER_HEALTH_BIND` 指定独立地址。
+fn parse_worker_health_addr(
+    mode: AppMode,
+    http_port: u16,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    worker_health_addr_from_raw(
+        mode,
+        http_port,
+        env::var("WORKER_HEALTH_BIND").ok().as_deref(),
+    )
+}
+
+/// 从原始配置值解析 worker-only 本地健康探针地址。
+fn worker_health_addr_from_raw(
+    mode: AppMode,
+    http_port: u16,
+    raw: Option<&str>,
+) -> Result<Option<SocketAddr>, ConfigError> {
+    match raw {
+        Some(value) if !value.trim().is_empty() => {
+            if mode != AppMode::Worker {
+                return Err(ConfigError::Invalid(
+                    "WORKER_HEALTH_BIND",
+                    "仅在 APP_MODE=worker 时允许配置".to_string(),
+                ));
+            }
+            value.trim().parse::<SocketAddr>().map(Some).map_err(|err| {
+                ConfigError::Invalid("WORKER_HEALTH_BIND", format!("{value}（{err}）"))
+            })
+        }
+        _ if mode == AppMode::Worker => Ok(Some(([127, 0, 0, 1], http_port).into())),
+        _ => Ok(None),
+    }
+}
+
 /// 按逗号分隔并去掉空白项。
 fn split_list(raw: &str) -> Vec<String> {
     raw.split(',')
@@ -820,5 +863,32 @@ mod tests {
         // 0 与超过上限非法。
         assert!(validate_worker_shards(0).is_err());
         assert!(validate_worker_shards(MAX_WORKER_SHARDS + 1).is_err());
+    }
+
+    #[test]
+    fn worker_health_bind_parses_worker_mode_only() {
+        let explicit = worker_health_addr_from_raw(AppMode::Worker, 3000, Some("127.0.0.1:3001"))
+            .expect("合法地址应解析成功");
+        assert_eq!(
+            explicit,
+            Some("127.0.0.1:3001".parse::<SocketAddr>().unwrap())
+        );
+
+        let default = worker_health_addr_from_raw(AppMode::Worker, 3100, None)
+            .expect("worker 默认地址应生成");
+        assert_eq!(
+            default,
+            Some("127.0.0.1:3100".parse::<SocketAddr>().unwrap())
+        );
+
+        assert!(worker_health_addr_from_raw(AppMode::Worker, 3000, Some("bad")).is_err());
+        assert!(matches!(
+            worker_health_addr_from_raw(AppMode::All, 3000, Some("127.0.0.1:3001")),
+            Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))
+        ));
+        assert_eq!(
+            worker_health_addr_from_raw(AppMode::All, 3000, None).unwrap(),
+            None
+        );
     }
 }
