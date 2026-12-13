@@ -88,8 +88,6 @@ export default function LogsPage() {
 
   const { data, error, loading } = useApi<LogPage>(query);
 
-  const currentPage = data?.page ?? page;
-
   function applyFilters() {
     setAppliedKeyword(keyword.trim());
     setPage(1);
@@ -217,7 +215,8 @@ export default function LogsPage() {
           </div>
 
           <ListPagination
-            page={currentPage}
+            disabled={loading}
+            page={page}
             pageSize={data?.page_size ?? PAGE_SIZE}
             total={data?.total ?? 0}
             onPageChange={setPage}

@@ -23,12 +23,14 @@ import type { Passkey } from "@/lib/types";
 
 export function PasskeysCard({
   passkeys,
+  loading,
   supported,
   busy,
   onAdd,
   onDelete,
 }: {
   passkeys: Passkey[];
+  loading: boolean;
   supported: boolean;
   busy: boolean;
   onAdd: () => void;
@@ -38,7 +40,9 @@ export function PasskeysCard({
     <Card>
       <CardHeader>
         <CardTitle>通行密钥</CardTitle>
-        <CardDescription>当前账号已绑定 {passkeys.length} 个凭据</CardDescription>
+        <CardDescription>
+          {loading ? "正在加载通行密钥" : `当前账号已绑定 ${passkeys.length} 个凭据`}
+        </CardDescription>
         <CardAction>
           <Button disabled={!supported || busy} size="sm" onClick={() => onAdd()}>
             {busy ? "等待浏览器…" : "添加通行密钥"}
@@ -50,6 +54,8 @@ export function PasskeysCard({
           <p className="text-sm text-muted-foreground">
             当前浏览器不支持 WebAuthn，无法使用通行密钥。
           </p>
+        ) : loading ? (
+          <p className="py-6 text-center text-sm text-muted-foreground">正在加载通行密钥…</p>
         ) : passkeys.length === 0 ? (
           <EmptyHint>还没有绑定通行密钥</EmptyHint>
         ) : (
