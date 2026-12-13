@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 use actix_web::HttpRequest;
 use sqlx::MySqlPool;
 
-use crate::config::Config;
+use crate::config::{Config, IpCidr};
 use crate::services::qq::QqClient;
 use crate::services::queue::{PushQueue, SentGuard};
 use crate::services::runtime_settings::{EMAIL_CODE_IP_WINDOW_SECONDS, RuntimeSettings};
@@ -99,22 +99,16 @@ impl AppState {
 
     /// 客户端 IP。
     ///
-    /// 只有直连对端命中 `TRUSTED_PROXIES` 时才读取转发头；
+    /// 只有启用 `TRUST_PROXY` 且直连对端命中 `TRUSTED_PROXIES` 时才读取转发头；
     /// 外网直连伪造 `X-Forwarded-For` 不会影响来源限流。
     pub fn client_ip(&self, req: &HttpRequest) -> Option<String> {
         let peer = req.peer_addr().map(|addr| addr.ip().to_string());
-        if self.trusted_proxy(req)
-            && let Some(raw) = req
-                .headers()
-                .get(X_FORWARDED_FOR)
-                .and_then(|value| value.to_str().ok())
-            && let Some(last) = raw.rsplit(',').next()
-            && !last.trim().is_empty()
-        {
-            return Some(last.trim().to_string());
+        let proxy = ProxyTrust::from_config(&self.config, req);
+        if let Some(client) = proxy.forwarded_client_ip(req.headers()) {
+            return Some(client);
         }
         if self.config.trust_proxy
-            && !self.trusted_proxy(req)
+            && !proxy.is_trusted()
             && let Some(peer) = peer.as_deref()
             && is_private_peer(peer)
         {
@@ -125,28 +119,63 @@ impl AppState {
 
     /// 直连对端是否属于可信代理 CIDR。
     pub fn trusted_proxy(&self, req: &HttpRequest) -> bool {
-        req.peer_addr().is_some_and(|addr| {
-            self.config
-                .trusted_proxies
-                .iter()
-                .any(|cidr| cidr.contains(addr.ip()))
-        })
+        ProxyTrust::from_config(&self.config, req).is_trusted()
     }
 
     /// 仅从可信代理读取 `X-Forwarded-Proto`，防止外网直连伪造 HTTPS。
     pub fn forwarded_https(&self, req: &HttpRequest) -> bool {
-        self.trusted_proxy(req)
-            && req
-                .headers()
-                .get(X_FORWARDED_PROTO)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.rsplit(',').next())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+        ProxyTrust::from_config(&self.config, req).forwarded_https(req.headers())
     }
 
     /// 当前请求应使用的 Cookie `Secure` 属性。
     pub fn cookie_secure(&self, req: &HttpRequest) -> bool {
         self.settings().secure_cookies() || self.forwarded_https(req)
+    }
+}
+
+/// 一次请求的代理信任判定结果。
+struct ProxyTrust<'a> {
+    enabled: bool,
+    proxies: &'a [IpCidr],
+    peer: Option<IpAddr>,
+}
+
+impl<'a> ProxyTrust<'a> {
+    fn from_config(config: &'a Config, req: &HttpRequest) -> Self {
+        Self {
+            enabled: config.trust_proxy,
+            proxies: &config.trusted_proxies,
+            peer: req.peer_addr().map(|addr| addr.ip()),
+        }
+    }
+
+    fn is_trusted(&self) -> bool {
+        self.enabled
+            && self
+                .peer
+                .is_some_and(|peer| self.proxies.iter().any(|cidr| cidr.contains(peer)))
+    }
+
+    fn forwarded_client_ip(&self, headers: &actix_web::http::header::HeaderMap) -> Option<String> {
+        if !self.is_trusted() {
+            return None;
+        }
+        headers
+            .get(X_FORWARDED_FOR)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
+    fn forwarded_https(&self, headers: &actix_web::http::header::HeaderMap) -> bool {
+        self.is_trusted()
+            && headers
+                .get(X_FORWARDED_PROTO)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit(',').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
     }
 }
 
@@ -182,7 +211,59 @@ fn warn_untrusted_private_proxy(peer: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_private_peer;
+    use super::{IpCidr, ProxyTrust, X_FORWARDED_FOR, X_FORWARDED_PROTO, is_private_peer};
+    use actix_web::test::TestRequest;
+    use std::net::SocketAddr;
+
+    fn forged_proxy_request() -> actix_web::HttpRequest {
+        TestRequest::default()
+            .insert_header((X_FORWARDED_FOR, "203.0.113.9"))
+            .insert_header((X_FORWARDED_PROTO, "https"))
+            .to_http_request()
+    }
+
+    #[test]
+    fn trusted_proxy_reads_forged_forward_headers() {
+        let request = forged_proxy_request();
+        let trust = ProxyTrust {
+            enabled: true,
+            proxies: &[IpCidr::parse("127.0.0.0/8").unwrap()],
+            peer: Some("127.0.0.1:60000".parse::<SocketAddr>().unwrap().ip()),
+        };
+
+        assert_eq!(
+            trust.forwarded_client_ip(request.headers()),
+            Some("203.0.113.9".to_string())
+        );
+        assert!(trust.forwarded_https(request.headers()));
+    }
+
+    #[test]
+    fn untrusted_peer_ignores_forged_forward_headers() {
+        let request = forged_proxy_request();
+        let trust = ProxyTrust {
+            enabled: true,
+            proxies: &[IpCidr::parse("127.0.0.0/8").unwrap()],
+            peer: Some("8.8.8.8:60000".parse::<SocketAddr>().unwrap().ip()),
+        };
+
+        assert_eq!(trust.forwarded_client_ip(request.headers()), None);
+        assert!(!trust.forwarded_https(request.headers()));
+    }
+
+    #[test]
+    fn disabled_proxy_stays_closed_even_with_cidrs() {
+        let request = forged_proxy_request();
+        let trust = ProxyTrust {
+            enabled: false,
+            proxies: &[IpCidr::parse("127.0.0.0/8").unwrap()],
+            peer: Some("127.0.0.1:60000".parse::<SocketAddr>().unwrap().ip()),
+        };
+
+        assert!(!trust.is_trusted());
+        assert_eq!(trust.forwarded_client_ip(request.headers()), None);
+        assert!(!trust.forwarded_https(request.headers()));
+    }
 
     #[test]
     fn private_peer_ranges() {

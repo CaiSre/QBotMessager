@@ -189,6 +189,11 @@ pub trait HookPlugin: Send + Sync {
         None
     }
 
+    /// 当前请求是否启用防重放；插件可根据通道凭据状态兼容旧行为。
+    fn replay_guard(&self, _ctx: &Inbound<'_>) -> bool {
+        self.meta().replay_guard
+    }
+
     /// 平台响应体。
     fn respond(&self, status: StatusCode, errcode: u16, errmsg: &str) -> HttpResponse;
 

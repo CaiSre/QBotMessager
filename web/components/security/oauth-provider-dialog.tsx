@@ -75,12 +75,14 @@ export function OAuthProviderDialog({
   onOpenChange,
   onSaved,
   onError,
+  withStepUp,
 }: {
   open: boolean;
   provider: OAuthProvider | null;
   onOpenChange: (open: boolean) => void;
   onSaved: () => Promise<void>;
   onError: (message: string | null) => void;
+  withStepUp: <T>(run: () => Promise<T>) => Promise<T>;
 }) {
   const [form, setForm] = useState<OAuthForm>(EMPTY_OAUTH);
   const [errors, setErrors] = useState<{
@@ -130,11 +132,15 @@ export function OAuthProviderDialog({
       };
       if (form.clientSecret.trim()) body.client_secret = form.clientSecret.trim();
       if (provider) {
-        await api(`/api/admin/oauth-providers/${provider.id}`, { method: "PATCH", body });
+        await withStepUp(() =>
+          api(`/api/admin/oauth-providers/${provider.id}`, { method: "PATCH", body }),
+        );
       } else {
         body.key = form.key.trim();
         body.use_github_preset = form.useGithubPreset;
-        await api("/api/admin/oauth-providers", { method: "POST", body });
+        await withStepUp(() =>
+          api("/api/admin/oauth-providers", { method: "POST", body }),
+        );
       }
       onOpenChange(false);
       await onSaved();

@@ -21,9 +21,11 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { StepUpDialog } from "@/components/security/step-up-dialog";
 import { EmptyHint, ErrorAlert, PageHeader, SuccessAlert } from "@/components/ui";
 import { PageState } from "@/components/page-state";
 import { SelectField } from "@/components/select-field";
+import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
@@ -53,6 +55,7 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const stepUp = useStepUp();
 
   useEffect(() => {
     const data = settings.data;
@@ -121,10 +124,12 @@ export default function SettingsPage() {
         if ((kinds.get(key) === "int" || kinds.get(key) === "float") && value === "") continue;
         body[key] = value;
       }
-      const data = await api<SystemSettings>("/api/admin/settings", {
-        method: "PATCH",
-        body,
-      });
+      const data = await stepUp.withStepUp(() =>
+        api<SystemSettings>("/api/admin/settings", {
+          method: "PATCH",
+          body,
+        }),
+      );
       settings.setData(data);
       setNotice("设置已保存并立即生效");
     } catch (err) {
@@ -270,6 +275,7 @@ export default function SettingsPage() {
           不会回显明文。
         </AlertDescription>
       </Alert>
+      <StepUpDialog {...stepUp.dialogProps} />
     </div>
   );
 }

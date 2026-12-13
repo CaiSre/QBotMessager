@@ -192,7 +192,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` | 初始超级管理员；账号已存在时仅在密码匹配且系统无启用的超管时提升，不改密码 | 空 |
 | `QQ_APPID` / `QQ_APP_SECRET` / `OPENID` | 首启导入的机器人凭据与默认推送目标 | 空 |
 | `TRUST_PROXY` | 是否启用上游反向代理转发头；直连部署保持 `false`，由 Nginx/Caddy 转发时**必须**设 `true`，否则所有用户共用一个来源 IP 额度 | `false` |
-| `TRUSTED_PROXIES` | 允许提供转发头的直连代理 CIDR，逗号分隔；仅命中时读取 `X-Forwarded-For` 最右一跳与 `X-Forwarded-Proto` | 留空时信任回环与常见私网 |
+| `TRUSTED_PROXIES` | 允许提供转发头的直连代理 CIDR，逗号分隔；仅命中时读取 `X-Forwarded-For` 最右一跳与 `X-Forwarded-Proto`。`TRUST_PROXY=false` 时必须留空 | 留空且 `TRUST_PROXY=true` 时信任回环与常见私网 |
 | `PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER` | 推送队列总积压上限 / 单用户积压上限；单用户超额时仅该用户的新投递返回忙 | `200` / `20` |
 | `RETENTION_*_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 推送日志 / 日志预览的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` |
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
@@ -254,8 +254,8 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 - **响应格式**：钉钉 / 企业微信返回 `errcode` / `errmsg`，飞书返回 `code` / `msg` / `data`。
 - **GitHub**：token 只在 URL 路径中传递，并强制校验 `X-Hub-Signature-256`；成功返回 `{"ok": true}`。所有事件类型都会处理，已知事件使用专门格式、其余使用通用格式；`workflow_run` 仅推送 completed，其余动作返回 200 以免 GitHub 判定投递失败并重试。
 - **RustFS**：token 通过 `Authorization: Bearer` 传递，成功返回 `{"ok": true}`；事件类型与对象筛选在 RustFS 桶通知侧配置，插件不做二次过滤，投递按原始请求体哈希去重。
-- **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。
-- 自定义插件签名头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。
+- **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。未轮换的旧通道仍可使用路径 token；若未配置投递头，保持旧版可重放行为，请在升级后尽快轮换。
+- 自定义插件签名头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。轮换后必须携带完整签名与 nonce。
 - **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失或消息不支持返回 400；QQ 侧失败返回 502，并写入推送日志。
 
 ### 用户与权限

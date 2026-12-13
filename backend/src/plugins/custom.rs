@@ -2,8 +2,8 @@
 //!
 //! 自定义插件与内置插件共用同一条 Webhook 主流程，ID 固定为 `custom-{slug}`：
 //! 凭据通过 `X-Webhook-Token` 传递，签名密钥保存在通道 `extra`；存量路径凭据
-//! 在通道轮换前保持兼容，轮换后强制校验 HMAC。投递 ID 优先取配置的请求头，
-//! 未配置时使用签名 nonce 防重放。
+//! 在通道轮换前保持兼容，轮换后强制校验 HMAC。投递 ID 优先取配置的请求头；
+//! 未配置投递头的未轮换通道保持旧行为，轮换后使用签名 nonce 防重放。
 
 use std::borrow::Cow;
 
@@ -165,6 +165,11 @@ impl HookPlugin for CustomPlugin {
     fn delivery_id(&self, ctx: &Inbound<'_>, _payload: &Value) -> Option<String> {
         first_header_value(ctx.req.headers(), &self.delivery_headers)
             .or_else(|| header_value(ctx.req.headers(), NONCE_HEADER))
+    }
+
+    /// 未轮换且未配置投递头的旧通道保持首版行为，不引入新的 nonce 硬性要求。
+    fn replay_guard(&self, ctx: &Inbound<'_>) -> bool {
+        !(stored_secret(ctx.channel).is_empty() && self.delivery_headers.is_empty())
     }
 
     /// 第三方回调里的 openid 不代表 QQ 目标，一律使用机器人默认目标。
@@ -777,6 +782,8 @@ mod tests {
             .to_http_request();
         let context = inbound(&request, &raw, &channel, &settings, Some("legacy-token"));
         assert!(plugin.verify(&context).is_ok());
+        assert_eq!(plugin.delivery_id(&context, &json!({})), None);
+        assert!(!plugin.replay_guard(&context));
 
         let request = actix_web::test::TestRequest::default()
             .method(actix_web::http::Method::POST)

@@ -31,8 +31,10 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import { StepUpDialog } from "@/components/security/step-up-dialog";
 import { ConfirmDialog, CopyButton, EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { useConfirm } from "@/hooks/use-confirm";
+import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
@@ -72,6 +74,7 @@ export default function PluginsPage() {
   const [customForm, setCustomForm] = useState<CustomForm>(EMPTY_CUSTOM);
   const [customSaving, setCustomSaving] = useState(false);
   const customDeleteConfirm = useConfirm(setError);
+  const stepUp = useStepUp();
 
   const items = plugins.data ?? [];
   const builtinItems = items.filter((plugin) => plugin.source === "builtin");
@@ -100,15 +103,17 @@ export default function PluginsPage() {
       for (const [key, value] of Object.entries(mapping)) {
         if (value) messageRules[key] = value;
       }
-      await api("/api/admin/custom-plugins", {
-        method: "POST",
-        body: {
-          name: customForm.name.trim(),
-          slug: customForm.slug.trim(),
-          delivery_headers: deliveryHeaders,
-          message_rules: messageRules,
-        },
-      });
+      await stepUp.withStepUp(() =>
+        api("/api/admin/custom-plugins", {
+          method: "POST",
+          body: {
+            name: customForm.name.trim(),
+            slug: customForm.slug.trim(),
+            delivery_headers: deliveryHeaders,
+            message_rules: messageRules,
+          },
+        }),
+      );
       setCustomOpen(false);
       setCustomForm(EMPTY_CUSTOM);
       await Promise.all([customPlugins.reload(), plugins.reload()]);
@@ -123,10 +128,12 @@ export default function PluginsPage() {
     setSavingId(plugin.hook_type);
     setError(null);
     try {
-      await api(`/api/admin/custom-plugins/${plugin.slug}`, {
-        method: "PATCH",
-        body: { enabled },
-      });
+      await stepUp.withStepUp(() =>
+        api(`/api/admin/custom-plugins/${plugin.slug}`, {
+          method: "PATCH",
+          body: { enabled },
+        }),
+      );
       await Promise.all([customPlugins.reload(), plugins.reload()]);
     } catch (err) {
       setError(messageOf(err));
@@ -139,7 +146,9 @@ export default function PluginsPage() {
     setSavingId(plugin.hook_type);
     setError(null);
     try {
-      await api(`/api/admin/custom-plugins/${plugin.slug}`, { method: "DELETE" });
+      await stepUp.withStepUp(() =>
+        api(`/api/admin/custom-plugins/${plugin.slug}`, { method: "DELETE" }),
+      );
       await Promise.all([customPlugins.reload(), plugins.reload()]);
     } catch (err) {
       setError(messageOf(err));
@@ -164,10 +173,12 @@ export default function PluginsPage() {
     setSavingId(plugin.id);
     setError(null);
     try {
-      await api(`/api/admin/plugins/${plugin.id}`, {
-        method: "PATCH",
-        body: { enabled },
-      });
+      await stepUp.withStepUp(() =>
+        api(`/api/admin/plugins/${plugin.id}`, {
+          method: "PATCH",
+          body: { enabled },
+        }),
+      );
       await plugins.reload();
     } catch (err) {
       setError(messageOf(err));
@@ -264,8 +275,8 @@ export default function PluginsPage() {
           <CardHeader>
             <CardTitle>自定义插件</CardTitle>
             <CardDescription>
-              创建后到「机器人」页新增通道即可获得带 token 的 Webhook 地址；首版仅接收 JSON
-              请求，不校验签名。
+              创建后到「机器人」页新增通道即可获得 Webhook Token 与签名密钥；请求需携带
+              HMAC 签名头。
             </CardDescription>
             <CardAction>
               <Button size="sm" onClick={() => setCustomOpen(true)}>
@@ -374,7 +385,8 @@ export default function PluginsPage() {
                   onChange={(event) => setCustomField("headers", event.target.value)}
                 />
                 <FieldDescription>
-                  逗号或换行分隔；按顺序取第一个非空值作为投递 ID，留空则不启用防重放。
+                  逗号或换行分隔；按顺序取第一个非空值作为投递 ID。旧通道留空时保持
+                  可重放行为；轮换后使用签名 nonce 防重放。
                 </FieldDescription>
               </Field>
 
@@ -436,6 +448,7 @@ export default function PluginsPage() {
         </DialogContent>
       </Dialog>
 
+      <StepUpDialog {...stepUp.dialogProps} />
       <ConfirmDialog {...customDeleteConfirm.dialogProps} />
       <ConfirmDialog {...pluginConfirm.dialogProps} />
     </div>

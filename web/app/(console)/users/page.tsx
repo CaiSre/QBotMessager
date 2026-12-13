@@ -36,9 +36,11 @@ import {
   PageHeader,
   SuccessAlert,
 } from "@/components/ui";
+import { StepUpDialog } from "@/components/security/step-up-dialog";
 import { PageState } from "@/components/page-state";
 import { SelectField, type SelectOption } from "@/components/select-field";
 import { useConfirm } from "@/hooks/use-confirm";
+import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { formatDateTime, parseUtcDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
@@ -82,6 +84,7 @@ export default function UsersPage() {
   const [inviteDays, setInviteDays] = useState("7");
 
   const confirmDialog = useConfirm(setError);
+  const stepUp = useStepUp();
 
   const userList = users.data ?? [];
   const inviteList = invites.data ?? [];
@@ -100,10 +103,12 @@ export default function UsersPage() {
     setSaving(true);
     setError(null);
     try {
-      await api(`/api/admin/users/${editing.id}`, {
-        method: "PATCH",
-        body: { name: editName.trim(), role: editRole, status: editStatus },
-      });
+      await stepUp.withStepUp(() =>
+        api(`/api/admin/users/${editing.id}`, {
+          method: "PATCH",
+          body: { name: editName.trim(), role: editRole, status: editStatus },
+        }),
+      );
       setEditing(null);
       await users.reload();
     } catch (err) {
@@ -119,14 +124,16 @@ export default function UsersPage() {
     setError(null);
     setNotice(null);
     try {
-      const result = await api<InviteCreated>("/api/admin/invites", {
-        method: "POST",
-        body: {
-          email: inviteEmail.trim() || null,
-          max_uses: Number(inviteUses) || 1,
-          expires_in_days: Number(inviteDays) || 7,
-        },
-      });
+      const result = await stepUp.withStepUp(() =>
+        api<InviteCreated>("/api/admin/invites", {
+          method: "POST",
+          body: {
+            email: inviteEmail.trim() || null,
+            max_uses: Number(inviteUses) || 1,
+            expires_in_days: Number(inviteDays) || 7,
+          },
+        }),
+      );
       setInviteOpen(false);
       setNotice(`邀请码已生成：${result.code}`);
       await invites.reload();
@@ -294,9 +301,11 @@ export default function UsersPage() {
                                   title: "作废邀请码",
                                   description: "作废后该邀请码无法再用于注册。",
                                   action: async () => {
-                                    await api(`/api/admin/invites/${invite.id}`, {
-                                      method: "DELETE",
-                                    });
+                                    await stepUp.withStepUp(() =>
+                                      api(`/api/admin/invites/${invite.id}`, {
+                                        method: "DELETE",
+                                      }),
+                                    );
                                     await invites.reload();
                                   },
                                 })
@@ -417,6 +426,7 @@ export default function UsersPage() {
         </DialogContent>
       </Dialog>
 
+      <StepUpDialog {...stepUp.dialogProps} />
       <ConfirmDialog {...confirmDialog.dialogProps} />
     </div>
   );

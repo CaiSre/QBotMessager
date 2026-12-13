@@ -31,7 +31,7 @@ pub struct IpCidr {
 
 impl IpCidr {
     /// 解析单 IP 或 CIDR。
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         let (ip_raw, prefix_raw) = raw.split_once('/').unwrap_or((raw, ""));
         let ip: IpAddr = ip_raw
@@ -589,9 +589,15 @@ fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// 解析可信代理 CIDR；未配置时仅信任回环与常见私网代理地址。
+/// 从环境变量读取并解析可信代理 CIDR。
 fn parse_trusted_proxies(trust_proxy: bool) -> Result<Vec<IpCidr>, ConfigError> {
     let raw = env::var("TRUSTED_PROXIES").unwrap_or_default();
+    parse_trusted_proxy_list(trust_proxy, &raw)
+}
+
+/// 解析可信代理 CIDR；启用转发头时未配置则信任回环与常见私网代理地址，
+/// 关闭转发头时配置 CIDR 直接报错。
+fn parse_trusted_proxy_list(trust_proxy: bool, raw: &str) -> Result<Vec<IpCidr>, ConfigError> {
     if raw.trim().is_empty() {
         if !trust_proxy {
             return Ok(Vec::new());
@@ -609,6 +615,12 @@ fn parse_trusted_proxies(trust_proxy: bool) -> Result<Vec<IpCidr>, ConfigError> 
             .map(|item| IpCidr::parse(item))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| ConfigError::Invalid("TRUSTED_PROXIES", err));
+    }
+    if !trust_proxy {
+        return Err(ConfigError::Invalid(
+            "TRUSTED_PROXIES",
+            "TRUST_PROXY=false 时必须留空 TRUSTED_PROXIES".to_string(),
+        ));
     }
     raw.split(',')
         .map(IpCidr::parse)
@@ -650,6 +662,18 @@ pub fn load_openids(raw: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_proxy_list_fails_closed_when_proxy_disabled() {
+        assert!(parse_trusted_proxy_list(false, "").unwrap().is_empty());
+        assert!(parse_trusted_proxy_list(false, "127.0.0.1").is_err());
+        assert_eq!(
+            parse_trusted_proxy_list(true, "127.0.0.1,10.0.0.0/8")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn ip_cidr_parses_and_matches_ranges() {
