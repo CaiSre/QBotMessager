@@ -287,6 +287,7 @@ export default function DebugPage() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PushResult | null>(null);
+  const [showToken, setShowToken] = useState(false);
 
   const initialized = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -565,7 +566,13 @@ export default function DebugPage() {
                 </SelectContent>
               </Select>
               <p className="text-sm text-muted-foreground">
-                还没有通道？先到「机器人」页面新增。
+                {channels.loading
+                  ? "正在加载通道…"
+                  : channels.error
+                    ? "通道加载失败，请刷新重试。"
+                    : channelList.length === 0
+                      ? "还没有通道？先到「机器人」页面新增。"
+                      : "选择通道后会自动同步钩子类型。"}
               </p>
             </div>
           </div>
@@ -614,6 +621,7 @@ export default function DebugPage() {
                 <Label htmlFor="debug-token">Webhook Token</Label>
                 <Input
                   id="debug-token"
+                  type={showToken ? "text" : "password"}
                   placeholder="粘贴通道令牌"
                   value={token}
                   onChange={(event) => {
@@ -621,6 +629,16 @@ export default function DebugPage() {
                     setResult(null);
                   }}
                 />
+                <Button
+                  aria-label={showToken ? "隐藏 Webhook Token" : "显示 Webhook Token"}
+                  className="mt-1 self-start"
+                  size="sm"
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setShowToken((value) => !value)}
+                >
+                  {showToken ? "隐藏" : "显示"}
+                </Button>
                 <p className="text-sm text-muted-foreground">
                   Webhook Token 是通道创建或轮换时仅展示一次的明文，系统不会再次提供；如已遗失，请到「机器人」页面轮换令牌。
                 </p>

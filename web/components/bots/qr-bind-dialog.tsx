@@ -20,6 +20,7 @@ type Phase = "creating" | "waiting" | "expired" | "bound" | "error";
 
 /** 绑定状态轮询间隔。 */
 const POLL_INTERVAL_MS = 2000;
+const MAX_POLL_FAILURES = 3;
 
 /**
  * 扫码绑定用户 openid。
@@ -46,6 +47,7 @@ export function QrBindDialog({
   const [attempt, setAttempt] = useState(0);
   const [callbackUrl, setCallbackUrl] = useState("/qqbot/callback");
   const onBoundRef = useRef(onBound);
+  const pollFailuresRef = useRef(0);
 
   useEffect(() => {
     onBoundRef.current = onBound;
@@ -66,6 +68,7 @@ export function QrBindDialog({
     setQr(null);
     setBoundOpenid(null);
     setError(null);
+    pollFailuresRef.current = 0;
 
     void (async () => {
       try {
@@ -96,30 +99,46 @@ export function QrBindDialog({
   useEffect(() => {
     if (!open || !bot || !binding || phase !== "waiting") return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const status = await api<QqBindStatus>(
-            `/api/bot-profiles/${bot.id}/bind-codes/${binding.code}`,
-          );
-          if (cancelled) return;
-          if (status.status === "bound") {
-            setBoundOpenid(status.openid);
-            setPhase("bound");
-            window.clearInterval(timer);
+    let timer = 0;
+
+    const poll = async () => {
+      try {
+        const status = await api<QqBindStatus>(
+          `/api/bot-profiles/${bot.id}/bind-codes/${binding.code}`,
+        );
+        if (cancelled) return;
+        pollFailuresRef.current = 0;
+        if (status.status === "bound") {
+          setBoundOpenid(status.openid);
+          setPhase("bound");
+          try {
             await onBoundRef.current();
-          } else if (status.status === "expired") {
-            setPhase("expired");
-            window.clearInterval(timer);
+          } catch (refreshErr) {
+            setError(messageOf(refreshErr));
+            setPhase("error");
           }
-        } catch {
-          // 单次轮询失败不打断流程，下一轮继续。
+          return;
         }
-      })();
-    }, POLL_INTERVAL_MS);
+        if (status.status === "expired") {
+          setPhase("expired");
+          return;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        pollFailuresRef.current += 1;
+        if (pollFailuresRef.current >= MAX_POLL_FAILURES) {
+          setError(messageOf(err));
+          setPhase("error");
+          return;
+        }
+      }
+      timer = window.setTimeout(() => void poll(), POLL_INTERVAL_MS);
+    };
+
+    timer = window.setTimeout(() => void poll(), POLL_INTERVAL_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [open, bot, binding, phase]);
 

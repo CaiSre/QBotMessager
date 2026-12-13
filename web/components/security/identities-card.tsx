@@ -22,12 +22,16 @@ import type { OAuthIdentity, OAuthProviderBrief } from "@/lib/types";
 
 export function IdentitiesCard({
   providerOptions,
+  providerLoading,
   identities,
+  identitiesLoading,
   onBind,
   onUnbind,
 }: {
   providerOptions: OAuthProviderBrief[];
+  providerLoading: boolean;
   identities: OAuthIdentity[];
+  identitiesLoading: boolean;
   onBind: (providerKey: string) => void;
   onUnbind: (identity: OAuthIdentity) => void;
 }) {
@@ -40,11 +44,15 @@ export function IdentitiesCard({
       <CardHeader>
         <CardTitle>第三方账号</CardTitle>
         <CardDescription>
-          绑定后可直接使用第三方账号登录；当前已绑定 {identities.length} 个
+          {identitiesLoading
+            ? "正在加载已绑定账号"
+            : `绑定后可直接使用第三方账号登录；当前已绑定 ${identities.length} 个`}
         </CardDescription>
       </CardHeader>
       <CardContent>
-        {providerOptions.length === 0 ? (
+        {providerLoading ? (
+          <EmptyHint>正在加载第三方登录…</EmptyHint>
+        ) : providerOptions.length === 0 ? (
           <EmptyHint>管理员尚未配置任何第三方登录</EmptyHint>
         ) : (
           <div className="flex flex-col gap-3">
@@ -60,7 +68,9 @@ export function IdentitiesCard({
                 </Button>
               ))}
             </div>
-            {identities.length > 0 ? (
+            {identitiesLoading ? (
+              <EmptyHint>正在加载已绑定账号…</EmptyHint>
+            ) : identities.length > 0 ? (
               <Table>
                 <TableHeader>
                   <TableRow>

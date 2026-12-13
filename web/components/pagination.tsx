@@ -32,23 +32,29 @@ export function ListPagination({
   page,
   pageSize,
   total,
+  disabled = false,
   onPageChange,
 }: {
   page: number;
   pageSize: number;
   total: number;
+  disabled?: boolean;
   onPageChange: (page: number) => void;
 }) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const currentPage = Math.min(Math.max(1, page), totalPages);
 
   function goTo(next: number) {
-    if (next < 1 || next > totalPages || next === currentPage) return;
+    if (disabled || next < 1 || next > totalPages || next === currentPage) return;
     onPageChange(next);
   }
 
   return (
-    <div className="mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
+      <div
+        className={`mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3 ${
+          disabled ? "opacity-60" : ""
+        }`}
+      >
       <p className="text-sm text-muted-foreground">
         共 {total} 条 · 第 {currentPage} / {totalPages} 页
       </p>
@@ -56,9 +62,9 @@ export function ListPagination({
         <PaginationContent>
           <PaginationItem>
             <PaginationPrevious
-              aria-disabled={currentPage <= 1}
+              aria-disabled={currentPage <= 1 || disabled}
               aria-label="上一页"
-              className={currentPage <= 1 ? "pointer-events-none opacity-50" : undefined}
+              className={currentPage <= 1 || disabled ? "pointer-events-none opacity-50" : undefined}
               href="#"
               text="上一页"
               onClick={(event) => {
@@ -90,9 +96,9 @@ export function ListPagination({
           )}
           <PaginationItem>
             <PaginationNext
-              aria-disabled={currentPage >= totalPages}
+              aria-disabled={currentPage >= totalPages || disabled}
               aria-label="下一页"
-              className={currentPage >= totalPages ? "pointer-events-none opacity-50" : undefined}
+              className={currentPage >= totalPages || disabled ? "pointer-events-none opacity-50" : undefined}
               href="#"
               text="下一页"
               onClick={(event) => {

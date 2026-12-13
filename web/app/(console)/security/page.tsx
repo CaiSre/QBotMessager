@@ -302,6 +302,7 @@ function SecurityPageInner() {
         {manage ? (
           <RegistrationCard
             settings={settings.data}
+            loading={settings.loading}
             onToggle={(value) => void toggleRegistration(value)}
           />
         ) : null}
@@ -309,6 +310,7 @@ function SecurityPageInner() {
         {manage ? (
           <OAuthProvidersCard
             providers={providerList}
+            loading={providers.loading}
             origin={origin}
             onCreate={openCreateProvider}
             onEdit={openEditProvider}
@@ -318,6 +320,7 @@ function SecurityPageInner() {
 
         <PasskeysCard
           passkeys={passkeyList}
+          loading={passkeys.loading}
           supported={supported}
           busy={passkeyBusy}
           onAdd={() => void addPasskey()}
@@ -326,7 +329,9 @@ function SecurityPageInner() {
 
         <IdentitiesCard
           providerOptions={providerOptions}
+          providerLoading={providerMeta.loading}
           identities={identityList}
+          identitiesLoading={identities.loading}
           onBind={(providerKey) => void bindProvider(providerKey)}
           onUnbind={confirmUnlinkIdentity}
         />

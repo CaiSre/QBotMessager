@@ -23,12 +23,14 @@ import type { OAuthProvider } from "@/lib/types";
 
 export function OAuthProvidersCard({
   providers,
+  loading,
   origin,
   onCreate,
   onEdit,
   onDelete,
 }: {
   providers: OAuthProvider[];
+  loading: boolean;
   origin: string;
   onCreate: () => void;
   onEdit: (provider: OAuthProvider) => void;
@@ -48,7 +50,9 @@ export function OAuthProvidersCard({
         </CardAction>
       </CardHeader>
       <CardContent>
-        {providers.length === 0 ? (
+        {loading ? (
+          <EmptyHint>正在加载 OAuth2 提供方…</EmptyHint>
+        ) : providers.length === 0 ? (
           <EmptyHint>还没有配置 OAuth2 登录</EmptyHint>
         ) : (
           <Table>

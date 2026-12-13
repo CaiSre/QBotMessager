@@ -65,7 +65,6 @@ export default function AuditPage() {
   }, [page, applied]);
 
   const { data, error, loading } = useApi<AuditPage>(superAdmin ? query : null);
-  const currentPage = data?.page ?? page;
 
   function applyFilters() {
     setApplied({ action: action.trim(), actorId: actorId.trim(), keyword: keyword.trim() });
@@ -207,7 +206,8 @@ export default function AuditPage() {
           </div>
 
           <ListPagination
-            page={currentPage}
+            disabled={loading}
+            page={page}
             pageSize={data?.page_size ?? PAGE_SIZE}
             total={data?.total ?? 0}
             onPageChange={setPage}
