@@ -35,4 +35,4 @@
 - [x] 5.2 对所有 `run:` 块执行 `bash -n`，并通过 `git diff --check`
 - [x] 5.3 本地模拟文档、backend-only、web-only、image-only、CI 文件、未知根级文件六种 diff 的 flag 结果
 - [x] 5.4 首个 PR 确认 `ci-gate` 出现在 required checks，且未触发组件时仍成功
-- [ ] 5.5 首次 main 运行确认 `sha-*` 先出现、`main` / `latest` 在门禁后晋升，并记录新旧墙钟时间
+- [x] 5.5 首次 main 运行确认 `sha-*` 先出现、`main` / `latest` 在门禁后晋升，并记录新旧墙钟时间（旧约 8m55s，新 4m33s；run 49283341727）
