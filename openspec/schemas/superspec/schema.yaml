@@ -1,0 +1,1037 @@
+name: SuperSpec
+version: 4
+description: >
+  Spec-driven workflow integrated with Superpowers skills.
+  brainstorm → proposal → specs → tasks → plan → apply → verify → finalize.
+  design sits beside the main chain (not required by tasks); the
+  continue workflow still visits it after proposal, so keep it brief
+  when there are no non-trivial technical decisions.
+  Skill names below omit harness namespaces. Claude Code uses the
+  `superpowers:<skill>` namespace for Superpowers skills and
+  `/openspec-<workflow>` for OpenSpec workflows; Codex uses the Skills
+  picker or `$<skill-name>`. The removed `/opsx:*` commands are not used.
+  Apply is both a DAG artifact (generates apply.md, a minimal receipt)
+  and a top-level apply: phase block invoked through the
+  `openspec-apply-change` skill. Verify requires apply, so
+  `openspec-verify-change` cannot run before apply has executed.
+  The verify skill is report-only and advisory: it reports
+  Completeness / Correctness / Coherence with CRITICAL / WARNING /
+  SUGGESTION issues, and skipped applicable checks are `Not verified`
+  and never count as passes. The agent records that report plus SuperSpec's project
+  gates in verify.md.
+  Finalize requires verify and is reached via `openspec-continue-change`
+  after verify reports readiness; its instruction executes the git-side
+  closeout directly (merge worktree branch back into the feature branch,
+  push the branch — which updates an existing spec pre-review PR if one
+  was opened between plan and apply, or creates a remote branch
+  otherwise — and post a code-reviewer onboarding comment on the PR if
+  one exists) and records the outcome in finalize.md.
+  Apply uses the harness's native worktree mechanism through
+  `using-git-worktrees` plus `subagent-driven-development`; TDD is
+  enforced transitively by that workflow. `executing-plans` is documented
+  only as a fallback for platforms without subagent support. Apply records
+  the actual worktree path, branch, and ownership instead of assuming
+  `.worktrees/<change-name>/`. SuperSpec deliberately stops the
+  Superpowers workflows at their OpenSpec boundaries: brainstorming must
+  not invoke writing-plans, writing-plans must not start execution, and
+  the apply executors must not invoke finishing-a-development-branch.
+  Those transitions belong to the next OpenSpec artifact. v3 (historical):
+  finalize was promoted from a manual post-verify step to a real DAG
+  artifact, with its instruction invoking
+  superpowers:finishing-a-development-branch. v4 (current): finalize's
+  instruction is rewritten to execute the git-side closeout directly;
+  the skill is retained as a manual escape hatch for non-canonical flows
+  (solo merge-to-base-branch, brand-new PR via the skill, keep-as-is,
+  or an explicitly requested discard — note that "no pre-review PR" is
+  handled by the canonical closeout, not the escape hatch). Apply step 0
+  wording is also updated to recommend a user-created feature branch
+  as the canonical starting state (previously the schema recommended
+  starting on the integration branch).
+
+artifacts:
+  - id: brainstorm
+    generates: brainstorm.md
+    description: Collaborative design exploration using Superpowers brainstorming
+    template: brainstorm.md
+    instruction: |
+      Invoke the **brainstorming** skill using the current harness's
+      skill mechanism.
+
+      Treat this change as the brainstorming skill's **architectural**
+      path. If the request is actually a spike or a bounded edit, stop
+      and tell the user that `superspec` is a heavier path; offer the
+      lighter Superpowers or `spec-driven` flow instead of forcing it
+      through this schema.
+
+      IMPORTANT output redirection:
+      - Do NOT write to `docs/superpowers/specs/`. Instead, write the
+        brainstorming design output directly to this change's `brainstorm.md`.
+      - If brainstorming produces a design document, also write it to
+        this change's `design.md` (this will pre-fill the design artifact).
+
+      After brainstorming completes, summarize the agreed design in
+      brainstorm.md using the template structure.
+
+      Stop after the user approves the design and the files are written.
+      Do NOT invoke `writing-plans`, `subagent-driven-development`,
+      `executing-plans`, or any implementation skill. SuperSpec must
+      create proposal, specs, and tasks first; the `plan` artifact
+      invokes `writing-plans` later.
+
+      The brainstorming skill will:
+      1. Explore project context
+      2. Ask clarifying questions (one at a time)
+      3. Propose 2-3 approaches with trade-offs
+      4. Present design sections for approval
+      5. Output the validated design
+    requires: []
+
+  - id: proposal
+    generates: proposal.md
+    description: Initial proposal document outlining the change
+    template: proposal.md
+    instruction: |
+      Create the proposal document based on the brainstorming output.
+
+      Read brainstorm.md for the validated design. Extract:
+      - **Why**: The motivation (from brainstorming discussion)
+      - **What Changes**: Specific changes agreed upon
+      - **Capabilities**: Identify which specs will be created or modified:
+        - **New Capabilities**: List capabilities being introduced. Each becomes a new `specs/<capability-path>/spec.md`. Use kebab-case for each path segment you introduce and follow the project's existing layout (for example, `user-auth` or `identity/user-auth`).
+        - **Modified Capabilities**: List existing capabilities whose REQUIREMENTS are changing. Check `openspec/specs/` for existing spec names.
+      - **Impact**: Affected code, APIs, dependencies, or systems.
+
+      Before filling Capabilities, inspect the project's existing
+      capabilities with `openspec list --specs --json`, then use
+      `openspec show <spec-id> --type spec --json --no-scenarios` for
+      related specs. Reuse an existing capability's exact path instead
+      of introducing a near-duplicate.
+
+      Since brainstorming already explored the problem space,
+      this should be a concise extraction, not a new exploration.
+
+      IMPORTANT: The Capabilities section is critical. It creates the contract between
+      proposal and specs phases. Each capability listed here will need a spec file.
+      If the change has no spec-level behavior changes (for example, a pure
+      refactor, tooling, or docs change), use a lighter schema or set
+      `skip_specs: true` in the change's `.openspec.yaml`; do not invent a
+      capability or requirement just to satisfy validation.
+      OpenSpec limits a change to 10 deltas; split a larger change instead
+      of overloading one proposal.
+
+      Keep it concise (1-2 pages). Focus on the "why" not the "how".
+    requires:
+      - brainstorm
+
+  - id: design
+    generates: design.md
+    description: Technical design document (brief when no non-trivial decisions)
+    template: design.md
+    instruction: |
+      Create the design document explaining HOW to implement the change.
+
+      Check if brainstorming already produced a design.md file.
+      If design.md already exists with content from brainstorming,
+      review and refine it rather than starting from scratch.
+
+      If design.md is empty or doesn't exist, create it from
+      the brainstorm.md output.
+
+      If the change has no non-trivial technical decisions, write a
+      short design.md saying so and keep moving; do not invent
+      architecture that the change does not need.
+
+      Sections:
+      - **Context**: Background, current state, constraints, stakeholders
+      - **Goals / Non-Goals**: What this design achieves and explicitly excludes
+      - **Decisions**: Key technical choices with rationale (why X over Y?). Include alternatives considered.
+      - **Risks / Trade-offs**: Known limitations, things that could go wrong. Format: [Risk] → Mitigation
+      - **Migration Plan**: Steps to deploy, rollback strategy (if applicable)
+      - **Open Questions**: Outstanding decisions or unknowns to resolve
+
+      Focus on architecture and approach, not line-by-line implementation.
+      Good design docs explain the "why" behind technical decisions.
+    requires:
+      - brainstorm
+
+  - id: specs
+    generates: "specs/**/*.md"
+    description: Detailed specifications for the change
+    template: spec.md
+    instruction: |
+      Create specification files that define WHAT the system should do.
+
+      Create one spec file per capability listed in the proposal's Capabilities section.
+      - New capabilities: use the exact capability path from the proposal at specs/<capability-path>/spec.md. Each path segment you introduce must be kebab-case; follow the project's existing layout (flat or nested).
+      - Modified capabilities: use the exact existing path from openspec/specs/<capability-path>/ when creating the delta spec at specs/<capability-path>/spec.md.
+
+      Delta operations (use ## headers):
+      - **ADDED Requirements**: New capabilities
+      - **MODIFIED Requirements**: Changed behavior - MUST include full updated content
+      - **REMOVED Requirements**: Deprecated features - MUST include **Reason** and **Migration**
+      - **RENAMED Requirements**: Name changes only - use FROM:/TO: format
+
+      Format requirements:
+      - Each requirement: `### Requirement: <name>` followed by description
+      - Use SHALL/MUST for normative requirements (avoid should/may)
+      - Each scenario: `#### Scenario: <name>` with WHEN/THEN format
+      - Every scenario MUST have a trigger (WHEN/GIVEN) and an outcome (THEN)
+      - **CRITICAL**: Scenarios MUST use exactly 4 hashtags (`####`). Using 3 hashtags or bullets will fail silently.
+      - Every requirement MUST have at least one scenario.
+      - Keep each requirement's description to 500 characters or fewer;
+        normal validation warns and `--strict` fails when it is longer.
+      - New capabilities only: start the delta with `## Purpose`
+        (one or two sentences, 50+ characters). Omit Purpose for an
+        existing capability; archive copies a new capability's Purpose
+        into the main spec.
+      - A change may contain at most 10 deltas. Split larger changes.
+
+      Specs should be testable - each scenario is a potential test case.
+    requires:
+      - proposal
+
+  - id: tasks
+    generates: tasks.md
+    description: Implementation checklist with trackable tasks
+    template: tasks.md
+    instruction: |
+      Create the task list that breaks down the implementation work.
+
+      Read design.md, if present, for Open Questions. If any open question would
+      change the specs, approach, or task breakdown, resolve it with the
+      user before writing tasks.
+
+      **IMPORTANT: Follow the template below exactly.** The apply phase parses
+      checkbox format to track progress. Tasks not using `- [ ]` won't be tracked.
+
+      Guidelines:
+      - Group related tasks under ## numbered headings
+      - Each task MUST be a checkbox: `- [ ] X.Y Task description`
+      - Tasks should be small enough to complete in one session
+      - Order tasks by dependency (what must be done first?)
+      - Only `x`/`X` counts as complete; other markers remain unfinished
+
+      Reference specs for what needs to be built. If design.md exists,
+      reference it for how to build it — but design.md may be a short
+      note when the change has no non-trivial technical decisions
+      (see openspec-conventions).
+    requires:
+      - specs
+
+  - id: plan
+    generates: plan.md
+    description: Micro-task implementation plan using Superpowers writing-plans
+    template: plan.md
+    instruction: |
+      Invoke the **writing-plans** skill using the current harness's
+      skill mechanism.
+
+      IMPORTANT output redirection:
+      - Do NOT write to `docs/superpowers/plans/`. Instead, write
+        the plan directly to this change's `plan.md`.
+
+      The writing-plans skill will:
+      1. Read tasks.md, specs/, and design.md for context
+      2. Break each task into 2-5 minute micro-steps (TDD style)
+      3. Include exact file paths, code snippets, test commands
+      4. Add commit points after each task
+
+      Preserve the writing-plans document contract: the plan MUST include
+      its `Spec` reference, `Global Constraints` section, and per-task
+      `Files` / `Interfaces` blocks. The spec artifacts in this change
+      directory are the authority the plan argues from.
+
+      Pass the tasks.md content to the skill as the input for
+      decomposition. The plan must reference the specs and design
+      artifacts in this change directory.
+
+      After plan.md is saved, stop before the skill's Execution Handoff.
+      Do NOT choose or start `subagent-driven-development` or
+      `executing-plans` here. Implementation is a separate OpenSpec
+      artifact entered through `openspec-apply-change`.
+    requires:
+      - tasks
+
+  - id: apply
+    generates: apply.md
+    description: Implementation receipt confirming the apply phase completed
+    template: apply.md
+    instruction: |
+      This artifact is generated by the `openspec-apply-change` skill,
+      not by `openspec-continue-change`. If you reached this via
+      `openspec-continue-change`, exit and invoke
+      `openspec-apply-change` instead. The canonical implementation
+      instructions live in the top-level `apply:` phase block below.
+
+      apply.md is a minimal receipt — its template lives at
+      `openspec/schemas/superspec/templates/apply.md`; its production is documented in the apply:
+      phase block. Verification outcome is recorded in verify.md
+      (Overall Decision section), not here.
+    requires:
+      - plan
+
+  - id: verify
+    generates: verify.md
+    description: Post-implementation verification against specs, design, and tasks
+    template: verify.md
+    instruction: |
+      Invoke the **openspec-verify-change** skill. In Codex use
+      `$openspec-verify-change`; in Claude Code use
+      `/openspec-verify-change`. The removed `/opsx:verify` command is
+      not available.
+
+      apply.md MUST exist before this artifact runs — the DAG enforces
+      this. If apply.md is missing, invoke `openspec-apply-change` first.
+      After every apply iteration (whether the first or a re-run), verify
+      should be invoked so the convergence loop can decide whether more
+      apply iterations are needed.
+
+      verify.md is overwritten each run. Copy the `Iteration:` value
+      from apply.md so verify and apply stay in lockstep.
+
+      `openspec-verify-change` is report-only and advisory: it produces
+      a report and creates no files. The agent records that report in
+      verify.md, then adds the SuperSpec project gates.
+
+      Record the official three-dimension report:
+
+      1. **Completeness** — task completion and spec coverage.
+      2. **Correctness** — requirement implementation mapping and
+         scenario coverage.
+      3. **Coherence** — design adherence and code pattern consistency.
+
+      Preserve the skill's CRITICAL / WARNING / SUGGESTION issues and
+      its final assessment. Mark checks the schema does not define, or
+      artifacts intentionally skipped, as `Not applicable`. Mark
+      applicable checks with missing or unusable evidence as
+      `Not verified`. For a removal/rename-only delta, Requirement
+      Implementation Mapping and Scenario Coverage are `Not applicable`,
+      not `Not verified`. `Not applicable` is excluded from the readiness
+      assessment; never count `Not verified` or a partially verified
+      check as passing. If any applicable check is `Not verified`, do not
+      claim the change is ready for archive; the user must explicitly
+      accept each gap.
+      Verification is advisory and does not replace archive's own checks
+      and user confirmation.
+
+      SuperSpec project gates (record in verify.md):
+
+      1. **Structural validation**: Run `openspec validate --all --json`
+         in the repository root and confirm every item returns
+         `"valid": true`. If any item fails, record the issues and
+         return to fix the underlying artifact before proceeding.
+
+      2. **Task completion**: Confirm every checkbox in tasks.md is
+         `- [x]` (cross-check the official Completeness dimension). For
+         any `- [ ]` remaining, document the reason (e.g. manual /
+         out-of-scope / blocked) and whether it blocks archive.
+
+      3. **Delta spec archive readiness**: Confirm delta specs are
+         parseable and that MODIFIED / RENAMED entries match an existing
+         baseline. Do NOT require them to be already synced to
+         `openspec/specs/`; `openspec-archive-change` performs the sync.
+
+      4. **Design/specs coherence**: Spot-check that design.md decisions
+         reference or align with the requirements in specs/ (cross-check
+         the official Coherence dimension). Record drift as a
+         non-blocking warning.
+
+      5. **Implementation signal**: Confirm all code changes are
+         committed (no unstaged files in the worktree). Cite the commit
+         range if known.
+
+      After writing verify.md, commit it on the implementation branch
+      (the worktree branch recorded in apply.md, or the current feature
+      branch when apply recorded `Worktree: in place`) with a
+      path-limited commit so finalize can merge it cleanly:
+
+      ```
+      git add openspec/changes/<name>/verify.md
+      git commit -m "docs(openspec): verify receipt for <name>" \
+        -- openspec/changes/<name>/verify.md
+      ```
+
+      Recommended convergence loop:
+      - PASS (official "All checks passed"; no applicable check
+        `Not verified`) → invoke `openspec-continue-change` to advance
+        to the finalize artifact, which executes the git-side closeout.
+        `openspec-archive-change` runs once finalize.md exists.
+      - PASS WITH WARNINGS (no CRITICAL; warnings/suggestions only; no
+        applicable check `Not verified`) → same path as PASS.
+      - KNOWN GAPS (no CRITICAL, but applicable checks are
+        `Not verified`) → do not claim readiness; only continue after
+        the user explicitly accepts every gap.
+      - FAIL with code-fixable items → return to apply, re-run, re-verify.
+      - FAIL with artifact-level items (e.g. spec drift) → fix the
+        offending artifact, then re-enter apply.
+      - Iteration > 5 → stop looping; report to the user.
+
+      See docs/workflow-details.md for the full convergence pattern.
+
+      If `openspec-verify-change` skill is unavailable, fall back to
+      producing the same three-dimension report and project gates
+      manually, then record them in verify.md.
+    requires:
+      - apply
+
+  - id: finalize
+    generates: finalize.md
+    description: Git-side closeout — merge worktree back into feature branch, push, optionally open PR, post code-reviewer comment
+    template: finalize.md
+    instruction: |
+      The git-side closeout is Superspec's canonical finalize flow:
+      merge the implementation worktree branch back into your feature
+      branch locally, push the feature branch (which updates the
+      existing PR if one was opened manually between plan and apply
+      for spec pre-review, or creates a remote branch if
+      not), write the finalize.md receipt, and — if a PR exists —
+      post a code-reviewer onboarding comment on it. The spec
+      pre-review PR is an optional team-workflow pattern; the
+      canonical closeout works either way.
+
+      Prerequisites for the git-side closeout (canonical path):
+      - You are on a feature branch in the main checkout (apply
+        step 0 should have recommended this — check `git branch
+        --show-current`). A branch created automatically by
+        Superpowers 7.1+ is acceptable.
+      - The feature branch is NOT the integration branch (main /
+        master); if it is, skip the git-side closeout and use the
+        escape hatch at the bottom of this instruction.
+      - The apply receipt records the actual worktree path, branch,
+        and ownership. Do not assume `.worktrees/<change-name>/` or
+        a branch named `<change-name>`; harness-native worktrees and
+        consent-based worktree creation are supported.
+
+      If apply.md records `Worktree: in place` (the user declined a
+      separate worktree, or the harness had no worktree mechanism),
+      do not run steps 1-7 below. Set
+      `FEATURE_BRANCH=$(git branch --show-current)`, stop before
+      continuing if `git status --porcelain -uall` is non-empty (ask
+      the user to commit, stash, or explicitly remove the changes), run
+      `git pull --ff-only` when the branch has an upstream (skip it when
+      there is no upstream; stop and ask the user if the pull fails),
+      verify tests on the current feature branch, write finalize.md with
+      `Worktree: N/A (in place)`, `Cleanup: N/A (in place)`, and
+      `Branch cleanup: N/A (in place)`, then continue at step 9 with
+      the receipt commit, push, PR, and comment handling.
+
+      Optional precondition (recommended for team workflows):
+      - A PR for this feature branch already exists on the remote.
+        This is the "spec pre-review PR" — opened manually between
+        plan and apply so the logic reviewer can approve the
+        proposal/specs/plan before code is written. If you didn't
+        open a pre-review PR, the canonical git-side closeout
+        still works: it merges the worktree back, pushes the
+        feature branch (creating the remote branch if
+        needed), and the code-reviewer comment subroutine
+        self-skips (recording `PR comment: skipped (no PR)` in
+        finalize.md). You can `gh pr create` after finalize
+        completes, or never open a PR at all.
+
+      If a structural prerequisite (feature branch, worktree) is
+      not met, skip the auto-executed flow below and invoke the
+      `finishing-a-development-branch` skill manually — see "Escape
+      hatch" at the bottom.
+
+      Git-side closeout execution steps:
+
+      1. Discover the actual worktree and branch names (skip this step
+         when `Worktree: in place` is recorded):
+
+         Read `openspec/changes/<change-name>/apply.md` first and use
+         its `Worktree`, `Branch`, and `Worktree ownership` fields.
+         Do not assume a fixed path or branch name.
+
+         WORKTREE="<from apply.md, or empty>"
+         WORKTREE_BRANCH="<from apply.md, or empty>"
+         WORKTREE_OWNERSHIP="<from apply.md: superpowers|harness|existing>"
+         if [ -z "$WORKTREE" ] || [ -z "$WORKTREE_BRANCH" ]; then
+           # List worktrees and ask the user to select the one for this
+           # change. Prefer a branch name recorded in apply.md.
+           git worktree list --porcelain
+           # Do not guess. Stop after the user selects a worktree and
+           # branch, then resume at step 2.
+         fi
+         # If the selected worktree has no branch recorded, use:
+         # WORKTREE_BRANCH=$(git -C "$WORKTREE" branch --show-current)
+         FEATURE_BRANCH=$(git branch --show-current)
+         # If FEATURE_BRANCH is the integration branch or cannot be
+         # determined, ask the user to confirm the merge target.
+         MAIN_ROOT=$(cd "$(git -C "$WORKTREE" rev-parse --git-common-dir)/.." && pwd -P)
+
+      2. Verify tests pass in the worktree:
+
+         DIRTY=$(git -C "$WORKTREE" status --porcelain -uall)
+         SCRATCH=""
+         for d in "$WORKTREE/.superpowers/sdd" \
+                  "$WORKTREE/.superpowers/brainstorm"; do
+           if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
+             SCRATCH="$d"
+             break
+           fi
+         done
+         if [ -n "$DIRTY" ]; then
+           printf '%s\n' "$DIRTY"
+           # Stop before merging. Ask the user to commit, stash, or
+           # intentionally remove these changes. Never merge a branch
+           # whose implementation is still uncommitted. Do not proceed
+           # past this point until DIRTY is empty.
+         fi
+         cd "$WORKTREE"
+         <project test command, e.g. `npm test`, `cargo test`, `pytest`>
+         # Stop on failure — record the failure in finalize.md and
+         # do not proceed.
+
+      3. Switch to feature branch in main checkout and pull:
+
+         cd "$MAIN_ROOT"
+         git checkout "$FEATURE_BRANCH"
+         git pull --ff-only
+         # If the branch has no upstream yet, skip the pull; the
+         # subsequent push will create the remote branch. If the pull
+         # fails, stop and ask the user; never force or rebase here.
+
+      4. Merge worktree branch (fast-forward only):
+
+         git merge --ff-only "$WORKTREE_BRANCH"
+         # If fast-forward fails, stop. The feature branch diverged
+         # after worktree creation; the user must reconcile manually
+         # (rebase the worktree branch onto the feature branch, then
+         # re-enter finalize).
+
+      5. Re-verify tests on the merged result:
+
+         <project test command>
+         # Stop on failure — the worktree branch is still on disk for
+         # forensics until the user re-runs finalize.
+
+      6. Worktree cleanup with provenance guard
+         (borrowed from the `finishing-a-development-branch` skill
+         Step 6 — see "Borrowed logic" below for attribution and the
+         recreation method):
+
+         DIRTY=$(git -C "$WORKTREE" status --porcelain -uall)
+         SCRATCH=""
+         for d in "$WORKTREE/.superpowers/sdd" \
+                  "$WORKTREE/.superpowers/brainstorm"; do
+           if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then
+             SCRATCH="$d"
+             break
+           fi
+         done
+         case "$WORKTREE" in
+           "$MAIN_ROOT"/.worktrees/*|"$MAIN_ROOT"/worktrees/*) OWN=1 ;;
+           *) OWN=0 ;;
+         esac
+         CLEANUP_REASON="harness-owned"
+         # If project instructions explicitly declare a worktree directory,
+         # add that exact path prefix to the case above and treat it as
+         # owned only when apply.md records ownership `superpowers`. Never
+         # clean ~/.config/superpowers/worktrees/ (legacy global path).
+         # Codex and other harness-native worktrees are normally outside
+         # these paths. If apply.md records ownership `harness` or
+         # `existing`, always preserve the worktree.
+         if [ "$WORKTREE_OWNERSHIP" = "harness" ] || \
+            [ "$WORKTREE_OWNERSHIP" = "existing" ]; then
+           OWN=0
+         fi
+         # Superpowers 7.1: .superpowers/sdd and .superpowers/brainstorm
+         # are git-ignored scratch. git status will not show them, but
+         # removing the worktree would delete them. Treat any surviving
+         # file or directory as uncommitted work and preserve the worktree.
+         if [ "$OWN" = "1" ] && \
+            { [ -n "$DIRTY" ] || [ -n "$SCRATCH" ]; }; then
+           printf '%s\n' "$DIRTY"
+           printf '%s\n' "$SCRATCH"
+           CLEANUP_REASON="uncommitted files"
+           OWN=0
+         fi
+         if [ "$OWN" = "1" ]; then
+           if ! git worktree remove "$WORKTREE"; then
+             git -C "$WORKTREE" status --porcelain -uall
+             # The refusal means files exist only in this worktree.
+             # Stop cleanup, ask whether to commit, move, delete, or
+             # leave them, and never use `git worktree remove --force`.
+             # No answer means leave the worktree in place. Record
+             # Cleanup: preserved (uncommitted files) and continue with
+             # the receipt and push; do not delete the branch.
+             CLEANUP_REASON="uncommitted files"
+             OWN=0
+           fi
+           if [ "$OWN" = "1" ]; then
+             git worktree prune
+           fi
+         fi
+
+      7. Delete the local worktree branch only when the worktree was
+         removed by this closeout:
+
+         if [ "$OWN" = "1" ]; then
+           git branch -d "$WORKTREE_BRANCH"
+         else
+           # Leave the branch checked out in the preserved worktree.
+           # Record Branch cleanup: skipped (<CLEANUP_REASON>).
+           true
+         fi
+
+      8. Write finalize.md per openspec/schemas/superspec/templates/finalize.md to
+         openspec/changes/<change-name>/finalize.md. Required values
+         for the git-side closeout:
+         - Outcome: `pr-updated` when the branch already has a PR;
+           `pushed` when no PR exists yet (step 11 may create one)
+         - Branch: <feature-branch>
+         - Base branch: <integration branch, typically `main`>
+         - Final state: `pr-updated` or `pushed`
+         - PR URL: existing PR URL from
+           `gh pr view <feature-branch> --json url --jq .url 2>/dev/null || true`,
+           otherwise `N/A (no PR or gh unavailable)`
+         - Worktree: <actual path, "removed", or "N/A (in place)">
+         - Cleanup: `removed` (or `preserved (harness-owned)` /
+           `preserved (uncommitted files)`)
+         - Branch cleanup: `deleted` (or `skipped (harness-owned)` /
+           `skipped (uncommitted files)`)
+         - Tests baseline status at finish: `passing`
+         - PR comment status: filled in by step 12 below (or by
+           step 11 if the user declines the PR-creation prompt /
+           the session is non-interactive)
+         - Next step: per openspec/schemas/superspec/templates/finalize.md — use the `pr-updated`
+           bullet when a PR exists, otherwise the `pushed` bullet
+           (archive → push → open PR or merge locally).
+
+      9. Commit the receipt on the feature branch with a path-limited
+         commit so unrelated staged files are not swept in:
+
+         git add openspec/changes/<change-name>/finalize.md
+         git commit -m "docs(openspec): finalize receipt for <change-name>" \
+           -- openspec/changes/<change-name>/finalize.md
+         # If retrospective.md exists, commit it separately with the same
+         # path-limited pattern.
+
+      10. Push the feature branch:
+
+          git push origin "$FEATURE_BRANCH"
+          # If a PR already exists for this branch, it auto-updates
+          # with the merge commits, finalize.md, and the implementation
+          # history. If no PR exists, this push creates (or updates)
+          # the remote branch — step 11 below will offer to
+          # open a PR.
+
+      11. Offer to open a code-review PR (interactive prompt). This
+          step makes finalize the SDLC-natural moment to open the PR
+          when the team didn't open one for spec pre-review:
+
+          If `gh` is unavailable, skip PR creation and the comment
+          subroutine, record `PR comment: skipped (gh unavailable)` in
+          finalize.md, add a path-limited follow-up receipt commit, and
+          push it.
+
+          PR_NUMBER=$(gh pr view "$FEATURE_BRANCH" --json number --jq .number 2>/dev/null || true)
+          # If gh is unauthenticated, skip PR creation and the comment
+          # subroutine, record `PR comment: skipped (gh unavailable)`,
+          # add a path-limited follow-up receipt commit, and push it.
+
+          If PR_NUMBER is non-empty:
+            A PR already exists (likely the spec pre-review PR).
+            Skip to step 12 — nothing to prompt.
+
+          If PR_NUMBER is empty AND the session is interactive:
+            a. Read proposal.md (if present at
+               openspec/changes/<change-name>/proposal.md) and infer
+               a conventional-commit type for the suggested title:
+                 - feat:     new capability or behavior change (default if unclear)
+                 - fix:      bug fix restoring expected behavior
+                 - refactor: internal restructuring without behavior change
+                 - docs:     documentation-only
+                 - test:     tests-only
+                 - chore:    tooling, deps, config
+               If a natural scope is obvious (e.g., an affected
+               capability path from proposal.md's Capabilities
+               section), format as
+               `<type>(<scope>): <change-name>`. Otherwise
+               `<type>: <change-name>`.
+
+            b. Prompt the user:
+
+                 No PR exists for <feature-branch>. Open one now?
+
+                 Suggested title: <generated conventional-commit title>
+
+                 1. Yes, create PR with the suggested title (recommended)
+                 2. Yes, create PR with a custom title (please provide it)
+                 3. No, skip PR creation — I'll open it later or never
+
+            c. If the user picks 1 or 2, create the PR:
+
+                 gh pr create --title "<title>" --body "$(cat <<'EOF'
+                 Implements OpenSpec change `<change-name>`.
+
+                 Full artifacts are in `openspec/changes/<change-name>/`. The
+                 superspec-generated code-reviewer orientation is posted as a
+                 comment on this PR.
+                 EOF
+                 )"
+
+               Capture the new PR URL. Update finalize.md so Outcome is
+               `pr-updated`, Final state is `pr-updated`, PR URL is the
+               new URL, and Next step is the `pr-updated` bullet. Do not
+               commit yet; step 12 commits the final receipt state.
+
+            d. If the user picks 3:
+               Keep Outcome/Final state as `pushed`, set
+               `PR comment status: skipped (no PR)` in finalize.md,
+               and skip step 12 (which would self-skip anyway). Add a
+               path-limited follow-up receipt commit and push it.
+
+          If PR_NUMBER is empty AND the session is non-interactive:
+            Skip silently. Keep Outcome/Final state as `pushed`, record
+            `PR comment status: skipped (no PR)` in finalize.md, and
+            skip step 12. Add a path-limited follow-up receipt commit
+            and push it.
+
+      12. Run the comment-posting subroutine (see "Code-reviewer
+          onboarding comment subroutine" below). Update the
+          `PR comment status` field in finalize.md with the result,
+          then add a single follow-up receipt commit and push so
+          finalize.md is accurate. Never amend a commit already pushed
+          in step 10.
+          Use a path-limited commit:
+
+          ```
+          git commit -m "docs(openspec): record finalize comment for <change-name>" \
+            -- openspec/changes/<change-name>/finalize.md
+          ```
+
+          Non-blocking — on
+          subroutine failure, record `failed: <reason>` and continue.
+
+      Recommended (non-blocking): before step 8, write a short
+      retrospective.md in the change directory. Six suggested
+      sections: Wins, Misses, Plan deviations, Skill/workflow
+      compliance, Surprises, Promote candidates. Evidence first,
+      opinion second. Skippable for trivial single-commit fixes.
+
+      ------------------------------------------------------------
+      Code-reviewer onboarding comment subroutine
+      ------------------------------------------------------------
+
+      Assumption: the human who pre-reviewed the proposal/specs
+      (logic review) may not be the same human who reviews the code.
+      This subroutine posts a single PR comment to orient the code
+      reviewer. It is invoked from the git-side closeout (step 12)
+      AND from the escape hatch (step 3 of the escape-hatch
+      instructions below)
+      so that any PR present at finalize completion gets a comment.
+
+      Subroutine body:
+
+      a. Detect the PR:
+         PR_NUMBER=$(gh pr view "$FEATURE_BRANCH" --json number --jq .number 2>/dev/null || true)
+         If empty: record `PR comment: skipped (no PR)` in
+         finalize.md and return.
+
+      b. Build the comment body. The body starts with the literal
+         marker `<!-- superspec:finalize-comment -->` on its own
+         line, followed by sections per the body template. The
+         agent MUST summarize content from proposal.md /
+         retrospective.md in its own words (200-400 words target,
+         hard ceiling 600 words). Do NOT paste from the source
+         artifacts. Capability names are taken verbatim because
+         they are identifiers; everything else is paraphrased.
+
+         Body template:
+
+         <!-- superspec:finalize-comment -->
+         ## Superspec finalize — code review orientation
+
+         This PR contains the implementation and the full openspec
+         change directory at `openspec/changes/<change-name>/`.
+         The code is ready for review.
+
+         ### What this change is
+
+         <2-3 sentences SUMMARIZING proposal.md's Why and What
+         Changes sections in the agent's own words. Do NOT paste
+         from proposal.md.>
+
+         ### Capabilities affected
+
+         <Bulleted list, one bullet per capability. Capability
+         NAMES verbatim from proposal.md; per-bullet summary in
+         the agent's own words.>
+
+         ### Suggested code-reviewer reading order
+
+         1. `openspec/changes/<change-name>/proposal.md` — motivation
+         2. `openspec/changes/<change-name>/specs/<capability-path>/spec.md` — behavioral requirements (the code must match these scenarios)
+         3. `openspec/changes/<change-name>/design.md` *(if present)* — technical approach
+         4. PR diff — the actual code
+         5. `openspec/changes/<change-name>/verify.md` — validation results (look for warnings)
+
+         ### Implementation summary
+
+         - **Tasks**: <X> of <Y> complete (see `tasks.md`).
+         - **Apply iterations**: <N> (see `apply.md`).
+         - **Verify outcome**: <PASS / PASS WITH WARNINGS / KNOWN GAPS>.
+         - **Test baseline at finish**: passing.
+
+         ### Notable from the implementer
+
+         <2-4 bullets summarizing retrospective.md's Plan deviations
+         + Surprises sections in the agent's own words. If
+         retrospective.md is missing: "No retrospective notes
+         provided.">
+
+         ---
+         *Auto-generated by Superspec finalize. Full receipt at
+         `openspec/changes/<change-name>/finalize.md`. Re-running
+         finalize will edit this comment in place, not duplicate
+         it.*
+
+      c. Idempotency check: list existing PR comments and look for
+         one whose body starts with the marker:
+
+         REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)
+         # If REPO is empty, record
+         # `PR comment: failed: gh unavailable or unauthenticated` in
+         # finalize.md and return.
+         EXISTING=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
+           --jq '.[] | select(.body | startswith("<!-- superspec:finalize-comment -->")) | .id' 2>/dev/null | head -1 || true)
+
+      d. If EXISTING is non-empty, edit in place:
+
+         gh api -X PATCH "repos/$REPO/issues/comments/$EXISTING" \
+           -F body=@/tmp/superspec-finalize-comment.md
+         Record `PR comment: edited-existing` in finalize.md.
+
+         Otherwise, post a new comment:
+
+         gh pr comment "$PR_NUMBER" --body-file /tmp/superspec-finalize-comment.md
+         Record `PR comment: posted` in finalize.md.
+
+      e. On any failure (gh missing, draft PR with comments
+         disabled, network/auth/rate-limit error), record
+         `PR comment: failed: <reason>` in finalize.md. Do NOT
+         roll back the merge/push. The change is git-clean; the
+         comment is a nice-to-have, not a correctness gate.
+
+      ------------------------------------------------------------
+      Borrowed logic and recreation method
+      ------------------------------------------------------------
+
+      The worktree-cleanup provenance guard (step 6) and the
+      structural pattern of test-verify → merge → test-verify →
+      cleanup → delete-branch are adapted from
+      superpowers:finishing-a-development-branch Step 5 (Option 1)
+      and Step 6 (Cleanup Workspace).
+
+      Upstream URL:
+      https://github.com/obra/superpowers/blob/main/skills/finishing-a-development-branch/SKILL.md
+      Commit at time of port: 522986dabe61efd8bee711a6ffe30df679cf6195
+      (Superpowers 7.1.0; includes the .superpowers scratch-directory guard).
+
+      To re-port if the upstream skill changes meaningfully: diff
+      the steps above against the upstream skill's current Step 5
+      (Option 1) and Step 6, port any meaningful behavioral
+      changes back into this instruction, then update the commit
+      hash above. A short subsection in docs/workflow-details.md
+      ("Borrowed logic and recreation method") restates this
+      discipline.
+
+      ------------------------------------------------------------
+      Escape hatch: manual skill invocation
+      ------------------------------------------------------------
+
+      If your workflow does not match the git-side closeout — solo /
+      local-only (skill Option 1 merge-locally to its confirmed base
+      branch); brand-new PR via the skill (Option 2); or keep the
+      worktree alive for iteration (Option 3) — invoke the
+      `finishing-a-development-branch` skill directly and pick the
+      matching option. Discard is not a menu option; it happens only
+      when the user explicitly asks to throw the work away and confirms
+      with the required `discard` input.
+
+      After the skill returns:
+      1. Hand-write finalize.md from
+         openspec/schemas/superspec/templates/finalize.md, picking
+         the matching Outcome value (`merge-locally`, `pr-created`,
+         `kept-as-is`, or `discarded`).
+      2. Commit finalize.md to whichever branch is appropriate for
+         the outcome.
+      3. Run the comment-posting subroutine above regardless of
+         which option ran. It self-skips when no PR exists
+         (Options 1 and 3, or discard) and posts/edits when a PR exists
+         (Option 2 or an earlier git-side closeout run left one).
+
+      This step 3 is the explicit guarantee that the code-reviewer
+      comment exists on any PR that exists at finalize completion,
+      even outside the canonical automation.
+
+      Once finalize.md exists, the feature branch is clean and ready for
+      `openspec-archive-change`; a preserved worktree may still contain
+      untracked scratch. See docs/workflow-details.md Phase 6 (Archival)
+      for the golden path.
+    requires:
+      - verify
+
+apply:
+  requires: [plan]
+  tracks: tasks.md
+  instruction: |
+    Before implementing, set up an isolated workspace and executor:
+
+    0. **Pre-flight — commit change artifacts to feature branch**:
+
+       Superspec's canonical starting state is a user-created feature
+       branch (e.g., `spec/<change-name>`, `feat/<change-name>`). The
+       artifact phases (brainstorm through plan) should have committed
+       their files to this branch. Step 0 ensures the change directory
+       is committed before the worktree is created.
+
+       Steps:
+       a. Run `git status --porcelain openspec/changes/<name>/` to
+          inspect state.
+       b. If the output is non-empty (untracked, modified, or staged
+          entries), stage and commit ONLY this change's directory
+          (do NOT use `git add -A`):
+
+          ```
+          git add openspec/changes/<name>/
+          git commit -m "docs(openspec): scaffold <name> change
+
+          Captures pre-implementation artifacts (brainstorm/proposal/
+          specs/tasks/plan) so the implementation worktree starts
+          with the change directory already tracked." \
+            -- openspec/changes/<name>/
+          # The path-limited commit keeps unrelated staged files out
+          # of this receipt commit.
+          ```
+
+       c. If the output is empty, skip the commit — the change
+          directory is already committed.
+
+       d. **Branch-state checks** (Superpowers 7.x):
+          - **Recommended**: a feature branch (any branch that is not
+            the project's integration branch — typically `main` or
+            `master`). This is the canonical starting state for the
+            git-side closeout.
+          - **Integration branch**: Superpowers 7.1+ executors create a
+            new branch automatically when started on `main` or `master`.
+            Accept that branch and record its actual name; do not force
+            the old behavior of committing implementation to `main`.
+          - **Detached HEAD**: warn the user that finalize's git-side
+            closeout will be skipped (no branch to merge into), and the
+            user will need to use the escape hatch.
+
+    1. **Workspace**: Invoke the **using-git-worktrees** skill. The skill
+       may detect that you are already in an isolated workspace, ask for
+       consent, or prefer the harness's native worktree tool (for example
+       Codex). For a native worktree, it verifies the new worktree starts
+       from the expected `START_HEAD` and asks if the histories diverged.
+       Do not assume `.worktrees/<change-name>/`. Record the
+       actual worktree path, branch, and ownership (`superpowers`,
+       `harness`, or `existing`) returned by the skill. If no worktree is
+       created because the harness already isolated the workspace,
+       continue in place.
+
+    2. **Executor** — use 2a whenever subagent support is available
+       (Claude Code, Codex CLI/App with multi-agent enabled, GitHub
+       Copilot CLI, Gemini CLI, Cursor, OpenCode, and similar harnesses).
+       2b exists only as a fallback for platforms without subagent
+       support.
+
+       Both executors normally end by invoking
+       `finishing-a-development-branch`. In SuperSpec, stop before that
+       handoff and return control here after the final review. Finalize
+       owns integration, pushing, PR updates, and worktree cleanup.
+
+       **2a. Default — subagent-driven-development**:
+
+       Invoke **subagent-driven-development** to execute the plan.md
+       micro-tasks with fresh subagents per task.
+
+       Tell the executor:
+       - Read plan.md in this change directory for micro-tasks
+       - Update tasks.md checkboxes as coarse tasks complete
+       - Work within the actual worktree path recorded in step 1
+
+       IMPORTANT — skill behavior:
+       - **test-driven-development** is enforced transitively by
+         subagent-driven-development. Every task follows
+         RED-GREEN-REFACTOR; implementation code written before a
+         failing test is deleted.
+       - The subagent-driven-development task reviewer checks spec
+         compliance and code quality after each task. Use
+         `requesting-code-review` for the whole-branch final review
+         before apply concludes.
+       - Stop after the final whole-branch review. Do NOT invoke
+         `finishing-a-development-branch`; return to this apply
+         instruction and write the apply.md receipt.
+
+       **2b. Fallback — executing-plans** (use ONLY when subagent
+       support is unavailable):
+
+       The `executing-plans` skill itself states:
+       "If subagents are available, use subagent-driven-development
+       instead of this skill." executing-plans
+       exists for platforms or sessions without Task-tool /
+       subagent support, so this path should not be used when
+       subagents are available.
+
+       If you must use 2b (e.g. running in a constrained runtime
+       without subagent support), invoke **executing-plans**. The skill
+       still requires `test-driven-development` and runs a whole-branch
+       final review, but it does not give each task a fresh subagent or
+       a per-task reviewer. Confirm both disciplines actually happened
+       before proceeding to step 3. Stop before the skill invokes
+       `finishing-a-development-branch`; finalize owns closeout.
+
+    3. **Receipt**: Write `apply.md` per
+       `openspec/schemas/superspec/templates/apply.md` (the apply phase
+       output does not include the template automatically). If a
+       previous `apply.md` exists in the change directory, read its
+       `Iteration:` field and increment by one; otherwise set
+       iteration to `1`. Overwrite the file with current state:
+       worktree path, worktree ownership, branch, commit range, tasks
+       completed X of Y, remaining tasks, executor identity, and an ISO
+       timestamp.
+       The receipt is the artifact that satisfies the DAG so
+       `verify` becomes reachable. Commit the receipt on the
+       implementation branch with a path-limited commit so finalize can
+       merge it cleanly:
+
+       ```
+       git add openspec/changes/<name>/apply.md \
+         openspec/changes/<name>/tasks.md
+       git commit -m "docs(openspec): apply receipt for <name>" \
+         -- openspec/changes/<name>/apply.md \
+            openspec/changes/<name>/tasks.md
+       ```
+
+    4. **Verification**: Once the receipt exists, produce the
+       `verify` artifact by invoking **openspec-verify-change**
+       to check completeness, correctness, and coherence. The DAG
+       blocks `verify` until apply.md exists.
+
+       Convergence loop — react to the verify outcome:
+       - PASS or PASS WITH WARNINGS → invoke
+         `openspec-continue-change` to advance to the finalize artifact,
+         which executes the git-side closeout directly (merge worktree →
+         feature branch, push the branch, update the PR if one exists,
+         post code-reviewer comment if a PR is present) and writes
+         finalize.md. The `finishing-a-development-branch` skill is
+         retained as a manual escape hatch for non-canonical flows.
+         `openspec-archive-change` runs once finalize.md exists.
+       - KNOWN GAPS (no CRITICAL, but applicable checks are
+         `Not verified`) → do not claim readiness; only continue after
+         the user explicitly accepts every gap.
+       - FAIL with code-fixable items → return to step 2 (Executor),
+         re-run with the same iteration mechanics (apply.md is
+         overwritten, iteration counter increments), then re-run verify.
+       - FAIL with artifact-level items (e.g. spec drift) → fix the
+         offending artifact (specs / design / tasks / plan), then
+         re-enter step 2 with iteration N+1.
+       - Iteration > 5 → stop the loop and report to the user instead
+         of continuing automatically.
+
+    If any skill is unavailable, fall back to manual implementation
+    using the standard task-by-task loop from tasks.md.
