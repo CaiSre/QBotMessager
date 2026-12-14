@@ -1179,6 +1179,7 @@ async fn cross_user_resource_isolation() {
     let items = alice_list.json();
     assert_eq!(items.as_array().unwrap().len(), 1);
     assert_eq!(items[0]["owner_email"], json!(alice.email));
+    assert_eq!(items[0]["owner_name"], json!(alice.name));
     assert_eq!(items[0]["has_secret"], json!(true));
     assert_ne!(
         items[0]["qq_app_secret_masked"],

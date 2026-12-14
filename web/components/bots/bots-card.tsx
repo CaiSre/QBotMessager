@@ -105,7 +105,7 @@ export function BotsCard({
                   </TableCell>
                   {superAdmin ? (
                     <TableCell>
-                      <span className="text-sm">{bot.owner_email}</span>
+                      <span className="text-sm">{bot.owner_name}</span>
                     </TableCell>
                   ) : null}
                   <TableCell>

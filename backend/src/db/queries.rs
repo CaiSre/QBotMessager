@@ -689,11 +689,11 @@ pub mod bots {
         .await
     }
 
-    /// 机器人列表与所属用户邮箱；`owner_user_id` 为 `None` 时返回全部。
+    /// 机器人列表与所属用户邮箱、用户名；`owner_user_id` 为 `None` 时返回全部。
     pub async fn list_with_owner<'e, E>(
         executor: E,
         owner_user_id: Option<i64>,
-    ) -> Result<Vec<(BotProfile, String)>, sqlx::Error>
+    ) -> Result<Vec<(BotProfile, String, String)>, sqlx::Error>
     where
         E: Executor<'e, Database = MySql>,
     {
@@ -701,8 +701,8 @@ pub mod bots {
             match owner_user_id {
                 Some(owner_user_id) => sqlx::query(
                     "SELECT b.id, b.owner_user_id, b.name, b.qq_appid, b.qq_app_secret, b.qq_host, \
-                     b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email \
-                     FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id \
+                     b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email, \
+                     u.name AS owner_name FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id \
                      WHERE b.owner_user_id = ? ORDER BY b.id LIMIT ?",
                 )
                 .bind(owner_user_id)
@@ -711,8 +711,9 @@ pub mod bots {
                 .await?,
                 None => sqlx::query(
                     "SELECT b.id, b.owner_user_id, b.name, b.qq_appid, b.qq_app_secret, b.qq_host, \
-                     b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email \
-                     FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id ORDER BY b.id LIMIT ?",
+                     b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email, \
+                     u.name AS owner_name FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id \
+                     ORDER BY b.id LIMIT ?",
                 )
                 .bind(NON_PAGINATED_LIST_LIMIT)
                 .fetch_all(executor)
@@ -723,7 +724,8 @@ pub mod bots {
         for row in rows {
             let bot = BotProfile::from_row(&row)?;
             let email: String = row.try_get("email")?;
-            result.push((bot, email));
+            let name: String = row.try_get("owner_name")?;
+            result.push((bot, email, name));
         }
         Ok(result)
     }

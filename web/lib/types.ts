@@ -52,6 +52,7 @@ export interface BotProfile {
   id: number;
   owner_user_id: number;
   owner_email: string;
+  owner_name: string;
   name: string;
   qq_appid: string;
   qq_app_secret_masked: string;
