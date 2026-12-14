@@ -8,7 +8,7 @@
 
 **Change**: `optimize-ci-pipeline`
 **Finalized at**: `2026-12-14 20:25`
-**Outcome**: `pushed`
+**Outcome**: `pr-created`
 
 ---
 
@@ -16,8 +16,8 @@
 
 - **Branch**: `codex/openspec-apply-receipt`
 - **Base branch**: `main`
-- **Final state**: `pushed`
-- **PR URL**: `N/A (no PR or gh unavailable)`
+- **Final state**: `pr-open`
+- **PR URL**: `https://github.com/CaiSre/QBotMessager/pull/19`
 
 ---
 
@@ -31,7 +31,7 @@
 
 ## PR comment
 
-- **Comment status**: `skipped (no PR)`
+- **Comment status**: `posted`
 
 ---
 
@@ -43,6 +43,8 @@
 
 ## Next step
 
-No PR exists yet. Invoke `openspec-archive-change` on this feature branch,
-commit the synced specs and archived change directory, push the archive
-commits, then either open a PR or merge the branch locally.
+Wait for PR code-review. After approval, invoke `openspec-archive-change` on
+this feature branch, commit the synced specs and archived change directory,
+push the archive commits to update the PR, then merge the PR
+(`gh pr merge --squash --delete-branch` or GitHub UI) — that single merge lands
+the implementation and the archive into main.
