@@ -466,7 +466,7 @@ git commit -m "ci: build sha image in parallel and promote after gate"
 
 - [ ] **Step 2: 更新 branch protection**
 
-在 GitHub 仓库设置中把 required status checks 改为只保留 `ci-gate`，移除 `test-mysql`、`test-mariadb`、`build-pr`。此步骤必须在合并 workflow 变更前完成；否则 PR 会等待不会再出现的旧 check。
+当前仓库未配置 branch protection。先让首个 PR 产出 `ci-gate`，再在 GitHub 仓库设置中创建只要求 `ci-gate` 的 main 保护规则；若后续发现已有规则，则改为替换并移除 `test-mysql`、`test-mariadb`、`build-pr`。
 
 - [ ] **Step 3: 记录回滚**
 

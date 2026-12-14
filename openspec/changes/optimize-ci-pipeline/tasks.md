@@ -26,7 +26,7 @@
 ## 4. 文档与外部配置
 
 - [x] 4.1 更新 `CLAUDE.md` 的 CI 与发布章节，说明新拓扑、并行 sha 构建、镜像晋升与 `ci-gate`
-- [ ] 4.2 在 GitHub branch protection 中把 required check 改为 `ci-gate`，移除三个旧 job 名
+- [ ] 4.2 仓库当前未配置 branch protection；待首个 PR 产出 `ci-gate` 后，创建仅要求 `ci-gate` 的 main 保护规则（或确认不启用）
 - [x] 4.3 记录迁移顺序与回滚方式：先改 required check，再合并 workflow；回滚时恢复旧检查
 
 ## 5. 验证

@@ -85,7 +85,7 @@ PR 上只保留 `image-pr`，且仅在镜像输入变化时执行；普通业务
 
 ## Migration Plan
 
-1. 在 GitHub branch protection 中把 required check 改为 `ci-gate`，移除 `test-mysql`、`test-mariadb`、`build-pr`。
+1. 仓库当前没有 branch protection：先在首个 PR 上让 `ci-gate` 产生，再创建只要求 `ci-gate` 的 main 保护规则；若之后发现已有规则，则改为替换旧 check。
 2. 合并 workflow 变更；首个 PR 用于确认 `ci-gate` 能出现在检查列表并按范围成功。
 3. 合并后观察一次 main 运行：确认 `sha-*` 先出现、`main` / `latest` 在门禁后晋升，记录新墙钟时间。
 4. 回滚：恢复旧 workflow 与三个 required check 即可；无数据库或应用状态需要迁移。
