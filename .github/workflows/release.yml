@@ -65,7 +65,7 @@ jobs:
       - name: Promote the validated image
         run: |
           set -euo pipefail
-          TARGET="ghcr.io/${{ github.repository }}"
+          TARGET="ghcr.io/${GITHUB_REPOSITORY,,}"
           SOURCE="${TARGET}:sha-${GITHUB_SHA::7}"
           VERSION="${GITHUB_REF_NAME#v}"
           CORE="${VERSION%%-*}"
