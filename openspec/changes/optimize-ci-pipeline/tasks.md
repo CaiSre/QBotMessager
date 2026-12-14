@@ -11,7 +11,7 @@
 - [x] 2.1 把 `rustsec/audit-check` 拆成独立 `backend-audit` job，不启动数据库
 - [x] 2.2 新增 `backend-check` job，运行 fmt、clippy 与单元测试，不启动数据库
 - [x] 2.3 用 `backend-it` matrix 替换原 MySQL/MariaDB 质量 job，保留 MySQL 8.4 与 MariaDB 11.8
-- [x] 2.4 在 `backend-it` 中保留六个套件与独立数据库，合并为一次 `cargo test` 调用并复用统一 `MYSQL_URL`
+- [ ] 2.4 在 `backend-it` 中保留六个套件与独立数据库，合并为一次 `cargo test` 调用并复用统一 `MYSQL_URL`
 - [x] 2.5 为 `backend-check` 与 `backend-it` 配置统一 `Swatinem/rust-cache` shared key
 - [x] 2.6 新增独立 `frontend` job，运行 `bun install --frozen-lockfile`、typecheck 与 build
 

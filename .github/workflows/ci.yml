@@ -179,6 +179,7 @@ jobs:
 
   # 数据库方言兼容矩阵：同一套六个集成测试在 MySQL 与 MariaDB 上并行运行。
   backend-it:
+    name: backend-it (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
@@ -255,7 +256,7 @@ jobs:
         run: >-
           cargo test
           --test auth_it --test admin_it --test webhook_it
-          --test bootstrap_it --test retention_it --test qbot_it
+          --test bootstrap_it --test retention_it --test qqbot_it
           --all-features --locked
 
   frontend:
