@@ -102,6 +102,7 @@ export default function BotsPage() {
       setChannelResult({
         webhookUrl: result.webhook_url ?? "",
         token: result.webhook_token ?? "",
+        authMode: result.auth_mode,
         secret: result.secret,
         hookType: channel.hook_type,
         rotated: true,
@@ -157,7 +158,9 @@ export default function BotsPage() {
               title: "轮换通道凭据",
               confirmLabel: "轮换",
               description:
-                "轮换会使原 Webhook 地址中的令牌以及该插件的签名密钥立即失效，需要同步更新推送方的配置。确定继续吗？",
+                channel.auth_mode === "token"
+                  ? "轮换会使原 Webhook Token 立即失效，需要同步更新推送方的配置；token-only 模式不会生成签名密钥。确定继续吗？"
+                  : "轮换会使原 Webhook 地址中的令牌以及该插件的签名密钥立即失效，需要同步更新推送方的配置。确定继续吗？",
               action: async () => {
                 await rotateChannel(channel);
               },

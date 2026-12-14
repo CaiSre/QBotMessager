@@ -219,6 +219,8 @@ struct ChannelIn {
     enabled: bool,
     #[serde(default)]
     secret: Option<String>,
+    #[serde(default)]
+    auth_mode: Option<String>,
 }
 
 /// 修改通道。
@@ -576,6 +578,18 @@ fn channel_has_secret(channel: &Channel) -> bool {
         .is_some_and(json_truthy)
 }
 
+/// 通道认证模式；旧通道没有显式字段时按是否保存签名密钥推断。
+fn channel_auth_mode(channel: &Channel) -> &'static str {
+    if let Some(mode) = plugins::custom::auth_mode(channel) {
+        return mode.as_str();
+    }
+    if channel_has_secret(channel) {
+        "signature"
+    } else {
+        "token"
+    }
+}
+
 /// 生成 Webhook 地址前缀：只使用运行期 `public_base_url`。
 ///
 /// 未配置时返回空前缀（前端展示的是 `/webhook/...` 相对路径），不回退信任请求
@@ -615,6 +629,7 @@ fn plugin_view(
         "channel_count": channel_count,
         "webhook_url": plugin.webhook_url(base, WEBHOOK_TOKEN_PLACEHOLDER),
         "channel_fields": meta.channel_fields,
+        "supports_token_only": plugin.supports_token_only(),
         "installed_at": row.map(|row| isoformat(row.installed_at)),
         "updated_at": row.map(|row| isoformat(row.updated_at)),
     })
@@ -634,6 +649,7 @@ fn orphan_plugin_view(row: &PluginRow, base: &str, channel_count: i64) -> Value 
         "channel_count": channel_count,
         "webhook_url": format!("{base}/webhook/{}", row.id),
         "channel_fields": [],
+        "supports_token_only": false,
         "installed_at": isoformat(row.installed_at),
         "updated_at": isoformat(row.updated_at),
     })
@@ -1076,6 +1092,7 @@ struct ChannelView {
     bot_profile_id: i64,
     webhook_url: String,
     has_secret: bool,
+    auth_mode: String,
     plugin_available: bool,
     enabled: bool,
 }
@@ -1086,6 +1103,7 @@ struct ChannelSecretResponse {
     id: i64,
     webhook_token: String,
     webhook_url: String,
+    auth_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     secret: Option<String>,
 }
@@ -1126,6 +1144,7 @@ async fn list_channels(
             None => format!("{base}/webhook/{}", channel.hook_type),
         };
         let has_secret = channel_has_secret(&channel);
+        let auth_mode = channel_auth_mode(&channel).to_string();
         items.push(ChannelView {
             id: channel.id,
             owner_user_id: bot.owner_user_id,
@@ -1136,6 +1155,7 @@ async fn list_channels(
             // 令牌只存哈希，明文无法再取回；路径凭据地址用占位符表示。
             webhook_url,
             has_secret,
+            auth_mode,
             plugin_available,
             enabled: channel.enabled,
         });
@@ -1164,12 +1184,31 @@ async fn create_channel(
     }
     owned_bot(&state, &actor, data.bot_profile_id).await?;
 
-    let prepared = plugin.prepare_channel(
+    let requested_auth_mode = match data.auth_mode.as_deref() {
+        Some(value) => plugins::ChannelAuthMode::parse(value)
+            .ok_or_else(|| AppError::validation("认证方式仅支持 signature 或 token"))?,
+        None => plugins::ChannelAuthMode::Signature,
+    };
+    let prepared = plugin.prepare_channel_with_mode(
         data.secret.as_deref(),
         state.config.app_secret_key.as_deref(),
+        requested_auth_mode,
     )?;
     let extra = prepared.extra;
     let secret_plain = prepared.secret_plain;
+    let auth_mode = extra
+        .as_ref()
+        .and_then(|value| value.get("auth_mode"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if secret_plain.is_some() {
+                plugins::ChannelAuthMode::Signature.as_str()
+            } else {
+                plugins::ChannelAuthMode::Token.as_str()
+            }
+            .to_string()
+        });
 
     let token = random_token(24);
     let now = Utc::now().naive_utc();
@@ -1208,6 +1247,7 @@ async fn create_channel(
         id: channel_id,
         webhook_url: plugin.webhook_url(&base, &token),
         webhook_token: token,
+        auth_mode,
         secret: secret_plain,
     }))
 }
@@ -1286,6 +1326,12 @@ async fn rotate_channel(
     let token = random_token(24);
     let extra = prepared.extra;
     let secret_plain = prepared.secret_plain;
+    let auth_mode = if secret_plain.is_some() {
+        plugins::ChannelAuthMode::Signature.as_str()
+    } else {
+        channel_auth_mode(&channel)
+    }
+    .to_string();
 
     let ip = state.client_ip(&req);
     let mut tx = state.pool.begin().await?;
@@ -1313,6 +1359,7 @@ async fn rotate_channel(
         id: channel.id,
         webhook_url: plugin.webhook_url(&base, &token),
         webhook_token: token,
+        auth_mode,
         secret: secret_plain,
     }))
 }
@@ -3082,6 +3129,7 @@ mod tests {
             bot_profile_id: 1,
             webhook_url: "/webhook/feishu".to_string(),
             has_secret: false,
+            auth_mode: "token".to_string(),
             plugin_available: true,
             enabled: true,
         };
@@ -3096,6 +3144,7 @@ mod tests {
                 "bot_profile_id",
                 "webhook_url",
                 "has_secret",
+                "auth_mode",
                 "plugin_available",
                 "enabled",
             ],
@@ -3105,11 +3154,12 @@ mod tests {
             id: 1,
             webhook_token: "token".to_string(),
             webhook_url: "/webhook/feishu".to_string(),
+            auth_mode: "signature".to_string(),
             secret: Some("secret".to_string()),
         };
         assert_fields(
             &serde_json::to_value(&secret).unwrap(),
-            &["id", "webhook_token", "webhook_url", "secret"],
+            &["id", "webhook_token", "webhook_url", "auth_mode", "secret"],
         );
     }
 
