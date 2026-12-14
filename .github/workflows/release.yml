@@ -1,0 +1,85 @@
+name: Release Image
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # tag 不再重复跑质量门禁；只确认该 commit 已在 main 上通过 CI。
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Tag commit must be on main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - name: Main CI must be green for this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Rust + 两套数据库集成测试 + 前端 + 镜像构建在冷缓存下可能超过 10 分钟。
+          for attempt in $(seq 1 60); do
+            COUNT=$(gh api \
+              "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&branch=main&event=push&status=success" \
+              --jq '.workflow_runs | length')
+            if [ "$COUNT" -gt 0 ]; then
+              echo "Found successful main CI run for ${GITHUB_SHA}"
+              exit 0
+            fi
+            echo "Waiting for main CI to succeed (${attempt}/60)..."
+            sleep 30
+          done
+          echo "No successful main CI run for ${GITHUB_SHA}" >&2
+          exit 1
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote the validated image
+        run: |
+          set -euo pipefail
+          TARGET="ghcr.io/${{ github.repository }}"
+          SOURCE="${TARGET}:sha-${GITHUB_SHA::7}"
+          VERSION="${GITHUB_REF_NAME#v}"
+          CORE="${VERSION%%-*}"
+          MINOR="${CORE%.*}"
+
+          if ! docker buildx imagetools inspect "$SOURCE" >/dev/null 2>&1; then
+            echo "Source image not found: $SOURCE" >&2
+            echo "Tag a commit whose main CI built an image." >&2
+            exit 1
+          fi
+
+          TAGS=(-t "${TARGET}:${VERSION}")
+          # 预发布（如 1.3.0-rc.1）只发完整版本，不移动 1.3 这类次版本标签。
+          if [ "$CORE" = "$VERSION" ] && [ "$MINOR" != "$VERSION" ]; then
+            TAGS+=(-t "${TARGET}:${MINOR}")
+          fi
+          docker buildx imagetools create "${TAGS[@]}" "$SOURCE"

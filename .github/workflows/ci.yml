@@ -1,15 +1,14 @@
-name: Docker Image
+name: CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: docker-image-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 # 默认只读；build job 单独申请 packages: write。
@@ -22,10 +21,70 @@ env:
   BUN_VERSION: "1.4.5"
   # 与 Dockerfile 的 ARG RUST_VERSION 保持一致：门禁与发布用同一编译器，结果才可比
   RUST_VERSION: "1.100"
+  MYSQL_TEST_PASSWORD: testpw
 
 jobs:
+  # 判断本次提交是否触及代码路径。文档类提交跳过重门禁，但仍留下一个成功的
+  # CI run，供 tag 发布时校验该 commit 已通过 main 的质量门禁。
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_ci: ${{ steps.scope.outputs.run_ci }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect code changes
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            CHANGED=$(git diff --name-only "origin/$BASE_REF...HEAD")
+          else
+            BEFORE="$BEFORE_SHA"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              echo "run_ci=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED=$(git diff --name-only "$BEFORE" "$HEAD_SHA")
+          fi
+
+          # 默认跑门禁：只有确认全部是文档类改动才跳过，避免新增的根级代码或
+          # 配置路径因不在白名单里被静默漏检。
+          RUN_CI=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              *.md|openspec/*|docs/*|LICENSE|.env.example)
+                continue
+                ;;
+              *)
+                RUN_CI=true
+                break
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "run_ci=$RUN_CI" >> "$GITHUB_OUTPUT"
+
   # 质量门禁：Rust 与前端检查全绿才允许出镜像
-  test-mysql:
+  quality-mysql:
+    needs: changes
+    if: needs.changes.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -97,36 +156,36 @@ jobs:
       - name: Rust test (auth)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_auth
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_auth
         run: cargo test --test auth_it --all-features --locked
 
       - name: Rust test (admin)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_admin
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_admin
         run: cargo test --test admin_it --all-features --locked
 
       - name: Rust test (webhook)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_webhook
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_webhook
         run: cargo test --test webhook_it --all-features --locked
 
       - name: Rust test (bootstrap)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_bootstrap
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_bootstrap
         run: cargo test --test bootstrap_it --all-features --locked
 
       - name: Rust test (retention)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_retention
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_retention
         run: cargo test --test retention_it --all-features --locked
       - name: Rust test (qqbot)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_qqbot
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_qqbot
         run: cargo test --test qqbot_it --all-features --locked
 
       - name: Set up Bun
@@ -146,8 +205,29 @@ jobs:
         working-directory: web
         run: bun run build
 
+  # 保留原 job 名，避免 branch protection 中已要求的 check 因跳过而卡住。
+  test-mysql:
+    needs: [changes, quality-mysql]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce MySQL quality gate
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
+          RESULT: ${{ needs.quality-mysql.result }}
+        run: |
+          [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
+          if [ "$RUN_CI" != "true" ]; then
+            echo "Docs-only change; MySQL quality gate skipped."
+            exit 0
+          fi
+          [ "$RESULT" = "success" ] || { echo "quality-mysql: $RESULT"; exit 1; }
+
   # 数据库方言兼容矩阵：同一套集成测试在 MariaDB 上也要全绿
-  test-mariadb:
+  quality-mariadb:
+    needs: changes
+    if: needs.changes.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -202,41 +282,101 @@ jobs:
       - name: Rust test (auth)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_auth
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_auth
         run: cargo test --test auth_it --all-features --locked
 
       - name: Rust test (admin)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_admin
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_admin
         run: cargo test --test admin_it --all-features --locked
 
       - name: Rust test (webhook)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_webhook
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_webhook
         run: cargo test --test webhook_it --all-features --locked
 
       - name: Rust test (bootstrap)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_bootstrap
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_bootstrap
         run: cargo test --test bootstrap_it --all-features --locked
 
       - name: Rust test (retention)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_retention
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_retention
         run: cargo test --test retention_it --all-features --locked
       - name: Rust test (qqbot)
         working-directory: backend
         env:
-          MYSQL_URL: mysql://qbotmessager:testpw@127.0.0.1:3306/qbot_test_qqbot
+          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_qqbot
         run: cargo test --test qqbot_it --all-features --locked
 
+  test-mariadb:
+    needs: [changes, quality-mariadb]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce MariaDB quality gate
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
+          RESULT: ${{ needs.quality-mariadb.result }}
+        run: |
+          [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
+          if [ "$RUN_CI" != "true" ]; then
+            echo "Docs-only change; MariaDB quality gate skipped."
+            exit 0
+          fi
+          [ "$RESULT" = "success" ] || { echo "quality-mariadb: $RESULT"; exit 1; }
+
+  # PR 只构建不推送：Dockerfile、.dockerignore 与构建参数是当前唯一不经验证就能合入的
+  # 改动面，这里只确认镜像能构建；登录、打标签与推送仍只在 main / tag 上执行。
+  quality-build-pr:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.run_ci == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  build-pr:
+    needs: [changes, quality-build-pr]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce PR image build
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
+          RESULT: ${{ needs.quality-build-pr.result }}
+        run: |
+          [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
+          if [ "$RUN_CI" != "true" ]; then
+            echo "Docs-only change; PR image build skipped."
+            exit 0
+          fi
+          [ "$RESULT" = "success" ] || { echo "quality-build-pr: $RESULT"; exit 1; }
+
   build:
-    needs: [test-mysql, test-mariadb]
-    if: github.event_name != 'pull_request'
+    needs: [changes, test-mysql, test-mariadb]
+    if: github.event_name != 'pull_request' && needs.changes.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -281,26 +421,32 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # PR 只构建不推送：Dockerfile、.dockerignore 与构建参数是当前唯一不经验证就能合入的
-  # 改动面，这里只确认镜像能构建；登录、打标签与推送仍只在 main / tag 上执行。
-  build-pr:
-    needs: [test-mysql, test-mariadb]
-    if: github.event_name == 'pull_request'
+  # 聚合门禁：建议把它设为 branch protection 的唯一 required check。
+  # 旧的 test-mysql / test-mariadb / build-pr 仍保留，文档提交时会直接成功。
+  ci-gate:
+    if: always()
+    needs: [changes, test-mysql, test-mariadb, build-pr, build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Aggregate CI result
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
+          MYSQL: ${{ needs.test-mysql.result }}
+          MARIADB: ${{ needs.test-mariadb.result }}
+          BUILD_PR: ${{ needs.build-pr.result }}
+          BUILD: ${{ needs.build.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
+          if [ "$RUN_CI" != "true" ]; then
+            echo "Docs-only change; heavy gates skipped."
+            exit 0
+          fi
+          [ "$MYSQL" = "success" ] || { echo "test-mysql: $MYSQL"; exit 1; }
+          [ "$MARIADB" = "success" ] || { echo "test-mariadb: $MARIADB"; exit 1; }
+          if [ "$EVENT" = "pull_request" ]; then
+            [ "$BUILD_PR" = "success" ] || { echo "build-pr: $BUILD_PR"; exit 1; }
+          else
+            [ "$BUILD" = "success" ] || { echo "build: $BUILD"; exit 1; }
+          fi
