@@ -344,16 +344,21 @@ bun run build
 .
 ├── .github/workflows/      CI：Rust/Bun 检查与镜像发布
 ├── backend/                Rust 后端（Actix Web）
-│   ├── src/api/            路由：auth / admin / webhook / health
+│   ├── src/api/            路由：auth / admin / qqbot / webhook / health
 │   ├── src/auth/           会话、密码、OAuth2、WebAuthn
 │   ├── src/adapters/       钉钉 / 企业微信 / 飞书 / GitHub / RustFS 消息解析
+│   ├── src/db/             连接池、数据模型与查询
 │   ├── src/plugins/        入站插件契约、注册表、内置与自定义插件
 │   ├── src/services/       QQ 客户端、邮件、频控、推送队列与执行
 │   ├── src/worker.rs       apalis 推送 worker 与定时任务
 │   ├── migrations/         sqlx 迁移（编译期内嵌，启动时执行）
-│   └── tests/              认证 / 管理 / Webhook / 启动引导 / 数据保留集成测试
+│   └── tests/              认证 / 管理 / Webhook / QQ 绑定 / 启动引导 / 数据保留集成测试
+├── openspec/               规格驱动开发（specs / changes / schemas）
 ├── web/                    Next.js 控制台（静态导出）
-│   ├── app/(console)/      概览 / 机器人 / 插件管理 / 推送调试 / 日志 / 系统设置 / 用户 / 安全
+│   ├── app/                页面入口：控制台与登录 / 注册 / 找回密码 / OAuth 回跳
+│   │   └── (console)/      概览 / 机器人 / 插件管理 / 推送调试 / 日志 / 审计 / 个人中心 / 系统设置 / 用户 / 安全
+│   ├── components/         控制台组件（机器人、图表、安全、shadcn/ui）
+│   ├── hooks/              通用 React Hooks
 │   └── lib/                类型、请求封装、通行密钥与代码高亮
 ├── Dockerfile              Bun 构建 → Rust musl 静态二进制 → Alpine 运行时
 └── docker-compose.yml
