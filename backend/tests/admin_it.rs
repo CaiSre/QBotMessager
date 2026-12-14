@@ -1686,6 +1686,141 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     );
 }
 
+#[actix_web::test]
+async fn custom_plugin_token_only_channel_lifecycle() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "tokenonlyadmin").await;
+    let auth = cookies(&admin_token);
+
+    let slug = format!("{}-tokenonly", fixture.prefix);
+    let plugin_id = format!("custom-{slug}");
+    let created = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({
+                "slug": slug,
+                "name": "Token-only 自定义插件",
+                "message_rules": {"title": "$.title", "content": "$.content"},
+            }),
+            &auth
+        )
+    );
+    assert_status!(created, StatusCode::CREATED);
+
+    let bot = send!(
+        app,
+        post_json_with(
+            "/api/bot-profiles",
+            &json!({"name": "Token-only 机器人", "qq_appid": "token-only", "qq_app_secret": "s"}),
+            &auth
+        )
+    );
+    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
+        .as_i64()
+        .unwrap();
+
+    let channel = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": plugin_id,
+                "bot_profile_id": bot_id,
+                "auth_mode": "token",
+            }),
+            &auth
+        )
+    );
+    let channel = assert_status!(channel, StatusCode::CREATED).json();
+    let channel_id = channel["id"].as_i64().unwrap();
+    let token = channel["webhook_token"].as_str().unwrap().to_string();
+    assert_eq!(channel["auth_mode"], json!("token"));
+    assert!(
+        channel.get("secret").is_none(),
+        "token-only 通道不应返回 Secret"
+    );
+
+    let uri = format!("/webhook/{plugin_id}");
+    let body = json!({"title": "Token-only", "content": "无需签名头"});
+    let request = TestRequest::default()
+        .method(Method::POST)
+        .uri(&uri)
+        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header(("X-Webhook-Token", token.as_str()))
+        .set_payload(serde_json::to_vec(&body).expect("序列化自定义 Webhook 失败"));
+    let reply = send!(app, request);
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert!(
+        reply.text().contains("默认目标"),
+        "token-only 请求应通过鉴权并进入目标解析"
+    );
+
+    let channels =
+        assert_status!(send!(app, get_with("/api/channels", &auth)), StatusCode::OK).json();
+    let listed = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(channel_id))
+        .expect("通道列表中缺少 token-only 通道");
+    assert_eq!(listed["auth_mode"], json!("token"));
+    assert_eq!(listed["has_secret"], json!(false));
+
+    let rotated = send!(
+        app,
+        post_json_with(
+            &format!("/api/channels/{channel_id}/rotate"),
+            &json!({}),
+            &auth
+        )
+    );
+    let rotated = assert_status!(rotated, StatusCode::OK).json();
+    assert_eq!(rotated["auth_mode"], json!("token"));
+    assert!(
+        rotated.get("secret").is_none(),
+        "轮换不应为 token-only 通道生成 Secret"
+    );
+
+    let extra: Value = sqlx::query_scalar("SELECT extra FROM channels WHERE id = ?")
+        .bind(channel_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("读取 token-only 通道配置失败");
+    assert_eq!(extra["auth_mode"], json!("token"));
+    assert!(extra.get("secret_cipher").is_none());
+
+    let github = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": "github",
+                "bot_profile_id": bot_id,
+                "auth_mode": "token",
+            }),
+            &auth
+        )
+    );
+    assert_status!(github, StatusCode::BAD_REQUEST);
+
+    let invalid = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": plugin_id,
+                "bot_profile_id": bot_id,
+                "auth_mode": "invalid",
+            }),
+            &auth
+        )
+    );
+    assert_status!(invalid, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 // ------------------------------------------------------------------------- 日志
 
 #[actix_web::test]

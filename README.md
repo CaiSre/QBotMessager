@@ -35,7 +35,7 @@
 
 - **可插拔外部接口**：`HookPlugin` 负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；主流程只做通道鉴权、目标解析、入队与 QQ 推送。新增平台只需实现契约并注册。
 - **内置插件**：钉钉、企业微信、飞书、GitHub、RustFS 五个插件随首次启动自动安装，超级管理员可在「插件管理」页独立启停；停用只阻止新请求，不删除通道与历史日志。入口分别为 `/webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu`、`/webhook/github/{token}` 与 `/webhook/rustfs`：GitHub 强制校验 `X-Hub-Signature-256`，RustFS 以 `Authorization` 头中的通道 token 鉴权。
-- **自定义插件**：超级管理员可在「插件管理」页创建插件，填写 slug、名称、请求体上限与用于去重的请求头，并用 JSON Pointer 规则映射请求体字段；入口为 `/webhook/custom-{slug}`，凭据通过 `X-Webhook-Token` 传递，并强制校验 HMAC-SHA256 签名。旧版路径 Token 在通道轮换前保持兼容，轮换后旧地址也必须携带签名。
+- **自定义插件**：超级管理员可在「插件管理」页创建插件，填写 slug、名称、请求体上限与用于去重的请求头，并用 JSON Pointer 规则映射请求体字段；入口为 `/webhook/custom-{slug}`，凭据通过 `X-Webhook-Token` 传递。通道默认强制校验 HMAC-SHA256 签名，也可显式选择 token-only 模式，兼容无法设置签名请求头的外部来源。旧版路径 Token 在通道轮换前保持兼容，轮换后旧地址也必须携带签名。
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
   - 企业微信：text / markdown / markdown_v2 / news / image / file / voice / template_card
@@ -237,7 +237,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 1. 在「插件管理」页确认目标插件已启用；停用只阻止该类型的新请求，重新启用后立即恢复。自定义插件由超级管理员在此页创建，创建后同样需要保持启用。
 2. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控与 token 按 AppID 共享。
-3. 在同一页新增通道，选择插件（钩子类型）并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token、签名密钥与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；自定义插件使用 `/webhook/custom-{slug}`，并需配置 `X-Webhook-Token` 与 HMAC 签名头。GitHub 与自定义插件创建时还会生成 Secret，需同步填到提供方。RustFS 没有独立的 token 字段：把通道的 Webhook Token 填到 RustFS 的 `RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_PRIMARY`，RustFS 会以 `Authorization` 头发出。
+3. 在同一页新增通道，选择插件（钩子类型）并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token、签名密钥与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；自定义插件使用 `/webhook/custom-{slug}`，默认需配置 `X-Webhook-Token` 与 HMAC 签名头，也可在创建时选择「仅 Token」跳过签名。GitHub 与签名模式的自定义插件创建时还会生成 Secret，需同步填到提供方。RustFS 没有独立的 token 字段：把通道的 Webhook Token 填到 RustFS 的 `RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_PRIMARY`，RustFS 会以 `Authorization` 头发出。
 4. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置；RustFS 通道轮换后需同步更新 RustFS 的 auth token。
 
 ### 发送 Webhook
@@ -255,8 +255,8 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 - **响应格式**：钉钉 / 企业微信返回 `errcode` / `errmsg`，飞书返回 `code` / `msg` / `data`。
 - **GitHub**：token 只在 URL 路径中传递，并强制校验 `X-Hub-Signature-256`；成功返回 `{"ok": true}`。所有事件类型都会处理，已知事件使用专门格式、其余使用通用格式；`workflow_run` 仅推送 completed，其余动作返回 200 以免 GitHub 判定投递失败并重试。
 - **RustFS**：token 通过 `Authorization: Bearer` 传递，成功返回 `{"ok": true}`；事件类型与对象筛选在 RustFS 桶通知侧配置，插件不做二次过滤，投递按原始请求体哈希去重。
-- **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。未轮换的旧通道仍可使用路径 token；若未配置投递头，保持旧版可重放行为，请在升级后尽快轮换。
-- 自定义插件签名头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。轮换后必须携带完整签名与 nonce。
+- **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。创建通道时 `auth_mode=signature`（默认）强制 HMAC 签名；`auth_mode=token` 只校验 Webhook Token，不校验请求体签名，兼容无法设置 `X-QBot-Timestamp` 等请求头的外部来源。token-only 模式若未配置投递头则无法防重放，建议配置来源会发送的唯一事件 ID 请求头。未轮换的旧通道仍可使用路径 token；若未配置投递头，保持旧版可重放行为，请在升级后尽快轮换。
+- 自定义插件签名模式请求头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。轮换后必须携带完整签名与 nonce。
 - **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失或消息不支持返回 400；QQ 侧失败返回 502，并写入推送日志。
 
 ### 用户与权限

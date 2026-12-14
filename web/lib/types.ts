@@ -85,6 +85,7 @@ export interface Channel {
   bot_profile_id: number;
   webhook_url: string;
   has_secret: boolean;
+  auth_mode: "signature" | "token";
   plugin_available: boolean;
   enabled: boolean;
 }
@@ -93,6 +94,7 @@ export interface Channel {
 export interface ChannelSecretResult {
   webhook_url?: string;
   webhook_token?: string;
+  auth_mode?: "signature" | "token";
   secret?: string | undefined;
 }
 
@@ -123,6 +125,7 @@ export interface PluginInfo {
   channel_count: number;
   webhook_url: string;
   channel_fields: PluginChannelField[];
+  supports_token_only: boolean;
   installed_at: string | null;
   updated_at: string | null;
 }

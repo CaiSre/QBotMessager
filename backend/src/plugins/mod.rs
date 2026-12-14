@@ -40,6 +40,34 @@ pub use wecom::WeComPlugin;
 /// 通道级密钥长度上限。
 pub const CHANNEL_SECRET_MAX: usize = 512;
 
+/// 通道认证模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelAuthMode {
+    /// 校验请求体 HMAC 签名；默认模式。
+    Signature,
+    /// 仅校验 Webhook Token，兼容无法设置签名请求头的外部来源。
+    Token,
+}
+
+impl ChannelAuthMode {
+    /// 解析管理端传入的认证模式。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "signature" => Some(Self::Signature),
+            "token" => Some(Self::Token),
+            _ => None,
+        }
+    }
+
+    /// 序列化到 API 与通道 `extra.auth_mode` 的值。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Signature => "signature",
+            Self::Token => "token",
+        }
+    }
+}
+
 /// 通道字段控件类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -214,6 +242,24 @@ pub trait HookPlugin: Send + Sync {
         _secret_key: Option<&str>,
     ) -> Result<PreparedChannel, AppError> {
         Ok(PreparedChannel::default())
+    }
+
+    /// 按显式认证模式创建通道；默认只支持签名模式。
+    fn prepare_channel_with_mode(
+        &self,
+        secret: Option<&str>,
+        secret_key: Option<&str>,
+        auth_mode: ChannelAuthMode,
+    ) -> Result<PreparedChannel, AppError> {
+        if auth_mode != ChannelAuthMode::Signature {
+            return Err(AppError::bad_request("该插件不支持 token-only 模式"));
+        }
+        self.prepare_channel(secret, secret_key)
+    }
+
+    /// 是否支持显式的 token-only 模式。
+    fn supports_token_only(&self) -> bool {
+        false
     }
 
     /// 轮换通道凭据。

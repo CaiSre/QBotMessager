@@ -84,6 +84,7 @@ export function ChannelsCard({
                 <TableHead>钩子类型</TableHead>
                 <TableHead>推送来源</TableHead>
                 <TableHead>机器人</TableHead>
+                <TableHead>认证</TableHead>
                 <TableHead>Token</TableHead>
                 <TableHead>Webhook 地址</TableHead>
                 <TableHead>状态</TableHead>
@@ -99,6 +100,11 @@ export function ChannelsCard({
                     <span className="text-sm">{channel.push_source || "—"}</span>
                   </TableCell>
                   <TableCell>{botName(channel.bot_profile_id)}</TableCell>
+                  <TableCell>
+                    <Badge variant={channel.auth_mode === "signature" ? "outline" : "secondary"}>
+                      {channel.auth_mode === "signature" ? "签名" : "Token"}
+                    </Badge>
+                  </TableCell>
                   <TableCell>
                     <span className="text-sm text-muted-foreground">仅创建/轮换时展示一次</span>
                   </TableCell>

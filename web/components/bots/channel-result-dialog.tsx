@@ -14,6 +14,7 @@ import { HOOK_TYPE_LABELS, type PluginInfo } from "@/lib/types";
 export interface ChannelResultState {
   webhookUrl: string;
   token: string;
+  authMode?: "signature" | "token" | undefined;
   secret?: string | undefined;
   hookType: string;
   rotated: boolean;
@@ -81,6 +82,11 @@ export function ChannelResultDialog({
           <CopyField label="Webhook 地址" value={result?.webhookUrl ?? ""} />
           <CopyField label="Webhook Token" value={result?.token ?? ""} />
           {result?.secret ? <CopyField label="Secret" value={result.secret} /> : null}
+          {result?.authMode === "token" ? (
+            <FieldDescription>
+              当前通道为仅 Token 模式：只校验 Webhook Token，不校验请求体签名。
+            </FieldDescription>
+          ) : null}
           <FieldDescription>
             令牌只显示这一次，关闭后无法再次查看；如需更换请使用通道列表中的「轮换」。
           </FieldDescription>

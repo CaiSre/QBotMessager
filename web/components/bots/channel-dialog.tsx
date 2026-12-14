@@ -42,6 +42,7 @@ export function ChannelDialog({
   onError: (message: string | null) => void;
 }) {
   const [hookType, setHookType] = useState("");
+  const [authMode, setAuthMode] = useState<"signature" | "token">("signature");
   const [pushSource, setPushSource] = useState("");
   const [botId, setBotId] = useState("");
   const [enabled, setEnabled] = useState(true);
@@ -58,6 +59,7 @@ export function ChannelDialog({
     if (initialized.current) return;
     initialized.current = true;
     setHookType(plugins[0]?.id ?? "");
+    setAuthMode("signature");
     setPushSource("");
     setBotId(bots[0] ? String(bots[0].id) : "");
     setEnabled(true);
@@ -66,6 +68,7 @@ export function ChannelDialog({
 
   const selectedPlugin = plugins.find((plugin) => plugin.id === hookType);
   const channelFields = selectedPlugin?.channel_fields ?? [];
+  const supportsTokenOnly = selectedPlugin?.supports_token_only ?? false;
 
   const hookTypeItems = plugins.map((plugin) => ({
     label: plugin.name,
@@ -94,6 +97,7 @@ export function ChannelDialog({
           push_source: pushSource.trim(),
           bot_profile_id: Number(botId),
           enabled,
+          auth_mode: authMode,
           ...extraFields,
         },
       });
@@ -103,6 +107,7 @@ export function ChannelDialog({
       onCreated({
         webhookUrl: result.webhook_url ?? "",
         token: result.webhook_token ?? "",
+        authMode: result.auth_mode,
         secret: result.secret,
         hookType,
         rotated: false,
@@ -129,6 +134,7 @@ export function ChannelDialog({
                 value={hookType}
                 onValueChange={(value) => {
                   setHookType(String(value));
+                  setAuthMode("signature");
                   setFieldValues({});
                 }}
               >
@@ -146,6 +152,36 @@ export function ChannelDialog({
                 </SelectContent>
               </Select>
             </div>
+            {supportsTokenOnly ? (
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="channel-auth-mode">认证方式</Label>
+                <Select
+                  items={[
+                    { label: "签名校验（推荐）", value: "signature" },
+                    { label: "仅 Token（兼容无法设置签名头的来源）", value: "token" },
+                  ]}
+                  value={authMode}
+                  onValueChange={(value) => setAuthMode(value as "signature" | "token")}
+                >
+                  <SelectTrigger className="w-full" id="channel-auth-mode">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      <SelectItem value="signature">签名校验（推荐）</SelectItem>
+                      <SelectItem value="token">
+                        仅 Token（兼容无法设置签名头的来源）
+                      </SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <FieldDescription>
+                  {authMode === "signature"
+                    ? "请求需携带 X-QBot-Timestamp、X-QBot-Nonce 与 X-QBot-Signature。"
+                    : "只校验 Webhook Token，不校验请求体签名；建议配置识别请求头以启用防重放。"}
+                </FieldDescription>
+              </div>
+            ) : null}
             <Field>
               <FieldLabel htmlFor="channel-push-source">推送来源</FieldLabel>
               <Input

@@ -1,9 +1,10 @@
 //! 用户自定义入站插件：按管理台配置的请求头与字段映射接收 JSON 请求。
 //!
 //! 自定义插件与内置插件共用同一条 Webhook 主流程，ID 固定为 `custom-{slug}`：
-//! 凭据通过 `X-Webhook-Token` 传递，签名密钥保存在通道 `extra`；存量路径凭据
-//! 在通道轮换前保持兼容，轮换后强制校验 HMAC。投递 ID 优先取配置的请求头；
-//! 未配置投递头的未轮换通道保持旧行为，轮换后使用签名 nonce 防重放。
+//! 凭据通过 `X-Webhook-Token` 传递；通道默认使用 HMAC 签名，也可显式选择
+//! token-only 模式。签名密钥保存在通道 `extra`；存量路径凭据在通道轮换前
+//! 保持兼容，轮换后强制校验 HMAC。投递 ID 优先取配置的请求头；未配置投递头
+//! 的未轮换通道保持旧行为，签名通道轮换后使用签名 nonce 防重放。
 
 use std::borrow::Cow;
 
@@ -16,7 +17,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::{HookPlugin, Inbound, PluginMeta, PreparedChannel, QueueFullPolicy, Reject};
+use super::{
+    ChannelAuthMode, HookPlugin, Inbound, PluginMeta, PreparedChannel, QueueFullPolicy, Reject,
+};
 use crate::adapters::base::value_text;
 use crate::adapters::{AdapterError, FMT_TEXT, UnifiedMessage};
 use crate::crypto::{decrypt_secret, hex_lower, random_token, try_encrypt_secret};
@@ -72,7 +75,7 @@ impl CustomPlugin {
             .and_then(|value| usize::try_from(value).ok())
             .filter(|value| (BODY_LIMIT_MIN as usize..=BODY_LIMIT_MAX as usize).contains(value));
         let path_hint = format!(
-            "请使用 /webhook/{ID_PREFIX}{}，并通过 X-Webhook-Token 与 X-QBot-Signature 认证",
+            "请使用 /webhook/{ID_PREFIX}{}，并通过 X-Webhook-Token 认证；签名模式还需 X-QBot-Signature",
             row.slug
         );
         let meta = PluginMeta {
@@ -169,6 +172,9 @@ impl HookPlugin for CustomPlugin {
 
     /// 未轮换且未配置投递头的旧通道保持首版行为，不引入新的 nonce 硬性要求。
     fn replay_guard(&self, ctx: &Inbound<'_>) -> bool {
+        if auth_mode(ctx.channel) == Some(ChannelAuthMode::Token) {
+            return !self.delivery_headers.is_empty();
+        }
         !(stored_secret(ctx.channel).is_empty() && self.delivery_headers.is_empty())
     }
 
@@ -187,7 +193,16 @@ impl HookPlugin for CustomPlugin {
         true
     }
 
+    fn supports_token_only(&self) -> bool {
+        true
+    }
+
     fn verify(&self, ctx: &Inbound<'_>) -> Result<(), Reject> {
+        if auth_mode(ctx.channel) == Some(ChannelAuthMode::Token) {
+            // token-only 模式仍由 Webhook 主流程校验 X-Webhook-Token、Bearer 或查询参数。
+            return Ok(());
+        }
+
         let stored = stored_secret(ctx.channel);
         if stored.is_empty() {
             if ctx.path_token.is_some() {
@@ -251,21 +266,54 @@ impl HookPlugin for CustomPlugin {
         Ok(PreparedChannel {
             extra: Some(json!({
                 "secret_cipher": secret_cipher,
+                "auth_mode": ChannelAuthMode::Signature.as_str(),
             })),
             secret_plain: Some(secret),
         })
     }
 
+    fn prepare_channel_with_mode(
+        &self,
+        secret: Option<&str>,
+        secret_key: Option<&str>,
+        auth_mode: ChannelAuthMode,
+    ) -> Result<PreparedChannel, AppError> {
+        match auth_mode {
+            ChannelAuthMode::Signature => self.prepare_channel(secret, secret_key),
+            ChannelAuthMode::Token => {
+                if secret.is_some_and(|value| !value.trim().is_empty()) {
+                    return Err(AppError::validation(
+                        "token-only 模式不接受签名密钥，请清空 Secret",
+                    ));
+                }
+                Ok(PreparedChannel {
+                    extra: Some(json!({
+                        "auth_mode": ChannelAuthMode::Token.as_str(),
+                    })),
+                    secret_plain: None,
+                })
+            }
+        }
+    }
+
     fn rotate_channel(
         &self,
-        _channel: &crate::db::models::Channel,
+        channel: &crate::db::models::Channel,
         secret_key: Option<&str>,
     ) -> Result<PreparedChannel, AppError> {
+        if auth_mode(channel) == Some(ChannelAuthMode::Token) {
+            return Ok(PreparedChannel {
+                extra: channel.extra.clone(),
+                secret_plain: None,
+            });
+        }
+
         let secret = random_token(32);
         let secret_cipher = encrypt_secret_value(&secret, secret_key)?;
         Ok(PreparedChannel {
             extra: Some(json!({
                 "secret_cipher": secret_cipher,
+                "auth_mode": ChannelAuthMode::Signature.as_str(),
             })),
             secret_plain: Some(secret),
         })
@@ -431,6 +479,16 @@ fn stored_secret(channel: &crate::db::models::Channel) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
+}
+
+/// 读取通道显式配置的认证模式；旧通道没有该字段时返回 `None`。
+pub fn auth_mode(channel: &crate::db::models::Channel) -> Option<ChannelAuthMode> {
+    channel
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get("auth_mode"))
+        .and_then(Value::as_str)
+        .and_then(ChannelAuthMode::parse)
 }
 
 fn missing_header(name: &str) -> Reject {

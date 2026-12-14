@@ -520,6 +520,24 @@ async fn make_channel(
     (id, token, secret)
 }
 
+async fn make_token_only_channel(fixture: &Fixture, bot_id: i64, hook_type: &str) -> (i64, String) {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let id = sqlx::query(
+        "INSERT INTO channels (bot_profile_id, hook_type, push_source, webhook_token_hash, enabled, \
+         extra, created_at) VALUES (?, ?, '仅 Token 集成测试', ?, TRUE, ?, ?)",
+    )
+    .bind(bot_id)
+    .bind(hook_type)
+    .bind(sessions::hash_token(&token))
+    .bind(json!({"auth_mode": "token"}))
+    .bind(Utc::now().naive_utc())
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 token-only 通道失败")
+    .last_insert_id() as i64;
+    (id, token)
+}
+
 #[actix_web::test]
 async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
     let _guard = TEST_LOCK.lock().await;
@@ -567,6 +585,60 @@ async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
         fixture.mock.calls().len(),
         2,
         "未轮换且未配置投递头的旧通道必须保持可重放行为"
+    );
+}
+
+#[actix_web::test]
+async fn token_only_custom_webhook_accepts_header_token_and_dedupes_delivery() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-token-only"], None).await;
+    let slug = format!("{}-token-only", fixture.prefix);
+    let plugin_id = format!("custom-{slug}");
+
+    queries::custom_plugins::insert(
+        &fixture.pool,
+        &queries::custom_plugins::NewCustomPlugin {
+            slug: &slug,
+            name: "Token-only 自定义插件",
+            description: "仅校验 Webhook Token",
+            enabled: true,
+            body_limit: None,
+            delivery_headers: &json!(["X-Delivery-Id"]),
+            message_rules: &json!({"title": "$.title", "content": "$.content"}),
+            created_by: owner,
+            created_at: Utc::now().naive_utc(),
+        },
+    )
+    .await
+    .expect("插入自定义插件失败");
+    qbotmessager::plugins::install_custom(&fixture.pool)
+        .await
+        .expect("加载自定义插件失败");
+
+    let (_channel_id, token) = make_token_only_channel(&fixture, bot_id, &plugin_id).await;
+    let uri = format!("/webhook/{plugin_id}");
+    let body = json!({"title": "Token-only", "content": "无需签名头"});
+    let request = || {
+        json_request(&uri, &body)
+            .insert_header(("X-Webhook-Token", token.as_str()))
+            .insert_header(("X-Delivery-Id", "token-only-delivery"))
+    };
+
+    let first = send!(app, request());
+    let first = assert_status!(first, StatusCode::OK);
+    assert_eq!(first.json(), json!({"ok": true}));
+    assert_eq!(fixture.mock.calls().len(), 1);
+
+    let replay = send!(app, request());
+    let replay = assert_status!(replay, StatusCode::OK);
+    assert_eq!(replay.json(), json!({"ok": true}));
+    assert_eq!(
+        fixture.mock.calls().len(),
+        1,
+        "配置投递头后 token-only 通道必须继续防重放"
     );
 }
 
