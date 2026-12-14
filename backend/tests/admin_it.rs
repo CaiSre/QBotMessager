@@ -536,6 +536,7 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let list = assert_status!(list, StatusCode::OK);
     assert_eq!(list.json()[0]["id"], json!(own_id));
     assert_eq!(list.json()[0]["owner_email"], json!(user.email));
+    assert_eq!(list.json()[0]["owner_name"], json!(user.name));
 
     // 超管专属端点一律 403。
     for uri in [
@@ -839,6 +840,7 @@ async fn bot_profile_crud_and_secret_masking() {
     let item = &list.json()[0];
     assert_eq!(item["id"], json!(bot_id));
     assert_eq!(item["owner_email"], json!(user.email));
+    assert_eq!(item["owner_name"], json!(user.name));
     assert_eq!(item["qq_appid"], json!("102000001"));
     assert_eq!(item["qq_host"], json!("https://api.bot.qq.com"));
     assert_eq!(item["default_openids"], json!(["u1", "u2"]));
@@ -1037,6 +1039,7 @@ async fn bot_ownership_isolation() {
             "id": user_bot,
             "owner_user_id": user.id,
             "owner_email": user.email,
+            "owner_name": user.name,
             "name": "用户机器人",
             "qq_appid": "2",
             "qq_app_secret_masked": mask_expected(
@@ -1087,7 +1090,9 @@ async fn bot_ownership_isolation() {
             .unwrap_or_else(|| panic!("管理员列表缺少机器人 {id}"))
     };
     assert_eq!(find(admin_bot)["owner_email"], json!(admin.email));
+    assert_eq!(find(admin_bot)["owner_name"], json!(admin.name));
     assert_eq!(find(user_bot)["owner_email"], json!(user.email));
+    assert_eq!(find(user_bot)["owner_name"], json!(user.name));
 
     let stats = send!(app, get_with("/api/stats", &cookies(&admin_token)));
     assert_eq!(

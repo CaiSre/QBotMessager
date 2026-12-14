@@ -672,6 +672,7 @@ struct BotProfileView {
     id: i64,
     owner_user_id: i64,
     owner_email: String,
+    owner_name: String,
     name: String,
     qq_appid: String,
     qq_app_secret_masked: String,
@@ -683,7 +684,7 @@ struct BotProfileView {
 }
 
 impl BotProfileView {
-    fn new(bot: BotProfile, owner_email: String) -> Self {
+    fn new(bot: BotProfile, owner_email: String, owner_name: String) -> Self {
         Self {
             has_secret: !bot.qq_app_secret.is_empty(),
             qq_app_secret_masked: mask_stored_secret(&bot.qq_app_secret),
@@ -691,6 +692,7 @@ impl BotProfileView {
             id: bot.id,
             owner_user_id: bot.owner_user_id,
             owner_email,
+            owner_name,
             name: bot.name,
             qq_appid: bot.qq_appid,
             qq_host: bot.qq_host,
@@ -711,7 +713,7 @@ async fn list_bots(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpRe
     let rows = queries::bots::list_with_owner(&state.pool, owner).await?;
     let items: Vec<BotProfileView> = rows
         .into_iter()
-        .map(|(bot, owner_email)| BotProfileView::new(bot, owner_email))
+        .map(|(bot, owner_email, owner_name)| BotProfileView::new(bot, owner_email, owner_name))
         .collect();
     Ok(HttpResponse::Ok().json(items))
 }
@@ -3094,6 +3096,7 @@ mod tests {
             id: 1,
             owner_user_id: 2,
             owner_email: "owner@example.com".to_string(),
+            owner_name: "owner".to_string(),
             name: "bot".to_string(),
             qq_appid: "appid".to_string(),
             qq_app_secret_masked: "******".to_string(),
@@ -3109,6 +3112,7 @@ mod tests {
                 "id",
                 "owner_user_id",
                 "owner_email",
+                "owner_name",
                 "name",
                 "qq_appid",
                 "qq_app_secret_masked",
