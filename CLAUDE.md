@@ -138,11 +138,12 @@ Dockerfile 是多阶段构建：Bun 构建 `web/out` → Rust musl 静态二进�
 
 `.github/workflows/ci.yml` 是 PR 与 main 的质量门禁：
 
-1. Rust：`cargo fmt --check`、`clippy -D warnings`、单元测试、六个集成测试套件（各自独立数据库）。
-2. MariaDB 11.8 兼容矩阵：同一套集成测试再跑一遍。
-3. 前端：`bun install --frozen-lockfile`、`typecheck`、`build`。
-4. 以上全绿才构建镜像并推送到 GHCR（`latest` 仅跟随 `main`，另发 `main` 与 `sha-*` 标签）。
-5. 仅文档类提交（`README.md`、`CLAUDE.md`、`openspec/**` 等）会跳过重门禁，但 `ci-gate` 仍成功；建议把 `ci-gate` 设为 branch protection 的 required check，旧的 `test-mysql` / `test-mariadb` / `build-pr` 会保留为兼容壳并在文档提交时直接成功。
+1. `changes` 根据 diff 输出 `run_ci` / `backend` / `web` / `image`：纯文档提交跳过重门禁，backend-only 不跑前端，web-only 不跑 Rust 与数据库测试，未知非文档路径回退全量门禁。
+2. `backend-audit`、`backend-check`（fmt、clippy、单元测试）、`backend-it`（MySQL 8.4 与 MariaDB 11.8 矩阵，六个集成测试套件）和 `frontend` 独立并行；`backend-it` 不再被依赖审计阻塞。
+3. `quality-gate` 按范围输出聚合测试类任务；未触发的组件允许 `skipped`。
+4. main / dispatch 上 `image-build` 与测试并行，只推送 `sha-*`；`quality-gate` 成功后才由 `image-promote` 晋升 `main` / `latest`，非默认分支只打分支名。PR 仅在 Dockerfile、compose、依赖锁文件或前端构建配置变化时运行 `image-pr`。
+5. 不再保留 `test-mysql` / `test-mariadb` / `build-pr` 兼容 job；branch protection 只需把 `ci-gate` 设为 required check。
+6. 合并前先更新 branch protection，再合并 workflow；回滚时恢复旧 workflow 并把三个旧 check 加回，无数据迁移。
 
 `.github/workflows/release.yml` 处理 `v*` tag：不重复跑质量门禁，先确认 tag commit 位于 main 且该 commit 的 main CI 已成功，再把已有的 `sha-*` 镜像晋升为版本标签（`1.3.0` / `1.3`），不重新构建。
 

@@ -11,7 +11,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# 默认只读；build job 单独申请 packages: write。
+# 默认只读；镜像 job 单独申请 packages: write。
 permissions:
   contents: read
 
@@ -24,12 +24,15 @@ env:
   MYSQL_TEST_PASSWORD: testpw
 
 jobs:
-  # 判断本次提交是否触及代码路径。文档类提交跳过重门禁，但仍留下一个成功的
+  # 判断本次提交触及哪些组件。文档类提交跳过重门禁，但仍留下一个成功的
   # CI run，供 tag 发布时校验该 commit 已通过 main 的质量门禁。
   changes:
     runs-on: ubuntu-latest
     outputs:
       run_ci: ${{ steps.scope.outputs.run_ci }}
+      backend: ${{ steps.scope.outputs.backend }}
+      web: ${{ steps.scope.outputs.web }}
+      image: ${{ steps.scope.outputs.image }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -47,7 +50,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "run_ci=true"
+              echo "backend=true"
+              echo "web=true"
+              echo "image=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -57,52 +65,74 @@ jobs:
           else
             BEFORE="$BEFORE_SHA"
             if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-              echo "run_ci=true" >> "$GITHUB_OUTPUT"
+              {
+                echo "run_ci=true"
+                echo "backend=true"
+                echo "web=true"
+                echo "image=true"
+              } >> "$GITHUB_OUTPUT"
               exit 0
             fi
             CHANGED=$(git diff --name-only "$BEFORE" "$HEAD_SHA")
           fi
 
-          # 默认跑门禁：只有确认全部是文档类改动才跳过，避免新增的根级代码或
-          # 配置路径因不在白名单里被静默漏检。
           RUN_CI=false
+          BACKEND=false
+          WEB=false
+          IMAGE=false
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
               *.md|openspec/*|docs/*|LICENSE|.env.example)
                 continue
                 ;;
+            esac
+
+            RUN_CI=true
+
+            # 镜像输入：Dockerfile、compose、依赖锁文件与前端构建配置。
+            case "$file" in
+              Dockerfile|.dockerignore|docker-compose.yml|backend/Cargo.toml|backend/Cargo.lock|web/package.json|web/bun.lock|web/next.config.ts|web/tsconfig.json|web/postcss.config.mjs)
+                IMAGE=true
+                ;;
+            esac
+
+            case "$file" in
+              backend/*)
+                BACKEND=true
+                ;;
+              web/*)
+                WEB=true
+                ;;
+              .github/workflows/*)
+                BACKEND=true
+                WEB=true
+                IMAGE=true
+                ;;
+              Dockerfile|.dockerignore|docker-compose.yml|backend/Cargo.toml|backend/Cargo.lock|web/package.json|web/bun.lock|web/next.config.ts|web/tsconfig.json|web/postcss.config.mjs)
+                ;;
               *)
-                RUN_CI=true
-                break
+                # 未知非文档路径宁可多跑，不能静默漏检。
+                BACKEND=true
+                WEB=true
+                IMAGE=true
                 ;;
             esac
           done <<< "$CHANGED"
 
           echo "run_ci=$RUN_CI" >> "$GITHUB_OUTPUT"
+          echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
+          echo "web=$WEB" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
 
-  # 质量门禁：Rust 与前端检查全绿才允许出镜像
-  quality-mysql:
+  # 依赖审计独立运行，不再阻塞 Rust 检查与数据库测试。
+  backend-audit:
     needs: changes
-    if: needs.changes.outputs.run_ci == 'true'
+    if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       checks: write
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: rootpw
-          MYSQL_DATABASE: qbot_test_auth
-          MYSQL_USER: qbotmessager
-          MYSQL_PASSWORD: testpw
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -prootpw"
-          --health-interval=10s --health-timeout=5s --health-retries=12
-
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -114,15 +144,92 @@ jobs:
           working-directory: backend
           ignore: RUSTSEC-2026-0594,RUSTSEC-2026-0543
 
+  # 静态检查与单元测试不需要数据库，单独并行。
+  backend-check:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend
+          shared-key: backend
+
+      - name: Rust format
+        working-directory: backend
+        run: cargo fmt --all --check
+
+      - name: Rust clippy
+        working-directory: backend
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Rust test (unit)
+        working-directory: backend
+        run: cargo test --lib --all-features --locked
+
+  # 数据库方言兼容矩阵：同一套六个集成测试在 MySQL 与 MariaDB 上并行运行。
+  backend-it:
+    name: backend-it (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mysql
+            image: mysql:8.4
+            collation: utf8mb4_0900_ai_ci
+            health_options: >-
+              --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -prootpw"
+              --health-interval=10s --health-timeout=5s --health-retries=12
+          - name: mariadb
+            image: mariadb:11.8
+            collation: utf8mb4_unicode_ci
+            health_options: >-
+              --health-cmd="mariadb-admin ping -h 127.0.0.1 -uroot -prootpw"
+              --health-interval=10s --health-timeout=5s --health-retries=12
+    services:
+      db:
+        image: ${{ matrix.image }}
+        env:
+          # MySQL 与 MariaDB 镜像分别识别 MYSQL_* / MARIADB_*；同值设置以兼容矩阵。
+          MYSQL_ROOT_PASSWORD: rootpw
+          MYSQL_DATABASE: qbot_test_auth
+          MYSQL_USER: qbotmessager
+          MYSQL_PASSWORD: testpw
+          MARIADB_ROOT_PASSWORD: rootpw
+          MARIADB_DATABASE: qbot_test_auth
+          MARIADB_USER: qbotmessager
+          MARIADB_PASSWORD: testpw
+        ports:
+          - 3306:3306
+        options: ${{ matrix.health_options }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
       # 每个集成测试套件使用独立数据库，避免全局表（设置、队列、引导）互相干扰。
       - name: Prepare test databases
         run: |
           mysql -h 127.0.0.1 -uroot -prootpw -e "
-            CREATE DATABASE IF NOT EXISTS qbot_test_admin CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_retention CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_qqbot CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            ALTER DATABASE qbot_test_auth CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
+            CREATE DATABASE IF NOT EXISTS qbot_test_admin CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
+            CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
+            CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
+            CREATE DATABASE IF NOT EXISTS qbot_test_retention CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
+            CREATE DATABASE IF NOT EXISTS qbot_test_qqbot CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             GRANT ALL PRIVILEGES ON qbot_test_admin.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_webhook.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_bootstrap.* TO 'qbotmessager'@'%';
@@ -140,53 +247,25 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: backend
+          shared-key: backend
 
-      - name: Rust format
-        working-directory: backend
-        run: cargo fmt --all --check
-
-      - name: Rust clippy
-        working-directory: backend
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
-
-      - name: Rust test (unit)
-        working-directory: backend
-        run: cargo test --lib --all-features --locked
-
-      - name: Rust test (auth)
+      - name: Rust test (integration)
         working-directory: backend
         env:
           MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_auth
-        run: cargo test --test auth_it --all-features --locked
+        run: >-
+          cargo test
+          --test auth_it --test admin_it --test webhook_it
+          --test bootstrap_it --test retention_it --test qqbot_it
+          --all-features --locked
 
-      - name: Rust test (admin)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_admin
-        run: cargo test --test admin_it --all-features --locked
-
-      - name: Rust test (webhook)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_webhook
-        run: cargo test --test webhook_it --all-features --locked
-
-      - name: Rust test (bootstrap)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_bootstrap
-        run: cargo test --test bootstrap_it --all-features --locked
-
-      - name: Rust test (retention)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_retention
-        run: cargo test --test retention_it --all-features --locked
-      - name: Rust test (qqbot)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_qqbot
-        run: cargo test --test qqbot_it --all-features --locked
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -205,142 +284,11 @@ jobs:
         working-directory: web
         run: bun run build
 
-  # 保留原 job 名，避免 branch protection 中已要求的 check 因跳过而卡住。
-  test-mysql:
-    needs: [changes, quality-mysql]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Enforce MySQL quality gate
-        env:
-          CHANGES: ${{ needs.changes.result }}
-          RUN_CI: ${{ needs.changes.outputs.run_ci }}
-          RESULT: ${{ needs.quality-mysql.result }}
-        run: |
-          [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
-          if [ "$RUN_CI" != "true" ]; then
-            echo "Docs-only change; MySQL quality gate skipped."
-            exit 0
-          fi
-          [ "$RESULT" = "success" ] || { echo "quality-mysql: $RESULT"; exit 1; }
-
-  # 数据库方言兼容矩阵：同一套集成测试在 MariaDB 上也要全绿
-  quality-mariadb:
+  # PR 只构建不推送，且只在镜像输入变化时执行。
+  image-pr:
     needs: changes
-    if: needs.changes.outputs.run_ci == 'true'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        mariadb: ["11.8"]
-    services:
-      db:
-        image: mariadb:${{ matrix.mariadb }}
-        env:
-          MARIADB_ROOT_PASSWORD: rootpw
-          MARIADB_DATABASE: qbot_test_auth
-          MARIADB_USER: qbotmessager
-          MARIADB_PASSWORD: testpw
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mariadb-admin ping -h 127.0.0.1 -uroot -prootpw"
-          --health-interval=10s --health-timeout=5s --health-retries=12
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      # 与 MySQL job 一致：每个套件一个库，服务端已建 qbot_test_auth，其余在这里补齐。
-      - name: Prepare test databases
-        run: |
-          mysql -h 127.0.0.1 -uroot -prootpw -e "
-            ALTER DATABASE qbot_test_auth CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_admin CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_retention CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-            CREATE DATABASE IF NOT EXISTS qbot_test_qqbot CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-            GRANT ALL PRIVILEGES ON qbot_test_admin.* TO 'qbotmessager'@'%';
-            GRANT ALL PRIVILEGES ON qbot_test_webhook.* TO 'qbotmessager'@'%';
-            GRANT ALL PRIVILEGES ON qbot_test_bootstrap.* TO 'qbotmessager'@'%';
-            GRANT ALL PRIVILEGES ON qbot_test_retention.* TO 'qbotmessager'@'%';
-            GRANT ALL PRIVILEGES ON qbot_test_qqbot.* TO 'qbotmessager'@'%';
-            FLUSH PRIVILEGES;"
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: backend
-
-      - name: Rust test (auth)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_auth
-        run: cargo test --test auth_it --all-features --locked
-
-      - name: Rust test (admin)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_admin
-        run: cargo test --test admin_it --all-features --locked
-
-      - name: Rust test (webhook)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_webhook
-        run: cargo test --test webhook_it --all-features --locked
-
-      - name: Rust test (bootstrap)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_bootstrap
-        run: cargo test --test bootstrap_it --all-features --locked
-
-      - name: Rust test (retention)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_retention
-        run: cargo test --test retention_it --all-features --locked
-      - name: Rust test (qqbot)
-        working-directory: backend
-        env:
-          MYSQL_URL: mysql://qbotmessager:${{ env.MYSQL_TEST_PASSWORD }}@127.0.0.1:3306/qbot_test_qqbot
-        run: cargo test --test qqbot_it --all-features --locked
-
-  test-mariadb:
-    needs: [changes, quality-mariadb]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Enforce MariaDB quality gate
-        env:
-          CHANGES: ${{ needs.changes.result }}
-          RUN_CI: ${{ needs.changes.outputs.run_ci }}
-          RESULT: ${{ needs.quality-mariadb.result }}
-        run: |
-          [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
-          if [ "$RUN_CI" != "true" ]; then
-            echo "Docs-only change; MariaDB quality gate skipped."
-            exit 0
-          fi
-          [ "$RESULT" = "success" ] || { echo "quality-mariadb: $RESULT"; exit 1; }
-
-  # PR 只构建不推送：Dockerfile、.dockerignore 与构建参数是当前唯一不经验证就能合入的
-  # 改动面，这里只确认镜像能构建；登录、打标签与推送仍只在 main / tag 上执行。
-  quality-build-pr:
-    needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.run_ci == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -356,32 +304,53 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  build-pr:
-    needs: [changes, quality-build-pr]
-    if: github.event_name == 'pull_request'
+  # 测试类任务的聚合门禁；未触发的组件允许 skipped。
+  quality-gate:
+    needs: [changes, backend-audit, backend-check, backend-it, frontend, image-pr]
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Enforce PR image build
+      - name: Aggregate quality result
         env:
           CHANGES: ${{ needs.changes.result }}
           RUN_CI: ${{ needs.changes.outputs.run_ci }}
-          RESULT: ${{ needs.quality-build-pr.result }}
+          BACKEND: ${{ needs.changes.outputs.backend }}
+          WEB: ${{ needs.changes.outputs.web }}
+          IMAGE: ${{ needs.changes.outputs.image }}
+          EVENT: ${{ github.event_name }}
+          AUDIT: ${{ needs.backend-audit.result }}
+          CHECK: ${{ needs.backend-check.result }}
+          IT: ${{ needs.backend-it.result }}
+          FRONTEND: ${{ needs.frontend.result }}
+          IMAGE_PR: ${{ needs.image-pr.result }}
         run: |
           [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
           if [ "$RUN_CI" != "true" ]; then
-            echo "Docs-only change; PR image build skipped."
+            echo "Docs-only change; quality gates skipped."
             exit 0
           fi
-          [ "$RESULT" = "success" ] || { echo "quality-build-pr: $RESULT"; exit 1; }
+          if [ "$BACKEND" = "true" ]; then
+            [ "$AUDIT" = "success" ] || { echo "backend-audit: $AUDIT"; exit 1; }
+            [ "$CHECK" = "success" ] || { echo "backend-check: $CHECK"; exit 1; }
+            [ "$IT" = "success" ] || { echo "backend-it: $IT"; exit 1; }
+          fi
+          if [ "$WEB" = "true" ]; then
+            [ "$FRONTEND" = "success" ] || { echo "frontend: $FRONTEND"; exit 1; }
+          fi
+          if [ "$EVENT" = "pull_request" ] && [ "$IMAGE" = "true" ]; then
+            [ "$IMAGE_PR" = "success" ] || { echo "image-pr: $IMAGE_PR"; exit 1; }
+          fi
 
-  build:
-    needs: [changes, test-mysql, test-mariadb]
+  # main / dispatch 上与测试并行构建 sha 镜像；只推内部标签，不移动 main/latest。
+  image-build:
+    needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      image_tag: ${{ steps.sha.outputs.image_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -396,57 +365,93 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
+      - name: Compute short SHA tag
+        id: sha
+        run: echo "image_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          # 关闭 semver 标签构建自动附加 latest，保证 latest 只跟随默认分支
           flavor: |
             latest=false
           tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push
+      - name: Build and push sha image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.sha.outputs.image_tag }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # 聚合门禁：建议把它设为 branch protection 的唯一 required check。
-  # 旧的 test-mysql / test-mariadb / build-pr 仍保留，文档提交时会直接成功。
+  # 质量门禁通过后，把同一个 sha 镜像晋升为 main/latest（非默认分支只打分支名）。
+  image-promote:
+    needs: [quality-gate, image-build]
+    if: >-
+      always() && github.event_name != 'pull_request' &&
+      needs.quality-gate.result == 'success' &&
+      needs.image-build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote validated image
+        env:
+          IMAGE_TAG: ${{ needs.image-build.outputs.image_tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          TARGET="${REGISTRY}/${IMAGE_NAME}"
+          SOURCE="${TARGET}:${IMAGE_TAG}"
+          if ! docker buildx imagetools inspect "$SOURCE" >/dev/null 2>&1; then
+            echo "Source image not found: $SOURCE" >&2
+            exit 1
+          fi
+
+          TAGS=(-t "${TARGET}:${GITHUB_REF_NAME}")
+          if [ "${GITHUB_REF_NAME}" = "${DEFAULT_BRANCH}" ]; then
+            TAGS+=(-t "${TARGET}:latest")
+          fi
+          docker buildx imagetools create "${TAGS[@]}" "$SOURCE"
+
+  # 聚合门禁：branch protection 只需要这一个 required check。
   ci-gate:
     if: always()
-    needs: [changes, test-mysql, test-mariadb, build-pr, build]
+    needs: [changes, quality-gate, image-build, image-promote]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate CI result
         env:
           CHANGES: ${{ needs.changes.result }}
           RUN_CI: ${{ needs.changes.outputs.run_ci }}
-          MYSQL: ${{ needs.test-mysql.result }}
-          MARIADB: ${{ needs.test-mariadb.result }}
-          BUILD_PR: ${{ needs.build-pr.result }}
-          BUILD: ${{ needs.build.result }}
           EVENT: ${{ github.event_name }}
+          QUALITY: ${{ needs.quality-gate.result }}
+          IMAGE_BUILD: ${{ needs.image-build.result }}
+          IMAGE_PROMOTE: ${{ needs.image-promote.result }}
         run: |
           [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
+          [ "$QUALITY" = "success" ] || { echo "quality-gate: $QUALITY"; exit 1; }
           if [ "$RUN_CI" != "true" ]; then
             echo "Docs-only change; heavy gates skipped."
             exit 0
           fi
-          [ "$MYSQL" = "success" ] || { echo "test-mysql: $MYSQL"; exit 1; }
-          [ "$MARIADB" = "success" ] || { echo "test-mariadb: $MARIADB"; exit 1; }
-          if [ "$EVENT" = "pull_request" ]; then
-            [ "$BUILD_PR" = "success" ] || { echo "build-pr: $BUILD_PR"; exit 1; }
-          else
-            [ "$BUILD" = "success" ] || { echo "build: $BUILD"; exit 1; }
+          if [ "$EVENT" != "pull_request" ]; then
+            [ "$IMAGE_BUILD" = "success" ] || { echo "image-build: $IMAGE_BUILD"; exit 1; }
+            [ "$IMAGE_PROMOTE" = "success" ] || { echo "image-promote: $IMAGE_PROMOTE"; exit 1; }
           fi
