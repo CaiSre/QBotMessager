@@ -39,7 +39,7 @@
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
   - 企业微信：text / markdown / markdown_v2 / news / image / file / voice / template_card
-  - 飞书：text / post / image / share_chat / interactive
+  - 飞书：text / post / image / file / share_chat / interactive
   - GitHub：全部事件类型；ping / push / pull_request / issues / release / workflow_run / workflow_job 使用专门格式，其余事件使用通用格式
   - RustFS：桶事件通知（上传 / 删除 / 读取 / 生命周期等），统一转换为 Markdown
 - **QQ 推送**：支持 `msg_type=0` 纯文本与 `msg_type=2` Markdown，支持用户与群目标、账号级频控、401 自动刷新、5xx 与超频退避重试。
@@ -84,7 +84,7 @@ MySQL 8.4 / MariaDB 11.8+（业务表 + apalis 队列表）
 
 - 启动时执行 `sqlx::migrate!` 内嵌迁移（幂等），无需额外迁移容器或命令。
 - 入队与幂等守卫均落在 MySQL；worker 按机器人频控节奏发送并写入推送日志，全链路无外部中间件。
-- 运行模式由 `APP_MODE` 决定：默认 `all`；拆分部署时 `web` 只提供 HTTP，`worker` 只消费队列。消费端可按 `bot_host + bot_appid` 分片（`WORKER_SHARDS` 1~64），同一机器人只由一个分片消费；`all` 模式要求单副本。
+- 运行模式由 `APP_MODE` 决定：默认 `all`；拆分部署时 `web` 只提供 HTTP，`worker` 只消费队列，不绑定业务 HTTP 端口，仅提供回环健康探针。消费端可按 `bot_host + bot_appid` 分片（`WORKER_SHARDS` 1~64），同一机器人只由一个分片消费；`all` 模式要求单副本。
 - 启动时执行幂等引导：超管已存在则跳过；提供 `QQ_APPID` / `QQ_APP_SECRET` 时导入默认机器人，不覆盖已有配置。
 
 ### 插件模型
@@ -197,7 +197,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `RETENTION_*_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 推送日志 / 日志预览的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` |
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
-| `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列 | `all` |
+| `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
 | `WORKER_SHARDS` / `WORKER_SHARD_INDEX` | 消费分片数与本进程分片索引（1~64，索引可逗号分隔多个）；拆分部署时各 worker 分片数需一致，索引需全覆盖且不重叠 | `1` / `0` |
 | `WORKER_HEALTH_BIND` | worker-only 模式本地健康探针地址；缺省绑定 `127.0.0.1:$PORT` | `127.0.0.1:3000` |
 | `WORKERS` | Actix worker 线程数；留空按 CPU 核数但最多 2，降低容器常驻内存 | 最多 2 |
@@ -211,9 +211,8 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 | 设置项 | 说明 | 默认 |
 |---|---|---|
-| 对外访问地址（`PUBLIC_BASE_URL`） | 用于生成 Webhook URL 与 OAuth 回调；Webhook 地址可留空并按请求头推导，OAuth 与通行密钥必须填写该地址，留空会返回 503 | 空（仅 Webhook 按请求头推导） |
+| 对外访问地址（`PUBLIC_BASE_URL`） | 用于生成 Webhook URL 与 OAuth 回调；留空时 Webhook 地址只返回相对路径（不信任请求头推导），OAuth 与通行密钥必须填写该地址，留空会返回 503 | 空（Webhook 使用相对路径） |
 | 统计时区（`TIMEZONE`） | 留空取容器 `TZ`，再退回本机时区 | 空 |
-| 日志级别（`LOG_LEVEL`） | 通过 `RUST_LOG` 生效，保存后立即调整 | `INFO` |
 | 请求体上限（`MAX_BODY_BYTES`） | Webhook 单次请求体上限（字节） | `65536` |
 | GitHub 请求体上限（`GITHUB_MAX_BODY_BYTES`） | GitHub Webhook 单次请求体上限（字节）；GitHub 自身负载上限为 25MB | `2097152` |
 | 允许 URL 传凭据（`WEBHOOK_ALLOW_QUERY_TOKEN`） | 是否允许 `?token=`（会落入访问日志） | `false` |
@@ -228,7 +227,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | 验证码策略（`EMAIL_CODE_TTL_MINUTES` / `EMAIL_CODE_RESEND_SECONDS` / `EMAIL_CODE_HOURLY_LIMIT`） | 有效期、重发间隔与同一邮箱每小时上限 | `10` / `60` / `5` |
 | 单来源发码上限（`EMAIL_CODE_IP_HOURLY_LIMIT`） | 同一来源地址每小时最多发起的验证码请求数，防止对大量邮箱触发邮件发送 | `30` |
 | QQ API 域名（`QQ_HOST`） | 机器人未单独配置时使用的默认地址 | `https://api.bot.qq.com` |
-| QQ 频控（`QQ_QPS` / `QQ_QPM` / `QQ_MIN_INTERVAL`） | 账号级频控，保存后重建限速器 | `5` / `30` / `0.21` |
+| QQ 频控（`QQ_QPS` / `QQ_QPM` / `QQ_MIN_INTERVAL`） | 按 `host + AppID` 的账号级频控，保存后更新参数并保留已有滑动窗口 | `5` / `30` / `0.21` |
 | 内容长度上限（`MARKDOWN_MAX_LEN` / `TEXT_MAX_LEN`） | 下发内容长度上限 | `4000` / `2000` |
 
 ## 使用指南
@@ -236,7 +235,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 ### 创建机器人与通道
 
 1. 在「插件管理」页确认目标插件已启用；停用只阻止该类型的新请求，重新启用后立即恢复。自定义插件由超级管理员在此页创建，创建后同样需要保持启用。
-2. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控与 token 按 AppID 共享。
+2. 在「机器人」页新增机器人，填写 AppID、AppSecret 与默认接收方（openid 或群 openid）。同一账号下 AppID 不可重复，QQ 频控按 `host + AppID` 共享，token 缓存还包含 AppSecret 指纹。
 3. 在同一页新增通道，选择插件（钩子类型）并填写推送来源（可选，用于区分 Webhook 的使用位置）后即生成 Webhook Token、签名密钥与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；自定义插件使用 `/webhook/custom-{slug}`，默认需配置 `X-Webhook-Token` 与 HMAC 签名头，也可在创建时选择「仅 Token」跳过签名。GitHub 与签名模式的自定义插件创建时还会生成 Secret，需同步填到提供方。RustFS 没有独立的 token 字段：把通道的 Webhook Token 填到 RustFS 的 `RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_PRIMARY`，RustFS 会以 `Authorization` 头发出。
 4. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置；RustFS 通道轮换后需同步更新 RustFS 的 auth token。
 
@@ -331,7 +330,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要五个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `CLAUDE.md`，不在此展开。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
+集成测试需要六个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention / qqbot）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `CLAUDE.md`，不在此展开。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
 
 ```bash
 cd web
@@ -381,7 +380,7 @@ bun run build
 - 附件（图片 / 文件 / 语音）不会下发到 QQ：需要先调用 QQ 富媒体上传接口，当前未实现。
 - 飞书新版 schema 2.0 卡片的 `card.body.elements` 未解析（旧版 `card.elements` 正常）。
 - 钉钉 `audio` / `file` / `picture` 类型未支持。
-- 除 GitHub 外，入站使用自建 token（`X-Webhook-Token` 或 `Authorization: Bearer`），不校验钩子签名（钉钉 sign、飞书 sign / verification token）；适合由用户侧将钩子格式请求转发到本服务。
+- 内置平台中除 GitHub 外，入站使用自建 token（`X-Webhook-Token` 或 `Authorization: Bearer`），不校验平台钩子签名（钉钉 sign、飞书 sign / verification token）；自定义插件另有独立的 HMAC 签名模式；适合由用户侧将钩子格式请求转发到本服务。
 - RustFS 通知没有签名能力，仅以 `Authorization` 头中的通道 token 鉴权；私网部署需在 `RUSTFS_OUTBOUND_ALLOW_ORIGINS` 放行本服务源，RustFS 对端点源根路径的健康检查（`HEAD /`）依赖已构建的静态产物。
 - GitHub 与 RustFS 通道仅接受 `application/json` 投递，且不支持在「推送调试」页构造事件；GitHub 调试请直接用其 Webhook 测试投递，RustFS 调试请由桶通知触发真实事件。
 - 真实 QQ 推送与 OAuth2 第三方登录需要有效凭据，自动化测试仅覆盖到打桩层。
