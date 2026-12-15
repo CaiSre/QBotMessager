@@ -315,6 +315,7 @@ pub async fn ingest_delivery(
         .iter()
         .map(|target| (target.id, target))
         .collect::<HashMap<_, _>>();
+    // 名称只在展示层使用；领域快照不保存名称，这里按 ID 回查一次展示标签。
     let recipient_names = snapshot
         .recipients
         .iter()

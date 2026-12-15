@@ -176,7 +176,7 @@ jobs:
         working-directory: backend
         run: cargo test --lib --all-features --locked
 
-  # 数据库方言兼容矩阵：同一套六个集成测试在 MySQL 与 MariaDB 上并行运行。
+  # 数据库方言兼容矩阵：同一套七个集成测试在 MySQL 与 MariaDB 上并行运行。
   backend-it:
     name: backend-it (${{ matrix.name }})
     needs: changes
@@ -229,11 +229,13 @@ jobs:
             CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             CREATE DATABASE IF NOT EXISTS qbot_test_retention CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             CREATE DATABASE IF NOT EXISTS qbot_test_qqbot CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
+            CREATE DATABASE IF NOT EXISTS qbot_test_delivery CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             GRANT ALL PRIVILEGES ON qbot_test_admin.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_webhook.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_bootstrap.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_retention.* TO 'qbotmessager'@'%';
             GRANT ALL PRIVILEGES ON qbot_test_qqbot.* TO 'qbotmessager'@'%';
+            GRANT ALL PRIVILEGES ON qbot_test_delivery.* TO 'qbotmessager'@'%';
             FLUSH PRIVILEGES;"
 
       - name: Set up Rust
@@ -255,7 +257,7 @@ jobs:
         run: >-
           cargo test
           --test auth_it --test admin_it --test webhook_it
-          --test bootstrap_it --test retention_it --test qqbot_it
+          --test bootstrap_it --test retention_it --test qqbot_it --test delivery_it
           --all-features --locked
 
   frontend:
