@@ -887,7 +887,7 @@ async fn alert_sync_raises_once_and_resolves_missing_managed_signal() {
 }
 
 #[tokio::test]
-async fn alert_collector_reads_accounts_pending_and_metrics() {
+async fn alert_collector_reads_accounts_pending_and_delivery_messages() {
     let pool = test_pool().await;
     let now = Utc::now()
         .naive_utc()
@@ -944,10 +944,10 @@ async fn alert_collector_reads_accounts_pending_and_metrics() {
             "INSERT INTO deliveries \
              (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
               content_len, status, total_targets, created_at, updated_at, completed_at) \
-             VALUES (?, ?, 'single', 'github', 'metric-window', 'push', 1, ?, 1, ?, ?, ?)",
+             VALUES (?, ?, 'single', 'github', 'msg-window', 'push', 1, ?, 1, ?, ?, ?)",
         )
         .bind(owner)
-        .bind(format!("metric-window-{index}-{suffix}"))
+        .bind(format!("msg-window-{index}-{suffix}"))
         .bind(status)
         .bind(now - Duration::minutes(1))
         .bind(now)
@@ -981,10 +981,10 @@ async fn alert_collector_reads_accounts_pending_and_metrics() {
         "INSERT INTO deliveries \
          (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
           content_len, status, total_targets, created_at, updated_at, completed_at) \
-         VALUES (?, ?, 'single', 'github', 'metric-target', 'push', 1, 'partial', 20, ?, ?, ?)",
+         VALUES (?, ?, 'single', 'github', 'msg-target', 'push', 1, 'partial', 20, ?, ?, ?)",
     )
     .bind(owner)
-    .bind(format!("metric-target-{suffix}"))
+    .bind(format!("msg-target-{suffix}"))
     .bind(now - Duration::minutes(1))
     .bind(now)
     .bind(now)
@@ -1017,7 +1017,7 @@ async fn alert_collector_reads_accounts_pending_and_metrics() {
         )
         .bind(wechat_delivery)
         .bind(wechat_leg)
-        .bind(format!("metric-target-hash-{index}-{suffix}"))
+        .bind(format!("msg-target-hash-{index}-{suffix}"))
         .bind(format!("target-{index}"))
         .bind(if index < 3 {
             "delivered_unconfirmed"
@@ -1088,10 +1088,10 @@ async fn alert_collector_reads_accounts_pending_and_metrics() {
         "INSERT INTO deliveries \
          (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
           content_len, status, total_targets, created_at, updated_at, completed_at) \
-         VALUES (?, ?, 'single', 'github', 'metric-not-needed', 'push', 1, 'delivered', 1, ?, ?, ?)",
+         VALUES (?, ?, 'single', 'github', 'msg-not-needed', 'push', 1, 'delivered', 1, ?, ?, ?)",
     )
     .bind(owner)
-    .bind(format!("metric-not-needed-{suffix}"))
+    .bind(format!("msg-not-needed-{suffix}"))
     .bind(now - Duration::minutes(1))
     .bind(now)
     .bind(now)
