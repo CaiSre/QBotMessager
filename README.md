@@ -198,7 +198,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
-| `MAINTENANCE_MODE` | 启动时禁止微信 iLink poller。当前版本不会自动把 webhook/写接口改为 503，升级窗口仍需部署层停止入口流量；修改后需重启 | `false` |
+| `MAINTENANCE_MODE` | 启动时禁止微信 iLink poller，并将 Webhook 与 `/api` 写请求改为 503；健康检查与 GET/HEAD 诊断保留；修改后需重启 | `false` |
 | `WORKER_SHARDS` / `WORKER_SHARD_INDEX` | 消费分片数与本进程分片索引（1~64，索引可逗号分隔多个）；拆分部署时各 worker 分片数需一致，索引需全覆盖且不重叠 | `1` / `0` |
 | `WORKER_HEALTH_BIND` | worker-only 模式本地健康探针地址；缺省绑定 `127.0.0.1:$PORT` | `127.0.0.1:3000` |
 | `WORKERS` | Actix worker 线程数；留空按 CPU 核数但最多 2，降低容器常驻内存 | 最多 2 |
