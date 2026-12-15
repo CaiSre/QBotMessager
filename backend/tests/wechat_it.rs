@@ -30,6 +30,7 @@ use qbotmessager::services::wechat::inbound::{InboundOutcome, WechatInboundServi
 use qbotmessager::services::wechat::login::LoginCredentials;
 use qbotmessager::services::wechat::poller::InboundText;
 use qbotmessager::services::wechat::token::ContextToken;
+use qbotmessager::services::wechat::token_store::WechatTokenStore;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -241,6 +242,10 @@ impl Fixture {
         WechatInboundService::new(self.pool.clone(), Some(self.key.clone()))
     }
 
+    fn token_store(&self) -> WechatTokenStore {
+        WechatTokenStore::new(self.pool.clone())
+    }
+
     fn credentials(bot_id: &str, token: &str, user_id: &str) -> LoginCredentials {
         LoginCredentials {
             ilink_bot_id: bot_id.to_string(),
@@ -362,6 +367,63 @@ async fn same_bot_updates_in_place_and_stales_old_contexts() {
             .await
             .unwrap();
     assert!(stale_at.is_some());
+}
+
+#[tokio::test]
+async fn context_token_expiry_clears_cipher_and_recipient_delete_cascades() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-token-clear").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "token-clear").await;
+    let binding_id = fixture
+        .add_binding(account, recipient, "expired-context")
+        .await;
+    let now = Utc::now();
+    let old = now.naive_utc() - chrono::Duration::days(31);
+    sqlx::query(
+        "UPDATE recipient_bindings SET context_token_captured_at = ?, \
+         context_token_stale_at = NULL WHERE id = ?",
+    )
+    .bind(old)
+    .bind(binding_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let cleared = fixture
+        .token_store()
+        .clear_expired(now, 1_000)
+        .await
+        .unwrap();
+    assert!(cleared >= 1);
+    let (context_token, context_hash, stale_at): (
+        Option<String>,
+        Option<String>,
+        Option<NaiveDateTime>,
+    ) = sqlx::query_as(
+        "SELECT context_token, context_token_hash, context_token_stale_at \
+         FROM recipient_bindings WHERE id = ?",
+    )
+    .bind(binding_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert!(context_token.is_none());
+    assert!(context_hash.is_none());
+    assert!(stale_at.is_some());
+
+    sqlx::query("DELETE FROM recipients WHERE id = ?")
+        .bind(recipient)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings WHERE id = ?")
+            .bind(binding_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
 }
 
 #[tokio::test]
