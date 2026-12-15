@@ -1,0 +1,249 @@
+# service-runtime Specification
+
+<!-- 基线证据：backend/src/main.rs、config.rs、state.rs、web.rs、api/health.rs、error.rs、db/mod.rs、backend/migrations/*.sql、README.md（HEAD 7930841） -->
+
+## Purpose
+
+定义进程启动顺序、运行模式与分片配置、健康探针、静态资源与安全响应头、缓存策略、优雅关停、数据库迁移和应用错误映射。
+
+## Requirements
+
+### Requirement: 启动顺序固定
+
+启动 SHALL 依次执行：加载 `.env`、初始化 tracing（`RUST_LOG` 缺省 info）、安装 rustls ring provider、读取配置、建立 MySQL 连接池、执行迁移、仅 HTTP 模式安装插件与加载运行期设置、仅 HTTP 模式执行首次引导、创建共享 HTTP 客户端、连接队列、构建 `AppState`，最后按 `APP_MODE` 启动。
+
+#### Scenario: all 模式启动
+
+- **WHEN** `APP_MODE=all`
+- **THEN** 进程完成迁移、插件安装、设置加载与引导后，同时提供 HTTP 并消费队列
+
+#### Scenario: worker 模式启动
+
+- **WHEN** `APP_MODE=worker`
+- **THEN** 进程不安装插件、不执行引导，只消费队列并提供回环健康端口
+
+### Requirement: rustls provider 必须先安装
+
+进程 SHALL 在创建任何 reqwest 或 lettre 客户端之前安装 rustls ring provider；重复安装只记录 debug 日志。未安装时首次 TLS 握手不得发生运行期 panic。
+
+#### Scenario: 首次 TLS 请求
+
+- **WHEN** 进程发起第一个 HTTPS 请求
+- **THEN** rustls provider 已就绪，握手正常完成
+
+#### Scenario: 重复安装
+
+- **WHEN** provider 已安装后再次调用安装
+- **THEN** 进程记录 debug 日志并继续
+
+### Requirement: 运行模式三态
+
+`APP_MODE` SHALL 默认 `all`，大小写不敏感接受 `all`、`web`、`worker`，非法值启动失败。`all` 模式必须单副本；`web` 只提供 HTTP；`worker` 不绑定业务 HTTP，只绑定回环健康端口。
+
+#### Scenario: 非法模式
+
+- **WHEN** `APP_MODE` 不是三个允许值之一
+- **THEN** 进程拒绝启动
+
+#### Scenario: worker 健康端口
+
+- **WHEN** `APP_MODE=worker`
+- **THEN** 进程只在 `WORKER_HEALTH_BIND` 提供 `/healthz` 与 `/readyz`
+
+### Requirement: 分片配置校验
+
+`WORKER_SHARDS` SHALL 默认 1，范围 1..64。`WORKER_SHARD_INDEX` SHALL 默认 `0`，可逗号分隔，每项必须小于分片数、不得重复且不得为空。多分片未显式设置索引时 SHALL 告警并只消费分片 0。跨进程的分片全覆盖与不重叠由部署保证。
+
+#### Scenario: 索引越界
+
+- **WHEN** `WORKER_SHARD_INDEX` 中的值不小于 `WORKER_SHARDS`
+- **THEN** 进程拒绝启动
+
+#### Scenario: 重复索引
+
+- **WHEN** 索引列表包含重复值
+- **THEN** 进程拒绝启动
+
+#### Scenario: 多分片未指定索引
+
+- **WHEN** `WORKER_SHARDS>1` 且未设置索引
+- **THEN** 进程告警并只消费分片 0
+
+### Requirement: 启动配置默认值
+
+系统 SHALL 要求 `MYSQL_URL` 必填，并 SHALL 使用 `DB_POOL_SIZE + DB_MAX_OVERFLOW`（默认 10+20）作为连接池最大连接数，获取超时默认 10 秒。`PUSH_QUEUE_MAX` 默认 200，`PUSH_QUEUE_MAX_PER_USER` 默认 20。`STATIC_DIR` 在 `web`/`all` 默认 `./web/out`，`worker` 默认空；`PORT` 默认 3000，非法值告警回退，0 表示随机端口；`WORKERS` 默认 `min(CPU,2)`。
+
+#### Scenario: 缺少数据库地址
+
+- **WHEN** 未设置 `MYSQL_URL`
+- **THEN** 进程拒绝启动
+
+#### Scenario: 随机端口
+
+- **WHEN** `PORT=0`
+- **THEN** 系统绑定随机可用端口
+
+#### Scenario: worker 健康端口配置
+
+- **WHEN** 非 worker 模式设置 `WORKER_HEALTH_BIND`
+- **THEN** 进程拒绝启动
+
+### Requirement: 代理信任与默认目标解析
+
+`TRUST_PROXY` SHALL 默认 false；false 时 `TRUSTED_PROXIES` 非空直接报错；true 且留空时信任回环与常见私网。只有直连对端命中 CIDR 时才读取 `X-Forwarded-For` 最右一跳与 `X-Forwarded-Proto`。`OPENID` SHALL 支持 JSON 字符串数组或逗号分隔，并逐个按 QQ 目标规则校验。
+
+#### Scenario: 关闭代理信任却配置代理
+
+- **WHEN** `TRUST_PROXY=false` 且 `TRUSTED_PROXIES` 非空
+- **THEN** 进程拒绝启动
+
+#### Scenario: 非可信对端
+
+- **WHEN** 直连对端不在可信 CIDR 内
+- **THEN** 系统忽略转发头
+
+### Requirement: 首次引导
+
+首次引导 SHALL 只在 `all`/`web` 模式执行。仅当 `BOOTSTRAP_ADMIN_EMAIL` 与 `BOOTSTRAP_ADMIN_PASSWORD` 同时非空时创建或提升管理员。邮箱已存在时不改密码；仅当系统没有其他启用超管且密码匹配时提升该账号；仅当该管理员名下没有机器人且 `QQ_APPID`/`QQ_APP_SECRET` 同时非空时导入默认机器人。引导不得创建接入通道，重复执行必须幂等。
+
+#### Scenario: 首次创建
+
+- **WHEN** 数据库没有管理员且引导凭据有效
+- **THEN** 系统创建启用超管，并在 QQ 凭据齐全时导入默认机器人
+
+#### Scenario: 已有其他启用超管
+
+- **WHEN** 邮箱对应的普通账号不是唯一启用超管
+- **THEN** 系统不提升该账号
+
+#### Scenario: 重复启动
+
+- **WHEN** 管理员与默认机器人已存在
+- **THEN** 引导不再写入或修改
+
+### Requirement: 健康探针
+
+`GET /healthz` SHALL 固定返回 200 `{"status":"ok","version":"<ver>"}`，不查询数据库。`GET /readyz` SHALL 先执行 `SELECT 1`，再检查 `workers.last_seen` 是否在 60 秒内；`all`/`web` 检查全部分片 worker，`worker` 只检查本进程负责的分片。数据库失败、心跳查询失败或任一 worker 缺失 SHALL 返回 503 与中文 `detail`。
+
+#### Scenario: 数据库不可用
+
+- **WHEN** `SELECT 1` 失败
+- **THEN** `/readyz` 返回 503
+
+#### Scenario: worker 心跳过期
+
+- **WHEN** 预期 worker 的 `last_seen` 超过 60 秒
+- **THEN** `/readyz` 返回 503
+
+#### Scenario: 进程存活但队列无人消费
+
+- **WHEN** HTTP 正常但 worker 心跳缺失
+- **THEN** `/readyz` 仍返回 503，避免误判就绪
+
+### Requirement: 静态资源解析与 SPA 回退
+
+静态资源 SHALL 按「原路径 → `{path}.html` → `{path}/index.html` → 404」顺序解析，并拒绝包含 `..`、反斜杠或 NUL 的路径段。未匹配的 `/api/*` SHALL 返回 JSON 404 `{"detail":"接口不存在"}`；其他 404 SHALL 返回 `text/plain; charset=utf-8` 的 `Not Found`。
+
+#### Scenario: 目录页面
+
+- **WHEN** 请求 `/dashboard`
+- **THEN** 系统返回 `dashboard.html` 或 `dashboard/index.html`
+
+#### Scenario: 未匹配 API
+
+- **WHEN** 请求不存在的 `/api/foo`
+- **THEN** 系统返回 JSON 404
+
+#### Scenario: 路径穿越
+
+- **WHEN** 路径包含 `..`、反斜杠或 NUL
+- **THEN** 系统拒绝该路径
+
+### Requirement: 安全响应头
+
+所有响应 SHALL 添加 `x-content-type-options: nosniff`、`x-frame-options: DENY`、`referrer-policy: strict-origin-when-cross-origin`、`permissions-policy: camera=(), microphone=(), geolocation=()`、基线 CSP 与 `strict-transport-security: max-age=31536000; includeSubDomains`。
+
+#### Scenario: 普通响应
+
+- **WHEN** 返回任意静态资源或 API 响应
+- **THEN** 六个安全头均存在
+
+#### Scenario: API 响应
+
+- **WHEN** 返回 `/api/*`
+- **THEN** 响应同时带 `Cache-Control: no-store`
+
+### Requirement: HTML 按内联脚本生成 CSP
+
+HTML 响应的 CSP SHALL 扫描页面内联 `<script>` 正文，按 SHA-256 生成 `script-src 'self' 'sha256-...'`，不得使用 `unsafe-inline`。正文为空的外链脚本 SHALL 跳过。
+
+#### Scenario: 内联脚本
+
+- **WHEN** HTML 包含内联脚本
+- **THEN** CSP 包含对应正文的 SHA-256 哈希
+
+#### Scenario: 外链脚本
+
+- **WHEN** `<script>` 只有 `src` 且正文为空
+- **THEN** 该标签不产生额外哈希
+
+### Requirement: 缓存策略
+
+`/api/*` SHALL 使用 `Cache-Control: no-store`；`_next/static/` 资源 SHALL 使用 1 年 `immutable`；HTML SHALL 使用 `no-cache`；其他静态资源 SHALL 缓存 1 小时。
+
+#### Scenario: 前端构建资源
+
+- **WHEN** 请求 `_next/static/` 下的文件
+- **THEN** 响应缓存 1 年且标记 immutable
+
+#### Scenario: HTML 页面
+
+- **WHEN** 请求 HTML
+- **THEN** 响应使用 `no-cache`
+
+### Requirement: 优雅关停预算
+
+HTTP 服务 SHALL 最多用 5 秒收尾。`all` 模式 HTTP 停止后 SHALL 最多再等 worker 20 秒（合计 25 秒），超时主动 abort 并释放租约。`web` 模式只等 HTTP 5 秒。`worker` 模式健康端口最多 1 秒，worker 最多 25 秒。worker 异常退出、panic 或取消 SHALL 使进程以非零码退出。
+
+#### Scenario: 收到 SIGTERM
+
+- **WHEN** 进程收到 SIGTERM 或 SIGINT
+- **THEN** 按当前模式在预算内停止 HTTP 与 worker
+
+#### Scenario: worker 异常退出
+
+- **WHEN** `all` 模式 worker 异常结束
+- **THEN** 进程以非零码退出，不由 HTTP 单独存活
+
+### Requirement: 数据库迁移
+
+迁移 SHALL 通过 `sqlx::migrate!` 编译期内嵌并在启动时自动执行，记录表为 `_qbot_migrations`，不得与 apalis 的 `_sqlx_migrations` 合并。MariaDB 下 SHALL 把初始迁移的用户名函数索引改写为生成列加唯一索引，并用断言防止文本漂移；MySQL 保持原 SQL。
+
+#### Scenario: 首次启动
+
+- **WHEN** 数据库没有迁移记录
+- **THEN** 系统按版本顺序执行内嵌迁移
+
+#### Scenario: MariaDB
+
+- **WHEN** 数据库版本包含 `MariaDB`
+- **THEN** 系统应用生成列加唯一索引的改写
+
+#### Scenario: 迁移文本漂移
+
+- **WHEN** 初始迁移 SQL 与断言预期不一致
+- **THEN** 进程启动失败
+
+### Requirement: 应用错误映射
+
+应用错误 SHALL 返回 `{"detail":"中文信息"}`，状态码覆盖 400、401、403、404、409、422、429、502、503、500；429 SHALL 带 `Retry-After`。连接池超时、SQLSTATE `40001`、MySQL `1205`/`1213` SHALL 映射为 503「数据库繁忙，请稍后重试」，其他数据库错误映射为 500。
+
+#### Scenario: 数据库锁冲突
+
+- **WHEN** 查询返回 MySQL `1213`
+- **THEN** 系统返回 503「数据库繁忙，请稍后重试」
+
+#### Scenario: 限流
+
+- **WHEN** 应用返回 429
+- **THEN** 响应包含 `Retry-After`

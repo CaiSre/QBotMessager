@@ -1,0 +1,178 @@
+# qq-delivery Specification
+
+<!-- 基线证据：backend/src/services/qq.rs、backend/src/services/throttle.rs、backend/src/renderer.rs、backend/src/markdown.rs、backend/src/services/push.rs、backend/src/api/webhook.rs、backend/tests/qqbot_it.rs（HEAD 7930841） -->
+
+## Purpose
+
+把统一消息转换为 QQ 群或用户消息，获取并缓存访问令牌，按机器人账号级频控发送，处理平台错误与重试，并记录每个目标的推送结果。
+
+## Requirements
+
+### Requirement: 目标模型与发送路径
+
+系统 SHALL 支持群与用户两类目标；两者同时存在时群优先。群消息 SHALL 发往 `/v2/groups/{group_openid}/messages`，用户消息 SHALL 发往 `/v2/users/{openid}/messages`。目标 SHALL 在 `trim` 后非空、字符数不超过 128，且仅包含 ASCII 字母、数字、下划线与连字符。
+
+#### Scenario: 群与用户同时存在
+
+- **WHEN** 目标同时包含群与用户
+- **THEN** 系统只发送到群路径
+
+#### Scenario: 非法目标
+
+- **WHEN** 目标包含空格、斜杠或其他非允许字符
+- **THEN** 系统拒绝发送
+
+### Requirement: QQ Host 必须安全且规范
+
+QQ API 默认地址 SHALL 为 `https://api.bot.qq.com`。自定义地址 SHALL 只允许 `https`、主机存在、默认端口 443、路径为空或 `/`、无用户信息、查询与锚点。管理端 SHALL 把主机规范化为小写 `https://{host}`，并校验主机在 `QQ_ALLOWED_HOSTS` 白名单中。
+
+#### Scenario: 非 HTTPS 地址
+
+- **WHEN** 机器人或运行期设置提交 `http://api.bot.qq.com`
+- **THEN** 系统拒绝该地址
+
+#### Scenario: 非白名单主机
+
+- **WHEN** 提交的主机不在 `QQ_ALLOWED_HOSTS`
+- **THEN** 系统拒绝保存
+
+### Requirement: 访问令牌获取与缓存
+
+系统 SHALL 使用 `POST {host}/app/getAppAccessToken` 与 `{appId, clientSecret}` 获取令牌。缓存键 SHALL 为 `app:{小写 host}:{trim 后 appid}#{SHA-256(app_secret) 前 16 位}`；TTL 缺失或为 0 时回退 7200 秒，最大 86400 秒，缓存时长 SHALL 为 `max(ttl-60, 1)` 秒。每个缓存键 SHALL 独立加锁并双检，避免并发重复刷新。
+
+#### Scenario: 并发首次获取
+
+- **WHEN** 多个任务同时需要同一账号的令牌且缓存为空
+- **THEN** 只有一个任务请求 QQ，其余复用结果
+
+#### Scenario: 平台返回 401
+
+- **WHEN** 发送请求返回 401
+- **THEN** 系统只失效本次使用的令牌并重试一次
+
+#### Scenario: 管理员轮换密钥
+
+- **WHEN** 机器人 AppID、域名或 AppSecret 被修改
+- **THEN** 系统清空该账号相关的令牌缓存
+
+### Requirement: 发送与可重试错误
+
+系统 SHALL 以 `Authorization: QQBot {token}` 发送 JSON 消息。HTTP 200 SHALL 视为成功；平台去重码 `40054005` SHALL 视为成功。5xx 与超频码 `40034100` SHALL 可重试，总尝试次数默认 3；其他 4xx SHALL 不可重试；网络错误 SHALL 按指数退避重试。
+
+#### Scenario: 平台去重
+
+- **WHEN** QQ 返回 `40054005`
+- **THEN** 系统按成功处理
+
+#### Scenario: 超频
+
+- **WHEN** QQ 返回 `40034100`
+- **THEN** 系统按可重试错误处理
+
+#### Scenario: 参数错误
+
+- **WHEN** QQ 返回其他 4xx
+- **THEN** 系统不重试，直接记录失败
+
+### Requirement: 重试延迟
+
+系统 SHALL 优先使用 `Retry-After` 的秒数并限制在 0..30 秒；没有该头时使用从 0.5 秒到 8 秒的指数退避；超频错误 SHALL 至少等待 2 秒。
+
+#### Scenario: 带 Retry-After
+
+- **WHEN** 响应包含 `Retry-After: 10`
+- **THEN** 系统等待 10 秒后重试
+
+#### Scenario: 超频无 Retry-After
+
+- **WHEN** 超频错误没有 `Retry-After`
+- **THEN** 系统至少等待 2 秒
+
+### Requirement: 平台错误码与错误信息提取
+
+系统 SHALL 按 `code`、`err_code`、`errcode` 的顺序提取非空错误码，均不存在时使用 `http_{status}`；按 `message`、`msg`、`errmsg` 的顺序提取错误信息，均不存在时使用 `HTTP {status}`。响应为 JSON 对象时原样保留，其他 JSON 包到 `data`，非 JSON 保留前 500 字符到 `raw`。
+
+#### Scenario: 使用 errcode
+
+- **WHEN** 响应只有 `errcode` 字段
+- **THEN** 系统把该值作为错误码
+
+#### Scenario: 非 JSON 响应
+
+- **WHEN** 平台返回纯文本错误
+- **THEN** 系统保留前 500 字符作为 `raw`
+
+### Requirement: 机器人账号级频控
+
+系统 SHALL 按 `app:{host}:{appid}` 独立限流，同时执行 1 秒 QPS 滑动窗口、60 秒 QPM 滑动窗口与最小发送间隔。默认 QPS 5、QPM 30、最小间隔 0.21 秒；QPS/QPM 最小 1，最小间隔非负。每次实际请求（含重试）前 SHALL 在获取令牌之后申请许可。更新参数 SHALL 保留已有窗口，避免瞬时放行双倍配额。
+
+#### Scenario: QPS 达到上限
+
+- **WHEN** 同一机器人在 1 秒内达到 QPS 上限
+- **THEN** 下一次发送等待窗口释放
+
+#### Scenario: 更新频控参数
+
+- **WHEN** 管理员修改 QPS/QPM/最小间隔
+- **THEN** 新参数立即生效，但已记录的窗口继续参与限制
+
+### Requirement: 消息体与长度预算
+
+纯文本消息 SHALL 使用 `msg_type=0` 与 `content`；Markdown 消息 SHALL 使用 `msg_type=2` 与 `markdown.content`，且 `content` 必须为空串。请求体 SHALL 固定包含 `msg_id=""` 与 `msg_seq=1`。默认长度上限为 Markdown 4000 字符、纯文本 2000 字符；标题计入整体长度预算。
+
+#### Scenario: Markdown 消息
+
+- **WHEN** 消息格式为 Markdown
+- **THEN** 请求体使用 `msg_type=2`，`markdown.content` 为清洗后的正文，`content` 为空串
+
+#### Scenario: Markdown 清洗后为空
+
+- **WHEN** Markdown 清洗后没有内容
+- **THEN** 系统回退为纯文本发送
+
+#### Scenario: 纯文本为空
+
+- **WHEN** 纯文本清洗后没有内容
+- **THEN** 系统发送「（消息内容为空）」
+
+### Requirement: Markdown 与纯文本清洗
+
+系统 SHALL 归一 CRLF、剥离 HTML 与 QQ 提及、把图片转为「（图片）」或「（图片：alt）」、把不安全链接降级为标签文本、把表格降级为 `- **列**：值`、移除控制字符、把 3 个以上连续换行压成 2 个并 `trim`。超过长度上限时 SHALL 截断并追加 `\n…（内容过长已截断）`，后缀计入上限；上限不大于后缀长度时只硬截断。
+
+#### Scenario: 不安全链接
+
+- **WHEN** Markdown 链接目标不是安全协议
+- **THEN** 系统只保留链接文字
+
+#### Scenario: 超长内容
+
+- **WHEN** 清洗后内容超过长度上限
+- **THEN** 系统截断并追加固定后缀，后缀计入上限
+
+### Requirement: 生成绑定分享链接
+
+系统 SHALL 使用 `POST /v2/generate_url_link` 与 `{callback_data}` 生成绑定链接；返回的 `data.url` SHALL 为 `https` 且域名为 `qq.com` 或其子域。401 SHALL 刷新令牌后重试一次；非 200 SHALL 返回平台错误。
+
+#### Scenario: 返回非 QQ 域名
+
+- **WHEN** 平台返回的链接域名不是 `qq.com` 或其子域
+- **THEN** 系统拒绝该链接
+
+#### Scenario: 生成链接时令牌过期
+
+- **WHEN** 生成链接返回 401
+- **THEN** 系统刷新令牌并重试一次
+
+### Requirement: 推送日志字段
+
+每个目标发送后 SHALL 记录 owner、channel、bot、hook_type、push_source、source_msgtype、target、qq_msg_type、content_preview、content_len、status、error_code、error_message、duration_ms、request_id 与 created_at。状态 SHALL 只有 `success` 与 `failed`；上下文失效时对应的 bot/channel 外键 SHALL 置空。
+
+#### Scenario: 成功日志
+
+- **WHEN** 目标发送成功
+- **THEN** 日志状态为 `success`，错误字段为空
+
+#### Scenario: 上下文失效
+
+- **WHEN** 机器人或通道已不存在
+- **THEN** 对应外键置空，日志仍记录目标与阻断错误码
