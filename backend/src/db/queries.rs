@@ -14,12 +14,12 @@ use serde_json::Value;
 use sqlx::{Executor, FromRow, MySql, QueryBuilder, Row};
 
 use crate::db::models::{
-    AdminAuditLog, AuthIdentity, BotProfile, Channel, ChannelDeliveryConfig,
-    ChannelDestination, ChannelRuntimeState, ChannelTarget, CustomPluginRow, Delivery,
-    DeliveryAccount, DeliveryLeg, DeliveryLegTarget, DeliveryNotice, InviteCode, OAuthProvider,
-    PluginRow, PushLog, PushLogDeliveryLinks, PushLogDeliveryLinksUpdate, QqAccount, Recipient,
-    RecipientBindSession, RecipientBinding, SystemAlert, User, WechatIlinkAccount,
-    WechatLoginSession, WechatPendingOutbox,
+    AdminAuditLog, AuthIdentity, BotProfile, Channel, ChannelDeliveryConfig, ChannelDestination,
+    ChannelRuntimeState, ChannelTarget, CustomPluginRow, Delivery, DeliveryAccount, DeliveryLeg,
+    DeliveryLegTarget, DeliveryNotice, InviteCode, OAuthProvider, PluginRow, PushLog,
+    PushLogDeliveryLinks, PushLogDeliveryLinksUpdate, QqAccount, Recipient, RecipientBindSession,
+    RecipientBinding, SystemAlert, User, WechatIlinkAccount, WechatLoginSession,
+    WechatPendingOutbox,
 };
 
 /// 默认分页大小（与管理端日志接口一致）。
@@ -3468,12 +3468,11 @@ pub mod deliveries {
     where
         E: Executor<'e, Database = MySql>,
     {
-        let result = sqlx::query(
-            "UPDATE deliveries SET provider_delivery_hash = NULL WHERE id = ?",
-        )
-        .bind(id)
-        .execute(executor)
-        .await?;
+        let result =
+            sqlx::query("UPDATE deliveries SET provider_delivery_hash = NULL WHERE id = ?")
+                .bind(id)
+                .execute(executor)
+                .await?;
         Ok(result.rows_affected())
     }
 

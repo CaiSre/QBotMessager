@@ -34,9 +34,9 @@ use crate::services::delivery::runner::execute_leg;
 use crate::services::mail;
 use crate::services::queue::{
     JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, all_worker_names,
-    ensure_no_legacy_active_jobs,
-    job_retry_delay, job_timeout, purge_expired_pending, purge_stale_shard_jobs, queue_name,
-    recover_worker_registration, release_worker_registration, vacuum_finished, worker_name,
+    ensure_no_legacy_active_jobs, job_retry_delay, job_timeout, purge_expired_pending,
+    purge_stale_shard_jobs, queue_name, recover_worker_registration, release_worker_registration,
+    vacuum_finished, worker_name,
 };
 use crate::services::retention;
 use crate::state::AppState;

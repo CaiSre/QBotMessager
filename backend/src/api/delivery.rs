@@ -37,8 +37,6 @@ const ACCOUNT_NAME_MAX: usize = 128;
 const APPID_MAX: usize = 128;
 const SECRET_MAX: usize = 512;
 const RECIPIENT_NAME_MAX: usize = 128;
-const MAX_TARGETS: usize = 50;
-const MAX_PENDING_TTL_SECONDS: i32 = 30 * 24 * 60 * 60;
 
 /// 注册投递中心路由。
 pub fn configure(cfg: &mut web::ServiceConfig) {
@@ -2224,29 +2222,4 @@ fn isoformat(value: NaiveDateTime) -> String {
 
 fn isoformat_opt(value: Option<NaiveDateTime>) -> Option<String> {
     value.map(isoformat)
-}
-
-/// 校验目标数量，避免通道配置在事务内展开过大。
-#[allow(dead_code)]
-fn ensure_target_count(count: usize) -> Result<(), AppError> {
-    if count == 0 {
-        return Err(AppError::validation("通道至少需要一个投递目标"));
-    }
-    if count > MAX_TARGETS {
-        return Err(AppError::validation(format!(
-            "单条通道最多配置 {MAX_TARGETS} 个目标"
-        )));
-    }
-    Ok(())
-}
-
-/// 微信待补发窗口上限。
-#[allow(dead_code)]
-fn validate_pending_ttl(value: i32) -> Result<(), AppError> {
-    if !(0..=MAX_PENDING_TTL_SECONDS).contains(&value) {
-        return Err(AppError::validation(format!(
-            "微信待补发窗口需在 0 到 {MAX_PENDING_TTL_SECONDS} 秒之间"
-        )));
-    }
-    Ok(())
 }

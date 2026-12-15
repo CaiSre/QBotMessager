@@ -29,6 +29,26 @@ use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 static ALERT_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+type TargetTimelineRow = (
+    Option<String>,
+    Option<i64>,
+    String,
+    String,
+    Option<String>,
+    Option<NaiveDateTime>,
+    Option<NaiveDateTime>,
+);
+
+type DeidentifiedTargetRow = (
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    String,
+    String,
+    Option<NaiveDateTime>,
+    Option<NaiveDateTime>,
+);
+
 fn database_url() -> String {
     let url = std::env::var("MYSQL_URL")
         .ok()
@@ -460,15 +480,7 @@ async fn account_deidentify_clears_identifiers_and_keeps_timeline() {
         )
     );
 
-    let target: (
-        Option<String>,
-        Option<i64>,
-        String,
-        String,
-        Option<String>,
-        Option<NaiveDateTime>,
-        Option<NaiveDateTime>,
-    ) = sqlx::query_as(
+    let target: TargetTimelineRow = sqlx::query_as(
         "SELECT platform_target, recipient_binding_id, target_label, status, error_message, \
                 sent_at, completed_at FROM delivery_leg_targets WHERE id = ?",
     )
@@ -607,15 +619,7 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
         "删除接收人不应删除投递账号"
     );
 
-    let target: (
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        String,
-        String,
-        Option<NaiveDateTime>,
-        Option<NaiveDateTime>,
-    ) = sqlx::query_as(
+    let target: DeidentifiedTargetRow = sqlx::query_as(
         "SELECT recipient_id, platform_target, recipient_binding_id, target_label, status, \
                 sent_at, completed_at FROM delivery_leg_targets WHERE id = ?",
     )

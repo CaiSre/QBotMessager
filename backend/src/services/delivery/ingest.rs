@@ -318,10 +318,7 @@ pub async fn ingest_delivery(
     let recipient_names = snapshot
         .recipients
         .iter()
-        .filter_map(|recipient| {
-            // 名称只在展示层使用；领域快照不保存名称，这里按 ID 回查一次展示标签。
-            Some((recipient.id, recipient.id))
-        })
+        .map(|recipient| (recipient.id, recipient.id))
         .collect::<HashMap<_, _>>();
     for leg in plan.legs {
         let leg_role = if plan.mode == ChannelMode::Parallel {
