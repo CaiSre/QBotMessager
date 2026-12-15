@@ -1089,6 +1089,7 @@ struct ChannelView {
     id: i64,
     owner_user_id: i64,
     owner_email: String,
+    owner_name: String,
     hook_type: String,
     push_source: String,
     bot_profile_id: i64,
@@ -1126,18 +1127,18 @@ async fn list_channels(
     };
     let rows = queries::channels::list_with_bot(&state.pool, owner).await?;
 
-    let mut emails: HashMap<i64, String> = HashMap::new();
+    let mut owners: HashMap<i64, (String, String)> = HashMap::new();
     let mut items = Vec::with_capacity(rows.len());
     for (channel, bot) in rows {
-        let owner_email = match emails.get(&bot.owner_user_id) {
-            Some(email) => email.clone(),
+        let (owner_email, owner_name) = match owners.get(&bot.owner_user_id) {
+            Some((email, name)) => (email.clone(), name.clone()),
             None => {
-                let email = queries::users::find_by_id(&state.pool, bot.owner_user_id)
+                let (email, name) = queries::users::find_by_id(&state.pool, bot.owner_user_id)
                     .await?
-                    .map(|user| user.email)
+                    .map(|user| (user.email, user.name))
                     .unwrap_or_default();
-                emails.insert(bot.owner_user_id, email.clone());
-                email
+                owners.insert(bot.owner_user_id, (email.clone(), name.clone()));
+                (email, name)
             }
         };
         let plugin_available = plugins::registry().get(&channel.hook_type).is_some();
@@ -1151,6 +1152,7 @@ async fn list_channels(
             id: channel.id,
             owner_user_id: bot.owner_user_id,
             owner_email,
+            owner_name,
             hook_type: channel.hook_type,
             push_source: channel.push_source,
             bot_profile_id: channel.bot_profile_id,
@@ -3128,6 +3130,7 @@ mod tests {
             id: 1,
             owner_user_id: 2,
             owner_email: "owner@example.com".to_string(),
+            owner_name: "owner".to_string(),
             hook_type: "feishu".to_string(),
             push_source: "监控".to_string(),
             bot_profile_id: 1,
@@ -3143,6 +3146,7 @@ mod tests {
                 "id",
                 "owner_user_id",
                 "owner_email",
+                "owner_name",
                 "hook_type",
                 "push_source",
                 "bot_profile_id",
