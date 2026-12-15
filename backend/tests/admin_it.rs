@@ -482,6 +482,7 @@ async fn requires_login_returns_401() {
         "/api/admin/invites",
         "/api/admin/oauth-providers",
         "/api/admin/settings",
+        "/api/admin/alerts",
         "/api/stats",
     ] {
         let reply = send!(app, request(Method::GET, uri, None, &[]));
@@ -548,6 +549,7 @@ async fn non_super_admin_is_scoped_and_forbidden() {
         "/api/admin/invites",
         "/api/admin/oauth-providers",
         "/api/admin/settings",
+        "/api/admin/alerts",
     ] {
         let reply = send!(app, get_with(uri, &auth));
         let reply = assert_status!(reply, StatusCode::FORBIDDEN);
@@ -613,6 +615,72 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     );
     let reply = assert_status!(reply, StatusCode::FORBIDDEN);
     assert_eq!(reply.detail(), "账号已停用");
+}
+
+#[actix_web::test]
+async fn alerts_list_contract_and_super_admin_only() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let (_, token) = make_admin(&fixture, "alerts").await;
+    let now = Utc::now().naive_utc();
+    let firing_kind = format!("test_alert_firing_{}", fixture.prefix);
+    let resolved_kind = format!("test_alert_resolved_{}", fixture.prefix);
+    for (kind, status, resolved_at) in [
+        (&firing_kind, "firing", None),
+        (
+            &resolved_kind,
+            "resolved",
+            Some(now - ChronoDuration::minutes(1)),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO system_alerts \
+             (severity, alert_type, dedupe_key, status, title, body, first_seen_at, last_seen_at, \
+              resolved_at, created_at, updated_at) \
+             VALUES ('P0', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(kind)
+        .bind(format!("{kind}:dedupe"))
+        .bind(status)
+        .bind(format!("{kind} 标题"))
+        .bind(format!("{kind} 正文"))
+        .bind(now - ChronoDuration::minutes(5))
+        .bind(now)
+        .bind(resolved_at)
+        .bind(now - ChronoDuration::minutes(5))
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("插入告警失败");
+    }
+
+    let app = app!(fixture.state.clone());
+    let auth = cookies(&token);
+    let reply = send!(app, get_with("/api/admin/alerts", &auth));
+    let reply = assert_status!(reply, StatusCode::OK);
+    let body = reply.json();
+    let rows = body.as_array().expect("告警列表应为数组");
+    let firing = rows
+        .iter()
+        .find(|row| row["kind"] == firing_kind)
+        .expect("缺少 firing 告警");
+    assert_eq!(firing["level"], "P0");
+    assert_eq!(firing["status"], "active");
+    assert_eq!(firing["title"], format!("{firing_kind} 标题"));
+    assert_eq!(firing["message"], format!("{firing_kind} 正文"));
+    assert!(firing["created_at"].as_str().is_some());
+    assert_eq!(firing["recovered_at"], Value::Null);
+
+    let resolved = rows
+        .iter()
+        .find(|row| row["kind"] == resolved_kind)
+        .expect("缺少 resolved 告警");
+    assert_eq!(resolved["status"], "recovered");
+    assert!(resolved["recovered_at"].as_str().is_some());
+
+    let (_, user_token) = make_user(&fixture, "alerts-user").await;
+    let reply = send!(app, get_with("/api/admin/alerts", &cookies(&user_token)));
+    assert_status!(reply, StatusCode::FORBIDDEN);
 }
 
 #[actix_web::test]

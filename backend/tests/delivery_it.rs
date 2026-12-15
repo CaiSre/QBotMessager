@@ -5,17 +5,24 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration as StdDuration;
 
 use chrono::{Duration, NaiveDateTime, Timelike, Utc};
 use qbotmessager::db::queries::delivery_leg_targets;
+use qbotmessager::services::alerts::{
+    AlertSignal, AlertTransition, Severity, notify_alert, record_firing, record_recovery,
+};
 use qbotmessager::services::delivery::deidentify::{
     REDACTED_PUSH_TARGET, REDACTED_RECIPIENT_LABEL, deidentify_account_history,
     deidentify_recipient_history,
 };
+use qbotmessager::services::mail::MailError;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static ALERT_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn database_url() -> String {
     let url = std::env::var("MYSQL_URL")
@@ -68,6 +75,20 @@ async fn insert_user(pool: &MySqlPool, suffix: &str, now: NaiveDateTime) -> i64 
     .execute(pool)
     .await
     .expect("插入测试用户失败")
+    .last_insert_id() as i64
+}
+
+async fn insert_super_admin(pool: &MySqlPool, suffix: &str, now: NaiveDateTime) -> i64 {
+    sqlx::query(
+        "INSERT INTO users (email, name, password_hash, role, status, created_at) \
+         VALUES (?, ?, NULL, 'super_admin', 'active', ?)",
+    )
+    .bind(format!("alert-{suffix}@example.com"))
+    .bind(format!("alert-admin-{suffix}"))
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入超管失败")
     .last_insert_id() as i64
 }
 
@@ -638,4 +659,172 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
             Some("binding_removed".to_string())
         )
     );
+}
+
+#[tokio::test]
+async fn alert_state_changes_send_once_and_p2_stays_in_app() {
+    let _guard = ALERT_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    insert_super_admin(&pool, &suffix, now).await;
+
+    let p0 = AlertSignal::new(
+        Severity::P0,
+        "test_p0",
+        format!("test-p0-{suffix}"),
+        "P0 测试告警",
+        "P0 正文",
+        None,
+    );
+    let fired = record_firing(&pool, &p0, now)
+        .await
+        .expect("写入 P0 告警失败");
+    assert_eq!(fired.transition, AlertTransition::Firing);
+    assert!(fired.email_due);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let report = notify_alert(&pool, &fired, now, |_, _, _| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        async { Ok(()) }
+    })
+    .await
+    .expect("发送 P0 告警失败");
+    assert!(report.recipients >= 1);
+    assert_eq!(report.sent, report.recipients);
+    assert_eq!(calls.load(Ordering::Relaxed), report.recipients);
+
+    let ongoing = record_firing(&pool, &p0, now + Duration::minutes(1))
+        .await
+        .expect("刷新 P0 告警失败");
+    assert_eq!(ongoing.transition, AlertTransition::Ongoing);
+    assert!(!ongoing.email_due);
+    let duplicate = notify_alert(&pool, &ongoing, now + Duration::minutes(1), |_, _, _| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        async { Ok(()) }
+    })
+    .await
+    .expect("重复告警不应发送");
+    assert_eq!(duplicate.recipients, 0);
+    assert_eq!(calls.load(Ordering::Relaxed), report.recipients);
+
+    let recovered = record_recovery(&pool, &p0.dedupe_key, now + Duration::minutes(2))
+        .await
+        .expect("恢复 P0 告警失败")
+        .expect("P0 应存在");
+    assert_eq!(recovered.transition, AlertTransition::Recovered);
+    assert!(recovered.email_due);
+    let recovery_report = notify_alert(
+        &pool,
+        &recovered,
+        now + Duration::minutes(2),
+        |_, _, _| async { Ok(()) },
+    )
+    .await
+    .expect("发送恢复邮件失败");
+    assert_eq!(recovery_report.sent, recovery_report.recipients);
+    assert!(
+        record_recovery(&pool, &p0.dedupe_key, now + Duration::minutes(3))
+            .await
+            .expect("重复恢复查询失败")
+            .is_none()
+    );
+
+    let p2 = AlertSignal::new(
+        Severity::P2,
+        "test_p2",
+        format!("test-p2-{suffix}"),
+        "P2 测试告警",
+        "P2 正文",
+        None,
+    );
+    let p2_outcome = record_firing(&pool, &p2, now)
+        .await
+        .expect("写入 P2 告警失败");
+    assert!(!p2_outcome.email_due);
+    let p2_report = notify_alert(&pool, &p2_outcome, now, |_, _, _| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        async { Ok(()) }
+    })
+    .await
+    .expect("P2 不应发送邮件");
+    assert_eq!(p2_report.recipients, 0);
+    assert_eq!(calls.load(Ordering::Relaxed), report.recipients);
+
+    let alert: (String, Option<NaiveDateTime>) =
+        sqlx::query_as("SELECT status, last_notified_at FROM system_alerts WHERE dedupe_key = ?")
+            .bind(&p0.dedupe_key)
+            .fetch_one(&pool)
+            .await
+            .expect("读取 P0 告警失败");
+    assert_eq!(alert.0, "resolved");
+    assert!(alert.1.is_some());
+}
+
+#[tokio::test]
+async fn p1_email_waits_cools_down_and_failure_keeps_alert_firing() {
+    let _guard = ALERT_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    insert_super_admin(&pool, &suffix, now).await;
+    let signal = AlertSignal::new(
+        Severity::P1,
+        "test_p1",
+        format!("test-p1-{suffix}"),
+        "P1 测试告警",
+        "P1 正文",
+        None,
+    );
+
+    let first = record_firing(&pool, &signal, now)
+        .await
+        .expect("写入 P1 告警失败");
+    assert!(!first.email_due);
+    let before_delay = record_firing(&pool, &signal, now + Duration::minutes(14))
+        .await
+        .expect("刷新 P1 告警失败");
+    assert!(!before_delay.email_due);
+    let due = record_firing(&pool, &signal, now + Duration::minutes(15))
+        .await
+        .expect("P1 到达 15 分钟失败");
+    assert!(due.email_due);
+
+    let failed = notify_alert(&pool, &due, now + Duration::minutes(15), |_, _, _| async {
+        Err(MailError::SendFailed)
+    })
+    .await
+    .expect("邮件失败不应回滚告警");
+    assert!(failed.recipients >= 1);
+    assert_eq!(failed.failed, failed.recipients);
+
+    let alert: (String, Option<NaiveDateTime>) =
+        sqlx::query_as("SELECT status, last_notified_at FROM system_alerts WHERE dedupe_key = ?")
+            .bind(&signal.dedupe_key)
+            .fetch_one(&pool)
+            .await
+            .expect("读取 P1 告警失败");
+    assert_eq!(alert.0, "firing");
+    assert!(alert.1.is_some(), "失败邮件也应记录尝试时间");
+
+    let cooling = record_firing(&pool, &signal, now + Duration::minutes(44))
+        .await
+        .expect("刷新 P1 冷却告警失败");
+    assert!(!cooling.email_due, "30 分钟冷却内不重复发送");
+    let cooled = record_firing(&pool, &signal, now + Duration::minutes(45))
+        .await
+        .expect("P1 冷却到期失败");
+    assert!(cooled.email_due, "冷却 30 分钟后允许再次提醒");
+
+    let recovered = record_recovery(&pool, &signal.dedupe_key, now + Duration::minutes(46))
+        .await
+        .expect("恢复 P1 告警失败")
+        .expect("P1 应存在");
+    assert!(!recovered.email_due, "P1 恢复只更新站内状态");
 }

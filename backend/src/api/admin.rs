@@ -175,7 +175,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                 web::resource("/settings")
                     .route(web::get().to(get_settings))
                     .route(web::patch().to(patch_settings)),
-            ),
+            )
+            .service(web::resource("/alerts").route(web::get().to(list_alerts))),
     );
 }
 
@@ -2590,6 +2591,33 @@ fn parse_query_int(
 }
 
 // ------------------------------------------------------------------------- 用户
+
+/// `GET /api/admin/alerts`
+async fn list_alerts(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+    let rows = queries::system_alerts::list_recent(&state.pool, 200).await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let status = match row.status.as_str() {
+                "firing" => "active",
+                "resolved" => "recovered",
+                other => other,
+            };
+            json!({
+                "id": row.id,
+                "level": row.severity,
+                "kind": row.alert_type,
+                "title": row.title,
+                "message": row.body,
+                "status": status,
+                "created_at": isoformat(row.created_at),
+                "updated_at": isoformat(row.updated_at),
+                "recovered_at": isoformat_opt(row.resolved_at),
+            })
+        })
+        .collect();
+    Ok(HttpResponse::Ok().json(items))
+}
 
 /// `GET /api/admin/users`
 async fn list_users(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
