@@ -1,16 +1,28 @@
 .git
 .gitignore
 .claude
+.aws
+.agents
+.codex
+.codebuddy
 .env
 .env.*
 !.env.example
+
+AGENTS.md
+CLAUDE.md
 
 web/node_modules
 web/.next
 web/out
 web/AGENTS.md
+web/tsconfig.tsbuildinfo
 
 backend/target
+backend/tests
+
+openspec
+.github
 
 data
 Dockerfile
