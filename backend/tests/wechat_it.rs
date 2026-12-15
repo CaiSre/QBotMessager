@@ -5,6 +5,9 @@
 
 mod common;
 
+use std::cell::RefCell;
+use std::sync::Once;
+use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use base64::Engine;
@@ -25,8 +28,79 @@ use qbotmessager::services::wechat::binding_store::{
 use qbotmessager::services::wechat::client::{ApiBase, BotToken, UserId};
 use qbotmessager::services::wechat::login::LoginCredentials;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use tracing_subscriber::fmt::MakeWriter;
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+// 当前线程的捕获目标；未设置时丢弃日志。
+thread_local! {
+    static ACTIVE_LOG_CAPTURE: RefCell<Option<CapturedLogs>> = const { RefCell::new(None) };
+}
+
+static INSTALL_CAPTURE: Once = Once::new();
+
+struct CapturedLogsWriter(Option<CapturedLogs>);
+
+impl std::io::Write for CapturedLogsWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if let Some(logs) = &self.0 {
+            logs.0.lock().unwrap().extend_from_slice(buffer);
+        }
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ThreadLocalLogs;
+
+impl<'a> MakeWriter<'a> for ThreadLocalLogs {
+    type Writer = CapturedLogsWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedLogsWriter(ACTIVE_LOG_CAPTURE.with(|capture| capture.borrow().clone()))
+    }
+}
+
+struct CapturedLogsGuard;
+
+impl Drop for CapturedLogsGuard {
+    fn drop(&mut self) {
+        ACTIVE_LOG_CAPTURE.with(|capture| {
+            capture.borrow_mut().take();
+        });
+    }
+}
+
+fn capture_logs() -> (CapturedLogs, CapturedLogsGuard) {
+    INSTALL_CAPTURE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(ThreadLocalLogs)
+            .finish();
+        if tracing::subscriber::set_global_default(subscriber).is_ok() {
+            tracing::callsite::rebuild_interest_cache();
+        }
+    });
+    let logs = CapturedLogs::default();
+    ACTIVE_LOG_CAPTURE.with(|capture| {
+        *capture.borrow_mut() = Some(logs.clone());
+    });
+    (logs, CapturedLogsGuard)
+}
 
 fn database_url() -> String {
     let url = std::env::var("MYSQL_URL")
@@ -190,6 +264,7 @@ async fn confirmed_login_creates_account_with_encrypted_credentials() {
     let owner = fixture.user("owner-create").await;
     let bot_id = format!("bot-create-{}", fixture.prefix);
     let credentials = Fixture::credentials(&bot_id, "bot-token-create", "wechat-user-create");
+    let (logs, _guard) = capture_logs();
 
     let result = fixture
         .service()
@@ -213,6 +288,21 @@ async fn confirmed_login_creates_account_with_encrypted_credentials() {
         .unwrap(),
         "wechat-user-create"
     );
+    let captured = logs.text();
+    assert!(captured.contains("微信投递账号已创建"));
+    for sensitive in ["bot-token-create", "wechat-user-create"] {
+        assert!(!captured.contains(sensitive), "{captured}");
+    }
+    let audit_hits: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
+         WHERE detail LIKE ? OR target_id LIKE ?",
+    )
+    .bind("%bot-token-create%")
+    .bind("%wechat-user-create%")
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_hits, 0);
 }
 
 #[tokio::test]
@@ -420,6 +510,7 @@ async fn binding_code_is_one_time_and_concurrent_consumers_bind_once() {
     let account = fixture.add_wechat_account(owner, "bind-concurrent").await;
     let service = fixture.binding_service();
     let other = fixture.binding_service();
+    let (logs, _guard) = capture_logs();
     let issued = service
         .issue(owner, recipient, account, "wechat_ilink", Utc::now())
         .await
@@ -508,6 +599,12 @@ async fn binding_code_is_one_time_and_concurrent_consumers_bind_once() {
         .await
         .unwrap();
     assert!(matches!(replay, BindingConsumeOutcome::AlreadyBound { .. }));
+    let captured = logs.text();
+    assert!(captured.contains("微信绑定码已生成"));
+    assert!(captured.contains("微信接收人绑定完成"));
+    for sensitive in [issued.code.expose(), identity.as_str(), "context-token"] {
+        assert!(!captured.contains(sensitive), "{captured}");
+    }
 }
 
 #[tokio::test]
@@ -625,16 +722,20 @@ async fn wechat_binding_requires_context_token() {
         .issue(owner, recipient, account, "wechat_ilink", Utc::now())
         .await
         .unwrap();
+    let identity = format!("identity-{}", fixture.prefix);
     let error = service
         .consume(
             account,
             "wechat_ilink",
             &issued.code,
-            &format!("identity-{}", fixture.prefix),
+            &identity,
             None,
             Utc::now(),
         )
         .await
         .unwrap_err();
     assert!(matches!(error, BindingStoreError::ContextTokenMissing));
+    let rendered = format!("{error:?} {error}");
+    assert!(!rendered.contains(&identity), "{rendered}");
+    assert!(!rendered.contains(issued.code.expose()), "{rendered}");
 }

@@ -176,6 +176,12 @@ impl WechatBindingService {
                         DateTime::<Utc>::from_naive_utc_and_offset(now, Utc),
                     );
                     transaction.commit().await?;
+                    tracing::info!(
+                        delivery_account_id,
+                        recipient_id,
+                        owner_user_id,
+                        "微信绑定码已生成"
+                    );
                     return Ok(IssuedBindingSession { session, code });
                 }
                 Err(sqlx::Error::Database(database)) if database.is_unique_violation() => continue,
@@ -301,6 +307,12 @@ impl WechatBindingService {
                 return Ok(BindingConsumeOutcome::Unavailable);
             }
             transaction.commit().await?;
+            tracing::info!(
+                delivery_account_id,
+                session_id = session.id,
+                binding_id = existing.id,
+                "微信接收人绑定已确认"
+            );
             return Ok(BindingConsumeOutcome::AlreadyBound {
                 session_id: session.id,
                 binding_id: existing.id,
@@ -357,6 +369,12 @@ impl WechatBindingService {
             return Ok(BindingConsumeOutcome::Unavailable);
         }
         transaction.commit().await?;
+        tracing::info!(
+            delivery_account_id,
+            session_id = session.id,
+            binding_id,
+            "微信接收人绑定完成"
+        );
         Ok(BindingConsumeOutcome::Bound {
             session_id: session.id,
             binding_id,

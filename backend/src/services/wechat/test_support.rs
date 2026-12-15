@@ -1,10 +1,13 @@
 //! 微信协议本地 TCP mock，仅供单元测试。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Once;
 use std::sync::{Arc, Mutex};
 
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, web};
 use serde_json::{Value, json};
+use tracing_subscriber::fmt::MakeWriter;
 
 use super::client::ApiBase;
 
@@ -224,4 +227,78 @@ impl MockWechat {
 /// 单元测试不走二进制入口，需要自行安装 reqwest 依赖的 rustls provider。
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// 捕获当前线程 tracing 输出，供脱敏断言使用。
+#[derive(Clone, Default)]
+pub struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    /// 已捕获的日志文本。
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+// 当前线程的捕获目标；未设置时丢弃日志。
+thread_local! {
+    static ACTIVE_LOG_CAPTURE: RefCell<Option<CapturedLogs>> = const { RefCell::new(None) };
+}
+
+static INSTALL_CAPTURE: Once = Once::new();
+
+struct CapturedLogsWriter(Option<CapturedLogs>);
+
+impl std::io::Write for CapturedLogsWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if let Some(logs) = &self.0 {
+            logs.0.lock().unwrap().extend_from_slice(buffer);
+        }
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ThreadLocalLogs;
+
+impl<'a> MakeWriter<'a> for ThreadLocalLogs {
+    type Writer = CapturedLogsWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CapturedLogsWriter(ACTIVE_LOG_CAPTURE.with(|capture| capture.borrow().clone()))
+    }
+}
+
+/// 当前线程捕获 guard；drop 后停止捕获。
+pub struct CapturedLogsGuard;
+
+impl Drop for CapturedLogsGuard {
+    fn drop(&mut self) {
+        ACTIVE_LOG_CAPTURE.with(|capture| {
+            capture.borrow_mut().take();
+        });
+    }
+}
+
+/// 在当前线程启用捕获；必要时安装全局订阅器。
+pub fn capture_logs() -> (CapturedLogs, CapturedLogsGuard) {
+    INSTALL_CAPTURE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(ThreadLocalLogs)
+            .finish();
+        if tracing::subscriber::set_global_default(subscriber).is_ok() {
+            tracing::callsite::rebuild_interest_cache();
+        }
+    });
+    let logs = CapturedLogs::default();
+    ACTIVE_LOG_CAPTURE.with(|capture| {
+        *capture.borrow_mut() = Some(logs.clone());
+    });
+    (logs, CapturedLogsGuard)
 }

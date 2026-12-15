@@ -704,6 +704,31 @@ impl WechatClient {
         client_id: &str,
         text: &str,
     ) -> Result<SendReceipt, WechatError> {
+        let result = self
+            .send_text_inner(credentials, to_user_id, context_token, client_id, text)
+            .await;
+        if let Err(error) = &result {
+            tracing::warn!(
+                client_id = %client_id,
+                kind = ?error.kind,
+                code = error.code,
+                http_status = error.http_status,
+                retryable = error.retryable,
+                "微信消息发送失败"
+            );
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text_inner(
+        &self,
+        credentials: &BotCredentials,
+        to_user_id: &UserId,
+        context_token: Option<&str>,
+        client_id: &str,
+        text: &str,
+    ) -> Result<SendReceipt, WechatError> {
         let Some(context_token) = context_token.filter(|value| !value.trim().is_empty()) else {
             return Err(WechatError::new(
                 WechatErrorKind::ContextMissing,
@@ -1288,6 +1313,33 @@ mod tests {
         assert_eq!(error.kind, WechatErrorKind::ContextMissing);
         assert!(!error.retryable);
         assert!(mock.requests().is_empty());
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_failure_log_and_error_omit_credentials() {
+        let (logs, _guard) = crate::services::wechat::test_support::capture_logs();
+        let mock = MockWechat::start().await;
+        mock.push_send(json!({"ret": -2}));
+        let client = test_client();
+        let error = client
+            .send_text(
+                &credentials(&mock),
+                &UserId::new("target-secret").unwrap(),
+                Some("context-secret"),
+                "request-1",
+                "body",
+            )
+            .await
+            .unwrap_err();
+        let captured = logs.text();
+        assert!(captured.contains("微信消息发送失败"), "{captured}");
+        assert!(captured.contains("ContextExpired"));
+        let rendered = format!("{error:?} {error}");
+        for sensitive in ["secret-bot-token", "context-secret", "target-secret"] {
+            assert!(!captured.contains(sensitive), "{captured}");
+            assert!(!rendered.contains(sensitive), "{rendered}");
+        }
         mock.shutdown().await;
     }
 
