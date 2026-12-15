@@ -5,6 +5,7 @@
 //! - `login`：二维码/PIN/重定向状态机与账号归并；
 //! - `binding`：一次性绑定码状态与配额；
 //! - `binding_store`：绑定码与接收人绑定的数据库事务；
+//! - `inbound`：私聊消息的绑定与上下文持久化；
 //! - `token`：上下文加密、待补发、提醒与恢复动作；
 //! - `poller`：游标、长轮询、消息解析、去重与健康；
 //! - `runtime`：按 `APP_MODE` 管理每账号 poller 生命周期。
@@ -14,6 +15,7 @@ pub mod account;
 pub mod binding;
 pub mod binding_store;
 pub mod client;
+pub mod inbound;
 pub mod login;
 pub mod poller;
 pub mod production;
@@ -38,6 +40,7 @@ pub use client::{
     LoginQrStatus, SendReceipt, UpdatesBatch, UserId, WechatClient, WechatError, WechatErrorKind,
     stable_client_id,
 };
+pub use inbound::{InboundError, InboundOutcome, WechatInboundService};
 pub use login::{
     ExistingWechatAccount, LoginCredentials, LoginFailure, LoginMachine, LoginPhase,
     LoginReconcile, reconcile_login,

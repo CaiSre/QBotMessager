@@ -10,15 +10,14 @@ use chrono::{DateTime, Utc};
 use sqlx::MySqlPool;
 use tokio::task::JoinHandle;
 
-use crate::crypto::{decrypt_secret, hash_token, try_encrypt_secret};
+use crate::crypto::{decrypt_secret, hash_token};
 use crate::db::models::WechatIlinkAccount;
 use crate::db::queries;
-use crate::services::wechat::binding::BindCode;
-use crate::services::wechat::binding_store::{BindingConsumeOutcome, WechatBindingService};
 use crate::services::wechat::client::{
     ApiBase, BotCredentials, BotToken, ClientSettings, UpdatesBatch, WechatClient, WechatError,
     WechatErrorKind,
 };
+use crate::services::wechat::inbound::WechatInboundService;
 use crate::services::wechat::poller::{
     InboundText, Poller, PollerBackend, PollerConfig, PollerHealthUpdate, PollerStatus,
 };
@@ -157,7 +156,7 @@ async fn run_account(
         account_id: account.id,
         client,
         credentials: BotCredentials { token, api_base },
-        secret_key: secret_key.map(str::to_string),
+        inbound: WechatInboundService::new(state.pool.clone(), secret_key.map(str::to_string)),
     };
     let poller = Poller::new(
         account.id,
@@ -190,7 +189,7 @@ struct ProductionBackend {
     account_id: i64,
     client: WechatClient,
     credentials: BotCredentials,
-    secret_key: Option<String>,
+    inbound: WechatInboundService,
 }
 
 impl PollerBackend for ProductionBackend {
@@ -227,65 +226,11 @@ impl PollerBackend for ProductionBackend {
 
 impl ProductionBackend {
     async fn persist_inbound(&self, text: &InboundText) -> Result<(), WechatError> {
-        let Some(context_token) = text.context_token.as_ref() else {
-            return Ok(());
-        };
-        let Some(account) = queries::delivery_accounts::find_by_id(&self.pool, self.account_id)
+        self.inbound
+            .handle(self.account_id, text, Utc::now())
             .await
-            .map_err(|_| storage_error())?
-        else {
-            return Ok(());
-        };
-        if !account.enabled || account.provider != "wechat_ilink" {
-            return Ok(());
-        }
-
-        let from_hash = hash_token(text.from_user_id.expose());
-        let now = Utc::now().naive_utc();
-        if let Some(binding) = queries::recipient_bindings::find_for_account_identity(
-            &self.pool,
-            self.account_id,
-            "wechat_ilink",
-            &from_hash,
-        )
-        .await
-        .map_err(|_| storage_error())?
-        {
-            let cipher = try_encrypt_secret(context_token.expose(), self.secret_key.as_deref())
-                .map_err(|_| storage_error())?;
-            queries::recipient_bindings::update_context_token(
-                &self.pool,
-                binding.id,
-                &cipher,
-                &hash_token(context_token.expose()),
-                now,
-                now,
-            )
-            .await
-            .map_err(|_| storage_error())?;
-            return Ok(());
-        }
-
-        let Some(code) = BindCode::from_message(&text.text) else {
-            return Ok(());
-        };
-        let service = WechatBindingService::new(self.pool.clone(), self.secret_key.clone());
-        match service
-            .consume(
-                self.account_id,
-                "wechat_ilink",
-                &code,
-                text.from_user_id.expose(),
-                Some(context_token.expose()),
-                Utc::now(),
-            )
-            .await
-        {
-            Ok(BindingConsumeOutcome::Bound { .. })
-            | Ok(BindingConsumeOutcome::AlreadyBound { .. })
-            | Ok(BindingConsumeOutcome::Unavailable) => Ok(()),
-            Err(_) => Err(storage_error()),
-        }
+            .map(|_| ())
+            .map_err(|_| storage_error())
     }
 
     async fn persist_health(&self, update: PollerHealthUpdate) -> Result<(), WechatError> {

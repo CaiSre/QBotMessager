@@ -26,7 +26,10 @@ use qbotmessager::services::wechat::binding_store::{
     BindingConsumeOutcome, BindingStoreError, WechatBindingService,
 };
 use qbotmessager::services::wechat::client::{ApiBase, BotToken, UserId};
+use qbotmessager::services::wechat::inbound::{InboundOutcome, WechatInboundService};
 use qbotmessager::services::wechat::login::LoginCredentials;
+use qbotmessager::services::wechat::poller::InboundText;
+use qbotmessager::services::wechat::token::ContextToken;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -232,6 +235,10 @@ impl Fixture {
 
     fn binding_service(&self) -> WechatBindingService {
         WechatBindingService::new(self.pool.clone(), Some(self.key.clone()))
+    }
+
+    fn inbound_service(&self) -> WechatInboundService {
+        WechatInboundService::new(self.pool.clone(), Some(self.key.clone()))
     }
 
     fn credentials(bot_id: &str, token: &str, user_id: &str) -> LoginCredentials {
@@ -503,6 +510,122 @@ async fn poller_cursor_persists_and_login_expiry_stops_account() {
         .await
         .unwrap();
     assert!(active.iter().all(|row| row.delivery_account_id != account));
+}
+
+#[tokio::test]
+async fn inbound_private_message_binds_then_refreshes_only_with_token() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-inbound-token").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "inbound-token").await;
+    let issued = fixture
+        .binding_service()
+        .issue(owner, recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .unwrap();
+    let identity = format!("wx-inbound-{}", fixture.prefix);
+    let service = fixture.inbound_service();
+    let now = Utc::now();
+    let first = InboundText {
+        message_id: "message-bind".to_string(),
+        from_user_id: UserId::new(&identity).unwrap(),
+        original_created_at: now,
+        context_token: Some(ContextToken::new("context-bind")),
+        text: format!("绑定码 {}", issued.code.expose()),
+    };
+    assert!(matches!(
+        service.handle(account, &first, now).await.unwrap(),
+        InboundOutcome::Bound { .. }
+    ));
+    let (binding_id, context_cipher, context_hash, stale_at): (
+        i64,
+        String,
+        Option<String>,
+        Option<NaiveDateTime>,
+    ) = sqlx::query_as(
+        "SELECT id, context_token, context_token_hash, context_token_stale_at \
+         FROM recipient_bindings WHERE delivery_account_id = ? AND platform_user_hash = ?",
+    )
+    .bind(account)
+    .bind(hash_token(&identity))
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        decrypt_secret(&context_cipher, Some(&fixture.key)).unwrap(),
+        "context-bind"
+    );
+    assert_eq!(
+        context_hash.as_deref(),
+        Some(hash_token("context-bind").as_str())
+    );
+    assert!(stale_at.is_none());
+
+    let refresh = InboundText {
+        message_id: "message-refresh".to_string(),
+        from_user_id: UserId::new(&identity).unwrap(),
+        original_created_at: now,
+        context_token: Some(ContextToken::new("context-refresh")),
+        text: "普通私聊消息".to_string(),
+    };
+    assert_eq!(
+        service.handle(account, &refresh, now).await.unwrap(),
+        InboundOutcome::TokenRefreshed { binding_id }
+    );
+    let (context_cipher, context_hash): (String, Option<String>) = sqlx::query_as(
+        "SELECT context_token, context_token_hash FROM recipient_bindings WHERE id = ?",
+    )
+    .bind(binding_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        decrypt_secret(&context_cipher, Some(&fixture.key)).unwrap(),
+        "context-refresh"
+    );
+    assert_eq!(
+        context_hash.as_deref(),
+        Some(hash_token("context-refresh").as_str())
+    );
+
+    for message in [
+        InboundText {
+            message_id: "message-no-context".to_string(),
+            from_user_id: UserId::new(&identity).unwrap(),
+            original_created_at: now,
+            context_token: None,
+            text: "没有上下文".to_string(),
+        },
+        InboundText {
+            message_id: "message-empty".to_string(),
+            from_user_id: UserId::new(&identity).unwrap(),
+            original_created_at: now,
+            context_token: Some(ContextToken::new("context-unused")),
+            text: "   ".to_string(),
+        },
+    ] {
+        assert_eq!(
+            service.handle(account, &message, now).await.unwrap(),
+            InboundOutcome::Ignored
+        );
+    }
+    let stored: String =
+        sqlx::query_scalar("SELECT context_token FROM recipient_bindings WHERE id = ?")
+            .bind(binding_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        decrypt_secret(&stored, Some(&fixture.key)).unwrap(),
+        "context-refresh"
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE id = ?")
+            .bind(issued.session.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "bound");
 }
 
 #[tokio::test]

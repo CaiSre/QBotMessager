@@ -1,0 +1,139 @@
+//! 微信入站私聊的绑定与上下文持久化。
+//!
+//! poller 完成群聊、空消息和发送者校验后调用本模块。已有绑定只刷新最新
+//! `context_token`；未绑定用户只有在文本包含有效绑定码时才创建绑定。
+
+use chrono::{DateTime, Utc};
+use sqlx::MySqlPool;
+use thiserror::Error;
+
+use crate::crypto::{hash_token, try_encrypt_secret};
+use crate::db::queries;
+use crate::services::wechat::binding::BindCode;
+use crate::services::wechat::binding_store::{
+    BindingConsumeOutcome, BindingStoreError, WechatBindingService,
+};
+use crate::services::wechat::poller::InboundText;
+
+/// 入站消息处理结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundOutcome {
+    /// 无文本、无上下文、非绑定码或账号/绑定不可用。
+    Ignored,
+    /// 已有绑定的上下文 token 已刷新。
+    TokenRefreshed {
+        /// 刷新后的绑定 ID。
+        binding_id: i64,
+    },
+    /// 本次绑定码创建了绑定。
+    Bound {
+        /// 新建绑定 ID。
+        binding_id: i64,
+    },
+    /// 绑定码此前已完成，本次幂等返回。
+    AlreadyBound {
+        /// 已有绑定 ID。
+        binding_id: i64,
+    },
+}
+
+/// 入站持久化错误。
+#[derive(Debug, Error)]
+pub enum InboundError {
+    /// 数据库错误。
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    /// 敏感字段加密失败。
+    #[error("微信入站字段加密失败")]
+    Crypto,
+    /// 绑定服务错误。
+    #[error(transparent)]
+    Binding(#[from] BindingStoreError),
+}
+
+/// 微信入站消息服务。
+#[derive(Clone)]
+pub struct WechatInboundService {
+    pool: MySqlPool,
+    secret_key: Option<String>,
+}
+
+impl WechatInboundService {
+    /// 创建服务。
+    pub fn new(pool: MySqlPool, secret_key: Option<String>) -> Self {
+        Self { pool, secret_key }
+    }
+
+    /// 处理一条已通过 poller 分类的私聊文本。
+    pub async fn handle(
+        &self,
+        delivery_account_id: i64,
+        text: &InboundText,
+        now: DateTime<Utc>,
+    ) -> Result<InboundOutcome, InboundError> {
+        let Some(context_token) = text.context_token.as_ref() else {
+            return Ok(InboundOutcome::Ignored);
+        };
+        if text.message_id.trim().is_empty() || text.text.trim().is_empty() {
+            return Ok(InboundOutcome::Ignored);
+        }
+        let Some(account) =
+            queries::delivery_accounts::find_by_id(&self.pool, delivery_account_id).await?
+        else {
+            return Ok(InboundOutcome::Ignored);
+        };
+        if !account.enabled || account.provider != "wechat_ilink" {
+            return Ok(InboundOutcome::Ignored);
+        }
+
+        let from_hash = hash_token(text.from_user_id.expose());
+        let now = now.naive_utc();
+        if let Some(binding) = queries::recipient_bindings::find_for_account_identity(
+            &self.pool,
+            delivery_account_id,
+            "wechat_ilink",
+            &from_hash,
+        )
+        .await?
+        {
+            let cipher = try_encrypt_secret(context_token.expose(), self.secret_key.as_deref())
+                .map_err(|_| InboundError::Crypto)?;
+            queries::recipient_bindings::update_context_token(
+                &self.pool,
+                binding.id,
+                &cipher,
+                &hash_token(context_token.expose()),
+                now,
+                now,
+            )
+            .await?;
+            return Ok(InboundOutcome::TokenRefreshed {
+                binding_id: binding.id,
+            });
+        }
+
+        let Some(code) = BindCode::from_message(&text.text) else {
+            return Ok(InboundOutcome::Ignored);
+        };
+        let service = WechatBindingService::new(self.pool.clone(), self.secret_key.clone());
+        match service
+            .consume(
+                delivery_account_id,
+                "wechat_ilink",
+                &code,
+                text.from_user_id.expose(),
+                Some(context_token.expose()),
+                now.and_utc(),
+            )
+            .await?
+        {
+            BindingConsumeOutcome::Unavailable => Ok(InboundOutcome::Ignored),
+            BindingConsumeOutcome::Bound { binding_id, .. } => {
+                Ok(InboundOutcome::Bound { binding_id })
+            }
+            BindingConsumeOutcome::AlreadyBound { binding_id, .. } => {
+                Ok(InboundOutcome::AlreadyBound { binding_id })
+            }
+        }
+    }
+}
