@@ -88,8 +88,8 @@ async fn insert_super_admin(pool: &MySqlPool, suffix: &str, now: NaiveDateTime) 
         "INSERT INTO users (email, name, password_hash, role, status, created_at) \
          VALUES (?, ?, NULL, 'super_admin', 'active', ?)",
     )
-    .bind(format!("alert-{suffix}@example.com"))
-    .bind(format!("alert-admin-{suffix}"))
+    .bind(format!("super-admin-{suffix}@example.com"))
+    .bind(format!("super-admin-{suffix}"))
     .bind(now)
     .execute(pool)
     .await
@@ -846,7 +846,7 @@ async fn alert_sync_raises_once_and_resolves_missing_managed_signal() {
     let signal = AlertSignal::new(
         Severity::P1,
         TYPE_PENDING_BACKLOG,
-        format!("sync-{suffix}"),
+        format!("alert-sync-{suffix}"),
         "同步判据测试",
         "仅用于验证自动触发与恢复",
         None,
@@ -899,7 +899,7 @@ async fn alert_collector_reads_accounts_pending_and_delivery_messages() {
         &pool,
         owner,
         "wechat_ilink",
-        &format!("alert-stalled-{suffix}"),
+        &format!("poller-stalled-{suffix}"),
         now,
     )
     .await;
@@ -907,7 +907,7 @@ async fn alert_collector_reads_accounts_pending_and_delivery_messages() {
         &pool,
         owner,
         "wechat_ilink",
-        &format!("alert-expired-{suffix}"),
+        &format!("login-expired-{suffix}"),
         now,
     )
     .await;
@@ -1017,7 +1017,7 @@ async fn alert_collector_reads_accounts_pending_and_delivery_messages() {
         )
         .bind(wechat_delivery)
         .bind(wechat_leg)
-        .bind(format!("msg-target-hash-{index}-{suffix}"))
+        .bind(format!("target-hash-{index}-{suffix}"))
         .bind(format!("target-{index}"))
         .bind(if index < 3 {
             "delivered_unconfirmed"

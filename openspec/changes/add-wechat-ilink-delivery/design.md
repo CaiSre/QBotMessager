@@ -273,6 +273,8 @@ poller 健康不参与 `/readyz`，只写入账号状态和管理台指标。连
 
 收件人为 active `super_admin` 且有邮箱；无邮箱只写站内。邮件发送在独立任务中执行，失败只记日志，不影响投递。P0 状态变化和恢复各一次；P1 冷却 30 分钟。
 
+测试夹具按真实实体命名：业务消息用 `msg-`，提醒/通知用 `notice-`，仅 `system_alerts` 使用 `alert-`。
+
 业务统计按 delivery 计算完全成功率；运维统计按 leg/target 计算 provider 成功率、fallback、skipped、unconfirmed。`waiting_token` 和 `cancelled` 不进入业务成功率分母。
 
 进程整体崩溃时进程内告警器无法发送邮件，这是“仅站内 + 邮件、无外部监控”的固有限制；部署侧仍需容器重启与外部可用性检查。设计中的 `/readyz` 告警只覆盖进程仍存活但依赖不健康的场景。
