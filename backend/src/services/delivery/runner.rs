@@ -339,7 +339,7 @@ async fn create_or_keep_fallback_leg(
     let primary_provider = leg
         .provider
         .parse::<Provider>()
-        .map_err(|message| RunError::Internal(message))?;
+        .map_err(RunError::Internal)?;
     let Some(channel_id) = delivery.channel_id else {
         return Ok(None);
     };
@@ -606,7 +606,7 @@ async fn prepare_targets(
     let provider = leg
         .provider
         .parse::<Provider>()
-        .map_err(|message| RunError::Internal(message))?;
+        .map_err(RunError::Internal)?;
     let secret_key = state.config.app_secret_key.as_deref();
     let mut prepared = HashMap::with_capacity(targets.len());
     for target in targets {

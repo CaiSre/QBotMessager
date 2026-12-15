@@ -1212,6 +1212,7 @@ pub mod wechat_ilink_accounts {
     }
 
     /// 记录 poller 健康状态。
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_poller_health<'e, E>(
         executor: E,
         delivery_account_id: i64,
