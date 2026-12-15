@@ -17,12 +17,14 @@ use crate::services::wechat::client::{
     ApiBase, BotCredentials, BotToken, ClientSettings, SendReceipt, UpdatesBatch, UserId,
     WechatClient, WechatError, WechatErrorKind, stable_client_id,
 };
+use crate::services::wechat::health_store::WechatHealthStore;
 use crate::services::wechat::inbound::WechatInboundService;
+use crate::services::wechat::notice_store::{RecoveryNoticeOutcome, WechatNoticeService};
 use crate::services::wechat::pending_store::{
     PendingReplayOutcome, PendingReplayRequest, WechatPendingStore,
 };
 use crate::services::wechat::poller::{
-    InboundText, Poller, PollerBackend, PollerConfig, PollerHealthUpdate, PollerStatus,
+    InboundText, Poller, PollerBackend, PollerConfig, PollerHealthUpdate,
 };
 use crate::services::wechat::runtime::{CancellationToken, PollerAccount, RuntimeReport};
 use crate::state::AppState;
@@ -161,6 +163,8 @@ async fn run_account(
         credentials: BotCredentials { token, api_base },
         inbound: WechatInboundService::new(state.pool.clone(), secret_key.map(str::to_string)),
         pending: WechatPendingStore::new(state.pool.clone(), secret_key.map(str::to_string)),
+        notices: WechatNoticeService::new(state.pool.clone()),
+        health: WechatHealthStore::new(state.pool.clone()),
         secret_key: secret_key.map(str::to_string),
     };
     let poller = Poller::new(
@@ -196,6 +200,8 @@ struct ProductionBackend {
     credentials: BotCredentials,
     inbound: WechatInboundService,
     pending: WechatPendingStore,
+    notices: WechatNoticeService,
+    health: WechatHealthStore,
     secret_key: Option<String>,
 }
 
@@ -293,6 +299,10 @@ impl ProductionBackend {
                 }
             })
             .await;
+        let needs_confirmation = matches!(
+            &result,
+            Ok(report) if report.delivered == 0 && report.unconfirmed == 0 && report.failed == 0
+        );
         match result {
             Ok(report) if report.delivered > 0 || report.unconfirmed > 0 || report.failed > 0 => {
                 tracing::info!(
@@ -308,78 +318,47 @@ impl ProductionBackend {
                 tracing::warn!(error = %error, binding_id, "微信待补发恢复失败");
             }
         }
+        if needs_confirmation {
+            let client_id = stable_client_id(
+                &format!("recovery-{binding_id}"),
+                binding.context_token_hash.as_deref().unwrap_or("unknown"),
+            );
+            let confirmation = self
+                .notices
+                .confirm_recovery(binding_id, now, |text| async {
+                    client
+                        .send_text(
+                            credentials,
+                            &to_user,
+                            Some(&context_token),
+                            &client_id,
+                            text,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| ())
+                })
+                .await;
+            match confirmation {
+                Ok(RecoveryNoticeOutcome::Sent) => {
+                    tracing::info!(binding_id, "微信恢复确认已发送");
+                }
+                Ok(RecoveryNoticeOutcome::Failed) => {
+                    tracing::warn!(binding_id, "微信恢复确认发送失败");
+                }
+                Ok(RecoveryNoticeOutcome::Pending | RecoveryNoticeOutcome::AlreadyConfirmed) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, binding_id, "微信恢复确认处理失败");
+                }
+            }
+        }
     }
 
     async fn persist_health(&self, update: PollerHealthUpdate) -> Result<(), WechatError> {
-        let now = Utc::now().naive_utc();
-        match update {
-            PollerHealthUpdate::Success { at } => {
-                queries::wechat_ilink_accounts::update_poller_health(
-                    &self.pool,
-                    self.account_id,
-                    PollerStatus::Healthy.as_str(),
-                    None,
-                    Some(at.naive_utc()),
-                    None,
-                    None,
-                    now,
-                )
-                .await
-                .map_err(|_| storage_error())?;
-            }
-            PollerHealthUpdate::Stall { .. } => {
-                queries::wechat_ilink_accounts::update_poller_health(
-                    &self.pool,
-                    self.account_id,
-                    PollerStatus::Stalled.as_str(),
-                    None,
-                    None,
-                    Some("poller_stalled"),
-                    Some("微信 poller 连续 5 分钟无成功轮询"),
-                    now,
-                )
-                .await
-                .map_err(|_| storage_error())?;
-            }
-            PollerHealthUpdate::Recovered { .. } => {
-                queries::wechat_ilink_accounts::update_poller_health(
-                    &self.pool,
-                    self.account_id,
-                    PollerStatus::Healthy.as_str(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    now,
-                )
-                .await
-                .map_err(|_| storage_error())?;
-            }
-            PollerHealthUpdate::LoginExpired { at } => {
-                queries::wechat_ilink_accounts::mark_login_expired(
-                    &self.pool,
-                    self.account_id,
-                    at.naive_utc(),
-                )
-                .await
-                .map_err(|_| storage_error())?;
-            }
-            PollerHealthUpdate::Stopped { .. } => {
-                queries::wechat_ilink_accounts::update_poller_health(
-                    &self.pool,
-                    self.account_id,
-                    PollerStatus::Stopped.as_str(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    now,
-                )
-                .await
-                .map_err(|_| storage_error())?;
-            }
-        }
-        Ok(())
+        self.health
+            .record(self.account_id, update)
+            .await
+            .map_err(|_| storage_error())
     }
 }
 

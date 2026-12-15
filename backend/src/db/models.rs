@@ -274,6 +274,8 @@ pub struct Recipient {
     pub name: String,
     /// 是否启用。
     pub enabled: bool,
+    /// 微信定时保活提醒间隔（秒）；0 表示关闭。
+    pub keepalive_interval_seconds: i32,
     /// legacy openid 查找哈希；新接收人为空。
     pub legacy_identity_hash: Option<String>,
     /// 创建时间。
@@ -604,6 +606,38 @@ pub struct WechatPendingStageContext {
     pub original_created_at: NaiveDateTime,
     /// 通道配置的待补发窗口（秒）。
     pub pending_ttl_seconds: i32,
+}
+
+/// 微信临近失效提醒所需的投递目标快照。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WechatReminderContext {
+    /// 所属用户。
+    pub owner_user_id: i64,
+    /// 所属 delivery。
+    pub delivery_id: i64,
+    /// 通道（删除后置空）。
+    pub channel_id: Option<i64>,
+    /// 逻辑接收人。
+    pub recipient_id: i64,
+    /// 用于判断上下文的微信绑定。
+    pub recipient_binding_id: i64,
+    /// 当前 leg 的 provider。
+    pub target_provider: String,
+}
+
+/// 到期待发送的微信保活提醒候选。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WechatKeepaliveCandidate {
+    /// 所属用户。
+    pub owner_user_id: i64,
+    /// 逻辑接收人。
+    pub recipient_id: i64,
+    /// 微信绑定。
+    pub recipient_binding_id: i64,
+    /// 投递账号。
+    pub delivery_account_id: i64,
+    /// 当前 token 版本哈希。
+    pub context_token_hash: String,
 }
 
 /// QQ/微信接收人一次性绑定会话；只保存绑定码哈希。

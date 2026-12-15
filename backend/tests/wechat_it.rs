@@ -26,13 +26,20 @@ use qbotmessager::services::wechat::binding_store::{
     BindingConsumeOutcome, BindingStoreError, WechatBindingService,
 };
 use qbotmessager::services::wechat::client::{ApiBase, BotToken, UserId};
+use qbotmessager::services::wechat::health_store::{
+    WechatHealthStore, login_alert_key, poller_alert_key,
+};
 use qbotmessager::services::wechat::inbound::{InboundOutcome, WechatInboundService};
 use qbotmessager::services::wechat::login::LoginCredentials;
+use qbotmessager::services::wechat::notice_store::{RecoveryNoticeOutcome, WechatNoticeService};
 use qbotmessager::services::wechat::pending_store::{
     PendingReplayOutcome, PendingStageResult, WechatPendingStore,
 };
-use qbotmessager::services::wechat::poller::InboundText;
-use qbotmessager::services::wechat::token::{ContextToken, PendingCancelReason};
+use qbotmessager::services::wechat::poller::{InboundText, PollerHealth, PollerHealthUpdate};
+use qbotmessager::services::wechat::token::{
+    ContextToken, KEEPALIVE_NOTICE, PendingCancelReason, QQ_NEAR_EXPIRY_NOTICE,
+    RECOVERY_CONFIRMATION, WECHAT_NEAR_EXPIRY_NOTICE,
+};
 use qbotmessager::services::wechat::token_store::WechatTokenStore;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use tracing_subscriber::fmt::MakeWriter;
@@ -224,6 +231,46 @@ impl Fixture {
         .last_insert_id() as i64
     }
 
+    async fn add_channel(&self) -> i64 {
+        let now = Utc::now().naive_utc();
+        sqlx::query(
+            "INSERT INTO channels \
+             (bot_profile_id, hook_type, push_source, webhook_token_hash, enabled, created_at) \
+             VALUES (NULL, 'github', 'test', ?, TRUE, ?)",
+        )
+        .bind(hash_token(&format!("{}-channel", self.prefix)))
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .expect("创建通道失败")
+        .last_insert_id() as i64
+    }
+
+    async fn add_channel_destination(&self, channel_id: i64, delivery_account_id: i64) {
+        let now = Utc::now().naive_utc();
+        sqlx::query(
+            "INSERT INTO channel_destinations \
+             (channel_id, provider, delivery_account_id, created_at, updated_at) \
+             VALUES (?, 'wechat_ilink', ?, ?, ?)",
+        )
+        .bind(channel_id)
+        .bind(delivery_account_id)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .expect("创建通道微信目的账号失败");
+    }
+
+    async fn set_delivery_channel(&self, delivery_id: i64, channel_id: i64) {
+        sqlx::query("UPDATE deliveries SET channel_id = ? WHERE id = ?")
+            .bind(channel_id)
+            .bind(delivery_id)
+            .execute(&self.pool)
+            .await
+            .expect("更新 delivery 通道失败");
+    }
+
     async fn add_delivery(&self, owner_user_id: i64, created_at: NaiveDateTime) -> i64 {
         sqlx::query(
             "INSERT INTO deliveries \
@@ -385,6 +432,10 @@ impl Fixture {
 
     fn pending_store(&self) -> WechatPendingStore {
         WechatPendingStore::new(self.pool.clone(), Some(self.key.clone()))
+    }
+
+    fn notice_service(&self) -> WechatNoticeService {
+        WechatNoticeService::new(self.pool.clone())
     }
 
     fn credentials(bot_id: &str, token: &str, user_id: &str) -> LoginCredentials {
@@ -1455,4 +1506,391 @@ async fn pending_claim_is_atomic_for_one_binding() {
     );
     let claimed = [left.unwrap(), right.unwrap()];
     assert_eq!(claimed.iter().filter(|row| row.is_some()).count(), 1);
+}
+
+#[tokio::test]
+async fn near_expiry_reminder_is_appended_to_real_body_once_per_token() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-notice-near").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "notice-near").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-notice-near")
+        .await;
+    let now = Utc.with_ymd_and_hms(2026, 1, 5, 1, 0, 0).unwrap();
+    sqlx::query("UPDATE recipient_bindings SET context_token_captured_at = ? WHERE id = ?")
+        .bind((now - chrono::Duration::hours(21)).naive_utc())
+        .bind(binding)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let target = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding, now.naive_utc())
+        .await;
+    let notices = fixture.notice_service();
+    let before: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_notices WHERE recipient_id = ?",
+    )
+    .bind(recipient)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(before, 0);
+
+    assert_eq!(
+        notices
+            .append_near_expiry(
+                target.target_id,
+                "告警正文",
+                now - chrono::Duration::hours(2)
+            )
+            .await
+            .unwrap(),
+        "告警正文"
+    );
+    assert_eq!(
+        notices
+            .append_near_expiry(target.target_id, "告警正文", now)
+            .await
+            .unwrap(),
+        format!("告警正文\n\n{WECHAT_NEAR_EXPIRY_NOTICE}")
+    );
+    assert_eq!(
+        notices
+            .append_near_expiry(target.target_id, "后续正文", now)
+            .await
+            .unwrap(),
+        "后续正文"
+    );
+
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT notice_type, status, token_hash FROM delivery_notices \
+         WHERE recipient_id = ? ORDER BY id",
+    )
+    .bind(recipient)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "near_expiry");
+    assert_eq!(rows[0].1, "attached");
+    assert_eq!(
+        rows[0].2.as_deref(),
+        Some(hash_token("context-notice-near").as_str())
+    );
+}
+
+#[tokio::test]
+async fn dual_channel_near_expiry_reminder_uses_qq_body_only_once() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-notice-qq").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let wechat_account = fixture.add_wechat_account(owner, "notice-qq-wechat").await;
+    let qq_account = fixture.add_qq_account(owner, "notice-qq-qq").await;
+    let binding = fixture
+        .add_binding(wechat_account, recipient, "context-notice-qq")
+        .await;
+    let now = Utc.with_ymd_and_hms(2026, 1, 6, 1, 0, 0).unwrap();
+    sqlx::query("UPDATE recipient_bindings SET context_token_captured_at = ? WHERE id = ?")
+        .bind((now - chrono::Duration::hours(21)).naive_utc())
+        .bind(binding)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let channel = fixture.add_channel().await;
+    fixture
+        .add_channel_destination(channel, wechat_account)
+        .await;
+    let delivery = fixture.add_delivery(owner, now.naive_utc()).await;
+    fixture.set_delivery_channel(delivery, channel).await;
+    let wechat = fixture
+        .add_delivery_target(
+            delivery,
+            owner,
+            "wechat_ilink",
+            wechat_account,
+            recipient,
+            Some(binding),
+            "pending",
+            now.naive_utc(),
+        )
+        .await;
+    let qq = fixture
+        .add_delivery_target(
+            delivery,
+            owner,
+            "qq",
+            qq_account,
+            recipient,
+            None,
+            "pending",
+            now.naive_utc(),
+        )
+        .await;
+    let notices = fixture.notice_service();
+
+    assert_eq!(
+        notices
+            .append_near_expiry(qq.target_id, "告警正文", now)
+            .await
+            .unwrap(),
+        format!("告警正文\n\n{QQ_NEAR_EXPIRY_NOTICE}")
+    );
+    assert_eq!(
+        notices
+            .append_near_expiry(wechat.target_id, "告警正文", now)
+            .await
+            .unwrap(),
+        "告警正文"
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_notices WHERE recipient_id = ?",
+    )
+    .bind(recipient)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn recovery_confirmation_waits_for_pending_and_dedupes_per_token() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-notice-recovery").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "notice-recovery").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-notice-recovery")
+        .await;
+    let now = Utc.with_ymd_and_hms(2026, 1, 7, 1, 0, 0).unwrap();
+    let target = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding, now.naive_utc())
+        .await;
+    let pending = fixture.pending_store();
+    pending
+        .stage_context_expired(target.target_id, "待恢复", now)
+        .await
+        .unwrap();
+    let notices = fixture.notice_service();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+
+    let sent_for_pending = sent.clone();
+    assert_eq!(
+        notices
+            .confirm_recovery(binding, now, move |text| {
+                let sent = sent_for_pending.clone();
+                async move {
+                    sent.lock().unwrap().push(text);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap(),
+        RecoveryNoticeOutcome::Pending
+    );
+    assert!(sent.lock().unwrap().is_empty());
+
+    pending
+        .replay_for_binding(
+            binding,
+            now + chrono::Duration::seconds(1),
+            FixedOffset::east_opt(8 * 3600).unwrap(),
+            |_| std::future::ready(PendingReplayOutcome::Delivered),
+        )
+        .await
+        .unwrap();
+    let sent_for_confirm = sent.clone();
+    assert_eq!(
+        notices
+            .confirm_recovery(binding, now + chrono::Duration::seconds(2), move |text| {
+                let sent = sent_for_confirm.clone();
+                async move {
+                    sent.lock().unwrap().push(text);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap(),
+        RecoveryNoticeOutcome::Sent
+    );
+    assert_eq!(sent.lock().unwrap().as_slice(), [RECOVERY_CONFIRMATION]);
+    assert_eq!(
+        notices
+            .confirm_recovery(binding, now + chrono::Duration::seconds(3), |_| {
+                std::future::ready(Err(()))
+            })
+            .await
+            .unwrap(),
+        RecoveryNoticeOutcome::AlreadyConfirmed
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM delivery_notices WHERE recipient_id = ? \
+         AND notice_type = 'recovery_confirmed'",
+    )
+    .bind(recipient)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "sent");
+}
+
+#[tokio::test]
+async fn keepalive_notice_is_due_by_recipient_interval_and_deduped() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-notice-keepalive").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "notice-keepalive").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-notice-keepalive")
+        .await;
+    let captured_at = Utc.with_ymd_and_hms(2026, 1, 8, 1, 0, 0).unwrap();
+    sqlx::query("UPDATE recipient_bindings SET context_token_captured_at = ? WHERE id = ?")
+        .bind(captured_at.naive_utc())
+        .bind(binding)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE recipients SET keepalive_interval_seconds = 3600 WHERE id = ?")
+        .bind(recipient)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let notices = fixture.notice_service();
+
+    assert_eq!(
+        notices
+            .send_due_keepalive(captured_at + chrono::Duration::seconds(3599), 10, |_| {
+                std::future::ready(Err(()))
+            })
+            .await
+            .unwrap(),
+        Default::default()
+    );
+    let report = notices
+        .send_due_keepalive(captured_at + chrono::Duration::seconds(3600), 10, |claim| {
+            assert_eq!(claim.recipient_id, recipient);
+            assert_eq!(claim.delivery_account_id, account);
+            assert_eq!(claim.body, KEEPALIVE_NOTICE);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.sent, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(
+        notices
+            .send_due_keepalive(captured_at + chrono::Duration::seconds(3601), 10, |_| {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap(),
+        Default::default()
+    );
+    let notice: (String, String) =
+        sqlx::query_as("SELECT status, body FROM delivery_notices WHERE recipient_id = ?")
+            .bind(recipient)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(notice.0, "sent");
+    assert_eq!(notice.1, KEEPALIVE_NOTICE);
+    let captured: NaiveDateTime =
+        sqlx::query_scalar("SELECT context_token_captured_at FROM recipient_bindings WHERE id = ?")
+            .bind(binding)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(captured, captured_at.naive_utc());
+}
+
+#[tokio::test]
+async fn poller_stall_triggers_p0_and_recovery_resolves() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-health-stall").await;
+    let account = fixture.add_wechat_account(owner, "health-stall").await;
+    let started = Utc.with_ymd_and_hms(2026, 1, 9, 1, 0, 0).unwrap();
+    let mut health = PollerHealth::new(started, 5 * 60);
+    assert!(
+        health
+            .on_failure(started + chrono::Duration::seconds(299))
+            .is_none()
+    );
+    let stall = health
+        .on_failure(started + chrono::Duration::seconds(300))
+        .expect("5 分钟边界必须触发 P0");
+    let store = WechatHealthStore::new(fixture.pool.clone());
+    store.record(account, stall.clone()).await.unwrap();
+    store.record(account, stall).await.unwrap();
+
+    let row = fixture.account(account).await;
+    assert_eq!(row.poller_state, "stalled");
+    assert_eq!(row.last_error_code.as_deref(), Some("poller_stalled"));
+    let alert =
+        queries::system_alerts::find_by_dedupe_key(&fixture.pool, &poller_alert_key(account))
+            .await
+            .unwrap()
+            .expect("必须写入 poller P0 告警");
+    assert_eq!(alert.severity, "P0");
+    assert_eq!(alert.alert_type, "wechat_poller_stalled");
+    assert_eq!(alert.status, "firing");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM system_alerts WHERE dedupe_key = ?",
+    )
+    .bind(poller_alert_key(account))
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+
+    for update in health.on_success(started + chrono::Duration::seconds(400)) {
+        store.record(account, update).await.unwrap();
+    }
+    let row = fixture.account(account).await;
+    assert_eq!(row.poller_state, "running");
+    assert_eq!(
+        row.last_success_poll_at,
+        Some((started + chrono::Duration::seconds(400)).naive_utc())
+    );
+    let alert =
+        queries::system_alerts::find_by_dedupe_key(&fixture.pool, &poller_alert_key(account))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(alert.status, "resolved");
+    assert!(alert.resolved_at.is_some());
+
+    store
+        .record(
+            account,
+            PollerHealthUpdate::LoginExpired {
+                at: started + chrono::Duration::seconds(500),
+            },
+        )
+        .await
+        .unwrap();
+    let login =
+        queries::system_alerts::find_by_dedupe_key(&fixture.pool, &login_alert_key(account))
+            .await
+            .unwrap()
+            .expect("登录失效必须写入 P0");
+    assert_eq!(login.severity, "P0");
+    assert_eq!(login.status, "firing");
+    let row = fixture.account(account).await;
+    assert_eq!(row.login_state, "login_expired");
+    assert_eq!(row.poller_state, "stopped");
+
+    for update in health.on_success(started + chrono::Duration::seconds(600)) {
+        store.record(account, update).await.unwrap();
+    }
+    let login =
+        queries::system_alerts::find_by_dedupe_key(&fixture.pool, &login_alert_key(account))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(login.status, "resolved");
 }

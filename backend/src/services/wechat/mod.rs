@@ -16,8 +16,10 @@ pub mod account;
 pub mod binding;
 pub mod binding_store;
 pub mod client;
+pub mod health_store;
 pub mod inbound;
 pub mod login;
+pub mod notice_store;
 pub mod pending_store;
 pub mod poller;
 pub mod production;
@@ -43,10 +45,18 @@ pub use client::{
     LoginQrStatus, SendReceipt, UpdatesBatch, UserId, WechatClient, WechatError, WechatErrorKind,
     stable_client_id,
 };
+pub use health_store::{
+    ALERT_TYPE_LOGIN_EXPIRED, ALERT_TYPE_POLLER_STALLED, WechatHealthStore, login_alert_key,
+    poller_alert_key,
+};
 pub use inbound::{InboundError, InboundOutcome, WechatInboundService};
 pub use login::{
     ExistingWechatAccount, LoginCredentials, LoginFailure, LoginMachine, LoginPhase,
     LoginReconcile, reconcile_login,
+};
+pub use notice_store::{
+    KeepaliveClaim, KeepaliveReport, NEAR_EXPIRY_STATUS_ATTACHED, NOTICE_STATUS_PENDING,
+    NoticeError, RecoveryNoticeOutcome, WechatNoticeService,
 };
 pub use pending_store::{
     ClaimedPending, PendingReplayOutcome, PendingReplayReport, PendingReplayRequest,
@@ -61,6 +71,7 @@ pub use runtime::{CancellationToken, PollerAccount, RuntimeReport, WechatRuntime
 pub use token::{
     ContextToken, NoticeLedger, NoticeType, PendingBook, PendingCancelReason, PendingMessage,
     PendingStageOutcome, PendingStatus, RecoveryAction, ReminderChannel, StoredContextToken,
-    TokenError, TokenPolicy, delayed_body, near_expiry_reminder, recovery_confirmation,
+    TokenError, TokenPolicy, delayed_body, near_expiry_reminder, near_expiry_text,
+    recovery_confirmation,
 };
 pub use token_store::{TOKEN_CLEAR_BATCH_SIZE, WechatTokenStore};

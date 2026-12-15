@@ -726,10 +726,21 @@ pub fn near_expiry_reminder(
     now: DateTime<Utc>,
     ledger: &mut NoticeLedger,
 ) -> Option<&'static str> {
-    if !token.is_near_expiry(policy, now) {
+    let reminder = near_expiry_text(token, policy, channel, now)?;
+    if !ledger.should_emit(recipient_id, NoticeType::NearExpiry, token.hash()) {
         return None;
     }
-    if !ledger.should_emit(recipient_id, NoticeType::NearExpiry, token.hash()) {
+    Some(reminder)
+}
+
+/// 按上下文状态与提醒通道选择正文；去重由调用方负责。
+pub fn near_expiry_text(
+    token: &StoredContextToken,
+    policy: TokenPolicy,
+    channel: ReminderChannel,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    if !token.is_near_expiry(policy, now) {
         return None;
     }
     Some(match channel {
