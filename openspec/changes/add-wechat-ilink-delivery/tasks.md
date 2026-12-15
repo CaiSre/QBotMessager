@@ -2,8 +2,8 @@
 
 ## 1. Schema、迁移与基础模型
 
-- [ ] 1.1 新增按日期排序的迁移，创建 `delivery_accounts`、`qq_accounts`、`wechat_ilink_accounts`、`recipients`、`recipient_bindings`、`channel_destinations`、`channel_targets`、`deliveries`、`delivery_legs`、`delivery_leg_targets`、`delivery_notices`、`wechat_pending_outbox`、`recipient_bind_sessions`、`wechat_login_sessions`、`system_alerts`；在空 MySQL 与 MariaDB 上执行全部迁移成功。
-- [ ] 1.2 为 `channels` 增加 `mode`、`primary_provider`、`wechat_pending_ttl_seconds` 与必要索引，保留旧 `bot_profile_id` 为 nullable legacy 字段；验证新旧列并存时应用启动和回滚演练 SQL 均可执行。
+- [x] 1.1 新增按日期排序的迁移，创建 `delivery_accounts`、`qq_accounts`、`wechat_ilink_accounts`、`recipients`、`recipient_bindings`、`channel_destinations`、`channel_targets`、`deliveries`、`delivery_legs`、`delivery_leg_targets`、`delivery_notices`、`wechat_pending_outbox`、`recipient_bind_sessions`、`wechat_login_sessions`、`system_alerts`；在空 MySQL 与 MariaDB 上执行全部迁移成功。
+- [ ] 1.2 为 `channels` 增加 `owner_user_id`、`mode`、`primary_provider`、`wechat_pending_ttl_seconds` 与必要索引，保留旧 `bot_profile_id` 为 nullable legacy 字段；验证新旧列并存时应用启动和回滚演练 SQL 均可执行。
 - [ ] 1.3 编写 legacy 回填：`bot_profiles` 到账号与 QQ 账号、默认 openid 到接收人/绑定/通道目标、默认群到 QQ 群目标、`channels` 到 destination、`push_logs` 到 delivery account；用固定夹具验证数量与唯一约束。
 - [ ] 1.4 增加回填后核对查询与失败即停逻辑，覆盖重复 openid、空默认目标、多通道复用同一 bot、已过期 QQ 绑定会话；在 fixture 上验证不一致会阻止切换。
 - [ ] 1.5 更新 `db/models.rs` 与 `db/queries.rs` 的账号、接收人、绑定、通道目标、delivery/leg/target、notice、pending、login/bind session 行结构；为查询编写单元测试或 SQL 编译检查。
@@ -68,7 +68,7 @@
 
 ## 8. 前端控制台
 
-- [ ] 8.1 更新 `web/lib/types.ts`、`api.ts`、`hooks.ts` 与缓存失效逻辑，加入投递账号、绑定会话、channel 模式、delivery 时间线和 alert 类型；`bun run typecheck` 通过。
+- [x] 8.1 更新 `web/lib/types.ts`、`api.ts`、`hooks.ts` 与缓存失效逻辑，加入投递账号、绑定会话、channel 模式、delivery 时间线和 alert 类型；`bun run typecheck` 通过。
 - [ ] 8.2 将 `/bots` 改为投递中心 Tab，完成投递账号列表、创建 QQ 账号、微信扫码登录和状态展示；验证 `need_verifycode`、过期、重定向、login_expired 的交互。
 - [ ] 8.3 完成接收人列表与 QQ/微信绑定弹窗，复用 QQ 轮询交互并支持微信绑定码轮询、冲突和重绑确认；验证绑定后列表刷新和错误文案。
 - [ ] 8.4 改造 channel 弹窗为单页渐进式表单：模式、主 provider、账号、目标、分侧配置和警告；验证切换模式会清理不兼容选择。
@@ -78,11 +78,11 @@
 
 ## 9. 测试、CI 与发布演练
 
-- [ ] 9.1 增加微信协议 mock 测试工具，不引入新测试依赖；覆盖登录、轮询、发送、错误码、重定向和敏感字段脱敏。
+- [x] 9.1 增加微信协议 mock 测试工具，不引入新测试依赖；覆盖登录、轮询、发送、错误码、重定向和敏感字段脱敏。
 - [ ] 9.2 新增 `delivery_it` 集成测试套件，覆盖 single/failover/parallel、pending/replay、手动重试和 dispatch 恢复；在 MySQL 与 MariaDB 上通过。
 - [ ] 9.3 增加迁移回填与维护模式演练：空库、旧数据夹具、旧 worker 排空旧 `PushJob` 队列、新二进制维护模式启动、回滚恢复；验证数量核对和失败中止。
-- [ ] 9.4 运行后端门禁：`cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`、`cargo test --all-features --no-run`；记录结果。
-- [ ] 9.5 运行前端门禁：`bun run typecheck`、`bun run build`；记录结果。
+- [x] 9.4 运行后端门禁：`cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`、`cargo test --all-features --no-run`；记录结果。
+- [x] 9.5 运行前端门禁：`bun run typecheck`、`bun run build`；记录结果。
 - [ ] 9.6 更新 CI 范围判定、测试数据库初始化与 README/AGENTS 中的套件说明；验证 CI 配置语法和本地命令一致。
 - [ ] 9.7 完成日志/响应泄露扫描：构造 token、context_token、user_id、绑定码并检查 tracing、审计、错误 JSON 和数据库预览；确认无明文。
 - [ ] 9.8 在 staging 使用生产备份完成迁移、维护模式、QQ 回归、微信 mock 回归、冷回滚演练，并记录数据核对与耗时。

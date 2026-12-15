@@ -86,7 +86,7 @@ delivery、leg 与 target 明细 SHALL 默认保留 90 天，并复用推送日�
 
 ### Requirement: 清理判据按数据类型区分
 
-会话 SHALL 删除 `expires_at < cutoff OR revoked_at < cutoff` 的行；邮箱验证码 SHALL 删除 `created_at < cutoff` 的行；发码守卫 SHALL 删除 `updated_at < cutoff` 的行；审计、推送日志、delivery、notice 与 system alert SHALL 删除 `created_at < cutoff` 的行；推送预览与 delivery payload SHALL 只清空正文，不删除记录；待补发 SHALL 只删除已进入终态且超过窗口的记录。
+会话 SHALL 删除 `expires_at < cutoff OR revoked_at < cutoff` 的行；邮箱验证码 SHALL 删除 `created_at < cutoff` 的行；发码守卫 SHALL 删除 `updated_at < cutoff` 的行；审计、推送日志、delivery、notice SHALL 删除 `created_at < cutoff` 的行；system alert SHALL 只删除 `status = resolved` 且 `resolved_at < cutoff` 的行；推送预览与 delivery payload SHALL 只清空正文，不删除记录；待补发 SHALL 只删除已进入终态且超过窗口的记录。
 
 #### Scenario: 撤销的会话
 
