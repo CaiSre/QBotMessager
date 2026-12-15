@@ -21,7 +21,7 @@
 ## 3. 队列、worker 与同步回退
 
 - [x] 3.1 将队列任务改为 `DeliveryLegJob`，携带 delivery/leg/account/target ID 与渲染内容，不携带凭据；用 serde 单元测试验证序列化、旧 age 字段默认值和最大长度。
-- [ ] 3.2 实现按账号分片：QQ 使用 `qq:{host}:{appid}`，微信使用 `wechat_ilink:{ilink_bot_id}`；用单元测试验证稳定落片、空标识和 1..64 分片。
+- [x] 3.2 实现按账号分片：QQ 使用 `qq:{host}:{appid}`，微信使用 `wechat_ilink:{ilink_bot_id}`；用单元测试验证稳定落片、空标识和 1..64 分片。
 - [ ] 3.3 实现 leg 派发与 `dispatch_state` 恢复：首次入队失败或 worker 重启后由 60 秒维护任务重派，使用稳定幂等键；验证重复派发只产生一个任务。
 - [ ] 3.4 实现 target guard 新键、leg 重试只处理未成功 target、数据库查询失败按可重试处理；验证成功 target 不会因重试重复发送。
 - [ ] 3.5 调整同步回退为仅 `all` 模式 `single` 通道，failover/parallel 队列不可用返回 503；用 webhook 集成测试覆盖成功、部分失败、重复投递和双通道 503。
