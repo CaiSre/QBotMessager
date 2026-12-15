@@ -1,0 +1,213 @@
+//! provider 发送结果分类。
+
+use crate::services::qq::{QqError, QqTarget};
+
+/// 执行前发现目标缺少 provider 账号绑定。
+pub const BINDING_MISSING_ERROR_CODE: &str = "binding_missing";
+/// 执行前发现绑定已删除、停用或平台身份变化。
+pub const BINDING_CHANGED_ERROR_CODE: &str = "binding_changed";
+
+/// provider 失败的处置类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderFailureKind {
+    /// 网络错误或 5xx，可重试。
+    Retryable,
+    /// 不可重试的平台错误。
+    Terminal,
+    /// 微信上下文失效，应进入待补发。
+    ContextExpired,
+    /// 微信登录失效，应停止账号 poller 并阻止后续发送。
+    LoginExpired,
+    /// 绑定没有可用上下文，不发起请求并等待用户恢复。
+    ContextMissing,
+}
+
+/// provider 失败明细；错误信息可展示，不包含凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderFailure {
+    /// 平台错误码或内部错误码。
+    pub code: String,
+    /// 平台错误信息。
+    pub message: String,
+    /// 处置类别。
+    pub kind: ProviderFailureKind,
+}
+
+impl ProviderFailure {
+    /// 是否按 leg 重试处理。
+    pub const fn retryable(&self) -> bool {
+        matches!(self.kind, ProviderFailureKind::Retryable)
+    }
+
+    /// 是否应停止当前账号后续发送。
+    pub const fn stops_account(&self) -> bool {
+        matches!(self.kind, ProviderFailureKind::LoginExpired)
+    }
+}
+
+/// 单个 target 的 provider 发送结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderSendOutcome {
+    /// provider 已确认送达。
+    Delivered,
+    /// provider 返回成功但没有消息 ID。
+    DeliveredUnconfirmed,
+    /// 发送失败。
+    Failed(ProviderFailure),
+}
+
+impl ProviderSendOutcome {
+    /// 是否计入送达。
+    pub const fn is_delivered(&self) -> bool {
+        matches!(self, Self::Delivered | Self::DeliveredUnconfirmed)
+    }
+
+    /// 是否允许重试。
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Failed(failure) if failure.retryable())
+    }
+
+    /// 是否应停止当前账号后续发送。
+    pub fn stops_account(&self) -> bool {
+        matches!(self, Self::Failed(failure) if failure.stops_account())
+    }
+
+    /// 不可重试失败。
+    pub fn terminal(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Failed(ProviderFailure {
+            code: code.into(),
+            message: message.into(),
+            kind: ProviderFailureKind::Terminal,
+        })
+    }
+
+    /// 可重试失败。
+    pub fn retryable(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Failed(ProviderFailure {
+            code: code.into(),
+            message: message.into(),
+            kind: ProviderFailureKind::Retryable,
+        })
+    }
+
+    /// 微信上下文失效。
+    pub fn context_expired(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Failed(ProviderFailure {
+            code: code.into(),
+            message: message.into(),
+            kind: ProviderFailureKind::ContextExpired,
+        })
+    }
+
+    /// 微信登录失效。
+    pub fn login_expired(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Failed(ProviderFailure {
+            code: code.into(),
+            message: message.into(),
+            kind: ProviderFailureKind::LoginExpired,
+        })
+    }
+
+    /// 绑定没有上下文。
+    pub fn context_missing(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Failed(ProviderFailure {
+            code: code.into(),
+            message: message.into(),
+            kind: ProviderFailureKind::ContextMissing,
+        })
+    }
+
+    /// 目标创建时没有匹配到 provider 账号绑定。
+    pub fn binding_missing(message: impl Into<String>) -> Self {
+        Self::terminal(BINDING_MISSING_ERROR_CODE, message)
+    }
+
+    /// 目标绑定的平台身份已变化或绑定已失效。
+    pub fn binding_changed(message: impl Into<String>) -> Self {
+        Self::terminal(BINDING_CHANGED_ERROR_CODE, message)
+    }
+}
+
+/// 把 QQ 客户端结果映射为 provider 结果。
+///
+/// `QqClient` 已把 `40054005` 去重码转换为成功，因此这里不重复解释该码。
+pub fn qq_send_outcome(
+    result: Result<serde_json::Value, QqError>,
+    _target: &QqTarget,
+) -> ProviderSendOutcome {
+    match result {
+        Ok(_) => ProviderSendOutcome::Delivered,
+        Err(err) if err.retryable => ProviderSendOutcome::retryable(err.code, err.message),
+        Err(err) => ProviderSendOutcome::terminal(err.code, err.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successful_qq_response_is_delivered() {
+        let outcome = qq_send_outcome(
+            Ok(serde_json::json!({ "id": "message-1" })),
+            &QqTarget::user("user-1"),
+        );
+        assert_eq!(outcome, ProviderSendOutcome::Delivered);
+        assert!(outcome.is_delivered());
+    }
+
+    #[test]
+    fn retryable_and_terminal_qq_errors_keep_classification() {
+        let retryable = qq_send_outcome(
+            Err(QqError::new("40034100", "请求频率受限", true)),
+            &QqTarget::user("user-1"),
+        );
+        assert!(retryable.is_retryable());
+        assert_eq!(
+            retryable,
+            ProviderSendOutcome::retryable("40034100", "请求频率受限")
+        );
+
+        let terminal = qq_send_outcome(
+            Err(QqError::new("invalid_target", "目标非法", false)),
+            &QqTarget::user("user-1"),
+        );
+        assert!(!terminal.is_retryable());
+        assert_eq!(
+            terminal,
+            ProviderSendOutcome::terminal("invalid_target", "目标非法")
+        );
+    }
+
+    #[test]
+    fn wechat_special_failures_are_not_leg_retryable() {
+        assert!(!ProviderSendOutcome::context_expired("-2", "context 已过期").is_retryable());
+        assert!(
+            !ProviderSendOutcome::context_missing("context_missing", "缺少上下文").is_retryable()
+        );
+        let login = ProviderSendOutcome::login_expired("-14", "登录已失效");
+        assert!(login.stops_account());
+        assert!(!login.is_retryable());
+    }
+
+    #[test]
+    fn binding_blocks_use_terminal_error_codes() {
+        for (outcome, code) in [
+            (
+                ProviderSendOutcome::binding_missing("接收人缺少账号绑定"),
+                BINDING_MISSING_ERROR_CODE,
+            ),
+            (
+                ProviderSendOutcome::binding_changed("接收人绑定已失效"),
+                BINDING_CHANGED_ERROR_CODE,
+            ),
+        ] {
+            assert!(!outcome.is_retryable());
+            let ProviderSendOutcome::Failed(failure) = outcome else {
+                panic!("绑定阻断必须是失败结果");
+            };
+            assert_eq!(failure.code, code);
+            assert_eq!(failure.kind, ProviderFailureKind::Terminal);
+        }
+    }
+}
