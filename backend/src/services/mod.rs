@@ -4,6 +4,7 @@
 //! - `throttle`：进程内 QPS/QPM 与登录失败限速；
 //! - `qq` / `mail` / `email_codes` / `users` / `audit` / `push` / `queue`：
 //!   QQ 推送、邮件、账号、审计、任务执行与持久化队列。
+//! - `wechat`：微信 iLink 协议、登录、绑定码、poller 与 context token 生命周期。
 //! - `retention`：按保留策略清理历史数据。
 
 pub mod audit;
@@ -19,6 +20,7 @@ pub mod retention;
 pub mod runtime_settings;
 pub mod throttle;
 pub mod users;
+pub mod wechat;
 
 pub use push::{PushJob, PushOutcome};
 pub use qq::{QqClient, QqError, QqTarget};
