@@ -31,7 +31,7 @@
 
 - [x] 4.1 新增微信 HTTP 客户端与请求头构造，验证普通请求 15 秒、长轮询 45 秒、禁用重定向，以及 API base URL/redirect host 的 HTTPS 与域名白名单。
 - [x] 4.2 实现 `channel_version` 解析、`0x00MMNNPP` 编码、`X-WECHAT-UIN` 和 `bot_agent`；用单元测试覆盖合法版本、前缀 `v`、非法版本和默认回退。
-- [ ] 4.3 实现二维码登录启动/状态轮询/PIN/重定向/过期刷新/`binded_redirect` 状态机；用本地 TCP mock 覆盖 wait、scaned、need_verifycode、confirmed、expired、binded_redirect。
+- [x] 4.3 实现二维码登录启动/状态轮询/PIN/重定向/过期刷新/`binded_redirect` 状态机；用本地 TCP mock 覆盖 wait、scaned、need_verifycode、confirmed、expired、binded_redirect。
 - [ ] 4.4 实现登录成功账号创建/更新：相同 `ilink_bot_id` 原地更新并 stale 旧 token，不同 ID 不覆盖，扫码 owner 变化要求确认；用服务层测试覆盖四种分支。
 - [ ] 4.5 实现 QQ/微信接收人绑定会话、8 位绑定码、SHA-256 入库、600 秒 TTL、5 个未使用上限、5 次失败失效；用单元与 mock 测试验证一次性与并发绑定。
 - [ ] 4.6 实现消息发送请求、稳定 `client_id`、`ret/code/errcode` 归一化、-2/-14、5xx 与未知错误分类；验证无 token 时不会发起请求。
