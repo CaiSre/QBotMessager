@@ -8,6 +8,7 @@
 //! - `poller`：游标、长轮询、消息解析、去重与健康；
 //! - `runtime`：按 `APP_MODE` 管理每账号 poller 生命周期。
 
+pub mod account;
 pub mod binding;
 pub mod client;
 pub mod login;
@@ -19,6 +20,9 @@ pub mod token;
 #[cfg(test)]
 mod test_support;
 
+pub use account::{
+    ConfirmedLoginAccount, LoginAccountOutcome, WechatAccountError, WechatAccountService,
+};
 pub use binding::{
     BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, BindCode, BindingAttempt, BindingError, BindingSession,
     BindingStatus, MAX_BIND_FAILURES, MAX_UNUSED_BIND_CODES, ensure_can_issue,

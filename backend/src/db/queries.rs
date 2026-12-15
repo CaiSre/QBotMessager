@@ -1193,6 +1193,73 @@ pub mod delivery_accounts {
         .await
     }
 
+    /// 在事务中锁定投递账号行。
+    pub async fn find_by_id_for_update<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<DeliveryAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryAccount>(
+            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
+             created_at, updated_at FROM delivery_accounts WHERE id = ? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 新建一个微信 iLink 投递账号主体。
+    pub async fn insert_wechat<'e, E>(
+        executor: E,
+        owner_user_id: i64,
+        name: &str,
+        enabled: bool,
+        now: NaiveDateTime,
+    ) -> Result<i64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "INSERT INTO delivery_accounts \
+             (owner_user_id, name, provider, enabled, created_at, updated_at) \
+             VALUES (?, ?, 'wechat_ilink', ?, ?, ?)",
+        )
+        .bind(owner_user_id)
+        .bind(name)
+        .bind(enabled)
+        .bind(now)
+        .bind(now)
+        .execute(executor)
+        .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    /// 更新微信账号归属并重新启用；名称保持不变。
+    pub async fn update_owner_and_enabled<'e, E>(
+        executor: E,
+        id: i64,
+        owner_user_id: i64,
+        enabled: bool,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_accounts SET owner_user_id = ?, enabled = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(owner_user_id)
+        .bind(enabled)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// 列出某个所有者的全部投递账号。
     pub async fn list_for_owner<'e, E>(
         executor: E,
@@ -1543,6 +1610,26 @@ pub mod wechat_ilink_accounts {
         .await
     }
 
+    /// 在事务中按投递账号锁定微信私有配置。
+    pub async fn find_by_delivery_account_id_for_update<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+    ) -> Result<Option<WechatIlinkAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatIlinkAccount>(
+            "SELECT delivery_account_id, ilink_bot_id, ilink_user_id, bot_token, base_url, \
+             get_updates_buf, poller_state, login_state, last_success_poll_at, \
+             last_error_code, last_error_message, context_token_ttl_seconds, \
+             context_token_remind_before_seconds, created_at, updated_at \
+             FROM wechat_ilink_accounts WHERE delivery_account_id = ? FOR UPDATE",
+        )
+        .bind(delivery_account_id)
+        .fetch_optional(executor)
+        .await
+    }
+
     /// 按机器人标识查询。
     pub async fn find_by_bot_id<'e, E>(
         executor: E,
@@ -1563,6 +1650,26 @@ pub mod wechat_ilink_accounts {
         .await
     }
 
+    /// 在事务中按机器人标识锁定账号私有配置。
+    pub async fn find_by_bot_id_for_update<'e, E>(
+        executor: E,
+        ilink_bot_id: &str,
+    ) -> Result<Option<WechatIlinkAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatIlinkAccount>(
+            "SELECT delivery_account_id, ilink_bot_id, ilink_user_id, bot_token, base_url, \
+             get_updates_buf, poller_state, login_state, last_success_poll_at, \
+             last_error_code, last_error_message, context_token_ttl_seconds, \
+             context_token_remind_before_seconds, created_at, updated_at \
+             FROM wechat_ilink_accounts WHERE ilink_bot_id = ? FOR UPDATE",
+        )
+        .bind(ilink_bot_id)
+        .fetch_optional(executor)
+        .await
+    }
+
     /// 插入微信账号；调用方必须先在事务内检查 `ilink_bot_id` 唯一性。
     pub async fn insert<'e, E>(
         executor: E,
@@ -1574,8 +1681,8 @@ pub mod wechat_ilink_accounts {
         sqlx::query(
             "INSERT INTO wechat_ilink_accounts \
              (delivery_account_id, ilink_bot_id, ilink_user_id, bot_token, base_url, \
-              login_state, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             poller_state, login_state, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'stopped', ?, ?, ?)",
         )
         .bind(account.delivery_account_id)
         .bind(account.ilink_bot_id)
@@ -1605,7 +1712,7 @@ pub mod wechat_ilink_accounts {
     {
         let result = sqlx::query(
             "UPDATE wechat_ilink_accounts SET ilink_user_id = ?, bot_token = ?, base_url = ?, \
-             login_state = ?, last_error_code = NULL, last_error_message = NULL, \
+             poller_state = 'stopped', login_state = ?, last_error_code = NULL, last_error_message = NULL, \
              updated_at = ? WHERE delivery_account_id = ?",
         )
         .bind(ilink_user_id)
@@ -2100,7 +2207,7 @@ pub mod recipient_bindings {
         let result = sqlx::query(
             "UPDATE recipient_bindings SET context_token_stale_at = ?, updated_at = ? \
              WHERE delivery_account_id = ? AND provider = 'wechat_ilink' \
-             AND context_token IS NOT NULL",
+            AND context_token IS NOT NULL AND context_token_stale_at IS NULL",
         )
         .bind(now)
         .bind(now)
