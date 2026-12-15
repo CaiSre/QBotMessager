@@ -18,6 +18,7 @@ pub mod binding_store;
 pub mod client;
 pub mod inbound;
 pub mod login;
+pub mod pending_store;
 pub mod poller;
 pub mod production;
 pub mod runtime;
@@ -46,6 +47,10 @@ pub use inbound::{InboundError, InboundOutcome, WechatInboundService};
 pub use login::{
     ExistingWechatAccount, LoginCredentials, LoginFailure, LoginMachine, LoginPhase,
     LoginReconcile, reconcile_login,
+};
+pub use pending_store::{
+    ClaimedPending, PendingReplayOutcome, PendingReplayReport, PendingReplayRequest,
+    PendingStageResult, PendingStoreError, REPLAY_LEASE_SECONDS, WechatPendingStore,
 };
 pub use poller::{
     InboundText, Poller, PollerBackend, PollerConfig, PollerExit, PollerHealthSnapshot,

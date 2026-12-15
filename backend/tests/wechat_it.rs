@@ -12,7 +12,7 @@ use std::time::Duration as StdDuration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
-use chrono::{NaiveDateTime, Utc};
+use chrono::{FixedOffset, NaiveDateTime, TimeZone, Utc};
 use qbotmessager::crypto::{decrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_USER, STATUS_ACTIVE};
 use qbotmessager::db::queries;
@@ -28,13 +28,17 @@ use qbotmessager::services::wechat::binding_store::{
 use qbotmessager::services::wechat::client::{ApiBase, BotToken, UserId};
 use qbotmessager::services::wechat::inbound::{InboundOutcome, WechatInboundService};
 use qbotmessager::services::wechat::login::LoginCredentials;
+use qbotmessager::services::wechat::pending_store::{
+    PendingReplayOutcome, PendingStageResult, WechatPendingStore,
+};
 use qbotmessager::services::wechat::poller::InboundText;
-use qbotmessager::services::wechat::token::ContextToken;
+use qbotmessager::services::wechat::token::{ContextToken, PendingCancelReason};
 use qbotmessager::services::wechat::token_store::WechatTokenStore;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use tracing_subscriber::fmt::MakeWriter;
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
@@ -144,6 +148,12 @@ struct Fixture {
     prefix: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DeliveryTargetIds {
+    delivery_id: i64,
+    target_id: i64,
+}
+
 impl Fixture {
     async fn new() -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -197,6 +207,133 @@ impl Fixture {
         .last_insert_id() as i64
     }
 
+    async fn add_qq_account(&self, owner_user_id: i64, suffix: &str) -> i64 {
+        let now = Utc::now().naive_utc();
+        sqlx::query(
+            "INSERT INTO delivery_accounts \
+             (owner_user_id, name, provider, enabled, created_at, updated_at) \
+             VALUES (?, ?, 'qq', TRUE, ?, ?)",
+        )
+        .bind(owner_user_id)
+        .bind(format!("{}-{suffix}", self.prefix))
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .expect("创建 QQ 投递账号失败")
+        .last_insert_id() as i64
+    }
+
+    async fn add_delivery(&self, owner_user_id: i64, created_at: NaiveDateTime) -> i64 {
+        sqlx::query(
+            "INSERT INTO deliveries \
+             (owner_user_id, request_id, mode, primary_provider, hook_type, push_source, \
+              source_msgtype, content_text, content_len, status, total_targets, \
+              pending_targets, created_at, updated_at) \
+             VALUES (?, ?, 'single', 'wechat_ilink', 'github', 'test', 'push', 'body', 4, \
+                     'waiting_token', 1, 1, ?, ?)",
+        )
+        .bind(owner_user_id)
+        .bind(format!("req-{}", uuid::Uuid::new_v4().simple()))
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .expect("创建 delivery 失败")
+        .last_insert_id() as i64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_delivery_target(
+        &self,
+        delivery_id: i64,
+        owner_user_id: i64,
+        provider: &str,
+        delivery_account_id: i64,
+        recipient_id: i64,
+        recipient_binding_id: Option<i64>,
+        status: &str,
+        created_at: NaiveDateTime,
+    ) -> DeliveryTargetIds {
+        let delivered = i64::from(matches!(status, "delivered" | "delivered_unconfirmed"));
+        let leg_id = sqlx::query(
+            "INSERT INTO delivery_legs \
+             (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+              dispatch_state, target_count, delivered_targets, pending_targets, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'primary', ?, 'ready', 1, ?, ?, ?, ?)",
+        )
+        .bind(delivery_id)
+        .bind(owner_user_id)
+        .bind(provider)
+        .bind(delivery_account_id)
+        .bind(if delivered == 1 {
+            "succeeded"
+        } else {
+            "pending"
+        })
+        .bind(delivered)
+        .bind(1 - delivered)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .expect("创建 delivery leg 失败")
+        .last_insert_id() as i64;
+        let target_hash = hash_token(&format!(
+            "{}-{}-{}",
+            self.prefix,
+            provider,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let target_id = sqlx::query(
+            "INSERT INTO delivery_leg_targets \
+             (delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, target_kind, \
+              target_hash, target_label, status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'recipient', ?, ?, ?, ?, ?)",
+        )
+        .bind(delivery_id)
+        .bind(leg_id)
+        .bind(recipient_id)
+        .bind(recipient_binding_id)
+        .bind(target_hash)
+        .bind(format!("{provider}-target"))
+        .bind(status)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .expect("创建 delivery target 失败")
+        .last_insert_id() as i64;
+        DeliveryTargetIds {
+            delivery_id,
+            target_id,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_wechat_delivery_target(
+        &self,
+        owner_user_id: i64,
+        delivery_account_id: i64,
+        recipient_id: i64,
+        recipient_binding_id: i64,
+        created_at: NaiveDateTime,
+    ) -> DeliveryTargetIds {
+        let delivery_id = self.add_delivery(owner_user_id, created_at).await;
+        self.add_delivery_target(
+            delivery_id,
+            owner_user_id,
+            "wechat_ilink",
+            delivery_account_id,
+            recipient_id,
+            Some(recipient_binding_id),
+            "pending",
+            created_at,
+        )
+        .await
+    }
+
     async fn add_recipient(&self, owner_user_id: i64) -> i64 {
         self.add_named_recipient(owner_user_id, "recipient").await
     }
@@ -246,6 +383,10 @@ impl Fixture {
         WechatTokenStore::new(self.pool.clone())
     }
 
+    fn pending_store(&self) -> WechatPendingStore {
+        WechatPendingStore::new(self.pool.clone(), Some(self.key.clone()))
+    }
+
     fn credentials(bot_id: &str, token: &str, user_id: &str) -> LoginCredentials {
         LoginCredentials {
             ilink_bot_id: bot_id.to_string(),
@@ -272,6 +413,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn confirmed_login_creates_account_with_encrypted_credentials() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-create").await;
     let bot_id = format!("bot-create-{}", fixture.prefix);
@@ -319,6 +461,7 @@ async fn confirmed_login_creates_account_with_encrypted_credentials() {
 
 #[tokio::test]
 async fn same_bot_updates_in_place_and_stales_old_contexts() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-same").await;
     let bot_id = format!("bot-same-{}", fixture.prefix);
@@ -371,6 +514,7 @@ async fn same_bot_updates_in_place_and_stales_old_contexts() {
 
 #[tokio::test]
 async fn context_token_expiry_clears_cipher_and_recipient_delete_cascades() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-token-clear").await;
     let recipient = fixture.add_recipient(owner).await;
@@ -428,6 +572,7 @@ async fn context_token_expiry_clears_cipher_and_recipient_delete_cascades() {
 
 #[tokio::test]
 async fn different_bot_does_not_overwrite_existing_account() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-different").await;
     let bot_id = format!("bot-original-{}", fixture.prefix);
@@ -469,6 +614,7 @@ async fn different_bot_does_not_overwrite_existing_account() {
 
 #[tokio::test]
 async fn owner_change_requires_confirmation_then_updates() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-before").await;
     let next_owner = fixture.user("owner-after").await;
@@ -530,6 +676,7 @@ async fn owner_change_requires_confirmation_then_updates() {
 
 #[tokio::test]
 async fn poller_cursor_persists_and_login_expiry_stops_account() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-poller-state").await;
     let account = fixture.add_wechat_account(owner, "poller-state").await;
@@ -576,6 +723,7 @@ async fn poller_cursor_persists_and_login_expiry_stops_account() {
 
 #[tokio::test]
 async fn inbound_private_message_binds_then_refreshes_only_with_token() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-inbound-token").await;
     let recipient = fixture.add_recipient(owner).await;
@@ -692,6 +840,7 @@ async fn inbound_private_message_binds_then_refreshes_only_with_token() {
 
 #[tokio::test]
 async fn binding_sessions_store_hashes_and_enforce_unused_quota() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-bind-quota").await;
     let recipient = fixture.add_recipient(owner).await;
@@ -735,6 +884,7 @@ async fn binding_sessions_store_hashes_and_enforce_unused_quota() {
 
 #[tokio::test]
 async fn binding_code_is_one_time_and_concurrent_consumers_bind_once() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-bind-concurrent").await;
     let recipient = fixture.add_recipient(owner).await;
@@ -840,6 +990,7 @@ async fn binding_code_is_one_time_and_concurrent_consumers_bind_once() {
 
 #[tokio::test]
 async fn five_binding_failures_invalidate_the_session() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-bind-fail").await;
     let recipient = fixture.add_recipient(owner).await;
@@ -886,6 +1037,7 @@ async fn five_binding_failures_invalidate_the_session() {
 
 #[tokio::test]
 async fn platform_identity_cannot_bind_two_recipients_on_same_account() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-bind-conflict").await;
     let first_recipient = fixture.add_named_recipient(owner, "first").await;
@@ -944,6 +1096,7 @@ async fn platform_identity_cannot_bind_two_recipients_on_same_account() {
 
 #[tokio::test]
 async fn wechat_binding_requires_context_token() {
+    let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-bind-context").await;
     let recipient = fixture.add_recipient(owner).await;
@@ -969,4 +1122,337 @@ async fn wechat_binding_requires_context_token() {
     let rendered = format!("{error:?} {error}");
     assert!(!rendered.contains(&identity), "{rendered}");
     assert!(!rendered.contains(issued.code.expose()), "{rendered}");
+}
+
+#[tokio::test]
+async fn pending_replays_active_messages_in_original_order_with_time_prefix() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-pending-order").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "pending-order").await;
+    let qq_account = fixture.add_qq_account(owner, "pending-order-qq").await;
+    let binding_id = fixture
+        .add_binding(account, recipient, "context-pending-order")
+        .await;
+    let store = fixture.pending_store();
+    let offset = FixedOffset::east_opt(8 * 3600).unwrap();
+    let first_at = Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).unwrap();
+    let second_at = Utc.with_ymd_and_hms(2026, 1, 1, 1, 1, 0).unwrap();
+    let third_at = Utc.with_ymd_and_hms(2026, 1, 1, 1, 2, 0).unwrap();
+
+    let first = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding_id, first_at.naive_utc())
+        .await;
+    let second = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding_id, second_at.naive_utc())
+        .await;
+    let third = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding_id, third_at.naive_utc())
+        .await;
+
+    fixture
+        .add_delivery_target(
+            second.delivery_id,
+            owner,
+            "qq",
+            qq_account,
+            recipient,
+            None,
+            "delivered",
+            second_at.naive_utc(),
+        )
+        .await;
+
+    assert!(matches!(
+        store
+            .stage_context_expired(
+                first.target_id,
+                "first",
+                first_at + chrono::Duration::seconds(1)
+            )
+            .await
+            .unwrap(),
+        PendingStageResult::Staged { .. }
+    ));
+    assert_eq!(
+        store
+            .stage_context_expired(
+                second.target_id,
+                "second",
+                second_at + chrono::Duration::seconds(1),
+            )
+            .await
+            .unwrap(),
+        PendingStageResult::SupersededByProvider
+    );
+    assert!(matches!(
+        store
+            .stage_context_expired(
+                third.target_id,
+                "third",
+                third_at + chrono::Duration::seconds(1),
+            )
+            .await
+            .unwrap(),
+        PendingStageResult::Staged { .. }
+    ));
+
+    let mut sent = Vec::new();
+    let report = store
+        .replay_for_binding(
+            binding_id,
+            third_at + chrono::Duration::minutes(1),
+            offset,
+            |request| {
+                sent.push((request.delivery_id, request.body));
+                std::future::ready(PendingReplayOutcome::Delivered)
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.delivered, 2);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].0, first.delivery_id);
+    assert_eq!(sent[1].0, third.delivery_id);
+    assert_eq!(
+        sent[0].1,
+        "延迟送达（原始时间：2026-01-01 09:00:00）\nfirst"
+    );
+    assert_eq!(
+        sent[1].1,
+        "延迟送达（原始时间：2026-01-01 09:02:00）\nthird"
+    );
+    let statuses: Vec<(String,)> = sqlx::query_as(
+        "SELECT status FROM wechat_pending_outbox WHERE delivery_id IN (?, ?) ORDER BY delivery_id",
+    )
+    .bind(first.delivery_id)
+    .bind(third.delivery_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses,
+        vec![("delivered".to_string(),), ("delivered".to_string(),)]
+    );
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM wechat_pending_outbox WHERE delivery_id = ?",
+    )
+    .bind(second.delivery_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(superseded, 0);
+}
+
+#[tokio::test]
+async fn pending_is_cancelled_when_other_provider_succeeds_after_staging() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-pending-superseded").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture
+        .add_wechat_account(owner, "pending-superseded")
+        .await;
+    let qq_account = fixture.add_qq_account(owner, "pending-superseded-qq").await;
+    let binding_id = fixture
+        .add_binding(account, recipient, "context-pending-superseded")
+        .await;
+    let store = fixture.pending_store();
+    let now = Utc.with_ymd_and_hms(2026, 1, 2, 1, 0, 0).unwrap();
+    let first = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding_id, now.naive_utc())
+        .await;
+    let second = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding_id, now.naive_utc())
+        .await;
+    let PendingStageResult::Staged { id: first_pending } = store
+        .stage_context_expired(first.target_id, "wait-explicit", now)
+        .await
+        .unwrap()
+    else {
+        panic!("第一条微信目标应先进入待补发");
+    };
+    let PendingStageResult::Staged { id: second_pending } = store
+        .stage_context_expired(second.target_id, "wait-recheck", now)
+        .await
+        .unwrap()
+    else {
+        panic!("第二条微信目标应先进入待补发");
+    };
+
+    for delivery_id in [first.delivery_id, second.delivery_id] {
+        fixture
+            .add_delivery_target(
+                delivery_id,
+                owner,
+                "qq",
+                qq_account,
+                recipient,
+                None,
+                "delivered",
+                now.naive_utc(),
+            )
+            .await;
+    }
+    assert_eq!(
+        store
+            .cancel_after_provider_success(first.delivery_id, recipient, now)
+            .await
+            .unwrap(),
+        1
+    );
+    let mut sent = Vec::new();
+    let report = store
+        .replay_for_binding(
+            binding_id,
+            now + chrono::Duration::seconds(1),
+            FixedOffset::east_opt(8 * 3600).unwrap(),
+            |request| {
+                sent.push(request.pending_id);
+                std::future::ready(PendingReplayOutcome::Delivered)
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(sent.is_empty());
+    assert_eq!(report.delivered, 0);
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, cancel_reason FROM wechat_pending_outbox \
+         WHERE id IN (?, ?) ORDER BY id",
+    )
+    .bind(first_pending)
+    .bind(second_pending)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(_, status, _)| status == "cancelled"));
+    assert!(
+        rows.iter()
+            .all(|(_, _, reason)| reason.as_deref() == Some("superseded_by_provider"))
+    );
+}
+
+#[tokio::test]
+async fn pending_expiry_prevents_replay_and_manual_cancel_releases_claim() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-pending-expire").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "pending-expire").await;
+    let binding_id = fixture
+        .add_binding(account, recipient, "context-pending-expire")
+        .await;
+    let store = fixture.pending_store();
+    let now = Utc.with_ymd_and_hms(2026, 1, 3, 1, 0, 0).unwrap();
+    let target = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding_id, now.naive_utc())
+        .await;
+    let PendingStageResult::Staged { id: pending_id } = store
+        .stage_context_expired(target.target_id, "expired", now)
+        .await
+        .unwrap()
+    else {
+        panic!("微信目标应先进入待补发");
+    };
+    sqlx::query("UPDATE wechat_pending_outbox SET expires_at = ? WHERE id = ?")
+        .bind((now - chrono::Duration::seconds(1)).naive_utc())
+        .bind(pending_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let mut sent = Vec::new();
+    let report = store
+        .replay_for_binding(
+            binding_id,
+            now,
+            FixedOffset::east_opt(8 * 3600).unwrap(),
+            |request| {
+                sent.push(request.pending_id);
+                std::future::ready(PendingReplayOutcome::Delivered)
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sent.is_empty());
+    assert_eq!(report, Default::default());
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM wechat_pending_outbox WHERE id = ?")
+            .bind(pending_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "expired");
+
+    let target = fixture
+        .add_wechat_delivery_target(
+            owner,
+            account,
+            recipient,
+            binding_id,
+            (now + chrono::Duration::minutes(1)).naive_utc(),
+        )
+        .await;
+    let PendingStageResult::Staged { id: pending_id } = store
+        .stage_context_expired(
+            target.target_id,
+            "manual-cancel",
+            now + chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("第二条微信目标应进入待补发");
+    };
+    assert_eq!(
+        store
+            .cancel(
+                pending_id,
+                PendingCancelReason::Manual,
+                now + chrono::Duration::minutes(2),
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .claim_next_for_binding(binding_id, now + chrono::Duration::minutes(3))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn pending_claim_is_atomic_for_one_binding() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-pending-claim").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "pending-claim").await;
+    let binding_id = fixture
+        .add_binding(account, recipient, "context-pending-claim")
+        .await;
+    let now = Utc.with_ymd_and_hms(2026, 1, 4, 1, 0, 0).unwrap();
+    let target = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding_id, now.naive_utc())
+        .await;
+    let first = fixture.pending_store();
+    let second = fixture.pending_store();
+    first
+        .stage_context_expired(target.target_id, "atomic", now)
+        .await
+        .unwrap();
+
+    let (left, right) = tokio::join!(
+        first.claim_next_for_binding(binding_id, now),
+        second.claim_next_for_binding(binding_id, now)
+    );
+    let claimed = [left.unwrap(), right.unwrap()];
+    assert_eq!(claimed.iter().filter(|row| row.is_some()).count(), 1);
 }

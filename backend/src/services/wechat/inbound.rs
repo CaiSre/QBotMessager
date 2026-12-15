@@ -37,6 +37,16 @@ pub enum InboundOutcome {
     },
 }
 
+impl InboundOutcome {
+    /// 本次刷新上下文或新建绑定的接收人绑定；幂等重放不触发消息恢复。
+    pub fn refreshed_binding_id(self) -> Option<i64> {
+        match self {
+            Self::TokenRefreshed { binding_id } | Self::Bound { binding_id } => Some(binding_id),
+            Self::AlreadyBound { .. } | Self::Ignored => None,
+        }
+    }
+}
+
 /// 入站持久化错误。
 #[derive(Debug, Error)]
 pub enum InboundError {

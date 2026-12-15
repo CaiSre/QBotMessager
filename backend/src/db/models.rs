@@ -587,6 +587,25 @@ pub struct WechatPendingOutbox {
     pub updated_at: NaiveDateTime,
 }
 
+/// `context_expired` 暂存待补发所需的投递快照。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WechatPendingStageContext {
+    /// 所属 delivery。
+    pub delivery_id: i64,
+    /// 所属 leg。
+    pub delivery_leg_id: i64,
+    /// 通道（删除后置空）。
+    pub channel_id: Option<i64>,
+    /// 逻辑接收人。
+    pub recipient_id: Option<i64>,
+    /// 微信绑定。
+    pub recipient_binding_id: Option<i64>,
+    /// 原始消息时间，取 delivery 创建时间。
+    pub original_created_at: NaiveDateTime,
+    /// 通道配置的待补发窗口（秒）。
+    pub pending_ttl_seconds: i32,
+}
+
 /// QQ/微信接收人一次性绑定会话；只保存绑定码哈希。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RecipientBindSession {

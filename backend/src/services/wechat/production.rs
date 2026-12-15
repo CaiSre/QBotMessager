@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use sqlx::MySqlPool;
 use tokio::task::JoinHandle;
 
@@ -14,10 +14,13 @@ use crate::crypto::{decrypt_secret, hash_token};
 use crate::db::models::WechatIlinkAccount;
 use crate::db::queries;
 use crate::services::wechat::client::{
-    ApiBase, BotCredentials, BotToken, ClientSettings, UpdatesBatch, WechatClient, WechatError,
-    WechatErrorKind,
+    ApiBase, BotCredentials, BotToken, ClientSettings, SendReceipt, UpdatesBatch, UserId,
+    WechatClient, WechatError, WechatErrorKind, stable_client_id,
 };
 use crate::services::wechat::inbound::WechatInboundService;
+use crate::services::wechat::pending_store::{
+    PendingReplayOutcome, PendingReplayRequest, WechatPendingStore,
+};
 use crate::services::wechat::poller::{
     InboundText, Poller, PollerBackend, PollerConfig, PollerHealthUpdate, PollerStatus,
 };
@@ -157,6 +160,8 @@ async fn run_account(
         client,
         credentials: BotCredentials { token, api_base },
         inbound: WechatInboundService::new(state.pool.clone(), secret_key.map(str::to_string)),
+        pending: WechatPendingStore::new(state.pool.clone(), secret_key.map(str::to_string)),
+        secret_key: secret_key.map(str::to_string),
     };
     let poller = Poller::new(
         account.id,
@@ -190,6 +195,8 @@ struct ProductionBackend {
     client: WechatClient,
     credentials: BotCredentials,
     inbound: WechatInboundService,
+    pending: WechatPendingStore,
+    secret_key: Option<String>,
 }
 
 impl PollerBackend for ProductionBackend {
@@ -226,11 +233,81 @@ impl PollerBackend for ProductionBackend {
 
 impl ProductionBackend {
     async fn persist_inbound(&self, text: &InboundText) -> Result<(), WechatError> {
-        self.inbound
+        let outcome = self
+            .inbound
             .handle(self.account_id, text, Utc::now())
             .await
-            .map(|_| ())
-            .map_err(|_| storage_error())
+            .map_err(|_| storage_error())?;
+        if let Some(binding_id) = outcome.refreshed_binding_id() {
+            self.replay_pending(binding_id, Utc::now()).await;
+        }
+        Ok(())
+    }
+
+    async fn replay_pending(&self, binding_id: i64, now: DateTime<Utc>) {
+        let binding = match queries::recipient_bindings::find_by_id(&self.pool, binding_id).await {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(error = %error, binding_id, "读取微信绑定失败，跳过待补发");
+                return;
+            }
+        };
+        if binding.provider != "wechat_ilink"
+            || binding.context_token_stale_at.is_some()
+            || binding.context_token.is_none()
+        {
+            return;
+        }
+        let to_user = match decrypt_secret(&binding.platform_user_id, self.secret_key.as_deref())
+            .and_then(|value| {
+                UserId::new(value).map_err(|_| crate::crypto::CryptoError::DecryptFailed)
+            }) {
+            Ok(user) => user,
+            Err(error) => {
+                tracing::warn!(error = %error, binding_id, "微信平台用户 ID 无法解密，跳过待补发");
+                return;
+            }
+        };
+        let context_token = match decrypt_secret(
+            binding.context_token.as_deref().unwrap_or_default(),
+            self.secret_key.as_deref(),
+        ) {
+            Ok(token) if !token.trim().is_empty() => token,
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(error = %error, binding_id, "微信 context_token 无法解密，跳过待补发");
+                return;
+            }
+        };
+        let client = &self.client;
+        let credentials = &self.credentials;
+        let timezone = *Local::now().offset();
+        let result = self
+            .pending
+            .replay_for_binding(binding_id, now, timezone, |request| {
+                let to_user = to_user.clone();
+                let context_token = context_token.clone();
+                async move {
+                    send_pending_text(client, credentials, &to_user, &context_token, &request).await
+                }
+            })
+            .await;
+        match result {
+            Ok(report) if report.delivered > 0 || report.unconfirmed > 0 || report.failed > 0 => {
+                tracing::info!(
+                    binding_id,
+                    delivered = report.delivered,
+                    unconfirmed = report.unconfirmed,
+                    failed = report.failed,
+                    "微信待补发恢复完成"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, binding_id, "微信待补发恢复失败");
+            }
+        }
     }
 
     async fn persist_health(&self, update: PollerHealthUpdate) -> Result<(), WechatError> {
@@ -306,6 +383,33 @@ impl ProductionBackend {
     }
 }
 
+async fn send_pending_text(
+    client: &WechatClient,
+    credentials: &BotCredentials,
+    to_user: &UserId,
+    context_token: &str,
+    request: &PendingReplayRequest,
+) -> PendingReplayOutcome {
+    let client_id = stable_client_id(
+        &request.delivery_id.to_string(),
+        &request.delivery_leg_target_id.to_string(),
+    );
+    match client
+        .send_text(
+            credentials,
+            to_user,
+            Some(context_token),
+            &client_id,
+            &request.body,
+        )
+        .await
+    {
+        Ok(SendReceipt::Delivered { .. }) => PendingReplayOutcome::Delivered,
+        Ok(SendReceipt::DeliveredUnconfirmed) => PendingReplayOutcome::DeliveredUnconfirmed,
+        Err(_) => PendingReplayOutcome::Failed,
+    }
+}
+
 fn storage_error() -> WechatError {
     WechatError {
         kind: WechatErrorKind::Server,
@@ -313,5 +417,74 @@ fn storage_error() -> WechatError {
         retryable: true,
         http_status: None,
         message: "微信入站消息持久化失败".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::http;
+    use crate::services::wechat::test_support::MockWechat;
+    use serde_json::json;
+
+    fn test_client() -> WechatClient {
+        WechatClient::new(
+            http::client().unwrap(),
+            http::wechat_long_poll_client().unwrap(),
+            ClientSettings::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn pending_send_uses_stable_client_id_and_maps_receipts() {
+        let (logs, _guard) = crate::services::wechat::test_support::capture_logs();
+        let mock = MockWechat::start().await;
+        mock.push_send(json!({"ret": 0, "message_id": "message-1"}));
+        mock.push_send(json!({"ret": 0}));
+        mock.push_send(json!({"ret": -2}));
+        let client = test_client();
+        let credentials = BotCredentials {
+            token: BotToken::new("secret-bot-token").unwrap(),
+            api_base: mock.api_base().clone(),
+        };
+        let to_user = UserId::new("target-user").unwrap();
+        let request = PendingReplayRequest {
+            pending_id: 7,
+            delivery_id: 11,
+            delivery_leg_target_id: 13,
+            body: "延迟送达（原始时间：2026-01-01 09:00:00）\n正文".to_string(),
+        };
+
+        assert_eq!(
+            send_pending_text(&client, &credentials, &to_user, "context-value", &request).await,
+            PendingReplayOutcome::Delivered
+        );
+        assert_eq!(
+            send_pending_text(&client, &credentials, &to_user, "context-value", &request).await,
+            PendingReplayOutcome::DeliveredUnconfirmed
+        );
+        assert_eq!(
+            send_pending_text(&client, &credentials, &to_user, "context-value", &request).await,
+            PendingReplayOutcome::Failed
+        );
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3);
+        let expected_client_id = stable_client_id("11", "13");
+        for request in requests {
+            assert_eq!(request.path, "/ilink/bot/sendmessage");
+            assert_eq!(request.body["msg"]["to_user_id"], "target-user");
+            assert_eq!(request.body["msg"]["context_token"], "context-value");
+            assert_eq!(request.body["msg"]["client_id"], expected_client_id);
+            assert_eq!(
+                request.body["msg"]["item_list"][0]["text_item"]["text"],
+                "延迟送达（原始时间：2026-01-01 09:00:00）\n正文"
+            );
+        }
+        let captured = logs.text();
+        for secret in ["secret-bot-token", "context-value", "target-user", "正文"] {
+            assert!(!captured.contains(secret), "{captured}");
+        }
+        mock.shutdown().await;
     }
 }

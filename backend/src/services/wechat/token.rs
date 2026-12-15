@@ -274,9 +274,11 @@ pub fn capture_inbound_token(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingStatus {
     /// 仍在等待用户刷新上下文。
-    Active,
-    /// 已补发。
-    Replayed,
+    Pending,
+    /// 已被恢复任务原子领取，正在补发。
+    Replaying,
+    /// 已补发成功。
+    Delivered,
     /// 已过期。
     Expired,
     /// 已取消。
@@ -287,10 +289,23 @@ impl PendingStatus {
     /// 状态写入数据库时使用的稳定字符串。
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Active => "active",
-            Self::Replayed => "replayed",
+            Self::Pending => "pending",
+            Self::Replaying => "replaying",
+            Self::Delivered => "delivered",
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// 从数据库状态恢复。
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "replaying" => Some(Self::Replaying),
+            "delivered" => Some(Self::Delivered),
+            "expired" => Some(Self::Expired),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
         }
     }
 }
@@ -316,6 +331,17 @@ impl PendingCancelReason {
             Self::BindingRemoved => "binding_removed",
             Self::DeliveryUnavailable => "delivery_unavailable",
             Self::Manual => "manual",
+        }
+    }
+
+    /// 从数据库取消原因恢复。
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "superseded_by_provider" => Some(Self::SupersededByProvider),
+            "binding_removed" => Some(Self::BindingRemoved),
+            "delivery_unavailable" => Some(Self::DeliveryUnavailable),
+            "manual" => Some(Self::Manual),
+            _ => None,
         }
     }
 }
@@ -374,7 +400,7 @@ impl PendingMessage {
             body_cipher,
             original_created_at,
             expires_at: now + Duration::seconds(pending_ttl_seconds),
-            status: PendingStatus::Active,
+            status: PendingStatus::Pending,
             cancel_reason: None,
             updated_at: now,
         })
@@ -417,12 +443,12 @@ impl PendingMessage {
 
     /// 是否仍在待补发窗口内。
     pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
-        self.status == PendingStatus::Active && now < self.expires_at
+        self.status == PendingStatus::Pending && now < self.expires_at
     }
 
     /// 标记过期。
     pub fn expire_if_due(&mut self, now: DateTime<Utc>) -> bool {
-        if self.status == PendingStatus::Active && now >= self.expires_at {
+        if self.status == PendingStatus::Pending && now >= self.expires_at {
             self.status = PendingStatus::Expired;
             self.updated_at = now;
             return true;
@@ -432,7 +458,7 @@ impl PendingMessage {
 
     /// 取消一条活跃记录。
     pub fn cancel(&mut self, reason: PendingCancelReason, now: DateTime<Utc>) -> bool {
-        if self.status != PendingStatus::Active {
+        if self.status != PendingStatus::Pending {
             return false;
         }
         self.status = PendingStatus::Cancelled;
@@ -442,11 +468,14 @@ impl PendingMessage {
     }
 
     /// 标记补发成功。
-    pub fn mark_replayed(&mut self, now: DateTime<Utc>) -> bool {
-        if self.status != PendingStatus::Active {
+    pub fn mark_delivered(&mut self, now: DateTime<Utc>) -> bool {
+        if !matches!(
+            self.status,
+            PendingStatus::Pending | PendingStatus::Replaying
+        ) {
             return false;
         }
-        self.status = PendingStatus::Replayed;
+        self.status = PendingStatus::Delivered;
         self.updated_at = now;
         true
     }
@@ -516,7 +545,7 @@ impl PendingBook {
         for message in self.messages.values_mut() {
             if message.delivery_id == delivery_id
                 && message.recipient_id == recipient_id
-                && message.status == PendingStatus::Active
+                && message.status == PendingStatus::Pending
                 && message.cancel(PendingCancelReason::SupersededByProvider, now)
             {
                 cancelled += 1;
@@ -547,7 +576,7 @@ impl PendingBook {
             .messages
             .values()
             .filter(|message| {
-                message.recipient_id == recipient_id && message.status == PendingStatus::Active
+                message.recipient_id == recipient_id && message.status == PendingStatus::Pending
             })
             .cloned()
             .collect();
@@ -556,10 +585,10 @@ impl PendingBook {
     }
 
     /// 发送成功后标记该 pending 已补发。
-    pub fn mark_replayed(&mut self, id: i64, now: DateTime<Utc>) -> bool {
+    pub fn mark_delivered(&mut self, id: i64, now: DateTime<Utc>) -> bool {
         self.messages
             .get_mut(&id)
-            .is_some_and(|message| message.mark_replayed(now))
+            .is_some_and(|message| message.mark_delivered(now))
     }
 
     /// 获取一条记录，供测试与状态查询。
@@ -581,7 +610,7 @@ impl PendingBook {
 /// token 恢复后的动作：先补发 pending，否则发一次恢复确认。
 #[derive(Debug, Clone)]
 pub enum RecoveryAction {
-    /// 按顺序补发这些记录；发送成功后再标记 `Replayed`。
+    /// 按顺序补发这些记录；发送成功后再标记 `Delivered`。
     Replay(Vec<PendingMessage>),
     /// 没有待补发消息，发送恢复确认。
     Confirm,
@@ -910,7 +939,7 @@ mod tests {
             PendingCancelReason::SupersededByProvider.as_str(),
             "superseded_by_provider"
         );
-        assert_eq!(PendingStatus::Active.as_str(), "active");
+        assert_eq!(PendingStatus::Pending.as_str(), "pending");
     }
 
     #[test]
@@ -948,8 +977,8 @@ mod tests {
             delayed_body(messages[0].original_created_at, offset, "正文"),
             "延迟送达（原始时间：1970-01-01 08:01:40）\n正文"
         );
-        assert!(book.mark_replayed(1, at(1_002)));
-        assert!(!book.mark_replayed(1, at(1_003)));
+        assert!(book.mark_delivered(1, at(1_002)));
+        assert!(!book.mark_delivered(1, at(1_003)));
     }
 
     #[test]
