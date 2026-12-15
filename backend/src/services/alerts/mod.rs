@@ -6,6 +6,7 @@
 
 pub mod criteria;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 
@@ -129,6 +130,17 @@ pub struct NotificationReport {
     pub sent: usize,
     /// 发送失败数。
     pub failed: usize,
+}
+
+/// 一次告警同步的汇总。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AlertSyncReport {
+    /// 新触发数量。
+    pub raised: usize,
+    /// 自动恢复数量。
+    pub resolved: usize,
+    /// 邮件发送成功数量。
+    pub emails_sent: usize,
 }
 
 /// 计算本次状态转换是否需要邮件。
@@ -311,6 +323,42 @@ where
         }
     }
     report
+}
+
+/// 同步一组当前活跃判据：写入 firing、恢复缺失项，并按策略发送邮件。
+pub async fn sync_alerts<F, Fut>(
+    pool: &MySqlPool,
+    signals: Vec<AlertSignal>,
+    now: NaiveDateTime,
+    mut send: F,
+) -> Result<AlertSyncReport, AppError>
+where
+    F: FnMut(String, String, String) -> Fut,
+    Fut: Future<Output = Result<(), MailError>>,
+{
+    let desired = signals
+        .iter()
+        .map(|signal| signal.dedupe_key.as_str())
+        .collect::<HashSet<_>>();
+    let mut report = AlertSyncReport::default();
+    for signal in &signals {
+        let outcome = record_firing(pool, signal, now).await?;
+        if outcome.transition == AlertTransition::Firing {
+            report.raised += 1;
+        }
+        report.emails_sent += notify_alert(pool, &outcome, now, &mut send).await?.sent;
+    }
+
+    for alert in system_alerts::list_firing(pool).await? {
+        if !criteria::is_managed(&alert.alert_type) || desired.contains(alert.dedupe_key.as_str()) {
+            continue;
+        }
+        if let Some(outcome) = record_recovery(pool, &alert.dedupe_key, now).await? {
+            report.resolved += 1;
+            report.emails_sent += notify_alert(pool, &outcome, now, &mut send).await?.sent;
+        }
+    }
+    Ok(report)
 }
 
 /// 生成带状态与时间的邮件主题/正文。

@@ -277,7 +277,7 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
 }
 
 #[tokio::test]
-async fn cleanup_covers_delivery_alerts_sessions_and_stale_tokens() {
+async fn cleanup_covers_deliveries_and_system_alerts_sessions_and_stale_tokens() {
     let _guard = CLEANUP_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();

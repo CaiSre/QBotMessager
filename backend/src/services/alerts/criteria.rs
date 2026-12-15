@@ -4,8 +4,10 @@
 
 use chrono::{Duration, NaiveDateTime};
 use serde_json::json;
+use sqlx::{MySqlPool, QueryBuilder};
 
 use super::{AlertSignal, Severity, ratio_detail};
+use crate::error::AppError;
 
 /// poller 连续无成功轮询的 P0 阈值。
 pub const POLLER_STALL_SECONDS: i64 = 5 * 60;
@@ -21,6 +23,8 @@ pub const FALLBACK_RATE_PERCENT: f64 = 50.0;
 pub const UNCONFIRMED_MIN_SAMPLES: i64 = 20;
 /// 微信未确认比例阈值（百分比）。
 pub const UNCONFIRMED_PERCENT: f64 = 10.0;
+/// worker 心跳新鲜窗口。
+pub const WORKER_HEARTBEAT_FRESH_SECONDS: i64 = 60;
 
 /// 微信登录失效。
 pub const TYPE_LOGIN_EXPIRED: &str = "wechat_login_expired";
@@ -53,6 +57,205 @@ const MANAGED_TYPES: &[&str] = &[
 /// 是否为本模块自动维护的告警类型。
 pub fn is_managed(alert_type: &str) -> bool {
     MANAGED_TYPES.contains(&alert_type)
+}
+
+/// 单个微信账号的健康输入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WechatAccountHealth {
+    /// 投递账号 ID。
+    pub account_id: i64,
+    /// 是否已返回 `-14`。
+    pub login_expired: bool,
+    /// 是否仍在正常轮询状态。
+    pub polling: bool,
+    /// 最近成功轮询时间。
+    pub last_success_at: Option<NaiveDateTime>,
+    /// 账号创建时间；从未成功时作为 stall 起点。
+    pub created_at: NaiveDateTime,
+}
+
+/// 一次告警评估所需的聚合快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertSnapshot {
+    /// 数据库健康检查结果。
+    pub database_ok: bool,
+    /// 期望存在的 worker 数。
+    pub expected_workers: usize,
+    /// 心跳仍在新鲜窗口内的 worker 数。
+    pub alive_workers: usize,
+    /// 微信账号健康。
+    pub wechat_accounts: Vec<WechatAccountHealth>,
+    /// 最老活跃待补发时间。
+    pub oldest_pending_at: Option<NaiveDateTime>,
+    /// 15 分钟窗口内终结的 delivery 数。
+    pub terminal_deliveries: i64,
+    /// 15 分钟窗口内未完全成功的 delivery 数。
+    pub failed_deliveries: i64,
+    /// 15 分钟窗口内实际使用 fallback 的 delivery 数。
+    pub fallback_deliveries: i64,
+    /// 15 分钟窗口内终结的微信 target 数。
+    pub wechat_terminal_targets: i64,
+    /// 15 分钟窗口内终结的微信未确认送达 target 数。
+    pub wechat_unconfirmed_targets: i64,
+}
+
+impl Default for AlertSnapshot {
+    fn default() -> Self {
+        Self {
+            database_ok: true,
+            expected_workers: 0,
+            alive_workers: 0,
+            wechat_accounts: Vec::new(),
+            oldest_pending_at: None,
+            terminal_deliveries: 0,
+            failed_deliveries: 0,
+            fallback_deliveries: 0,
+            wechat_terminal_targets: 0,
+            wechat_unconfirmed_targets: 0,
+        }
+    }
+}
+
+/// 用固定快照生成全部 P0/P1 告警。
+pub fn evaluate_snapshot(snapshot: &AlertSnapshot, now: NaiveDateTime) -> Vec<AlertSignal> {
+    let mut signals = Vec::new();
+    for account in &snapshot.wechat_accounts {
+        if account.login_expired {
+            signals.push(login_expired(account.account_id));
+        } else if account.polling
+            && let Some(signal) = poller_stalled(
+                account.account_id,
+                account.last_success_at,
+                account.created_at,
+                now,
+            )
+        {
+            signals.push(signal);
+        }
+    }
+    signals.extend(readyz_failed(snapshot.database_ok));
+    signals.extend(worker_heartbeat_missing(
+        snapshot.expected_workers,
+        snapshot.alive_workers,
+    ));
+    signals.extend(pending_backlog(snapshot.oldest_pending_at, now));
+    signals.extend(delivery_failure_rate(
+        snapshot.failed_deliveries,
+        snapshot.terminal_deliveries,
+    ));
+    signals.extend(fallback_rate(
+        snapshot.fallback_deliveries,
+        snapshot.terminal_deliveries,
+    ));
+    signals.extend(unconfirmed_ratio(
+        snapshot.wechat_terminal_targets,
+        snapshot.wechat_unconfirmed_targets,
+    ));
+    signals.sort_by(|left, right| left.dedupe_key.cmp(&right.dedupe_key));
+    signals
+}
+
+/// 从数据库读取固定窗口聚合；数据库正常返回时 `database_ok` 为 true。
+pub async fn collect_snapshot(
+    pool: &MySqlPool,
+    expected_workers: &[String],
+    now: NaiveDateTime,
+) -> Result<AlertSnapshot, AppError> {
+    let accounts = sqlx::query_as::<_, (i64, String, Option<NaiveDateTime>, NaiveDateTime)>(
+        "SELECT w.delivery_account_id, w.login_state, w.last_success_poll_at, w.created_at \
+         FROM wechat_ilink_accounts w \
+         JOIN delivery_accounts a ON a.id = w.delivery_account_id \
+         WHERE a.enabled = TRUE AND w.login_state IN ('active', 'login_expired')",
+    )
+    .fetch_all(pool)
+    .await?;
+    let wechat_accounts = accounts
+        .into_iter()
+        .map(
+            |(account_id, login_state, last_success_at, created_at)| WechatAccountHealth {
+                account_id,
+                login_expired: login_state == "login_expired",
+                polling: login_state == "active",
+                last_success_at,
+                created_at,
+            },
+        )
+        .collect();
+
+    let alive_workers = if expected_workers.is_empty() {
+        0
+    } else {
+        let mut query = QueryBuilder::<sqlx::MySql>::new(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM workers WHERE id IN (",
+        );
+        {
+            let mut separated = query.separated(", ");
+            for name in expected_workers {
+                separated.push_bind(name.as_str());
+            }
+        }
+        query
+            .push(") AND last_seen >= ")
+            .push_bind(now - Duration::seconds(WORKER_HEARTBEAT_FRESH_SECONDS));
+        query.build_query_scalar::<i64>().fetch_one(pool).await?
+    };
+
+    let oldest_pending_at = sqlx::query_scalar(
+        "SELECT MIN(original_created_at) FROM wechat_pending_outbox \
+         WHERE status NOT IN ('replayed', 'delivered', 'expired', 'cancelled')",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let window_start = now - Duration::seconds(METRIC_WINDOW_SECONDS);
+    let (terminal_deliveries, failed_deliveries) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT CAST(COUNT(*) AS SIGNED), \
+                CAST(COALESCE(SUM(CASE WHEN status IN ('failed', 'partial', 'expired') \
+                                      THEN 1 ELSE 0 END), 0) AS SIGNED) \
+         FROM deliveries \
+         WHERE completed_at >= ? \
+           AND status IN ('delivered', 'partial', 'failed', 'expired')",
+    )
+    .bind(window_start)
+    .fetch_one(pool)
+    .await?;
+    let fallback_deliveries = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries d \
+         WHERE d.completed_at >= ? \
+           AND d.status IN ('delivered', 'partial', 'failed', 'expired') \
+           AND EXISTS (SELECT 1 FROM delivery_legs l \
+                       WHERE l.delivery_id = d.id AND l.leg_role = 'fallback' \
+                         AND l.status <> 'not_needed')",
+    )
+    .bind(window_start)
+    .fetch_one(pool)
+    .await?;
+    let (wechat_terminal_targets, wechat_unconfirmed_targets) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT CAST(COUNT(*) AS SIGNED), \
+                    CAST(COALESCE(SUM(CASE WHEN t.status = 'delivered_unconfirmed' \
+                                          THEN 1 ELSE 0 END), 0) AS SIGNED) \
+             FROM delivery_leg_targets t \
+             JOIN delivery_legs l ON l.id = t.delivery_leg_id \
+             WHERE l.provider = 'wechat_ilink' AND t.completed_at >= ? \
+               AND t.status IN ('delivered', 'delivered_unconfirmed', 'failed', \
+                                'cancelled', 'expired')",
+    )
+    .bind(window_start)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(AlertSnapshot {
+        database_ok: true,
+        expected_workers: expected_workers.len(),
+        alive_workers: usize::try_from(alive_workers).unwrap_or(0),
+        wechat_accounts,
+        oldest_pending_at,
+        terminal_deliveries,
+        failed_deliveries,
+        fallback_deliveries,
+        wechat_terminal_targets,
+        wechat_unconfirmed_targets,
+    })
 }
 
 /// 微信账号登录失效，P0。
@@ -296,5 +499,70 @@ mod tests {
             assert!(is_managed(&signal.alert_type), "{}", signal.alert_type);
         }
         assert!(!is_managed("manual_alert"));
+    }
+
+    #[test]
+    fn snapshot_evaluation_combines_all_fixed_windows() {
+        let now = at(10, 30);
+        let account = WechatAccountHealth {
+            account_id: 9,
+            login_expired: false,
+            polling: true,
+            last_success_at: Some(at(10, 26)),
+            created_at: at(9, 0),
+        };
+        let mut snapshot = AlertSnapshot {
+            expected_workers: 1,
+            alive_workers: 1,
+            wechat_accounts: vec![account.clone()],
+            oldest_pending_at: Some(at(10, 0)),
+            terminal_deliveries: 100,
+            failed_deliveries: 20,
+            fallback_deliveries: 50,
+            wechat_terminal_targets: 20,
+            wechat_unconfirmed_targets: 2,
+            ..AlertSnapshot::default()
+        };
+        assert!(evaluate_snapshot(&snapshot, now).is_empty());
+
+        snapshot.oldest_pending_at = Some(at(9, 59));
+        snapshot.failed_deliveries = 21;
+        snapshot.fallback_deliveries = 51;
+        snapshot.wechat_unconfirmed_targets = 3;
+        let signals = evaluate_snapshot(&snapshot, now);
+        let types = signals
+            .iter()
+            .map(|signal| signal.alert_type.as_str())
+            .collect::<Vec<_>>();
+        assert!(types.contains(&TYPE_PENDING_BACKLOG));
+        assert!(types.contains(&TYPE_DELIVERY_FAILURE_RATE));
+        assert!(types.contains(&TYPE_FALLBACK_RATE));
+        assert!(types.contains(&TYPE_UNCONFIRMED_RATIO));
+
+        snapshot.wechat_accounts = vec![
+            WechatAccountHealth {
+                last_success_at: Some(at(10, 25)),
+                ..account.clone()
+            },
+            WechatAccountHealth {
+                account_id: 10,
+                login_expired: true,
+                polling: false,
+                last_success_at: None,
+                created_at: at(9, 0),
+            },
+        ];
+        snapshot.database_ok = false;
+        snapshot.expected_workers = 2;
+        snapshot.alive_workers = 1;
+        let signals = evaluate_snapshot(&snapshot, now);
+        let types = signals
+            .iter()
+            .map(|signal| signal.alert_type.as_str())
+            .collect::<Vec<_>>();
+        assert!(types.contains(&TYPE_POLLER_STALLED));
+        assert!(types.contains(&TYPE_LOGIN_EXPIRED));
+        assert!(types.contains(&TYPE_READYZ_FAILED));
+        assert!(types.contains(&TYPE_WORKER_HEARTBEAT_MISSING));
     }
 }

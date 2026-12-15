@@ -20,17 +20,21 @@ use apalis::prelude::{
     BackendExt, Data, Strategy, Task, WorkerBuilder, WorkerBuilderExt, WorkerContext,
 };
 use apalis_mysql::MySqlStorage;
+use chrono::Utc;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt as _;
 use tower::retry::Policy;
 
 use crate::config::AppMode;
 use crate::error::AppError;
+use crate::services::alerts::{self, criteria};
 use crate::services::delivery::job::DeliveryLegJob;
 use crate::services::delivery::queue_ops;
 use crate::services::delivery::runner::execute_leg;
+use crate::services::mail;
 use crate::services::queue::{
-    JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, ensure_no_legacy_active_jobs,
+    JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, all_worker_names,
+    ensure_no_legacy_active_jobs,
     job_retry_delay, job_timeout, purge_expired_pending, purge_stale_shard_jobs, queue_name,
     recover_worker_registration, release_worker_registration, vacuum_finished, worker_name,
 };
@@ -49,6 +53,8 @@ pub const EXPIRED_JOBS_PURGE_SECONDS: u64 = 60;
 pub const VACUUM_INTERVAL_SECONDS: u64 = 3600;
 /// 未派发或派发失败的 leg 补派间隔（秒）。
 pub const LEG_DISPATCH_RECOVERY_SECONDS: u64 = 60;
+/// 运维告警评估间隔（秒）。
+pub const ALERT_EVALUATION_SECONDS: u64 = 60;
 /// 空闲时轮询队列的间隔（毫秒）。
 ///
 /// MySQL 没有类似 PG LISTEN/NOTIFY 的入队通知，默认只有 30 秒心跳会顺带查库，
@@ -205,6 +211,7 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     let dispatch_task = spawn_leg_dispatch_recovery(state.clone());
     let vacuum_task = spawn_jobs_vacuum(state.clone());
     let retention_task = spawn_retention(state.clone());
+    let alert_task = spawn_alert_evaluation(state.clone());
 
     // 每个分片一个 apalis worker；任一异常退出即 fail-closed。
     let mut workers = tokio::task::JoinSet::new();
@@ -244,6 +251,7 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     dispatch_task.abort();
     vacuum_task.abort();
     retention_task.abort();
+    alert_task.abort();
 
     match failure {
         Some(err) => Err(err),
@@ -434,6 +442,34 @@ pub async fn refresh_runtime_settings(state: WorkerData) -> Result<(), WorkerErr
     Ok(())
 }
 
+/// 评估固定窗口告警；指标消失时自动解除对应站内告警。
+pub async fn evaluate_alerts(state: WorkerData) -> Result<(), WorkerError> {
+    let state = state.0.clone();
+    let now = Utc::now().naive_utc();
+    let names = all_worker_names(state.config.worker_shards.max(1));
+    let snapshot = criteria::collect_snapshot(&state.pool, &names, now)
+        .await
+        .map_err(|err| format!("采集运维告警指标失败：{err}"))?;
+    let signals = criteria::evaluate_snapshot(&snapshot, now);
+    let settings = state.settings().clone();
+    let mut send = move |to: String, subject: String, body: String| {
+        let settings = settings.clone();
+        async move { mail::send_mail(&settings, &to, &subject, &body, None).await }
+    };
+    let report = alerts::sync_alerts(&state.pool, signals, now, &mut send)
+        .await
+        .map_err(|err| format!("同步运维告警失败：{err}"))?;
+    if report.raised > 0 || report.resolved > 0 || report.emails_sent > 0 {
+        tracing::info!(
+            raised = report.raised,
+            resolved = report.resolved,
+            emails_sent = report.emails_sent,
+            "已同步运维告警"
+        );
+    }
+    Ok(())
+}
+
 /// 启动运行期设置刷新定时任务（仅 worker-only 模式；首个 tick 立即执行一次）。
 fn spawn_settings_refresh(state: Arc<AppState>) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -524,6 +560,25 @@ fn spawn_jobs_vacuum(state: Arc<AppState>) -> JoinHandle<()> {
 fn spawn_retention(state: Arc<AppState>) -> JoinHandle<()> {
     let policy = state.config.retention;
     tokio::spawn(retention::run(state.pool.clone(), policy))
+}
+
+/// 启动固定窗口告警评估。
+///
+/// 首轮延后一个周期，等本进程的 apalis worker 完成注册，避免重启瞬间把
+/// 尚未刷新的心跳误判为缺失。
+fn spawn_alert_evaluation(state: Arc<AppState>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let data = Data(state);
+        let period = Duration::from_secs(ALERT_EVALUATION_SECONDS);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if let Err(err) = evaluate_alerts(data.clone()).await {
+                tracing::warn!(error = %err, "worker 评估运维告警失败");
+            }
+        }
+    })
 }
 
 /// 等待 SIGINT（Ctrl-C）或（类 Unix 上的）SIGTERM；HTTP 与 worker 共用。

@@ -11,8 +11,13 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, NaiveDateTime, Timelike, Utc};
 use qbotmessager::db::queries::delivery_leg_targets;
+use qbotmessager::services::alerts::criteria::{
+    TYPE_LOGIN_EXPIRED, TYPE_PENDING_BACKLOG, TYPE_POLLER_STALLED, collect_snapshot,
+    evaluate_snapshot,
+};
 use qbotmessager::services::alerts::{
     AlertSignal, AlertTransition, Severity, notify_alert, record_firing, record_recovery,
+    sync_alerts,
 };
 use qbotmessager::services::delivery::deidentify::{
     REDACTED_PUSH_TARGET, REDACTED_RECIPIENT_LABEL, deidentify_account_history,
@@ -827,4 +832,300 @@ async fn p1_email_waits_cools_down_and_failure_keeps_alert_firing() {
         .expect("恢复 P1 告警失败")
         .expect("P1 应存在");
     assert!(!recovered.email_due, "P1 恢复只更新站内状态");
+}
+
+#[tokio::test]
+async fn alert_sync_raises_once_and_resolves_missing_managed_signal() {
+    let _guard = ALERT_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let signal = AlertSignal::new(
+        Severity::P1,
+        TYPE_PENDING_BACKLOG,
+        format!("sync-{suffix}"),
+        "同步判据测试",
+        "仅用于验证自动触发与恢复",
+        None,
+    );
+
+    let raised = sync_alerts(&pool, vec![signal.clone()], now, |_, _, _| async {
+        Ok::<(), MailError>(())
+    })
+    .await
+    .expect("同步新消息失败");
+    assert_eq!(raised.raised, 1);
+    let ongoing = sync_alerts(
+        &pool,
+        vec![signal.clone()],
+        now + Duration::minutes(1),
+        |_, _, _| async { Ok::<(), MailError>(()) },
+    )
+    .await
+    .expect("刷新持续告警失败");
+    assert_eq!(ongoing.raised, 0);
+
+    let resolved = sync_alerts(
+        &pool,
+        Vec::new(),
+        now + Duration::minutes(2),
+        |_, _, _| async { Ok::<(), MailError>(()) },
+    )
+    .await
+    .expect("同步告警恢复失败");
+    assert!(resolved.resolved >= 1);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM system_alerts WHERE dedupe_key = ?")
+            .bind(&signal.dedupe_key)
+            .fetch_one(&pool)
+            .await
+            .expect("读取同步告警状态失败");
+    assert_eq!(status, "resolved");
+}
+
+#[tokio::test]
+async fn alert_collector_reads_accounts_pending_and_metrics() {
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = insert_user(&pool, &suffix, now).await;
+    let stalled_account = insert_account(
+        &pool,
+        owner,
+        "wechat_ilink",
+        &format!("alert-stalled-{suffix}"),
+        now,
+    )
+    .await;
+    let expired_account = insert_account(
+        &pool,
+        owner,
+        "wechat_ilink",
+        &format!("alert-expired-{suffix}"),
+        now,
+    )
+    .await;
+    for (account_id, label, login_state, last_success_at) in [
+        (
+            stalled_account,
+            "stalled",
+            "active",
+            Some(now - Duration::minutes(5)),
+        ),
+        (expired_account, "expired", "login_expired", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO wechat_ilink_accounts \
+             (delivery_account_id, ilink_bot_id, bot_token, poller_state, login_state, \
+              last_success_poll_at, created_at, updated_at) \
+             VALUES (?, ?, 'enc1:bot-token', 'running', ?, ?, ?, ?)",
+        )
+        .bind(account_id)
+        .bind(format!("bot-{label}-{suffix}"))
+        .bind(login_state)
+        .bind(last_success_at)
+        .bind(now - Duration::minutes(10))
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("插入微信账号健康数据失败");
+    }
+
+    let mut fallback_delivery_ids = Vec::new();
+    for index in 0..10 {
+        let status = if index < 3 { "failed" } else { "delivered" };
+        let delivery_id = sqlx::query(
+            "INSERT INTO deliveries \
+             (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
+              content_len, status, total_targets, created_at, updated_at, completed_at) \
+             VALUES (?, ?, 'single', 'github', 'metric-window', 'push', 1, ?, 1, ?, ?, ?)",
+        )
+        .bind(owner)
+        .bind(format!("metric-window-{index}-{suffix}"))
+        .bind(status)
+        .bind(now - Duration::minutes(1))
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("插入窗口 delivery 失败")
+        .last_insert_id() as i64;
+        if index < 6 {
+            fallback_delivery_ids.push(delivery_id);
+        }
+    }
+    for delivery_id in fallback_delivery_ids {
+        sqlx::query(
+            "INSERT INTO delivery_legs \
+             (delivery_id, owner_user_id, provider, leg_role, status, dispatch_state, \
+              target_count, created_at, updated_at, completed_at) \
+             VALUES (?, ?, 'qq', 'fallback', 'failed', 'queued', 1, ?, ?, ?)",
+        )
+        .bind(delivery_id)
+        .bind(owner)
+        .bind(now - Duration::minutes(1))
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("插入 fallback leg 失败");
+    }
+
+    let wechat_delivery = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_len, status, total_targets, created_at, updated_at, completed_at) \
+         VALUES (?, ?, 'single', 'github', 'metric-target', 'push', 1, 'partial', 20, ?, ?, ?)",
+    )
+    .bind(owner)
+    .bind(format!("metric-target-{suffix}"))
+    .bind(now - Duration::minutes(1))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入微信 target delivery 失败")
+    .last_insert_id() as i64;
+    let wechat_leg = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, leg_role, status, dispatch_state, target_count, \
+          created_at, updated_at, completed_at) \
+         VALUES (?, ?, 'wechat_ilink', 'parallel', 'failed', 'queued', 20, ?, ?, ?)",
+    )
+    .bind(wechat_delivery)
+    .bind(owner)
+    .bind(now - Duration::minutes(1))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入微信 leg 失败")
+    .last_insert_id() as i64;
+    let mut first_target = None;
+    for index in 0..20 {
+        let target = sqlx::query(
+            "INSERT INTO delivery_leg_targets \
+             (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+              created_at, updated_at, sent_at, completed_at) \
+             VALUES (?, ?, 'recipient', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(wechat_delivery)
+        .bind(wechat_leg)
+        .bind(format!("metric-target-hash-{index}-{suffix}"))
+        .bind(format!("target-{index}"))
+        .bind(if index < 3 {
+            "delivered_unconfirmed"
+        } else {
+            "delivered"
+        })
+        .bind(now - Duration::minutes(1))
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("插入微信 target 失败")
+        .last_insert_id() as i64;
+        first_target.get_or_insert(target);
+    }
+    sqlx::query(
+        "INSERT INTO wechat_pending_outbox \
+         (delivery_id, delivery_leg_id, delivery_leg_target_id, content, original_created_at, \
+          expires_at, status, created_at, updated_at) \
+         VALUES (?, ?, ?, 'enc1:pending', ?, ?, 'active', ?, ?)",
+    )
+    .bind(wechat_delivery)
+    .bind(wechat_leg)
+    .bind(first_target.expect("至少有一个 target"))
+    .bind(now - Duration::minutes(31))
+    .bind(now + Duration::hours(1))
+    .bind(now - Duration::minutes(31))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入积压 pending 失败");
+
+    let snapshot = collect_snapshot(&pool, &[], now)
+        .await
+        .expect("采集告警快照失败");
+    assert!(snapshot.database_ok);
+    assert_eq!(snapshot.expected_workers, 0);
+    assert_eq!(snapshot.alive_workers, 0);
+    assert_eq!(
+        snapshot
+            .wechat_accounts
+            .iter()
+            .find(|account| account.account_id == stalled_account)
+            .map(|account| (account.polling, account.login_expired)),
+        Some((true, false))
+    );
+    assert_eq!(
+        snapshot
+            .wechat_accounts
+            .iter()
+            .find(|account| account.account_id == expired_account)
+            .map(|account| (account.polling, account.login_expired)),
+        Some((false, true))
+    );
+    assert!(
+        snapshot
+            .oldest_pending_at
+            .is_some_and(|oldest| oldest <= now - Duration::minutes(31))
+    );
+    assert!(snapshot.terminal_deliveries >= 10);
+    assert!(snapshot.failed_deliveries >= 3);
+    assert!(snapshot.fallback_deliveries >= 6);
+    assert!(snapshot.wechat_terminal_targets >= 20);
+    assert!(snapshot.wechat_unconfirmed_targets >= 3);
+
+    let not_needed_delivery = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_len, status, total_targets, created_at, updated_at, completed_at) \
+         VALUES (?, ?, 'single', 'github', 'metric-not-needed', 'push', 1, 'delivered', 1, ?, ?, ?)",
+    )
+    .bind(owner)
+    .bind(format!("metric-not-needed-{suffix}"))
+    .bind(now - Duration::minutes(1))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入未使用 fallback 的 delivery 失败")
+    .last_insert_id() as i64;
+    sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, leg_role, status, dispatch_state, \
+          target_count, created_at, updated_at, completed_at) \
+         VALUES (?, ?, 'wechat_ilink', 'fallback', 'not_needed', 'queued', 0, ?, ?, ?)",
+    )
+    .bind(not_needed_delivery)
+    .bind(owner)
+    .bind(now - Duration::minutes(1))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入 not_needed fallback leg 失败");
+    let after_not_needed = collect_snapshot(&pool, &[], now)
+        .await
+        .expect("采集 not_needed 快照失败");
+    assert_eq!(
+        after_not_needed.fallback_deliveries, snapshot.fallback_deliveries,
+        "not_needed fallback 不应计入使用率"
+    );
+
+    let types = evaluate_snapshot(&snapshot, now)
+        .into_iter()
+        .map(|signal| signal.alert_type)
+        .collect::<Vec<_>>();
+    assert!(types.contains(&TYPE_LOGIN_EXPIRED.to_string()));
+    assert!(types.contains(&TYPE_POLLER_STALLED.to_string()));
+    assert!(types.contains(&TYPE_PENDING_BACKLOG.to_string()));
 }
