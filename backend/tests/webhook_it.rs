@@ -737,7 +737,8 @@ async fn link_wechat_destination(fixture: &Fixture, channel_id: i64, bot_id: i64
 #[actix_web::test]
 async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-custom-legacy"], None).await;
@@ -772,11 +773,13 @@ async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
     let first = send!(app, json_request(&uri, &body));
     let first = assert_status!(first, StatusCode::OK);
     assert_eq!(first.json(), json!({"ok": true}));
+    execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(fixture.mock.calls().len(), 1);
 
     let replay = send!(app, json_request(&uri, &body));
     let replay = assert_status!(replay, StatusCode::OK);
     assert_eq!(replay.json(), json!({"ok": true}));
+    execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(
         fixture.mock.calls().len(),
         2,
@@ -787,7 +790,8 @@ async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
 #[actix_web::test]
 async fn token_only_custom_webhook_accepts_header_token_and_dedupes_delivery() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-token-only"], None).await;
@@ -826,11 +830,13 @@ async fn token_only_custom_webhook_accepts_header_token_and_dedupes_delivery() {
     let first = send!(app, request());
     let first = assert_status!(first, StatusCode::OK);
     assert_eq!(first.json(), json!({"ok": true}));
+    execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(fixture.mock.calls().len(), 1);
 
     let replay = send!(app, request());
     let replay = assert_status!(replay, StatusCode::OK);
     assert_eq!(replay.json(), json!({"ok": true}));
+    execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(
         fixture.mock.calls().len(),
         1,
@@ -855,12 +861,35 @@ async fn clear_push_jobs(pool: &MySqlPool) {
         .expect("清理推送队列失败");
 }
 
+async fn execute_and_clear_pending_legs(fixture: &Fixture) {
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, job FROM jobs WHERE job_type = 'push' \
+         AND status IN ('Pending', 'Queued') ORDER BY id",
+    )
+    .fetch_all(&fixture.pool)
+    .await
+    .expect("查询待执行队列任务失败");
+    for (id, raw) in rows {
+        let job: DeliveryLegJob =
+            serde_json::from_slice(&raw).expect("队列任务必须是 DeliveryLegJob");
+        execute_leg(&fixture.state, &job, true)
+            .await
+            .expect("执行队列 leg 失败");
+        sqlx::query("DELETE FROM jobs WHERE id = ?")
+            .bind(id)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理已执行队列任务失败");
+    }
+}
+
 // --------------------------------------------------------------------- Webhook 用例
 
 #[actix_web::test]
 async fn text_pushes_to_default_openid() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -876,6 +905,7 @@ async fn text_pushes_to_default_openid() {
     );
     let reply = assert_status!(reply, StatusCode::OK);
     assert_eq!(reply.json(), json!({"errcode": 0, "errmsg": "ok"}));
+    execute_and_clear_pending_legs(&fixture).await;
 
     let calls = fixture.mock.calls();
     assert_eq!(calls.len(), 1);
@@ -894,7 +924,8 @@ async fn text_pushes_to_default_openid() {
 #[actix_web::test]
 async fn debug_header_marks_push_source() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -910,6 +941,7 @@ async fn debug_header_marks_push_source() {
         .insert_header(("X-QBot-Debug", "1"))
     );
     assert_status!(reply, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
 
     let calls = fixture.mock.calls();
     assert_eq!(calls.len(), 1);
@@ -933,7 +965,8 @@ async fn debug_header_marks_push_source() {
 #[actix_web::test]
 async fn markdown_uses_msg_type_2() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &[], Some("g-default")).await;
@@ -948,6 +981,7 @@ async fn markdown_uses_msg_type_2() {
         )
     );
     assert_status!(reply, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
     let calls = fixture.mock.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].target, "group:g-default");
@@ -967,9 +1001,10 @@ async fn markdown_uses_msg_type_2() {
 }
 
 #[actix_web::test]
-async fn request_target_overrides_default() {
+async fn request_target_fields_do_not_redirect_delivery() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -987,6 +1022,7 @@ async fn request_target_overrides_default() {
         let reply = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
         assert_status!(reply, StatusCode::OK);
     }
+    execute_and_clear_pending_legs(&fixture).await;
 
     let targets = fixture
         .mock
@@ -994,13 +1030,18 @@ async fn request_target_overrides_default() {
         .into_iter()
         .map(|call| call.target)
         .collect::<Vec<_>>();
-    assert_eq!(targets, ["user:u-body", "group:g-body"]);
+    assert_eq!(
+        targets,
+        ["user:u-default", "user:u-default"],
+        "请求体目标字段不得覆盖通道快照"
+    );
 }
 
 #[actix_web::test]
-async fn rejects_unsafe_request_target() {
+async fn unsafe_request_target_field_does_not_redirect_delivery() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -1018,20 +1059,21 @@ async fn rejects_unsafe_request_target() {
             &token,
         )
     );
-    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
-    assert!(
-        reply.json()["errmsg"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("未指定推送目标")
+    assert_status!(reply, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
+    let calls = fixture.mock.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].target, "user:u-default",
+        "非法请求体目标字段不得改变通道快照"
     );
-    assert!(fixture.mock.calls().is_empty(), "非法目标不应请求 QQ");
 }
 
 #[actix_web::test]
 async fn push_logs_recorded() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -1050,6 +1092,7 @@ async fn push_logs_recorded() {
         reply.json(),
         json!({"code": 0, "msg": "success", "data": {}})
     );
+    execute_and_clear_pending_legs(&fixture).await;
 
     let row: (String, String, String, String, String, i64) = sqlx::query_as(
         "SELECT hook_type, push_source, status, target, content_preview, owner_user_id \
@@ -1062,7 +1105,11 @@ async fn push_logs_recorded() {
     assert_eq!(row.0, "feishu");
     assert_eq!(row.1, "集成测试");
     assert_eq!(row.2, "success");
-    assert_eq!(row.3, "user:u-default");
+    assert_eq!(
+        row.3,
+        format!("{}-recipient-{bot_id}-0", fixture.prefix),
+        "推送日志应记录脱敏后的接收人标签"
+    );
     assert!(
         row.4.starts_with("「消息来源」集成测试\n"),
         "纯文本应在头部标注推送来源：{}",
@@ -1079,27 +1126,23 @@ async fn failure_returns_502_and_logs_error() {
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
-    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    let delivery = format!("msg-{}-failure", fixture.prefix);
     fixture
         .mock
         .fail("user:u-default", "50012", "机器人已被移除");
 
     let reply = send!(
         app,
-        webhook_request(
-            "/webhook/dingtalk",
-            &json!({"msgtype": "text", "text": {"content": "x"}}),
-            &token,
-        )
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
     );
     let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
     // 对外文案固定为通用失败提示，钩子细节只进日志。
-    assert!(
-        reply.json()["errmsg"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("推送失败")
-    );
+    assert_eq!(reply.json()["ok"], json!(false));
+    assert_eq!(reply.json()["error"], json!("推送失败，请稍后重试"));
 
     let (status, error_code): (String, Option<String>) = sqlx::query_as(
         "SELECT status, error_code FROM push_logs WHERE owner_user_id = ? \
@@ -1162,7 +1205,8 @@ async fn rejects_bad_token_hook_type_and_body() {
 #[actix_web::test]
 async fn mysql_sha2_matches_rust_token_hash() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-sha2"], None).await;
@@ -1177,7 +1221,7 @@ async fn mysql_sha2_matches_rust_token_hash() {
     assert_eq!(sql_hash, hash_token(&token));
 
     // 用 SQL 算出的哈希入库（等同迁移改写的结果），明文令牌仍应通过鉴权。
-    sqlx::query(
+    let channel_id = sqlx::query(
         "INSERT INTO channels (bot_profile_id, hook_type, push_source, webhook_token_hash, enabled,          extra, created_at) VALUES (?, 'dingtalk', '迁移校验', ?, TRUE, NULL, ?)",
     )
     .bind(bot_id)
@@ -1185,7 +1229,9 @@ async fn mysql_sha2_matches_rust_token_hash() {
     .bind(Utc::now().naive_utc())
     .execute(&fixture.pool)
     .await
-    .expect("插入测试通道失败");
+    .expect("插入测试通道失败")
+    .last_insert_id() as i64;
+    link_channel_to_bot(&fixture, channel_id, bot_id).await;
 
     let accepted = send!(
         app,
@@ -1196,12 +1242,14 @@ async fn mysql_sha2_matches_rust_token_hash() {
         )
     );
     assert_status!(accepted, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
 }
 
 #[actix_web::test]
 async fn authorization_bearer_token_accepted() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-bearer"], None).await;
@@ -1217,6 +1265,7 @@ async fn authorization_bearer_token_accepted() {
         .insert_header((header::AUTHORIZATION, bearer))
     );
     assert_status!(accepted, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(fixture.mock.calls().len(), 1);
 
     let basic = format!("Basic {token}");
@@ -1255,7 +1304,8 @@ async fn query_token_rejected_by_default() {
 #[actix_web::test]
 async fn query_token_allowed_when_enabled() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-query"], None).await;
@@ -1271,6 +1321,7 @@ async fn query_token_allowed_when_enabled() {
         )
     );
     assert_status!(reply, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(fixture.mock.calls().len(), 1);
 }
 
@@ -1296,7 +1347,7 @@ async fn missing_target_returns_400() {
         reply.json()["errmsg"]
             .as_str()
             .unwrap_or_default()
-            .contains("默认目标")
+            .contains("投递目标")
     );
 }
 
@@ -1553,7 +1604,8 @@ async fn github_without_path_token_is_rejected() {
 #[actix_web::test]
 async fn disabled_plugin_rejects_requests_until_enabled() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -1577,6 +1629,7 @@ async fn disabled_plugin_rejects_requests_until_enabled() {
 
     let reply = send!(app, webhook_request("/webhook/feishu", &body, &token));
     assert_status!(reply, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
 }
 
 #[actix_web::test]
@@ -2296,7 +2349,8 @@ async fn queue_per_user_limit_does_not_block_other_users() {
 async fn webhook_applies_markdown_length_limit() {
     // 覆盖 test_renderer.py::test_truncation_limits 的 HTTP 侧行为
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -2313,6 +2367,7 @@ async fn webhook_applies_markdown_length_limit() {
         )
     );
     assert_status!(reply, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
 
     let calls = fixture.mock.calls();
     assert_eq!(calls.len(), 1);
@@ -2327,7 +2382,8 @@ async fn webhook_applies_markdown_length_limit() {
 async fn webhook_applies_text_length_limit() {
     // 覆盖 test_renderer.py 的纯文本长度上限语义
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
@@ -2344,6 +2400,7 @@ async fn webhook_applies_text_length_limit() {
         )
     );
     assert_status!(reply, StatusCode::OK);
+    execute_and_clear_pending_legs(&fixture).await;
 
     let calls = fixture.mock.calls();
     assert_eq!(calls.len(), 1);
