@@ -4,8 +4,8 @@
 
 - [x] 1.1 新增按日期排序的迁移，创建 `delivery_accounts`、`qq_accounts`、`wechat_ilink_accounts`、`recipients`、`recipient_bindings`、`channel_destinations`、`channel_targets`、`deliveries`、`delivery_legs`、`delivery_leg_targets`、`delivery_notices`、`wechat_pending_outbox`、`recipient_bind_sessions`、`wechat_login_sessions`、`system_alerts`；在空 MySQL 与 MariaDB 上执行全部迁移成功。
 - [x] 1.2 为 `channels` 增加 `owner_user_id`、`mode`、`primary_provider`、`wechat_pending_ttl_seconds` 与必要索引，保留旧 `bot_profile_id` 为 nullable legacy 字段；验证新旧列并存时应用启动和回滚演练 SQL 均可执行。
-- [ ] 1.3 编写 legacy 回填：`bot_profiles` 到账号与 QQ 账号、默认 openid 到接收人/绑定/通道目标、默认群到 QQ 群目标、`channels` 到 destination、`push_logs` 到 delivery account；用固定夹具验证数量与唯一约束。
-- [ ] 1.4 增加回填后核对查询与失败即停逻辑，覆盖重复 openid、空默认目标、多通道复用同一 bot、已过期 QQ 绑定会话；在 fixture 上验证不一致会阻止切换。
+- [x] 1.3 编写 legacy 回填：`bot_profiles` 到账号与 QQ 账号、默认 openid 到接收人/绑定/通道目标、默认群到 QQ 群目标、`channels` 到 destination、`push_logs` 到 delivery account；用固定夹具验证数量与唯一约束。
+- [x] 1.4 增加回填后核对查询与失败即停逻辑，覆盖重复 openid、空默认目标、多通道复用同一 bot、已过期 QQ 绑定会话；在 fixture 上验证不一致会阻止切换。
 - [ ] 1.5 更新 `db/models.rs` 与 `db/queries.rs` 的账号、接收人、绑定、通道目标、delivery/leg/target、notice、pending、login/bind session 行结构；为查询编写单元测试或 SQL 编译检查。
 - [x] 1.6 为 `push_logs` 增加 `delivery_id`、`delivery_leg_id`、`delivery_leg_target_id`、`delivery_account_id`，保留旧字段；验证历史日志读取与新日志写入均可工作。
 
