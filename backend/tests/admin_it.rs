@@ -1109,7 +1109,7 @@ async fn channel_crud_rotate_and_secret() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_user, token) = make_user(&fixture, "channel").await;
+    let (user, token) = make_user(&fixture, "channel").await;
     let auth = cookies(&token);
 
     let bot = send!(
@@ -1145,6 +1145,8 @@ async fn channel_crud_rotate_and_secret() {
     assert_eq!(item["hook_type"], json!("dingtalk"));
     assert_eq!(item["push_source"], json!("订单系统"));
     assert_eq!(item["bot_profile_id"], json!(bot_id));
+    assert_eq!(item["owner_email"], json!(user.email));
+    assert_eq!(item["owner_name"], json!(user.name));
     // 令牌只存哈希，列表不再返回明文。
     assert!(item.get("webhook_token").is_none());
     assert_eq!(item["has_secret"], json!(false));
