@@ -3758,7 +3758,7 @@ async fn delivery_routes_enforce_auth_owner_scope_and_response_shape() {
         "INSERT INTO system_alerts \
          (severity, alert_type, dedupe_key, status, title, body, first_seen_at, \
           last_seen_at, created_at, updated_at) \
-         VALUES ('P1', 'delivery_test', ?, 'firing', '测试告警', '告警正文', ?, ?, ?, ?)",
+         VALUES ('P1', 'alert-delivery-test', ?, 'firing', '测试告警', '告警正文', ?, ?, ?, ?)",
     )
     .bind(format!("alert-{}", fixture.prefix))
     .bind(now)
@@ -3778,7 +3778,7 @@ async fn delivery_routes_enforce_auth_owner_scope_and_response_shape() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|alert| alert["kind"] == json!("delivery_test"))
+        .find(|alert| alert["kind"] == json!("alert-delivery-test"))
         .expect("告警响应缺少测试告警");
     assert_eq!(alert["level"], json!("P1"));
     assert_eq!(alert["status"], json!("active"));

@@ -52,7 +52,7 @@
 - [x] 6.1 新增 `api/delivery.rs` 并注册投递账号、微信登录、接收人、绑定、delivery、alert 路由；用路由级测试验证鉴权顺序、404/403 和响应结构。
 - [x] 6.2 实现账号 CRUD、微信扫码登录状态 API、账号删除引用保护与审计；用 `admin_it` 覆盖 owner 隔离、409 引用列表和敏感字段掩码。
 - [x] 6.3 实现接收人 CRUD、QQ/微信绑定与账号级解绑 API、QQ 回调写入 `recipient_bindings`；用 `admin_it`/`qqbot_it` 覆盖绑定成功、冲突、过期、解绑和删除保护。
-- [ ] 6.4 实现 channel 创建/更新/轮换的新模式、账号和目标校验，以及目标快照；用 `admin_it` 覆盖三种模式、无效组合、改绑他人账号和凭据一次性返回。
+- [x] 6.4 实现 channel 创建/更新/轮换的新模式、账号和目标校验，以及目标快照；用 `admin_it` 覆盖三种模式、无效组合、改绑他人账号和凭据一次性返回。
 - [ ] 6.5 改造 `api/webhook.rs`：完全从通道快照解析目标，顶层 `openid`/`group_openid`/`wechat_user_id` 返回 400；用 `webhook_it` 覆盖三种字段、无目标 400、配置不可用 502、数据库错误 503。
 - [ ] 6.6 实现 delivery 列表、详情时间线、失败 target 重试与运维/业务统计；用集成测试验证 waiting_token 不进分母、unconfirmed 单独计数、重试只包含失败目标。
 - [ ] 6.7 保留 `/api/logs` 兼容读取并接入新字段，确认旧日志和新 delivery 都能展示；用 API 契约测试验证前端字段。
