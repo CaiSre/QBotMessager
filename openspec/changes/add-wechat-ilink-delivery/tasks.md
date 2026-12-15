@@ -15,7 +15,7 @@
 - [x] 2.2 实现 channel 模式校验与 delivery 目标快照：single、failover、parallel 共用/分侧目标；验证 failover 缺双边绑定、parallel 分侧空目标、运行时目标全失效分别被拒绝。
 - [x] 2.3 实现 delivery/leg/target 状态转换与 delivery 行锁汇总，处理 parallel 并发完成、waiting_token、partial 和 both-failed；用并发单元测试或数据库集成测试验证不会覆盖终态。
 - [x] 2.4 实现 failover 编排：仅失败且具备另一侧绑定的接收人进入 fallback leg；验证 primary 全成功时 fallback 为 `not_needed`，部分成功时只包含失败接收人。
-- [ ] 2.5 实现手动重试：只复制 failed/expired target，生成新 delivery/request/target ID 和 `retry_of_delivery_id`；验证 delivered delivery 不可重试且重复提交幂等。
+- [x] 2.5 实现手动重试：只复制 failed/expired target，生成新 delivery/request/target ID 和 `retry_of_delivery_id`；验证 delivered delivery 不可重试且重复提交幂等。
 - [x] 2.6 重构 `services/push.rs` 为 provider 分派，QQ 使用现有 `QqClient` 与错误/重试语义；用现有 QQ 单元测试和 mock 响应验证 200、去重码、5xx、超频、4xx 分类不回归。
 
 ## 3. 队列、worker 与同步回退
