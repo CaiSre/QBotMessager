@@ -166,12 +166,12 @@
 #### Scenario: 其他 provider 已送达
 
 - **WHEN** 微信发送返回 `context_expired`，且同一 delivery 中 QQ 已成功送达该接收人
-- **THEN** 系统取消微信 pending，不补发该旧告警
+- **THEN** 系统取消微信 pending，不补发该旧消息
 
 #### Scenario: 其他 provider 稍后送达
 
 - **WHEN** 微信 pending 暂存后，并行或备用 QQ leg 成功送达该接收人
-- **THEN** 系统立即取消微信 pending，用户恢复 token 后不补发该旧告警
+- **THEN** 系统立即取消微信 pending，用户恢复 token 后不补发该旧消息
 
 #### Scenario: 待补发窗口到期
 
