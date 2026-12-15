@@ -273,7 +273,13 @@ pub async fn ingest_delivery(
         }
         Err(error) => return Err(IngestError::Configuration(plan_message(error))),
     };
-    let total_targets: i32 = plan.legs.iter().map(|leg| leg.targets.len() as i32).sum();
+    let logical_target_count = plan
+        .legs
+        .iter()
+        .flat_map(|leg| leg.targets.iter().map(|target| target.logical_target_id))
+        .collect::<HashSet<_>>()
+        .len();
+    let total_targets = logical_target_count as i32;
     if total_targets == 0 {
         return Err(IngestError::NoTargets);
     }
@@ -392,7 +398,7 @@ pub async fn ingest_delivery(
                 &queries::delivery_leg_targets::NewDeliveryLegTarget {
                     delivery_id,
                     delivery_leg_id: leg_id,
-                    channel_target_id: None,
+                    channel_target_id: Some(planned.logical_target_id),
                     recipient_id: planned.recipient_id,
                     recipient_binding_id: planned.binding_id,
                     target_kind: planned.kind.as_str(),

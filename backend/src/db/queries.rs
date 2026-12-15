@@ -1881,7 +1881,8 @@ pub mod recipients {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, Recipient>(
-            "SELECT id, owner_user_id, name, enabled, legacy_identity_hash, created_at, \
+            "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
+             legacy_identity_hash, created_at, \
              updated_at FROM recipients WHERE id = ?",
         )
         .bind(id)
@@ -1899,7 +1900,8 @@ pub mod recipients {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, Recipient>(
-            "SELECT id, owner_user_id, name, enabled, legacy_identity_hash, created_at, \
+            "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
+             legacy_identity_hash, created_at, \
              updated_at FROM recipients WHERE owner_user_id = ? AND legacy_identity_hash = ?",
         )
         .bind(owner_user_id)
@@ -1917,7 +1919,8 @@ pub mod recipients {
         E: Executor<'e, Database = MySql>,
     {
         let rows = sqlx::query_as::<_, Recipient>(
-            "SELECT id, owner_user_id, name, enabled, legacy_identity_hash, created_at, \
+            "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
+             legacy_identity_hash, created_at, \
              updated_at FROM recipients WHERE owner_user_id = ? ORDER BY id LIMIT ?",
         )
         .bind(owner_user_id)
@@ -1975,7 +1978,8 @@ pub mod recipients {
         E: Executor<'e, Database = MySql>,
     {
         let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT r.id, r.owner_user_id, r.name, r.enabled, r.legacy_identity_hash, \
+            "SELECT r.id, r.owner_user_id, r.name, r.enabled, \
+             r.keepalive_interval_seconds, r.legacy_identity_hash, \
              r.created_at, r.updated_at, u.email AS owner_email, u.name AS owner_name \
              FROM recipients r JOIN users u ON u.id = r.owner_user_id",
         );

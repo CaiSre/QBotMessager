@@ -79,7 +79,7 @@
 ## 9. 测试、CI 与发布演练
 
 - [x] 9.1 增加微信协议 mock 测试工具，不引入新测试依赖；覆盖登录、轮询、发送、错误码、重定向和敏感字段脱敏。
-- [ ] 9.2 新增 `delivery_it` 集成测试套件，覆盖 single/failover/parallel、pending/replay、手动重试和 dispatch 恢复；在 MySQL 与 MariaDB 上通过。
+- [x] 9.2 新增 `delivery_it` 集成测试套件，覆盖 single/failover/parallel、pending/replay、手动重试和 dispatch 恢复；在 MySQL 与 MariaDB 上通过。
 - [ ] 9.3 增加迁移回填与维护模式演练：空库、旧数据夹具、旧 worker 排空旧 `PushJob` 队列、新二进制维护模式启动、回滚恢复；验证数量核对和失败中止。
 - [x] 9.4 运行后端门禁：`cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`、`cargo test --all-features --no-run`；记录结果。
 - [x] 9.5 运行前端门禁：`bun run typecheck`、`bun run build`；记录结果。
