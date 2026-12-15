@@ -29,7 +29,7 @@
 
 ## 4. 微信 iLink 客户端与登录
 
-- [ ] 4.1 新增微信 HTTP 客户端与请求头构造，验证普通请求 15 秒、长轮询 45 秒、禁用重定向，以及 API base URL/redirect host 的 HTTPS 与域名白名单。
+- [x] 4.1 新增微信 HTTP 客户端与请求头构造，验证普通请求 15 秒、长轮询 45 秒、禁用重定向，以及 API base URL/redirect host 的 HTTPS 与域名白名单。
 - [ ] 4.2 实现 `channel_version` 解析、`0x00MMNNPP` 编码、`X-WECHAT-UIN` 和 `bot_agent`；用单元测试覆盖合法版本、前缀 `v`、非法版本和默认回退。
 - [ ] 4.3 实现二维码登录启动/状态轮询/PIN/重定向/过期刷新/`binded_redirect` 状态机；用本地 TCP mock 覆盖 wait、scaned、need_verifycode、confirmed、expired、binded_redirect。
 - [ ] 4.4 实现登录成功账号创建/更新：相同 `ilink_bot_id` 原地更新并 stale 旧 token，不同 ID 不覆盖，扫码 owner 变化要求确认；用服务层测试覆盖四种分支。
