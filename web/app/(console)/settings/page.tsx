@@ -271,7 +271,7 @@ export default function SettingsPage() {
         <AlertTitle>仍由环境变量提供</AlertTitle>
         <AlertDescription>
           数据库连接信息、加密主密钥、初始管理员账号与 QQ 引导凭据属于敏感或启动依赖项，
-          不在本页修改；机器人凭据请到「机器人」页面维护。SMTP 密码在本页填写后会加密入库，
+          不在本页修改；投递账号凭据请到「投递中心」维护。SMTP 密码在本页填写后会加密入库，
           不会回显明文。
         </AlertDescription>
       </Alert>

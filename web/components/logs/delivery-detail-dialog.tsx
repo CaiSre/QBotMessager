@@ -1,0 +1,309 @@
+"use client";
+
+import { useEffect, useState } from "react";
+
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { DeliveryStatusBadge } from "@/components/delivery-status-badge";
+import { FieldDescription } from "@/components/ui/field";
+import { api, messageOf } from "@/lib/api";
+import {
+  DELIVERY_STATUS_LABELS,
+  LEG_STATUS_LABELS,
+  TARGET_STATUS_LABELS,
+  formatDateTime,
+} from "@/lib/format";
+import { useApi } from "@/lib/hooks";
+import {
+  CHANNEL_MODE_LABELS,
+  CHANNEL_SIDE_LABELS,
+  DELIVERY_PROVIDER_LABELS,
+  hookTypeLabel,
+  type DeliveryDetail,
+  type DeliveryLeg,
+  type DeliveryTarget,
+} from "@/lib/types";
+
+const ROLE_LABELS: Record<string, string> = {
+  primary: "主 leg",
+  fallback: "备用 leg",
+  single: "单通道 leg",
+  parallel: "并行 leg",
+};
+
+const TARGET_ERROR_LABELS: Record<string, string> = {
+  binding_missing: "绑定缺失",
+  binding_changed: "绑定已变化",
+  account_disabled: "投递账号已停用",
+  channel_missing: "通道已删除",
+};
+
+function retryable(status: string): boolean {
+  return status === "partial" || status === "failed" || status === "expired";
+}
+
+function targetName(target: DeliveryTarget): string {
+  if (target.target_label) return target.target_label;
+  if (target.target_kind === "qq_group") return "QQ 群";
+  return target.recipient_name ?? (target.recipient_id ? `接收人 #${target.recipient_id}` : "目标");
+}
+
+function targetError(target: DeliveryTarget): string {
+  const code = target.error_code ?? "";
+  const readable = TARGET_ERROR_LABELS[code];
+  const detail = target.error_message ?? "";
+  if (readable && detail) return `${code}（${readable}） · ${detail}`;
+  if (readable) return `${code}（${readable}）`;
+  return [code, detail].filter(Boolean).join(" · ");
+}
+
+function LegTargets({
+  leg,
+  allTargets,
+}: {
+  leg: DeliveryLeg;
+  allTargets: DeliveryTarget[];
+}) {
+  const targets =
+    leg.targets && leg.targets.length > 0
+      ? leg.targets
+      : allTargets.filter((target) => target.delivery_leg_id === leg.id);
+  if (targets.length === 0) {
+    return <FieldDescription>该 leg 暂无 target 明细。</FieldDescription>;
+  }
+  return (
+    <div className="flex flex-col gap-2">
+      {targets.map((target) => (
+        <div
+          className="flex flex-col gap-2 rounded-2xl border bg-muted/20 px-3 py-2"
+          key={target.id}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium">{targetName(target)}</span>
+            {target.provider ? (
+              <Badge variant="outline">
+                {CHANNEL_SIDE_LABELS[target.provider]}
+              </Badge>
+            ) : null}
+            <DeliveryStatusBadge
+              label={TARGET_STATUS_LABELS[target.status] ?? target.status}
+              status={target.status}
+            />
+            {target.pending_expires_at ? (
+              <span className="text-sm text-muted-foreground">
+                待补发至 {formatDateTime(target.pending_expires_at)}
+              </span>
+            ) : null}
+          </div>
+          {target.error_code || target.error_message ? (
+            <p className="text-sm text-destructive">{targetError(target)}</p>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function DeliveryDetailDialog({
+  deliveryId,
+  onOpenChange,
+  onRetried,
+  onError,
+}: {
+  deliveryId: number | null;
+  onOpenChange: (open: boolean) => void;
+  onRetried: () => void | Promise<void>;
+  onError: (message: string | null) => void;
+}) {
+  const detail = useApi<DeliveryDetail>(
+    deliveryId ? `/api/deliveries/${deliveryId}` : null,
+    { keepPreviousData: false },
+  );
+  const [retrying, setRetrying] = useState(false);
+  const [retryMessage, setRetryMessage] = useState<string | null>(null);
+  const data = detail.data;
+  const legs = data?.legs ?? [];
+  const allTargets = data?.targets ?? [];
+  const content = data?.content ?? data?.rendered_content ?? data?.content_preview;
+
+  useEffect(() => {
+    setRetryMessage(null);
+    setRetrying(false);
+  }, [deliveryId]);
+
+  async function retryDelivery() {
+    if (!data) return;
+    setRetrying(true);
+    setRetryMessage(null);
+    onError(null);
+    try {
+      await api(`/api/deliveries/${data.id}/retry`, { method: "POST" });
+      setRetryMessage("已创建新的重试 delivery；原 delivery 与历史时间线保持不变。");
+      await onRetried();
+    } catch (err) {
+      onError(messageOf(err));
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={deliveryId !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          setRetryMessage(null);
+          onOpenChange(false);
+        }
+      }}
+    >
+      <DialogContent className="grid-cols-[minmax(0,1fr)] max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>投递详情 #{deliveryId}</DialogTitle>
+          <DialogDescription>
+            delivery 表示逻辑消息，leg 表示 provider/账号尝试，target 表示单个接收人的最终结果。
+          </DialogDescription>
+        </DialogHeader>
+
+        {detail.loading && !data ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">加载时间线…</p>
+        ) : null}
+        {detail.error ? (
+          <Alert variant="destructive">
+            <AlertDescription>{detail.error}</AlertDescription>
+          </Alert>
+        ) : null}
+
+        {data ? (
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <DeliveryStatusBadge
+                label={DELIVERY_STATUS_LABELS[data.status] ?? data.status}
+                status={data.status}
+              />
+              <Badge variant="outline">{hookTypeLabel(data.hook_type)}</Badge>
+              {data.mode ? (
+                <Badge variant="secondary">{CHANNEL_MODE_LABELS[data.mode]}</Badge>
+              ) : null}
+              {data.retry_of_delivery_id ? (
+                <Badge variant="outline">重试自 #{data.retry_of_delivery_id}</Badge>
+              ) : null}
+            </div>
+
+            <dl className="grid gap-3 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
+              <dt className="text-muted-foreground">请求 ID</dt>
+              <dd className="break-all font-mono">{data.request_id}</dd>
+              <dt className="text-muted-foreground">推送来源</dt>
+              <dd>{data.push_source || "—"}</dd>
+              <dt className="text-muted-foreground">创建时间</dt>
+              <dd>{formatDateTime(data.created_at)}</dd>
+              <dt className="text-muted-foreground">完成时间</dt>
+              <dd>{formatDateTime(data.finished_at)}</dd>
+              <dt className="text-muted-foreground">目标汇总</dt>
+              <dd>
+                共 {data.targets_total ?? allTargets.length} · 送达{" "}
+                {data.delivered_count ?? 0} · 未确认 {data.unconfirmed_count ?? 0} · 失败{" "}
+                {data.failed_count ?? 0}
+              </dd>
+            </dl>
+
+            {data.mode === "failover" ? (
+              <FieldDescription>
+                主备以接收人为粒度切换：主 target 失败会保留失败明细，但 fallback
+                成功后 delivery 的最终状态仍显示“已送达”，不会因主 leg 的失败汇总为 partial。
+              </FieldDescription>
+            ) : null}
+
+            <div className="flex flex-col gap-3">
+              <p className="font-heading text-base font-medium">投递时间线</p>
+              {legs.length === 0 ? (
+                <Alert>
+                  <AlertTitle>暂无 leg 明细</AlertTitle>
+                  <AlertDescription>
+                    该记录可能来自旧数据或仍在派发；target 会随 worker 执行逐步写入。
+                  </AlertDescription>
+                </Alert>
+              ) : (
+                <ol className="relative ml-2 flex flex-col gap-5 border-l pl-6">
+                  {legs.map((leg) => (
+                    <li className="relative" key={leg.id}>
+                      <span className="absolute top-2 -left-[1.9rem] size-3 rounded-full border-2 border-background bg-primary" />
+                      <div className="flex flex-col gap-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium">
+                            {ROLE_LABELS[leg.role] ?? leg.role}
+                          </span>
+                          <Badge variant="outline">
+                            {DELIVERY_PROVIDER_LABELS[leg.provider]}
+                          </Badge>
+                          <span className="text-sm text-muted-foreground">
+                            {leg.delivery_account_name ??
+                              (leg.delivery_account_id
+                                ? `账号 #${leg.delivery_account_id}`
+                                : "未绑定账号")}
+                          </span>
+                          <DeliveryStatusBadge
+                            label={LEG_STATUS_LABELS[leg.status] ?? leg.status}
+                            status={leg.status}
+                          />
+                          {leg.dispatch_state && leg.dispatch_state !== "queued" ? (
+                            <Badge variant="outline">派发：{leg.dispatch_state}</Badge>
+                          ) : null}
+                        </div>
+                        {leg.error_code || leg.error_message ? (
+                          <p className="text-sm text-destructive">
+                            {leg.error_code ? `${leg.error_code} · ` : ""}
+                            {leg.error_message}
+                          </p>
+                        ) : null}
+                        <LegTargets allTargets={allTargets} leg={leg} />
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <p className="font-heading text-base font-medium">消息内容</p>
+              <div className="max-h-64 overflow-y-auto rounded-2xl border bg-muted/20 p-3 text-sm whitespace-pre-wrap wrap-anywhere">
+                {content || "正文已按保留策略清空。"}
+              </div>
+            </div>
+
+            {retryMessage ? (
+              <Alert>
+                <AlertDescription>{retryMessage}</AlertDescription>
+              </Alert>
+            ) : null}
+            {retryable(data.status) ? (
+              <FieldDescription>
+                手动重试只会复制失败或过期 target，并生成新的 request_id 与 target ID。
+              </FieldDescription>
+            ) : null}
+          </div>
+        ) : null}
+
+        <DialogFooter>
+          {data && retryable(data.status) ? (
+            <Button disabled={retrying} onClick={() => void retryDelivery()}>
+              {retrying ? "创建中…" : "重试失败目标"}
+            </Button>
+          ) : null}
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -275,7 +275,7 @@ export default function PluginsPage() {
           <CardHeader>
             <CardTitle>自定义插件</CardTitle>
             <CardDescription>
-              创建后到「机器人」页新增通道即可获得 Webhook Token 与签名密钥；请求需携带
+              创建后到「投递中心」新增通道即可获得 Webhook Token 与签名密钥；请求需携带
               HMAC 签名头。
             </CardDescription>
             <CardAction>
@@ -330,7 +330,7 @@ export default function PluginsPage() {
                             customDeleteConfirm.ask({
                               title: "删除自定义插件",
                               confirmLabel: "删除插件",
-                              description: `删除「${plugin.name}」后其 Webhook 将停止接收；同类型的已有通道会自动停用（数据保留，可在「机器人」页手动清理）。`,
+                              description: `删除「${plugin.name}」后其 Webhook 将停止接收；同类型的已有通道会自动停用（数据保留，可在「投递中心」手动清理）。`,
                               action: () => deleteCustom(plugin),
                             })
                           }

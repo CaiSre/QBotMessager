@@ -171,14 +171,6 @@ function defaultMsgType(hookType: DebugHookType): MsgTypeDef {
   return MSG_TYPES[hookType].at(0) ?? FALLBACK_MSG_TYPE;
 }
 
-const TARGET_OPTIONS = [
-  { value: "default", label: "机器人默认目标" },
-  { value: "group", label: "指定群 group_openid" },
-  { value: "openid", label: "指定用户 openid" },
-];
-
-type TargetKind = "default" | "group" | "openid";
-
 interface PushResult {
   status: number;
   ok: boolean;
@@ -278,8 +270,6 @@ export default function DebugPage() {
   const [content, setContent] = useState("这是一条来自 QBotMessager 的调试消息。");
   const [url, setUrl] = useState("https://example.com");
   const [atAll, setAtAll] = useState(false);
-  const [targetKind, setTargetKind] = useState<TargetKind>("default");
-  const [targetValue, setTargetValue] = useState("");
 
   const [origin, setOrigin] = useState("");
   const [codeTab, setCodeTab] = useState("curl");
@@ -355,12 +345,6 @@ export default function DebugPage() {
   }
 
   const payload = buildPayload({ hookType, msgType, title, content, url, atAll });
-  if (targetKind === "group" && targetValue.trim()) {
-    payload.group_openid = targetValue.trim();
-  }
-  if (targetKind === "openid" && targetValue.trim()) {
-    payload.openid = targetValue.trim();
-  }
 
   const endpoint = `${origin}/webhook/${hookType}`;
   const tokenText = token.trim() || "<YOUR_TOKEN>";
@@ -407,9 +391,6 @@ export default function DebugPage() {
     if (hookType === "dingtalk" && msgType === "feedCard") {
       if (!title.trim()) return "feedCard 需要填写标题";
       if (!url.trim()) return "feedCard 需要填写链接";
-    }
-    if (targetKind !== "default" && !targetValue.trim()) {
-      return `请填写${targetKind === "group" ? " group_openid" : " openid"}`;
     }
     return null;
   }
@@ -485,13 +466,15 @@ export default function DebugPage() {
     }`,
     value: String(item.id),
   }));
-  const targetItems = TARGET_OPTIONS.map((item) => ({ label: item.label, value: item.value }));
+  const legacyTargetError =
+    result?.status === 400 &&
+    /(openid|group_openid|wechat_user_id|投递目标)/i.test(result.body);
 
   return (
     <div>
       <PageHeader
         title="推送调试"
-        description="按钩子类型填写参数，右侧实时生成推送代码，并可直接向 QQ 试发一条消息"
+        description="按钩子类型填写参数，右侧实时生成推送代码，并向通道配置的 QQ / 微信目标试发消息"
       />
       <ErrorAlert message={error ?? channels.error} />
 
@@ -517,7 +500,9 @@ export default function DebugPage() {
       <Card className="mb-6">
         <CardHeader>
           <CardTitle>选择通道</CardTitle>
-          <CardDescription>不支持的通道只影响下方模板与发送，随时可以切回</CardDescription>
+          <CardDescription>
+            投递目标完全由通道配置决定；不支持的通道只影响下方模板与发送，随时可以切回
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="grid gap-4 sm:grid-cols-2">
@@ -571,7 +556,7 @@ export default function DebugPage() {
                   : channels.error
                     ? "通道加载失败，请刷新重试。"
                     : channelList.length === 0
-                      ? "还没有通道？先到「机器人」页面新增。"
+                      ? "还没有通道？先到「投递中心」页面新增。"
                       : "选择通道后会自动同步钩子类型。"}
               </p>
             </div>
@@ -588,10 +573,19 @@ export default function DebugPage() {
         <Card className="self-start">
           <CardHeader>
             <CardTitle>推送参数</CardTitle>
-            <CardDescription>调试请求会真实推送到所选机器人的 QQ 目标</CardDescription>
+            <CardDescription>
+              调试请求会真实投递到所选通道配置的 QQ / 微信目标
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="flex flex-col gap-4">
+              <Alert>
+                <AlertTitle>目标由通道配置决定</AlertTitle>
+                <AlertDescription>
+                  调试页不再接受目标字段。请求体顶层出现 openid、group_openid 或
+                  wechat_user_id 时服务端返回 400；如需新目标，请到「投递中心」调整通道。
+                </AlertDescription>
+              </Alert>
               <div className="flex flex-col gap-2">
                 <Label htmlFor="debug-msg-type">消息类型</Label>
                 <Select
@@ -640,7 +634,7 @@ export default function DebugPage() {
                   {showToken ? "隐藏" : "显示"}
                 </Button>
                 <p className="text-sm text-muted-foreground">
-                  Webhook Token 是通道创建或轮换时仅展示一次的明文，系统不会再次提供；如已遗失，请到「机器人」页面轮换令牌。
+                  Webhook Token 是通道创建或轮换时仅展示一次的明文，系统不会再次提供；如已遗失，请到「投递中心」轮换令牌。
                 </p>
               </div>
 
@@ -696,47 +690,6 @@ export default function DebugPage() {
                 </div>
               ) : null}
 
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="debug-target">推送目标</Label>
-                  <Select
-                    items={targetItems}
-                    value={targetKind}
-                    onValueChange={(value) => {
-                      setTargetKind(String(value) as TargetKind);
-                      setTargetValue("");
-                      setResult(null);
-                    }}
-                  >
-                    <SelectTrigger className="w-full" id="debug-target">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent alignItemWithTrigger={false}>
-                      <SelectGroup>
-                        {targetItems.map((item) => (
-                          <SelectItem key={item.value} value={item.value}>
-                            {item.label}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </div>
-                {targetKind !== "default" ? (
-                  <div className="flex flex-col gap-2">
-                    <Label htmlFor="debug-target-value">
-                      {targetKind === "group" ? "group_openid" : "openid"}
-                    </Label>
-                    <Input
-                      id="debug-target-value"
-                      placeholder={targetKind === "group" ? "群 OpenID" : "用户 OpenID"}
-                      value={targetValue}
-                      onChange={(event) => setTargetValue(event.target.value)}
-                    />
-                  </div>
-                ) : null}
-              </div>
-
               <Button className="mt-1" disabled={sending} onClick={() => void sendPush()}>
                 <SendIcon />
                 {sending ? "发送中…" : "发送调试推送"}
@@ -771,7 +724,9 @@ export default function DebugPage() {
           <Card>
             <CardHeader>
               <CardTitle>推送结果</CardTitle>
-              <CardDescription>此处在服务端实际发送后显示 Webhook 响应</CardDescription>
+              <CardDescription>
+                服务端实际投递后显示 Webhook 响应与目标解析结果
+              </CardDescription>
               {result ? (
                 <CardAction>
                   <div className="flex items-center gap-2">
@@ -793,6 +748,15 @@ export default function DebugPage() {
               ) : null}
             </CardHeader>
             <CardContent>
+              {legacyTargetError ? (
+                <Alert className="mb-4" variant="destructive">
+                  <AlertTitle>请求体目标字段已停用</AlertTitle>
+                  <AlertDescription>
+                    服务端拒绝了请求体中的投递目标。请删除 openid、group_openid 或
+                    wechat_user_id，并到「投递中心」修改通道目标后重试。
+                  </AlertDescription>
+                </Alert>
+              ) : null}
               {result ? (
                 <pre className="max-h-[360px] overflow-auto rounded-2xl bg-muted p-4 font-mono text-sm leading-relaxed whitespace-pre-wrap break-all">
                   <code>{result.body}</code>

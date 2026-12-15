@@ -48,33 +48,160 @@ export interface AuthMeta {
   oauth_providers: OAuthProviderBrief[];
 }
 
-export interface BotProfile {
+/** 投递账号 provider；微信账号在队列与账号表中使用 `wechat_ilink`。 */
+export type DeliveryProvider = "qq" | "wechat_ilink";
+/** 接收人绑定与通道目标的 provider 名称使用更短的 `wechat`。 */
+export type ChannelSide = "qq" | "wechat";
+export type ChannelTargetProvider = ChannelSide | "both";
+export type ChannelMode = "single" | "failover" | "parallel";
+
+export const DELIVERY_PROVIDER_LABELS: Record<DeliveryProvider, string> = {
+  qq: "QQ",
+  wechat_ilink: "微信 iLink",
+};
+
+export const CHANNEL_SIDE_LABELS: Record<ChannelSide, string> = {
+  qq: "QQ",
+  wechat: "微信",
+};
+
+export const CHANNEL_TARGET_PROVIDER_LABELS: Record<ChannelTargetProvider, string> = {
+  qq: "QQ",
+  wechat: "微信",
+  both: "QQ + 微信",
+};
+
+export const CHANNEL_MODE_LABELS: Record<ChannelMode, string> = {
+  single: "单通道",
+  failover: "主备",
+  parallel: "并行",
+};
+
+export const DELIVERY_ACCOUNT_STATE_LABELS = {
+  active: "正常",
+  disabled: "停用",
+  pending_login: "待登录",
+  login_expired: "登录失效",
+  error: "异常",
+} as const;
+
+export type DeliveryAccountState = keyof typeof DELIVERY_ACCOUNT_STATE_LABELS;
+
+/** 投递账号；敏感凭据只返回掩码或存在性。 */
+export interface DeliveryAccount {
   id: number;
   owner_user_id: number;
   owner_email: string;
   owner_name: string;
   name: string;
-  qq_appid: string;
-  qq_app_secret_masked: string;
-  has_secret: boolean;
-  qq_host: string;
-  default_openids: string[];
-  default_group_openid: string | null;
+  provider: DeliveryProvider;
   enabled: boolean;
+  /** 微信账号由后端维护 active/login_expired/pending_login 等状态。 */
+  status?: string | null;
+  login_status?: string | null;
+  qq_appid?: string | null;
+  qq_app_secret_masked?: string | null;
+  has_secret?: boolean;
+  qq_host?: string | null;
+  ilink_bot_id?: string | null;
+  ilink_user_id_masked?: string | null;
+  base_url?: string | null;
+  poller_status?: string | null;
+  last_poll_at?: string | null;
+  last_success_poll_at?: string | null;
+  login_expired_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
-/** 扫码绑定码；`url` 为 QQ 官方分享链接，`code` 同时用于单聊兜底。 */
-export interface QqBindCode {
-  code: string;
-  url: string;
-  expires_at: string;
+/** 二维码登录状态机；未知状态保留原字符串，避免升级期白屏。 */
+export type WechatLoginStatus =
+  | "wait"
+  | "scaned"
+  | "need_verifycode"
+  | "scaned_but_redirect"
+  | "confirmed"
+  | "expired"
+  | "verify_code_blocked"
+  | "binded_redirect"
+  | "login_expired"
+  | "error";
+
+export interface WechatLoginSession {
+  id: number;
+  delivery_account_id?: number;
+  status: WechatLoginStatus | string;
+  /** 可直接展示的二维码图片 URL 或 data URL；缺省时由 `qrcode` 内容生成。 */
+  qrcode_url?: string | null;
+  qrcode?: string | null;
+  redirect_host?: string | null;
+  message?: string | null;
+  expires_at?: string | null;
+  account?: DeliveryAccount | null;
 }
 
-/** 扫码绑定状态；`openid` 仅在 `bound` 时有值。 */
-export interface QqBindStatus {
-  status: "pending" | "bound" | "expired";
-  openid: string | null;
-  expires_at: string;
+export type BindingProvider = ChannelSide;
+export type BindingStatus = "pending" | "bound" | "expired" | "conflict" | "blocked" | string;
+
+export interface RecipientBinding {
+  id: number;
+  provider: BindingProvider;
+  delivery_account_id: number;
+  delivery_account_name?: string | null;
+  platform_user_id_masked?: string | null;
+  user_id_masked?: string | null;
+  openid_masked?: string | null;
+  status?: string | null;
+  token_state?: string | null;
+  context_captured_at?: string | null;
+  context_expires_at?: string | null;
+  bound_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface Recipient {
+  id: number;
+  owner_user_id: number;
+  owner_email: string;
+  owner_name: string;
+  name: string;
+  enabled: boolean;
+  bindings: RecipientBinding[];
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+/** 接收人一次性绑定会话；码和 QQ 分享链接只在创建响应中出现。 */
+export interface RecipientBindingSession {
+  id: number;
+  recipient_id?: number;
+  provider: BindingProvider;
+  delivery_account_id?: number;
+  status: BindingStatus;
+  code?: string | null;
+  url?: string | null;
+  expires_at?: string | null;
+  failure_count?: number | null;
+  binding?: RecipientBinding | null;
+  platform_user_id_masked?: string | null;
+  message?: string | null;
+}
+
+export interface ChannelDestination {
+  provider: DeliveryProvider;
+  delivery_account_id: number;
+  delivery_account_name?: string | null;
+}
+
+export interface ChannelTarget {
+  id?: number;
+  provider: ChannelTargetProvider;
+  target_kind: "recipient" | "qq_group";
+  recipient_id?: number | null;
+  recipient_name?: string | null;
+  group_openid?: string | null;
+  qq_group_openid?: string | null;
+  enabled?: boolean;
 }
 
 export interface Channel {
@@ -84,12 +211,18 @@ export interface Channel {
   owner_name: string;
   hook_type: HookType;
   push_source: string;
-  bot_profile_id: number;
+  /** 旧字段仅用于升级期兼容，前端不再依赖。 */
+  bot_profile_id?: number | null;
   webhook_url: string;
   has_secret: boolean;
   auth_mode: "signature" | "token";
   plugin_available: boolean;
   enabled: boolean;
+  mode?: ChannelMode;
+  primary_provider?: ChannelSide | null;
+  wechat_pending_ttl_seconds?: number;
+  destinations?: ChannelDestination[];
+  targets?: ChannelTarget[];
 }
 
 /** 创建/轮换通道时一次性返回的凭据（令牌与签名密钥只展示这一次）。 */
@@ -172,6 +305,117 @@ export interface LogPage {
   page: number;
   page_size: number;
   items: PushLog[];
+}
+
+export type DeliveryStatus =
+  | "pending"
+  | "running"
+  | "delivered"
+  | "partial"
+  | "failed"
+  | "waiting_token"
+  | "expired"
+  | "cancelled";
+
+export type DeliveryLegStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "cancelled"
+  | "not_needed";
+
+export type DeliveryTargetStatus =
+  | "pending"
+  | "running"
+  | "delivered"
+  | "delivered_unconfirmed"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface DeliveryTarget {
+  id: number;
+  delivery_leg_id?: number;
+  recipient_id?: number | null;
+  recipient_name?: string | null;
+  target_kind?: "recipient" | "qq_group" | string;
+  target_label?: string | null;
+  provider?: ChannelSide | null;
+  status: DeliveryTargetStatus | string;
+  error_code?: string | null;
+  error_message?: string | null;
+  pending_expires_at?: string | null;
+  created_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface DeliveryLeg {
+  id: number;
+  provider: DeliveryProvider;
+  role: "primary" | "fallback" | "single" | "parallel" | string;
+  delivery_account_id?: number | null;
+  delivery_account_name?: string | null;
+  status: DeliveryLegStatus | string;
+  dispatch_state?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  duration_ms?: number | null;
+  created_at?: string | null;
+  finished_at?: string | null;
+  targets?: DeliveryTarget[];
+}
+
+export interface DeliverySummary {
+  id: number;
+  request_id: string;
+  owner_user_id?: number | null;
+  owner_email?: string | null;
+  owner_name?: string | null;
+  hook_type: HookType;
+  push_source: string;
+  mode?: ChannelMode;
+  status: DeliveryStatus | string;
+  primary_provider?: ChannelSide | null;
+  targets_total?: number;
+  delivered_count?: number;
+  unconfirmed_count?: number;
+  failed_count?: number;
+  content_preview?: string | null;
+  content_len?: number | null;
+  retry_of_delivery_id?: number | null;
+  created_at: string | null;
+  finished_at?: string | null;
+}
+
+export interface DeliveryDetail extends DeliverySummary {
+  legs?: DeliveryLeg[];
+  targets?: DeliveryTarget[];
+  content?: string | null;
+  rendered_content?: string | null;
+}
+
+export interface DeliveryPage {
+  total: number;
+  page: number;
+  page_size: number;
+  items: DeliverySummary[];
+}
+
+export type SystemAlertLevel = "P0" | "P1" | "P2";
+
+export interface SystemAlert {
+  id: number;
+  level: SystemAlertLevel | string;
+  kind: string;
+  title: string;
+  message?: string | null;
+  status: "active" | "recovered" | string;
+  count?: number;
+  created_at: string;
+  updated_at?: string | null;
+  recovered_at?: string | null;
 }
 
 export interface UserRow {
@@ -274,6 +518,35 @@ export interface Stats {
     error_message: string | null;
     created_at: string | null;
   }[];
+  /** 升级后的业务投递统计；旧后端未返回时前端回退到 today/success_rate。 */
+  business?: {
+    total?: number;
+    today_total?: number;
+    delivered?: number;
+    success?: number;
+    partial?: number;
+    failed?: number;
+    waiting_token?: number;
+    expired?: number;
+    cancelled?: number;
+    success_rate?: number;
+  };
+  /** 运维统计按 leg/target 分层，不混入业务成功率。 */
+  operations?: {
+    legs_total?: number;
+    legs_succeeded?: number;
+    legs_failed?: number;
+    legs_skipped?: number;
+    targets_total?: number;
+    targets_delivered?: number;
+    targets_delivered_unconfirmed?: number;
+    targets_failed?: number;
+    targets_expired?: number;
+    fallback_count?: number;
+    fallback_rate?: number;
+    unconfirmed_count?: number;
+    unconfirmed_rate?: number;
+  };
 }
 
 /** 后台审计记录（`admin_audit_logs` 一行）。 */

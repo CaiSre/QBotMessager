@@ -1,0 +1,47 @@
+# QBotMessager 前端
+
+Next.js 16 App Router 静态导出，构建产物输出到 `web/out`，由 Rust 服务同服托管。
+
+```bash
+bun install
+bun run typecheck
+bun run build
+```
+
+静态导出不支持 headers、rewrites、Server Actions 或依赖请求的服务端 API。控制台页面均为客户端组件，浏览器直接请求 `/api/*`；推送调试页直接请求 `/webhook/*`。
+
+## 投递中心
+
+`/bots` 分为三个 Tab：
+
+- **投递账号**：QQ 与微信 iLink 账号。微信扫码登录使用 `/api/delivery-accounts/{id}/wechat-login` 会话，并轮询登录状态。
+- **接收人**：逻辑接收人及其账号级 QQ/微信绑定。绑定会话只展示掩码身份；重新绑定会先解绑并要求确认。
+- **Webhook 通道**：配置 `single`、`failover`、`parallel` 模式、provider 账号与目标。
+
+命名契约：
+
+- 投递账号与通道 destination 的 provider 为 `qq` / `wechat_ilink`。
+- 通道 target 与接收人绑定的 provider 为 `qq` / `wechat`；共用目标为 `both`。
+- 两种 provider 集合不可混用。
+
+通道保存的 `targets` 是数组，一个 leg 可执行多个 target。主备模式只把失败接收人交给备用 leg；主 target 失败但 fallback 成功时，delivery 最终状态仍以 `delivered` 展示。`binding_missing`、`binding_changed` 不新增 delivery/target 状态，而是 target `failed` 的 `error_code`。
+
+## 投递记录
+
+`/logs` 读取 `/api/deliveries`，详情时间线按 delivery → leg → target 展示：
+
+- `delivered_unconfirmed` 显示为黄色，计入送达但不自动重试。
+- `failed`、`expired` 显示失败原因；`binding_missing`、`binding_changed` 等配置阻断以错误码展示。
+- 仅 `partial`、`failed`、`expired` delivery 提供“重试失败目标”，重试会创建新 delivery。
+
+## 微信 iLink 实验性验证
+
+微信 iLink 入口标记为实验性，首版主要依赖 mock 测试，必须在真实微信环境完成以下验证：
+
+1. 扫码登录投递账号，确认状态变为正常。
+2. 创建接收人，生成微信绑定码，用目标微信私聊机器人发送绑定码，产生首个 `context_token`。
+3. 创建单通道、主备或并行通道，保存一次性 Webhook Token。
+4. 在“推送调试”页发送测试消息；目标完全来自通道配置，请求体中的 `openid`、`group_openid`、`wechat_user_id` 会返回 400。
+5. 在“投递记录”确认 QQ/微信 leg 与 target 状态；验证上下文过期、恢复私聊补发、登录失效重新扫码。
+
+`context_token` 只能通过用户私聊获得，页面不会伪造或冷启动生成。

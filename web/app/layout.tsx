@@ -11,7 +11,7 @@ const inter = Inter({subsets:['latin'],variable:'--font-sans'});
 
 export const metadata: Metadata = {
   title: "QBotMessager",
-  description: "钉钉 / 企业微信 / 飞书 Webhook 统一转换并推送至 QQ 机器人",
+  description: "多平台 Webhook 统一转换并投递至 QQ 与微信 iLink",
 };
 
 // 在水合前按本地偏好上好色，避免刷新时先闪一下浅色
