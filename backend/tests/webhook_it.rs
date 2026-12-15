@@ -559,6 +559,12 @@ async fn make_channel(
     hook_type: &str,
 ) -> (i64, String, Option<String>) {
     let token = uuid::Uuid::new_v4().simple().to_string();
+    let owner_user_id: i64 =
+        sqlx::query_scalar("SELECT owner_user_id FROM bot_profiles WHERE id = ?")
+            .bind(bot_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询测试机器人所有者失败");
     let (extra, secret) = if hook_type == "github" {
         let plain = uuid::Uuid::new_v4().simple().to_string();
         let cipher = encrypt_secret(&plain, Some(&fixture.fernet_key));
@@ -567,9 +573,11 @@ async fn make_channel(
         (None, None)
     };
     let id = sqlx::query(
-        "INSERT INTO channels (bot_profile_id, hook_type, push_source, webhook_token_hash, enabled, \
-         extra, created_at) VALUES (?, ?, '集成测试', ?, TRUE, ?, ?)",
+        "INSERT INTO channels (owner_user_id, bot_profile_id, hook_type, push_source, \
+         webhook_token_hash, enabled, extra, created_at) \
+         VALUES (?, ?, ?, '集成测试', ?, TRUE, ?, ?)",
     )
+    .bind(owner_user_id)
     .bind(bot_id)
     .bind(hook_type)
     .bind(sessions::hash_token(&token))
@@ -585,10 +593,18 @@ async fn make_channel(
 
 async fn make_token_only_channel(fixture: &Fixture, bot_id: i64, hook_type: &str) -> (i64, String) {
     let token = uuid::Uuid::new_v4().simple().to_string();
+    let owner_user_id: i64 =
+        sqlx::query_scalar("SELECT owner_user_id FROM bot_profiles WHERE id = ?")
+            .bind(bot_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询测试机器人所有者失败");
     let id = sqlx::query(
-        "INSERT INTO channels (bot_profile_id, hook_type, push_source, webhook_token_hash, enabled, \
-         extra, created_at) VALUES (?, ?, '仅 Token 集成测试', ?, TRUE, ?, ?)",
+        "INSERT INTO channels (owner_user_id, bot_profile_id, hook_type, push_source, \
+         webhook_token_hash, enabled, extra, created_at) \
+         VALUES (?, ?, ?, '仅 Token 集成测试', ?, TRUE, ?, ?)",
     )
+    .bind(owner_user_id)
     .bind(bot_id)
     .bind(hook_type)
     .bind(sessions::hash_token(&token))
@@ -1196,7 +1212,7 @@ async fn webhook_distinguishes_no_targets_configuration_and_database_errors() {
     );
     let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
-        reply.text().contains("投递记录暂时不可用"),
+        reply.text().contains("服务内部错误，请稍后重试"),
         "{}",
         reply.text()
     );
@@ -1302,20 +1318,18 @@ async fn request_target_fields_do_not_redirect_delivery() {
         }),
     ] {
         let reply = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
-        assert_status!(reply, StatusCode::OK);
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert!(
+            reply.text().contains("投递目标必须由通道配置"),
+            "{}",
+            reply.text()
+        );
     }
     execute_and_clear_pending_legs(&fixture).await;
 
-    let targets = fixture
-        .mock
-        .calls()
-        .into_iter()
-        .map(|call| call.target)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        targets,
-        ["user:u-default", "user:u-default"],
-        "请求体目标字段不得覆盖通道快照"
+    assert!(
+        fixture.mock.calls().is_empty(),
+        "请求体目标字段不得触发投递"
     );
 }
 
@@ -1341,13 +1355,16 @@ async fn unsafe_request_target_field_does_not_redirect_delivery() {
             &token,
         )
     );
-    assert_status!(reply, StatusCode::OK);
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert!(
+        reply.text().contains("投递目标必须由通道配置"),
+        "{}",
+        reply.text()
+    );
     execute_and_clear_pending_legs(&fixture).await;
-    let calls = fixture.mock.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0].target, "user:u-default",
-        "非法请求体目标字段不得改变通道快照"
+    assert!(
+        fixture.mock.calls().is_empty(),
+        "非法请求体目标字段不得触发投递"
     );
 }
 
@@ -1504,8 +1521,11 @@ async fn mysql_sha2_matches_rust_token_hash() {
 
     // 用 SQL 算出的哈希入库（等同迁移改写的结果），明文令牌仍应通过鉴权。
     let channel_id = sqlx::query(
-        "INSERT INTO channels (bot_profile_id, hook_type, push_source, webhook_token_hash, enabled,          extra, created_at) VALUES (?, 'dingtalk', '迁移校验', ?, TRUE, NULL, ?)",
+        "INSERT INTO channels (owner_user_id, bot_profile_id, hook_type, push_source, \
+         webhook_token_hash, enabled, extra, created_at) \
+         VALUES (?, ?, 'dingtalk', '迁移校验', ?, TRUE, NULL, ?)",
     )
+    .bind(owner)
     .bind(bot_id)
     .bind(&sql_hash)
     .bind(Utc::now().naive_utc())
