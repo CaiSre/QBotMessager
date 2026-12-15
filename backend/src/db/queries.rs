@@ -3786,14 +3786,14 @@ pub mod deliveries {
     {
         let row = sqlx::query(
             "SELECT CAST(COUNT(*) AS SIGNED) AS total, \
-             CAST(SUM(status = 'delivered') AS SIGNED) AS delivered, \
-             CAST(SUM(status = 'partial') AS SIGNED) AS partial, \
-             CAST(SUM(status = 'failed') AS SIGNED) AS failed, \
-             CAST(SUM(status = 'waiting_token') AS SIGNED) AS waiting_token, \
-             CAST(SUM(status = 'expired') AS SIGNED) AS expired, \
-             CAST(SUM(status = 'cancelled') AS SIGNED) AS cancelled, \
-             CAST(SUM(status = 'pending') AS SIGNED) AS pending, \
-             CAST(SUM(status = 'running') AS SIGNED) AS running \
+             COALESCE(CAST(SUM(status = 'delivered') AS SIGNED), 0) AS delivered, \
+             COALESCE(CAST(SUM(status = 'partial') AS SIGNED), 0) AS partial, \
+             COALESCE(CAST(SUM(status = 'failed') AS SIGNED), 0) AS failed, \
+             COALESCE(CAST(SUM(status = 'waiting_token') AS SIGNED), 0) AS waiting_token, \
+             COALESCE(CAST(SUM(status = 'expired') AS SIGNED), 0) AS expired, \
+             COALESCE(CAST(SUM(status = 'cancelled') AS SIGNED), 0) AS cancelled, \
+             COALESCE(CAST(SUM(status = 'pending') AS SIGNED), 0) AS pending, \
+             COALESCE(CAST(SUM(status = 'running') AS SIGNED), 0) AS running \
              FROM deliveries WHERE created_at >= ? AND created_at < ? \
              AND (? IS NULL OR owner_user_id = ?)",
         )
@@ -4107,10 +4107,10 @@ pub mod delivery_legs {
     {
         let row = sqlx::query(
             "SELECT CAST(COUNT(*) AS SIGNED) AS total, \
-             CAST(SUM(l.status = 'succeeded') AS SIGNED) AS succeeded, \
-             CAST(SUM(l.status = 'failed') AS SIGNED) AS failed, \
-             CAST(SUM(l.status IN ('skipped', 'not_needed')) AS SIGNED) AS skipped, \
-             CAST(SUM(l.leg_role = 'fallback') AS SIGNED) AS fallback \
+             COALESCE(CAST(SUM(l.status = 'succeeded') AS SIGNED), 0) AS succeeded, \
+             COALESCE(CAST(SUM(l.status = 'failed') AS SIGNED), 0) AS failed, \
+             COALESCE(CAST(SUM(l.status IN ('skipped', 'not_needed')) AS SIGNED), 0) AS skipped, \
+             COALESCE(CAST(SUM(l.leg_role = 'fallback') AS SIGNED), 0) AS fallback \
              FROM delivery_legs l JOIN deliveries d ON d.id = l.delivery_id \
              WHERE d.created_at >= ? AND d.created_at < ? \
              AND (? IS NULL OR l.owner_user_id = ?)",
@@ -4371,10 +4371,11 @@ pub mod delivery_leg_targets {
     {
         let row = sqlx::query(
             "SELECT CAST(COUNT(*) AS SIGNED) AS total, \
-             CAST(SUM(t.status = 'delivered') AS SIGNED) AS delivered, \
-             CAST(SUM(t.status = 'delivered_unconfirmed') AS SIGNED) AS delivered_unconfirmed, \
-             CAST(SUM(t.status = 'failed') AS SIGNED) AS failed, \
-             CAST(SUM(t.status = 'expired') AS SIGNED) AS expired \
+             COALESCE(CAST(SUM(t.status = 'delivered') AS SIGNED), 0) AS delivered, \
+             COALESCE(CAST(SUM(t.status = 'delivered_unconfirmed') AS SIGNED), 0) \
+               AS delivered_unconfirmed, \
+             COALESCE(CAST(SUM(t.status = 'failed') AS SIGNED), 0) AS failed, \
+             COALESCE(CAST(SUM(t.status = 'expired') AS SIGNED), 0) AS expired \
              FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id \
              WHERE d.created_at >= ? AND d.created_at < ? \
              AND (? IS NULL OR d.owner_user_id = ?)",

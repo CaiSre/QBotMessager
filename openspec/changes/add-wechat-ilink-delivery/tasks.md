@@ -84,7 +84,7 @@
 - [x] 9.4 运行后端门禁：`cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`、`cargo test --all-features --no-run`；记录结果。
 - [x] 9.5 运行前端门禁：`bun run typecheck`、`bun run build`；记录结果。
 - [x] 9.6 更新 CI 范围判定、测试数据库初始化与 README/AGENTS 中的套件说明；验证 CI 配置语法和本地命令一致。
-- [ ] 9.7 完成日志/响应泄露扫描：构造 token、context_token、user_id、绑定码并检查 tracing、审计、错误 JSON 和数据库预览；确认无明文。
+- [x] 9.7 完成日志/响应泄露扫描：构造 token、context_token、user_id、绑定码并检查 tracing、审计、错误 JSON 和数据库预览；确认无明文。
 - [ ] 9.8 在 staging 使用生产备份完成迁移、维护模式、QQ 回归、微信 mock 回归、冷回滚演练，并记录数据核对与耗时。
 
 ## Workflow follow-up

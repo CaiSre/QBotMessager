@@ -1669,7 +1669,7 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     let valid = custom_webhook_request(&plugin_id, &body, &token, &secret, None);
     let valid = send!(app, valid);
     let valid = assert_status!(valid, StatusCode::BAD_REQUEST);
-    assert!(valid.text().contains("默认目标"));
+    assert!(valid.text().contains("通道没有可用的投递目标"));
 
     // 停用后从插件注册表移除，重新启用后恢复。
     let disabled = send!(
@@ -1833,7 +1833,7 @@ async fn custom_plugin_token_only_channel_lifecycle() {
     let reply = send!(app, request);
     let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
     assert!(
-        reply.text().contains("默认目标"),
+        reply.text().contains("通道没有可用的投递目标"),
         "token-only 请求应通过鉴权并进入目标解析"
     );
 
@@ -3875,6 +3875,47 @@ async fn delivery_routes_enforce_auth_owner_scope_and_response_shape() {
 
     let missing = send!(app, get_with("/api/deliveries/999999", &auth));
     assert_status!(missing, StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn delivery_account_validation_errors_do_not_echo_sensitive_inputs() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_user, token) = make_user(&fixture, "account-error").await;
+    let auth = cookies(&token);
+    let marker = fixture.prefix.clone();
+    let bot_token = format!("bot-token-error-{marker}");
+    let user_id = format!("wx-user-error-{marker}");
+    let context_token = format!("context-token-error-{marker}");
+    let bind_code = format!("bind-code-error-{marker}");
+    let long_name = format!("{bot_token}{user_id}{context_token}{bind_code}长账号");
+
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": long_name,
+                "provider": "qq",
+                "qq_appid": user_id,
+                "qq_app_secret": bot_token,
+            }),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
+    let body_text = reply.text();
+    for sensitive in [
+        bot_token.as_str(),
+        user_id.as_str(),
+        context_token.as_str(),
+        bind_code.as_str(),
+    ] {
+        assert!(!body_text.contains(sensitive), "{body_text}");
+    }
+    let body = reply.json();
+    assert_eq!(body["detail"], json!("账号名称最长为 128 个字符"));
 }
 
 #[actix_web::test]

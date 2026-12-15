@@ -13,7 +13,7 @@ use std::time::Duration as StdDuration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use chrono::{FixedOffset, NaiveDateTime, TimeZone, Utc};
-use qbotmessager::crypto::{decrypt_secret, hash_token};
+use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_USER, STATUS_ACTIVE};
 use qbotmessager::db::queries;
 use qbotmessager::services::wechat::account::{
@@ -231,13 +231,15 @@ impl Fixture {
         .last_insert_id() as i64
     }
 
-    async fn add_channel(&self) -> i64 {
+    async fn add_channel(&self, owner_user_id: i64) -> i64 {
         let now = Utc::now().naive_utc();
         sqlx::query(
             "INSERT INTO channels \
-             (bot_profile_id, hook_type, push_source, webhook_token_hash, enabled, created_at) \
-             VALUES (NULL, 'github', 'test', ?, TRUE, ?)",
+             (owner_user_id, bot_profile_id, hook_type, push_source, webhook_token_hash, \
+              enabled, created_at) \
+             VALUES (?, NULL, 'github', 'test', ?, TRUE, ?)",
         )
+        .bind(owner_user_id)
         .bind(hash_token(&format!("{}-channel", self.prefix)))
         .bind(now)
         .execute(&self.pool)
@@ -508,6 +510,219 @@ async fn confirmed_login_creates_account_with_encrypted_credentials() {
     .await
     .unwrap();
     assert_eq!(audit_hits, 0);
+}
+
+#[tokio::test]
+async fn sensitive_wechat_flow_does_not_leak_to_logs_audit_or_previews() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-leak-scan").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let bot_id = format!("bot-leak-scan-{}", fixture.prefix);
+    let bot_token = format!("bot-token-leak-scan-{}", fixture.prefix);
+    let user_id = format!("wx-user-leak-scan-{}", fixture.prefix);
+    let context_token = format!("context-token-leak-scan-{}", fixture.prefix);
+    let (logs, _guard) = capture_logs();
+
+    let account = fixture
+        .service()
+        .apply_confirmed_login(
+            owner,
+            None,
+            &Fixture::credentials(&bot_id, &bot_token, &user_id),
+            false,
+            Utc::now(),
+        )
+        .await
+        .expect("创建微信账号失败")
+        .delivery_account_id;
+    let issued = fixture
+        .binding_service()
+        .issue(owner, recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .expect("生成绑定码失败");
+    let bind_code = issued.code.expose().to_string();
+    let binding_id = match fixture
+        .binding_service()
+        .consume(
+            account,
+            "wechat_ilink",
+            &issued.code,
+            &user_id,
+            Some(&context_token),
+            Utc::now(),
+        )
+        .await
+        .expect("消费绑定码失败")
+    {
+        qbotmessager::services::wechat::binding_store::BindingConsumeOutcome::Bound {
+            binding_id,
+            ..
+        } => binding_id,
+        other => panic!("绑定应首次成功：{other:?}"),
+    };
+
+    let captured = logs.text();
+    assert!(captured.contains("微信投递账号已创建"));
+    assert!(captured.contains("微信绑定码已生成"));
+    for sensitive in [
+        bot_token.as_str(),
+        user_id.as_str(),
+        context_token.as_str(),
+        bind_code.as_str(),
+    ] {
+        assert!(!captured.contains(sensitive), "{captured}");
+    }
+
+    let (bot_token_cipher, user_cipher): (String, String) = sqlx::query_as(
+        "SELECT bot_token, COALESCE(ilink_user_id, '') FROM wechat_ilink_accounts \
+         WHERE delivery_account_id = ?",
+    )
+    .bind(account)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("读取微信账号密文失败");
+    let (platform_cipher, context_cipher): (String, String) = sqlx::query_as(
+        "SELECT platform_user_id, COALESCE(context_token, '') \
+         FROM recipient_bindings WHERE id = ?",
+    )
+    .bind(binding_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("读取接收人绑定密文失败");
+    let code_hash: String =
+        sqlx::query_scalar("SELECT code_hash FROM recipient_bind_sessions WHERE id = ?")
+            .bind(issued.session.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("读取绑定码哈希失败");
+    for cipher in [
+        bot_token_cipher.as_str(),
+        user_cipher.as_str(),
+        platform_cipher.as_str(),
+        context_cipher.as_str(),
+    ] {
+        assert!(cipher.starts_with("enc1:"), "{cipher}");
+    }
+    for sensitive in [
+        bot_token.as_str(),
+        user_id.as_str(),
+        context_token.as_str(),
+        bind_code.as_str(),
+    ] {
+        for stored in [
+            bot_token_cipher.as_str(),
+            user_cipher.as_str(),
+            platform_cipher.as_str(),
+            context_cipher.as_str(),
+            code_hash.as_str(),
+        ] {
+            assert!(!stored.contains(sensitive), "{stored}");
+        }
+    }
+
+    let now = Utc::now().naive_utc();
+    let delivery_id = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_text, content_len, status, total_targets, created_at, updated_at) \
+         VALUES (?, ?, 'single', 'github', '消息测试', 'text', '业务消息', 4, \
+                 'pending', 1, ?, ?)",
+    )
+    .bind(owner)
+    .bind(format!("msg-leak-scan-{}", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入投递记录失败")
+    .last_insert_id() as i64;
+    let leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          dispatch_state, target_count, created_at, updated_at) \
+         VALUES (?, ?, 'wechat_ilink', ?, 'primary', 'pending', 'queued', 1, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(owner)
+    .bind(account)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入投递 leg 失败")
+    .last_insert_id() as i64;
+    let target_id = sqlx::query(
+        "INSERT INTO delivery_leg_targets \
+         (delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, target_kind, \
+          platform_target, target_hash, target_label, status, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'recipient', ?, ?, '接收人', 'pending', ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(recipient)
+    .bind(binding_id)
+    .bind(encrypt_secret(&user_id, Some(&fixture.key)))
+    .bind(hash_token(&user_id))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入投递 target 失败")
+    .last_insert_id() as i64;
+    sqlx::query(
+        "INSERT INTO push_logs \
+         (owner_user_id, delivery_id, delivery_leg_id, delivery_leg_target_id, \
+          delivery_account_id, hook_type, push_source, source_msgtype, target, \
+          content_preview, content_len, status, error_message, duration_ms, request_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, 'github', '消息测试', 'text', '接收人', '业务消息', 4, \
+                 'failed', '微信发送失败', 12, ?, ?)",
+    )
+    .bind(owner)
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(target_id)
+    .bind(account)
+    .bind(format!("msg-leak-scan-{}", fixture.prefix))
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入兼容日志失败");
+
+    let preview: (String, String, String) = sqlx::query_as(
+        "SELECT target, content_preview, COALESCE(error_message, '') FROM push_logs \
+         WHERE delivery_leg_target_id = ?",
+    )
+    .bind(target_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("读取数据库预览失败");
+    assert_eq!(
+        preview,
+        (
+            "接收人".to_string(),
+            "业务消息".to_string(),
+            "微信发送失败".to_string()
+        )
+    );
+    for sensitive in [
+        bot_token.as_str(),
+        user_id.as_str(),
+        context_token.as_str(),
+        bind_code.as_str(),
+    ] {
+        let audit_hits: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
+             WHERE detail LIKE ? OR target_id LIKE ? OR ip LIKE ?",
+        )
+        .bind(format!("%{sensitive}%"))
+        .bind(format!("%{sensitive}%"))
+        .bind(format!("%{sensitive}%"))
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("扫描审计日志失败");
+        assert_eq!(audit_hits, 0, "{sensitive}");
+    }
 }
 
 #[tokio::test]
@@ -1599,7 +1814,7 @@ async fn dual_channel_near_expiry_reminder_uses_qq_body_only_once() {
         .execute(&fixture.pool)
         .await
         .unwrap();
-    let channel = fixture.add_channel().await;
+    let channel = fixture.add_channel(owner).await;
     fixture
         .add_channel_destination(channel, wechat_account)
         .await;
