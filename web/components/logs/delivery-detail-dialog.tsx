@@ -47,6 +47,13 @@ const TARGET_ERROR_LABELS: Record<string, string> = {
   channel_missing: "通道已删除",
 };
 
+interface DeliveryRetryResult {
+  id: number;
+  request_id: string;
+  retry_of_delivery_id: number | null;
+  idempotent: boolean;
+}
+
 function retryable(status: string): boolean {
   return status === "partial" || status === "failed" || status === "expired";
 }
@@ -146,9 +153,17 @@ export function DeliveryDetailDialog({
     setRetryMessage(null);
     onError(null);
     try {
-      await api(`/api/deliveries/${data.id}/retry`, { method: "POST" });
-      setRetryMessage("已创建新的重试 delivery；原 delivery 与历史时间线保持不变。");
+      const result = await api<DeliveryRetryResult>(
+        `/api/deliveries/${data.id}/retry`,
+        { method: "POST" },
+      );
+      setRetryMessage(
+        result.idempotent
+          ? `该重试请求已处理过，沿用重试 delivery #${result.id}。`
+          : `已创建重试 delivery #${result.id}；原 delivery 与历史时间线保持不变。`,
+      );
       await onRetried();
+      await detail.reload();
     } catch (err) {
       onError(messageOf(err));
     } finally {
@@ -294,6 +309,13 @@ export function DeliveryDetailDialog({
         ) : null}
 
         <DialogFooter>
+          <Button
+            disabled={detail.loading && !data}
+            variant="outline"
+            onClick={() => void detail.reload()}
+          >
+            刷新时间线
+          </Button>
           {data && retryable(data.status) ? (
             <Button disabled={retrying} onClick={() => void retryDelivery()}>
               {retrying ? "创建中…" : "重试失败目标"}
