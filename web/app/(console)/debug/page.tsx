@@ -309,6 +309,10 @@ export default function DebugPage() {
   }, [channelList]);
 
   const selectedChannel = channelList.find((item) => String(item.id) === channelId) ?? null;
+  const selectedWechatChannel =
+    selectedChannel?.destinations?.some(
+      (destination) => destination.provider === "wechat_ilink",
+    ) ?? false;
   // 自定义插件没有内置消息模板，选中时只提示，不生成/发送内置 payload。
   const isCustomChannel = Boolean(
     selectedChannel && !isBuiltinHookType(selectedChannel.hook_type),
@@ -473,8 +477,8 @@ export default function DebugPage() {
   return (
     <div>
       <PageHeader
-        title="推送调试"
-        description="按钩子类型填写参数，右侧实时生成推送代码，并向通道配置的 QQ / 微信目标试发消息"
+        title="消息调试"
+        description="按钩子类型填写消息参数，右侧实时生成请求代码，并向通道配置的 QQ / 微信目标试发消息"
       />
       <ErrorAlert message={error ?? channels.error} />
 
@@ -490,6 +494,17 @@ export default function DebugPage() {
         <Alert className="mb-4">
           <AlertTitle>{eventOnlyHint.title}</AlertTitle>
           <AlertDescription>{eventOnlyHint.description}</AlertDescription>
+        </Alert>
+      ) : null}
+      {selectedWechatChannel ? (
+        <Alert className="mb-4">
+          <AlertTitle className="flex flex-wrap items-center gap-2">
+            微信 iLink
+            <Badge variant="outline">实验性</Badge>
+          </AlertTitle>
+          <AlertDescription>
+            测试消息会真实投递到通道配置的微信接收人。请先完成扫码登录与接收人绑定，并确认目标微信最近私聊过机器人；发送后在「投递记录」检查 target 状态。
+          </AlertDescription>
         </Alert>
       ) : null}
 
@@ -572,9 +587,9 @@ export default function DebugPage() {
         {/* 左侧：参数表单 */}
         <Card className="self-start">
           <CardHeader>
-            <CardTitle>推送参数</CardTitle>
+            <CardTitle>消息参数</CardTitle>
             <CardDescription>
-              调试请求会真实投递到所选通道配置的 QQ / 微信目标
+              测试消息会真实投递到所选通道配置的 QQ / 微信目标
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -692,7 +707,7 @@ export default function DebugPage() {
 
               <Button className="mt-1" disabled={sending} onClick={() => void sendPush()}>
                 <SendIcon />
-                {sending ? "发送中…" : "发送调试推送"}
+                {sending ? "发送中…" : "发送测试消息"}
               </Button>
             </div>
           </CardContent>
@@ -702,7 +717,7 @@ export default function DebugPage() {
         <div className="flex min-w-0 flex-col gap-6">
           <Card>
             <CardHeader>
-              <CardTitle>推送代码</CardTitle>
+              <CardTitle>请求代码</CardTitle>
               <CardDescription>按左侧参数生成，可直接复制到终端执行</CardDescription>
             </CardHeader>
             <CardContent>
@@ -723,9 +738,9 @@ export default function DebugPage() {
 
           <Card>
             <CardHeader>
-              <CardTitle>推送结果</CardTitle>
+              <CardTitle>消息结果</CardTitle>
               <CardDescription>
-                服务端实际投递后显示 Webhook 响应与目标解析结果
+                服务端实际处理消息后显示 Webhook 响应与目标解析结果
               </CardDescription>
               {result ? (
                 <CardAction>
@@ -762,7 +777,7 @@ export default function DebugPage() {
                   <code>{result.body}</code>
                 </pre>
               ) : (
-                <EmptyHint>还没有发送调试推送</EmptyHint>
+                <EmptyHint>还没有发送测试消息</EmptyHint>
               )}
             </CardContent>
           </Card>
