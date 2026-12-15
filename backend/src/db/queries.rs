@@ -2277,6 +2277,24 @@ pub mod channel_destinations {
             .await?;
         Ok(result.rows_affected())
     }
+
+    /// 列出引用指定投递账号的通道。
+    pub async fn channel_refs_for_account<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+    ) -> Result<Vec<(i64, String, String)>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as(
+            "SELECT c.id, c.hook_type, c.push_source FROM channel_destinations d \
+             JOIN channels c ON c.id = d.channel_id \
+             WHERE d.delivery_account_id = ? ORDER BY c.id",
+        )
+        .bind(delivery_account_id)
+        .fetch_all(executor)
+        .await
+    }
 }
 
 /// 通道目标。

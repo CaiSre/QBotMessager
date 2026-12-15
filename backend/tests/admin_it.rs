@@ -3941,7 +3941,8 @@ async fn delivery_accounts_crud_masking_and_reference_protection() {
     );
     let referenced = assert_status!(referenced, StatusCode::CONFLICT);
     assert!(
-        referenced.detail().contains("通道"),
+        referenced.detail().contains("通道引用")
+            && referenced.detail().contains(&format!("#{channel_id}")),
         "{}",
         referenced.detail()
     );
@@ -3951,14 +3952,22 @@ async fn delivery_accounts_crud_masking_and_reference_protection() {
         delete_with(&format!("/api/channels/{channel_id}"), &auth)
     );
     assert_status!(deleted_channel, StatusCode::OK);
-    let deleted_binding = send!(
-        app,
-        delete_with(
-            &format!("/api/recipients/{recipient_id}/bindings/qq/{account_id}"),
-            &auth
-        )
-    );
-    assert_status!(deleted_binding, StatusCode::OK);
+    let now = Utc::now().naive_utc();
+    let pending_session = queries::recipient_bind_sessions::insert(
+        &fixture.pool,
+        &queries::recipient_bind_sessions::NewRecipientBindSession {
+            code_hash: &hash_token(&format!("pending-{}", fixture.prefix)),
+            created_by: user.id,
+            recipient_id,
+            delivery_account_id: account_id,
+            provider: "qq",
+            created_at: now,
+            updated_at: now,
+            expires_at: now + ChronoDuration::minutes(5),
+        },
+    )
+    .await
+    .expect("插入待完成绑定会话失败");
     let deleted = send!(
         app,
         delete_with(&format!("/api/delivery-accounts/{account_id}"), &auth)
@@ -3971,6 +3980,29 @@ async fn delivery_accounts_crud_masking_and_reference_protection() {
             .await
             .expect("查询账号删除结果失败");
     assert_eq!(remaining, 0);
+    let remaining_bindings: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings WHERE delivery_account_id = ?",
+    )
+    .bind(account_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询绑定级联删除失败");
+    assert_eq!(remaining_bindings, 0);
+    let remaining_sessions: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bind_sessions WHERE id = ?",
+    )
+    .bind(pending_session)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询绑定会话级联删除失败");
+    assert_eq!(remaining_sessions, 0);
+    let recipient_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM recipients WHERE id = ?")
+            .bind(recipient_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询接收人保留结果失败");
+    assert_eq!(recipient_count, 1);
 
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
@@ -3981,8 +4013,6 @@ async fn delivery_accounts_crud_masking_and_reference_protection() {
     .await
     .expect("查询账号审计失败");
     assert!(audit_count >= 1);
-
-    let _ = user;
 }
 
 #[actix_web::test]

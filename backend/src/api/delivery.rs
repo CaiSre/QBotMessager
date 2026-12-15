@@ -549,15 +549,39 @@ async fn delete_delivery_account(
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
     let account = owned_account(&state, &actor, path.into_inner()).await?;
-    let (channels, bindings, sessions) =
-        queries::recipient_bindings::reference_counts(&state.pool, account.id).await?;
-    if channels + bindings + sessions > 0 {
+    let channels =
+        queries::channel_destinations::channel_refs_for_account(&state.pool, account.id).await?;
+    if !channels.is_empty() {
+        let references = channels
+            .iter()
+            .map(|(id, hook_type, push_source)| {
+                if push_source.is_empty() {
+                    format!("#{id} {hook_type}")
+                } else {
+                    format!("#{id} {hook_type}（{push_source}）")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("、");
         return Err(AppError::conflict(format!(
-            "账号仍被 {channels} 个通道、{bindings} 个接收人绑定和 {sessions} 个待完成绑定会话引用，请先解绑或调整通道"
+            "账号仍被通道引用：{references}。请先调整通道配置"
         )));
     }
     let ip = state.client_ip(&req);
+    let now = Utc::now().naive_utc();
     let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "UPDATE wechat_pending_outbox p \
+         JOIN recipient_bindings b ON b.id = p.recipient_binding_id \
+         SET p.status = 'cancelled', p.cancel_reason = 'account_deleted', \
+             p.completed_at = ?, p.updated_at = ? \
+         WHERE b.delivery_account_id = ? AND p.status = 'pending'",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(account.id)
+    .execute(&mut *tx)
+    .await?;
     queries::delivery_accounts::delete(&mut *tx, account.id).await?;
     audit_tx(
         &mut tx,

@@ -50,7 +50,7 @@
 ## 6. 管理 API 与 Webhook
 
 - [x] 6.1 新增 `api/delivery.rs` 并注册投递账号、微信登录、接收人、绑定、delivery、alert 路由；用路由级测试验证鉴权顺序、404/403 和响应结构。
-- [ ] 6.2 实现账号 CRUD、微信扫码登录状态 API、账号删除引用保护与审计；用 `admin_it` 覆盖 owner 隔离、409 引用列表和敏感字段掩码。
+- [x] 6.2 实现账号 CRUD、微信扫码登录状态 API、账号删除引用保护与审计；用 `admin_it` 覆盖 owner 隔离、409 引用列表和敏感字段掩码。
 - [ ] 6.3 实现接收人 CRUD、QQ/微信绑定与账号级解绑 API、QQ 回调写入 `recipient_bindings`；用 `admin_it`/`qqbot_it` 覆盖绑定成功、冲突、过期、解绑和删除保护。
 - [ ] 6.4 实现 channel 创建/更新/轮换的新模式、账号和目标校验，以及目标快照；用 `admin_it` 覆盖三种模式、无效组合、改绑他人账号和凭据一次性返回。
 - [ ] 6.5 改造 `api/webhook.rs`：完全从通道快照解析目标，顶层 `openid`/`group_openid`/`wechat_user_id` 返回 400；用 `webhook_it` 覆盖三种字段、无目标 400、配置不可用 502、数据库错误 503。
