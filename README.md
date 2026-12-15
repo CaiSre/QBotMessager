@@ -62,7 +62,7 @@
 | 队列 | apalis + apalis-mysql；进程内 worker，无额外中间件 |
 | 前端 | Next.js 16（App Router、静态导出）、React 19、Tailwind CSS v4、shadcn/ui；Bun 构建 |
 | 部署 | 多阶段构建：Bun 构建前端 → Rust musl 静态二进制 → Alpine 运行时单进程 |
-| 测试 | `cargo test`（单元 + 五组 MySQL 集成测试，含真实 ES256 签名的 Passkey 全路径）、`bun run typecheck` / `bun run build` |
+| 测试 | `cargo test`（单元 + 六组 MySQL 集成测试，含真实 ES256 签名的 Passkey 全路径）、`bun run typecheck` / `bun run build` |
 
 ## 系统架构
 
@@ -304,7 +304,7 @@ export STATIC_DIR=../web/out
 cargo run
 ```
 
-> 其余运行参数见上方环境变量表；本机测试容器的启动与连接约定见 `CLAUDE.md`，不在此展开。
+> 其余运行参数见上方环境变量表；本机测试容器的启动与连接约定见 `AGENTS.md` 的「本地集成测试数据库」一节，不在此展开。
 
 前端构建（产物供 Rust 同服托管）：
 
@@ -330,7 +330,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要六个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention / qqbot）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `CLAUDE.md`，不在此展开。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
+集成测试需要六个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention / qqbot）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `AGENTS.md` 的「本地集成测试数据库」一节，不在此展开。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
 
 ```bash
 cd web

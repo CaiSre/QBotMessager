@@ -1,0 +1,211 @@
+# AGENTS.md
+
+本文件面向在本仓库工作的编码代理，目标是在不破坏既有运行假设的前提下完成改动。
+
+- 语言：默认中文；代码、命令、日志与外部原文保留原语言。
+- 作用域：根目录约束全仓库；`web/AGENTS.md` 额外约束前端，冲突时以更具体者为准。
+- 深入资料：部署与配置见 `README.md`，模块不变量见各文件头部 `//!` 注释，规格驱动变更见 `openspec/`。
+
+## 项目速览
+
+QBotMessager 是插件化的 Webhook → QQ 推送服务。外部平台（钉钉、企业微信、飞书、GitHub、RustFS，以及自定义插件）把消息投递到 `/webhook/*`，服务统一解析后经 MySQL 队列推送到 QQ。
+
+- `backend/`：Rust 2024 + Actix Web 4 + sqlx 0.9 + apalis（MySQL 队列），单二进制，AGPL-3.0。
+- `web/`：Next.js 16（App Router、`output: "export"`）+ React 19 + Tailwind v4 + shadcn/ui，Bun 构建，产物由后端同服托管。
+- 默认 `APP_MODE=all`：一个进程同时提供 HTTP、静态文件、`/api/*`、`/webhook/*` 并运行 worker；也可拆成 `web` + `worker`。
+
+## 仓库地图
+
+| 路径 | 职责 |
+|---|---|
+| `backend/src/main.rs` | 启动顺序、进程模式、HTTP/worker 监督与关停预算 |
+| `backend/src/api/` | `health`、`auth`、`admin`、`webhook`、`qqbot` 路由与处理器 |
+| `backend/src/plugins/` | `HookPlugin` 注册表、五个内置插件、自定义插件 |
+| `backend/src/adapters/` | 各平台消息 → `UnifiedMessage` |
+| `backend/src/services/` | 队列、推送执行、QQ API、频控、运行期设置、邮件等 |
+| `backend/src/db/` | 行结构、参数化查询、迁移执行 |
+| `backend/migrations/` | 编译期内嵌的 SQL 迁移 |
+| `backend/tests/` | 六组集成测试与公共夹具 |
+| `web/app/` | App Router 页面；控制台在 `(console)/` |
+| `web/lib/` | `api()`、SWR hooks、类型、step-up、缓存清理 |
+| `.github/workflows/` | PR/main 质量门禁与 tag 发布 |
+
+## 常用命令
+
+### 后端（`backend/`）
+
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --lib --all-features          # 单元测试，无需数据库
+cargo test --all-features --no-run       # 编译全部测试
+cargo test --all-features                # 单元 + 集成测试，需要 MySQL/MariaDB
+```
+
+集成测试按套件独立建库：`admin_it`、`auth_it`、`bootstrap_it`、`qqbot_it`、`retention_it`、`webhook_it`，对应 `qbot_test_<suite>`。`MYSQL_URL` 只提供服务器与凭据，库名由测试代码替换；连接本地容器时优先使用容器 IP。
+
+```bash
+MYSQL_URL='mysql://user:password@<容器IP>:3306/qbot_test_auth' \
+  cargo test --test auth_it --all-features
+cargo test --lib <name>
+cargo test --test webhook_it <name> -- --nocapture
+```
+
+#### 本地集成测试数据库
+
+集成测试不会自动建库，需先准备六个空库：`qbot_test_admin`、`qbot_test_auth`、`qbot_test_bootstrap`、`qbot_test_qqbot`、`qbot_test_retention`、`qbot_test_webhook`。本地可用 podman 或 docker 拉起临时容器，镜像分别使用 `mysql:latest`、`mariadb:latest`。
+
+```bash
+# 任选一种引擎，容器名与密码按需替换
+podman run -d --name qbot-test-mariadb \
+  -e MARIADB_ROOT_PASSWORD='<password>' mariadb:latest
+
+docker run -d --name qbot-test-mysql \
+  -e MYSQL_ROOT_PASSWORD='<password>' \
+  -e MYSQL_ROOT_HOST='%' mysql:latest
+```
+
+待容器就绪后建库，并优先取容器 IP 作为 `MYSQL_URL` 的主机；若 podman 或 docker 环境下无法直连容器 IP，可临时发布端口并改用主机地址。
+
+```bash
+IP=$(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' qbot-test-mariadb)
+podman exec qbot-test-mariadb mariadb -uroot -p'<password>' -e "
+CREATE DATABASE IF NOT EXISTS qbot_test_admin;
+CREATE DATABASE IF NOT EXISTS qbot_test_auth;
+CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap;
+CREATE DATABASE IF NOT EXISTS qbot_test_qqbot;
+CREATE DATABASE IF NOT EXISTS qbot_test_retention;
+CREATE DATABASE IF NOT EXISTS qbot_test_webhook;"
+
+MYSQL_URL="mysql://root:<password>@${IP}:3306/qbot_test_auth" \
+  cargo test --test auth_it --all-features
+```
+
+密码含 `@`、`:` 等字符时先做 URL 编码。使用 MySQL 镜像时，把上面的 `podman` 换成 `docker`、客户端命令换成 `mysql`；需要分别验证两种数据库时，重复启动、建库、跑测试即可。测试结束后删除临时容器：
+
+```bash
+podman rm -f qbot-test-mariadb
+# 或 docker rm -f qbot-test-mysql
+```
+
+本地启动（迁移、插件安装、首次引导均自动完成）：
+
+```bash
+cd backend
+export MYSQL_URL='mysql://user:password@<容器IP>:3306/qbotmessager'
+export APP_SECRET_KEY='<Fernet key>'   # 缺失即拒绝启动；本地可 ALLOW_PLAINTEXT_SECRETS=true
+export STATIC_DIR=../web/out
+export APP_MODE=all                    # all | web | worker
+export WORKER_SHARDS=1                 # 1~64
+export WORKER_SHARD_INDEX=0            # 可逗号分隔，如 0,2
+cargo run
+```
+
+### 前端（`web/`）
+
+```bash
+bun install
+bun run typecheck
+bun run build     # 静态导出到 web/out
+bun run dev       # 仅调试 UI；不代理 /api 与 /webhook
+```
+
+联调请先 `bun run build`，再访问 Rust 服务的 3000 端口。
+
+### 容器
+
+```bash
+cp .env.example .env   # 至少设置 APP_SECRET_KEY、BOOTSTRAP_ADMIN_*、MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD
+docker compose up -d --build
+```
+
+## 关键不变量
+
+### 启动与进程
+
+- 启动顺序固定：`dotenvy` → tracing → 安装 rustls ring provider → `Config::from_env` → 连接池 → 迁移 →（仅 HTTP 模式）安装插件、加载运行期设置、`bootstrap::run` → 队列 → `AppState` → 按 `APP_MODE` 启动。
+- **rustls provider 必须先于任何 reqwest / lettre 客户端安装**；依赖使用 `rustls-no-provider`，否则首次 TLS 握手会 panic。
+- worker 异常退出时进程以非零码退出；`/readyz` 同时检查数据库与 `workers` 心跳，避免“HTTP 还在、队列无人消费”。
+- 插件安装与首次引导只在 `all` / `web` 模式执行。
+- HTTP 路由顺序：`health` → `auth` → `admin` → `webhook` → `qqbot`，最后是静态资源与 SPA 回退。
+- 关停预算：HTTP 最多 5s，`all` 模式下 worker 最多再收尾 20s（合计 25s），与 compose 的 30s `stop_grace_period` 对齐；`worker` 模式只绑回环健康端口，最多等 25s。
+
+### 配置与密钥
+
+- `backend/src/config.rs`：环境变量、启动后不可变。
+- `backend/src/services/runtime_settings.rs`：31 项运行配置存 `system_settings`，管理台修改即时生效；敏感项加密入库，缓存保留明文。同名环境变量只在库中尚无该项时一次性导入，之后以数据库为准。
+- 拆分 `worker` 收不到 PATCH，每 60s 重载并 `apply_side_effects` 重建限流器。
+- QQ AppSecret、OAuth Client Secret、SMTP 密码用 Fernet 加密；缺少 `APP_SECRET_KEY` 默认拒绝启动，`ALLOW_PLAINTEXT_SECRETS=true` 只用于本地调试。
+- Webhook token 只存 SHA-256 哈希，明文仅在创建/轮换时展示一次。
+
+### Webhook 与插件
+
+- `plugins/mod.rs` 定义 `HookPlugin` 与注册表；五个内置插件在 HTTP 模式启动时安装，`plugins` 表只保存安装/启停状态；自定义插件存 `custom_plugins`，管理端增删改后热重载。
+- 主流程只做通用部分：查注册表 → 查启用状态 → 提取 token（路径 > `X-Webhook-Token` > Bearer > 可选 `?token=`）→ 按哈希查通道 → 校验 `Content-Length` 与 `body_limit` → 插件 `verify` → 投递防重放 → `parse` → 解析目标 → 渲染 → 入队或降级。
+- 自定义插件 ID 为 `custom-{slug}`；仅接受 JSON，`delivery_headers` 的第一个非空头作为投递 ID，`message_rules` 做字段映射；`auth_mode` 为 HMAC（默认）或 token-only。
+- 平台解析统一在 `adapters/`，插件不重复转换。新增平台 = 一个 `HookPlugin` + 一个 `Adapter` + 在 `plugins::registry()` 注册，主流程无需改动。
+- 队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件（GitHub）走同步发送；队列不可用时 `all` 模式同步降级，`web`/`worker` 拆分模式一律 503，避免绕过 worker 分片内的频控。
+
+### 队列与推送
+
+- apalis-mysql，队列表与业务表同库；入队后广播唤醒，100ms 轮询兜底。
+- 单分片队列名 `push`；多分片按 `bot_host + bot_appid` 的 SHA-256 映射到 `push-{shards}-{shard}`，最多 64 片；同一机器人只由一个 worker 分片消费。
+- worker 并发 8、任务超时 180s、失败重试 2 次（固定 5s）、入队 900s 未执行即丢弃；启动时回收崩溃残留。
+- 幂等两层：`jobs.idempotency_key` 去重；发送成功后写 `sent_guards`（`request_id:target`，TTL 900s）。同步降级另用 `delivery:{sha256(channel_id:delivery_id)}` 抢占投递权。
+- `services/push.rs` 是同步回退与 worker 共用的执行逻辑；任一目标可重试就整体重排，已成功目标由 guard 跳过。
+
+### 数据库
+
+- `sqlx::migrate!` 编译期内嵌，启动自动执行；记录表是 `_qbot_migrations`，不要与 apalis 的 `_sqlx_migrations` 合并。
+- MySQL 与 MariaDB 差异集中在初始迁移的用户名唯一索引；`db/mod.rs` 在 MariaDB 下改写为生成列 + 唯一索引，并用断言防止文本漂移。**不要重排/改格式初始迁移 SQL**。
+- 查询集中在 `db/queries.rs`：`?` 绑定、动态过滤用 `QueryBuilder`、对 `Executor` 泛型以支持事务。
+- 分页统一用 `normalize_pagination`（默认 20，上限 200）。
+
+### 认证、权限与错误
+
+- 会话 Cookie + PBKDF2 + OAuth2 授权码 + WebAuthn；角色只有 `super_admin` 与 `user`。
+- 普通用户按 `owner_user_id` 隔离；用户级路由挂 `require_user_mw`，`/api/admin/*` 挂 `require_super_admin_mw`。
+- 用户级接口为 `/api/bot-profiles`、`/api/channels`、`/api/logs`、`/api/stats`、`GET /api/plugins`。
+- 超管写操作、OAuth 绑定/解绑、Passkey 注册/删除、无密码账号设置首个密码等要求 10 分钟内 step-up；改密/换邮箱用当前密码校验。
+- OAuth 邀请码先由 `POST /api/auth/oauth/{provider_key}/prepare` 写入短时 HttpOnly Cookie，`/start` 消费后清除，不放在 URL。
+- 认证与管理 API 错误统一 `{"detail": "<中文信息>"}`；前端 `detailOf()` 依赖该结构。Webhook 响应由插件决定。
+
+### 前端
+
+- 静态导出：不能用 Next 的 headers/rewrites/服务端 API；数据请求由浏览器走 `/api/*`，推送调试页直接 POST `/webhook/{plugin}`。安全头与按页面内联脚本哈希生成的 CSP 由 `backend/src/web.rs` 注入。
+- 控制台页面全部是客户端组件；`(console)/layout.tsx` 通过 `/api/auth/me` 做登录重定向与超管菜单。
+- 统一用 `lib/api.ts` 的 `api<T>()`（`credentials: "include"`、`no-store`、`ApiError`）；列表用 `lib/hooks.ts` 的 `useApi`（SWR）；类型放 `lib/types.ts`。
+- 登录/登出调用 `clearApiCache()`；敏感操作 403 走 `withStepUp`（验证后只重试一次）。
+- Next.js 16 有破坏性变更：写前端代码前读 `web/node_modules/next/dist/docs/`；`web/AGENTS.md` 的 `nextjs-agent-rules` 块由 `next dev` 维护，保留不要删。
+
+## 改动约定
+
+- 只改任务点名的文件、符号与行为；经调用链或数据契约证明必要的关联代码才一起改。
+- 沿用现有架构与抽象；不要为当前需求之外的场景预抽象，不要恢复已删除的占位类型或重复常量。
+- 代码注释、提交说明、面向用户的文案用中文；标识符、日志字段保留原语言。注释只解释意图、约束与取舍。
+- 改动模块前读文件头部 `//!` 注释；新增结构放所属模块，复用现有常量。
+- 列表响应与查询参数遵循 `db/queries.rs` 的分页约定，不另造格式。
+- 不引入 Node/Redis 等额外运行时依赖；设计目标是单进程、单二进制、队列表与业务表同库。
+- 不弱化测试、不忽略异常、不关闭检查来让验证通过；不顺手改格式、命名、依赖、CI 或文档。
+
+## 验证
+
+- 纯文档改动：无需跑代码检查，人工通读 diff。
+- 后端逻辑：先跑相关单元测试；涉及数据库、迁移、鉴权或队列时再跑对应集成套件。
+- 后端公共改动：`cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
+- 前端：`bun run typecheck`；改构建或路由时再 `bun run build`。
+- 无法运行验证时，说明原因、未覆盖范围与剩余风险；静态检查不替代真实运行。
+
+## CI 与发布
+
+- `.github/workflows/ci.yml`：`changes` 按 diff 判定范围；`backend-audit`、`backend-check`（fmt/clippy/单测）、`backend-it`（MySQL 8.4 + MariaDB 11.8，六套件）、`frontend` 并行；`quality-gate` 聚合，`ci-gate` 是 required check。
+- main / dispatch 上 `image-build` 与测试并行，只推 `sha-*`；门禁通过后 `image-promote` 晋升 `main`/`latest`。PR 只在 Dockerfile、compose、依赖锁文件或前端构建配置变化时跑 `image-pr`。
+- `.github/workflows/release.yml` 处理 `v*` tag：先确认 tag commit 在 main 且其 main CI 成功，再把已有 `sha-*` 晋升为版本标签，不重新构建。
+- `backend/.cargo/audit.toml` 的两条 advisory 是有说明的显式豁免，不要无故删除。
+- 发版时同步更新 `backend/Cargo.toml` 与 `web/package.json` 的版本号。
+
+## 已知限制
+
+- QQ 频控、token 缓存、限流器、投递防重放都是进程内状态；水平扩容前必须先重新设计。`all` 模式只能单副本。
+- 拆分部署时各 worker 的 `WORKER_SHARDS` 必须一致，`WORKER_SHARD_INDEX` 必须全覆盖且不重叠。
+- GitHub webhook 不自动重投；拆分模式下队列不可用会返回 503，需要人工 redeliver。
