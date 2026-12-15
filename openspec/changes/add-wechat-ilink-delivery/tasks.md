@@ -60,7 +60,7 @@
 ## 7. 数据保留、告警与运行配置
 
 - [x] 7.1 扩展 retention：delivery 90 天、payload 7 天、notice 与 system alert 30 天、终态 pending 7 天、过期 session 24 小时、stale token 30 天；用 `retention_it` 验证各 cutoff 和 0 值关闭语义。
-- [ ] 7.2 实现删除账号/接收人后的历史去标识化，保留状态与统计；验证平台 ID 和 token 被清空但 delivery 时间线仍可读。
+- [x] 7.2 实现删除账号/接收人后的历史去标识化，保留状态与统计；验证平台 ID 和 token 被清空但 delivery 时间线仍可读。
 - [x] 7.3 实现配置读取与校验：全局运行期设置 `wechat_ilink_channel_version`、账号 TTL/提前量字段、通道 pending TTL 字段；验证全局设置热更新、账号/通道字段即时生效且非法值被拒绝。
 - [ ] 7.4 实现 `system_alerts` 与邮件去重：P0 状态变化/恢复、P1 冷却 30 分钟、P2 站内；验证邮件失败不影响投递，且无 super_admin 邮箱时仅站内。
 - [ ] 7.5 实现 P0/P1 判据：login_expired、poller 5 分钟无成功、readyz 失败、worker 心跳缺失、pending 积压、失败率、fallback 比例和 unconfirmed 异常；用固定时间窗口测试阈值边界。

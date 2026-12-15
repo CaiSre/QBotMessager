@@ -4,6 +4,7 @@
 //! 不读写数据库，便于 API、worker 与单元测试共用同一套约束。
 
 pub mod binding;
+pub mod deidentify;
 pub mod dispatch;
 pub mod domain;
 pub mod execution;
@@ -16,6 +17,10 @@ pub mod shard;
 pub mod snapshot;
 pub mod submit;
 
+pub use deidentify::{
+    DeidentifyReport, REDACTED_GROUP_LABEL, REDACTED_PUSH_TARGET, REDACTED_RECIPIENT_LABEL,
+    deidentify_account_history, deidentify_recipient_history,
+};
 pub use dispatch::{DispatchOutcome, DispatchReport, ReadyLeg, dispatch_ready_legs};
 pub use domain::{
     AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
