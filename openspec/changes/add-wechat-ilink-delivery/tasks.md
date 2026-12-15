@@ -39,7 +39,7 @@
 
 ## 5. Poller、token、待补发与提醒
 
-- [ ] 5.1 实现 `WechatRuntime`：`all`/`web` 启动 poller，`worker` 不启动；账号 active/停用/删除/login_expired 时正确启动、取消和重启；用生命周期测试验证无并发 poller。
+- [x] 5.1 实现 `WechatRuntime`：`all`/`web` 启动 poller，`worker` 不启动；账号 active/停用/删除/login_expired 时正确启动、取消和重启；用生命周期测试验证无并发 poller。
 - [ ] 5.2 实现 `getupdates` 长轮询、游标持久化、超时/5xx 退避、-14 停机和 message_id 去重；用 mock 验证重启从游标继续、重复消息只处理一次。
 - [ ] 5.3 实现私聊消息解析：记录 `from_user_id`、message_id、原始时间与 `context_token`，忽略 `group_id` 并记录 `unsupported_group`；验证空消息和无文本消息不刷新 token。
 - [ ] 5.4 实现 token 捕获、加密、哈希、stale 标记和 30 天清空；用测试验证绑定消息、普通私聊刷新、重新登录 stale、删除接收人清空。
