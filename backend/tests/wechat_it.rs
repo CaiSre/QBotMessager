@@ -16,6 +16,12 @@ use qbotmessager::db::queries;
 use qbotmessager::services::wechat::account::{
     LoginAccountOutcome, WechatAccountError, WechatAccountService,
 };
+use qbotmessager::services::wechat::binding::{
+    BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, MAX_UNUSED_BIND_CODES,
+};
+use qbotmessager::services::wechat::binding_store::{
+    BindingConsumeOutcome, BindingStoreError, WechatBindingService,
+};
 use qbotmessager::services::wechat::client::{ApiBase, BotToken, UserId};
 use qbotmessager::services::wechat::login::LoginCredentials;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
@@ -114,13 +120,17 @@ impl Fixture {
     }
 
     async fn add_recipient(&self, owner_user_id: i64) -> i64 {
+        self.add_named_recipient(owner_user_id, "recipient").await
+    }
+
+    async fn add_named_recipient(&self, owner_user_id: i64, suffix: &str) -> i64 {
         let now = Utc::now().naive_utc();
         sqlx::query(
             "INSERT INTO recipients (owner_user_id, name, enabled, created_at, updated_at) \
              VALUES (?, ?, TRUE, ?, ?)",
         )
         .bind(owner_user_id)
-        .bind(format!("{}-recipient", self.prefix))
+        .bind(format!("{}-{suffix}", self.prefix))
         .bind(now)
         .bind(now)
         .execute(&self.pool)
@@ -129,8 +139,25 @@ impl Fixture {
         .last_insert_id() as i64
     }
 
+    async fn add_wechat_account(&self, owner_user_id: i64, suffix: &str) -> i64 {
+        let credentials = Fixture::credentials(
+            &format!("bot-{suffix}-{}", self.prefix),
+            &format!("token-{suffix}"),
+            &format!("user-{suffix}"),
+        );
+        self.service()
+            .apply_confirmed_login(owner_user_id, None, &credentials, false, Utc::now())
+            .await
+            .expect("创建微信账号失败")
+            .delivery_account_id
+    }
+
     fn service(&self) -> WechatAccountService {
         WechatAccountService::new(self.pool.clone(), Some(self.key.clone()))
+    }
+
+    fn binding_service(&self) -> WechatBindingService {
+        WechatBindingService::new(self.pool.clone(), Some(self.key.clone()))
     }
 
     fn credentials(bot_id: &str, token: &str, user_id: &str) -> LoginCredentials {
@@ -340,4 +367,274 @@ async fn owner_change_requires_confirmation_then_updates() {
             .owner_user_id,
         next_owner
     );
+}
+
+#[tokio::test]
+async fn binding_sessions_store_hashes_and_enforce_unused_quota() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-bind-quota").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "bind-quota").await;
+    let service = fixture.binding_service();
+    let now = Utc::now();
+    let mut issued = Vec::new();
+    for _ in 0..MAX_UNUSED_BIND_CODES {
+        issued.push(
+            service
+                .issue(owner, recipient, account, "wechat_ilink", now)
+                .await
+                .expect("前 5 个绑定码应创建成功"),
+        );
+    }
+
+    assert!(matches!(
+        service
+            .issue(owner, recipient, account, "wechat_ilink", now)
+            .await
+            .unwrap_err(),
+        BindingStoreError::TooManyUnused
+    ));
+    let first = &issued[0];
+    assert_eq!(first.code.expose().len(), BIND_CODE_LEN);
+    assert_eq!(
+        first.session.expires_at,
+        first.session.created_at + chrono::Duration::seconds(BIND_CODE_TTL_SECONDS)
+    );
+    assert_eq!(first.session.code_hash, first.code.hash());
+    assert_ne!(first.session.code_hash, first.code.expose());
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT code_hash FROM recipient_bind_sessions WHERE id = ?")
+            .bind(first.session.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_hash, first.code.hash());
+    assert_ne!(stored_hash, first.code.expose());
+}
+
+#[tokio::test]
+async fn binding_code_is_one_time_and_concurrent_consumers_bind_once() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-bind-concurrent").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "bind-concurrent").await;
+    let service = fixture.binding_service();
+    let other = fixture.binding_service();
+    let issued = service
+        .issue(owner, recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .expect("创建绑定码失败");
+    let identity = format!("wx-identity-{}", fixture.prefix);
+    let code = issued.code.clone();
+    let (first, second) = tokio::join!(
+        service.consume(
+            account,
+            "wechat_ilink",
+            &code,
+            &identity,
+            Some("context-token"),
+            Utc::now(),
+        ),
+        other.consume(
+            account,
+            "wechat_ilink",
+            &code,
+            &identity,
+            Some("context-token"),
+            Utc::now(),
+        )
+    );
+    let outcomes = [first.unwrap(), second.unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, BindingConsumeOutcome::Bound { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, BindingConsumeOutcome::AlreadyBound { .. }))
+            .count(),
+        1
+    );
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND provider = 'wechat_ilink' AND platform_user_hash = ?",
+    )
+    .bind(account)
+    .bind(hash_token(&identity))
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(binding_count, 1);
+    let binding_id = outcomes
+        .iter()
+        .find_map(|outcome| match outcome {
+            BindingConsumeOutcome::Bound { binding_id, .. } => Some(*binding_id),
+            _ => None,
+        })
+        .expect("应有一个绑定成功结果");
+    let (platform_cipher, context_cipher): (String, Option<String>) = sqlx::query_as(
+        "SELECT platform_user_id, context_token FROM recipient_bindings WHERE id = ?",
+    )
+    .bind(binding_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        decrypt_secret(&platform_cipher, Some(&fixture.key)).unwrap(),
+        identity
+    );
+    assert_eq!(
+        decrypt_secret(
+            context_cipher.as_deref().expect("应保存 context_token"),
+            Some(&fixture.key)
+        )
+        .unwrap(),
+        "context-token"
+    );
+
+    let replay = service
+        .consume(
+            account,
+            "wechat_ilink",
+            &code,
+            &identity,
+            Some("context-token"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(replay, BindingConsumeOutcome::AlreadyBound { .. }));
+}
+
+#[tokio::test]
+async fn five_binding_failures_invalidate_the_session() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-bind-fail").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "bind-fail").await;
+    let service = fixture.binding_service();
+    let issued = service
+        .issue(owner, recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        service
+            .record_failure(issued.session.id, Utc::now())
+            .await
+            .unwrap();
+    }
+    let (status, attempts): (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM recipient_bind_sessions WHERE id = ?")
+            .bind(issued.session.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(attempts, 4);
+
+    service
+        .record_failure(issued.session.id, Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .consume(
+                account,
+                "wechat_ilink",
+                &issued.code,
+                &format!("identity-{}", fixture.prefix),
+                Some("context"),
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        BindingConsumeOutcome::Unavailable
+    ));
+}
+
+#[tokio::test]
+async fn platform_identity_cannot_bind_two_recipients_on_same_account() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-bind-conflict").await;
+    let first_recipient = fixture.add_named_recipient(owner, "first").await;
+    let second_recipient = fixture.add_named_recipient(owner, "second").await;
+    let account = fixture.add_wechat_account(owner, "bind-conflict").await;
+    let service = fixture.binding_service();
+    let identity = format!("wx-conflict-{}", fixture.prefix);
+    let first = service
+        .issue(owner, first_recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .consume(
+                account,
+                "wechat_ilink",
+                &first.code,
+                &identity,
+                Some("context-1"),
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        BindingConsumeOutcome::Bound { .. }
+    ));
+
+    let second = service
+        .issue(owner, second_recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .consume(
+                account,
+                "wechat_ilink",
+                &second.code,
+                &identity,
+                Some("context-2"),
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        BindingConsumeOutcome::Unavailable
+    ));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND provider = 'wechat_ilink' AND platform_user_hash = ?",
+    )
+    .bind(account)
+    .bind(hash_token(&identity))
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn wechat_binding_requires_context_token() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-bind-context").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "bind-context").await;
+    let service = fixture.binding_service();
+    let issued = service
+        .issue(owner, recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .unwrap();
+    let error = service
+        .consume(
+            account,
+            "wechat_ilink",
+            &issued.code,
+            &format!("identity-{}", fixture.prefix),
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BindingStoreError::ContextTokenMissing));
 }

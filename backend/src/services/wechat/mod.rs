@@ -4,12 +4,14 @@
 //! - `client`：HTTP 协议、安全 URL、请求头与错误分类；
 //! - `login`：二维码/PIN/重定向状态机与账号归并；
 //! - `binding`：一次性绑定码状态与配额；
+//! - `binding_store`：绑定码与接收人绑定的数据库事务；
 //! - `token`：上下文加密、待补发、提醒与恢复动作；
 //! - `poller`：游标、长轮询、消息解析、去重与健康；
 //! - `runtime`：按 `APP_MODE` 管理每账号 poller 生命周期。
 
 pub mod account;
 pub mod binding;
+pub mod binding_store;
 pub mod client;
 pub mod login;
 pub mod poller;
@@ -26,6 +28,9 @@ pub use account::{
 pub use binding::{
     BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, BindCode, BindingAttempt, BindingError, BindingSession,
     BindingStatus, MAX_BIND_FAILURES, MAX_UNUSED_BIND_CODES, ensure_can_issue,
+};
+pub use binding_store::{
+    BindingConsumeOutcome, BindingStoreError, IssuedBindingSession, WechatBindingService,
 };
 pub use client::{
     ApiBase, BotCredentials, BotToken, ChannelVersion, ClientSettings, InboundMessage, LoginQrPoll,
