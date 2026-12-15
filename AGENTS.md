@@ -202,7 +202,7 @@ docker compose up -d --build
 - main / dispatch 上 `image-build` 与测试并行，只推 `sha-*`；门禁通过后 `image-promote` 晋升 `main`/`latest`。PR 只在 Dockerfile、compose、依赖锁文件或前端构建配置变化时跑 `image-pr`。
 - `.github/workflows/release.yml` 处理 `v*` tag：先确认 tag commit 在 main 且其 main CI 成功，再把已有 `sha-*` 晋升为版本标签，不重新构建。
 - `backend/.cargo/audit.toml` 的两条 advisory 是有说明的显式豁免，不要无故删除。
-- 发版时同步更新 `backend/Cargo.toml` 与 `web/package.json` 的版本号。
+- 发版时同步更新 `backend/Cargo.toml`、`backend/Cargo.lock` 与 `web/package.json` 的版本号；改完 `Cargo.toml` 后运行一次 `cargo check`（不要加 `--locked`）刷新锁文件。
 
 ## 已知限制
 
