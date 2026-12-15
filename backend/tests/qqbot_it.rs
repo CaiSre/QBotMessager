@@ -21,6 +21,7 @@ use base64::engine::general_purpose::URL_SAFE;
 use chrono::{Duration as ChronoDuration, Utc};
 use qbotmessager::auth::sessions;
 use qbotmessager::config::Config;
+use qbotmessager::crypto::{encrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_USER, STATUS_ACTIVE};
 use qbotmessager::db::queries;
 use qbotmessager::services::qq_bind;
@@ -323,6 +324,93 @@ async fn stored_openids(fixture: &Fixture, bot_id: i64) -> Value {
         .expect("查询默认 openid 失败")
 }
 
+async fn create_qq_delivery_account(fixture: &Fixture, owner_user_id: i64, name: &str) -> i64 {
+    let now = Utc::now().naive_utc();
+    let account_id = queries::delivery_accounts::insert(
+        &fixture.pool,
+        &queries::delivery_accounts::NewDeliveryAccount {
+            owner_user_id,
+            name,
+            provider: "qq",
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入 QQ 投递账号失败");
+    queries::qq_accounts::insert(
+        &fixture.pool,
+        &queries::qq_accounts::NewQqAccount {
+            delivery_account_id: account_id,
+            qq_appid: &fixture.appid,
+            qq_app_secret: &encrypt_secret(
+                &fixture.secret,
+                fixture.state.config.app_secret_key.as_deref(),
+            ),
+            qq_host: "https://api.bot.qq.com",
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入 QQ 账号失败");
+    account_id
+}
+
+async fn create_recipient(fixture: &Fixture, owner_user_id: i64, name: &str) -> i64 {
+    let now = Utc::now().naive_utc();
+    queries::recipients::insert(
+        &fixture.pool,
+        &queries::recipients::NewRecipient {
+            owner_user_id,
+            name,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入接收人失败")
+}
+
+async fn insert_recipient_session(
+    fixture: &Fixture,
+    account_id: i64,
+    recipient_id: i64,
+    created_by: i64,
+    code: &str,
+    ttl_seconds: i64,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    queries::recipient_bind_sessions::insert(
+        &fixture.pool,
+        &queries::recipient_bind_sessions::NewRecipientBindSession {
+            code_hash: &hash_token(code),
+            created_by,
+            recipient_id,
+            delivery_account_id: account_id,
+            provider: "qq",
+            created_at: now,
+            updated_at: now,
+            expires_at: now + ChronoDuration::seconds(ttl_seconds),
+        },
+    )
+    .await
+    .expect("插入接收人绑定会话失败")
+}
+
+async fn recipient_binding_count(fixture: &Fixture, account_id: i64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND provider = 'qq'",
+    )
+    .bind(account_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询接收人绑定数失败")
+}
+
 // --------------------------------------------------------------------------- 用例
 
 #[actix_web::test]
@@ -493,4 +581,157 @@ async fn unknown_appid_is_rejected() {
             .set_json(payload)
     );
     assert_status!(reply, StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn recipient_bindings_handle_success_conflict_expiry_and_duplicate_callbacks() {
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user_id, _) = make_user(&fixture).await;
+    let account_id = create_qq_delivery_account(&fixture, user_id, "回调绑定账号").await;
+    let first = create_recipient(&fixture, user_id, "好友添加接收人").await;
+    let second = create_recipient(&fixture, user_id, "私聊接收人").await;
+    let conflict = create_recipient(&fixture, user_id, "冲突接收人").await;
+    let expired_recipient = create_recipient(&fixture, user_id, "过期接收人").await;
+
+    let first_code = qq_bind::generate_code();
+    insert_recipient_session(&fixture, account_id, first, user_id, &first_code, 600).await;
+    let first_openid = "F1E2D3C4B5A697887766554433221100";
+    let first_event = json!({
+        "id": "recipient-friend-add",
+        "op": 0,
+        "t": "FRIEND_ADD",
+        "d": {"openid": first_openid, "scene": 2003, "scene_param": first_code},
+    });
+    let reply = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &first_event)
+    );
+    assert_status!(reply, StatusCode::OK);
+    let session = queries::recipient_bind_sessions::find_by_code_hash(
+        &fixture.pool,
+        &hash_token(&first_code),
+    )
+    .await
+    .expect("查询绑定会话失败")
+    .expect("绑定会话不存在");
+    assert_eq!(session.status, "bound");
+    assert_eq!(session.recipient_id, first);
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 1);
+    let bound_recipient: i64 = sqlx::query_scalar(
+        "SELECT recipient_id FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND provider = 'qq' AND platform_user_hash = ?",
+    )
+    .bind(account_id)
+    .bind(hash_token(first_openid))
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询回调绑定失败");
+    assert_eq!(bound_recipient, first);
+
+    let duplicate = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &first_event)
+    );
+    assert_status!(duplicate, StatusCode::OK);
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 1);
+    let session = queries::recipient_bind_sessions::find_by_code_hash(
+        &fixture.pool,
+        &hash_token(&first_code),
+    )
+    .await
+    .expect("查询幂等绑定会话失败")
+    .expect("绑定会话不存在");
+    assert_eq!(session.status, "bound");
+
+    let second_code = qq_bind::generate_code();
+    insert_recipient_session(&fixture, account_id, second, user_id, &second_code, 600).await;
+    let second_openid = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+    let second_event = json!({
+        "id": "recipient-c2c",
+        "op": 0,
+        "t": "C2C_MESSAGE_CREATE",
+        "d": {
+            "id": "message-recipient-c2c",
+            "content": format!("绑定 {second_code}"),
+            "author": {"user_openid": second_openid},
+        },
+    });
+    let reply = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &second_event)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 2);
+    let session = queries::recipient_bind_sessions::find_by_code_hash(
+        &fixture.pool,
+        &hash_token(&second_code),
+    )
+    .await
+    .expect("查询私聊绑定会话失败")
+    .expect("绑定会话不存在");
+    assert_eq!(session.status, "bound");
+    assert_eq!(session.recipient_id, second);
+
+    let conflict_code = qq_bind::generate_code();
+    insert_recipient_session(&fixture, account_id, conflict, user_id, &conflict_code, 600).await;
+    let conflict_event = json!({
+        "id": "recipient-conflict",
+        "op": 0,
+        "t": "C2C_MESSAGE_CREATE",
+        "d": {
+            "id": "message-recipient-conflict",
+            "content": format!("绑定 {conflict_code}"),
+            "author": {"user_openid": first_openid},
+        },
+    });
+    let reply = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &conflict_event)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 2);
+    let session = queries::recipient_bind_sessions::find_by_code_hash(
+        &fixture.pool,
+        &hash_token(&conflict_code),
+    )
+    .await
+    .expect("查询冲突绑定会话失败")
+    .expect("绑定会话不存在");
+    assert_eq!(session.status, "conflict");
+
+    let expired_code = qq_bind::generate_code();
+    insert_recipient_session(
+        &fixture,
+        account_id,
+        expired_recipient,
+        user_id,
+        &expired_code,
+        -1,
+    )
+    .await;
+    let expired_event = json!({
+        "id": "recipient-expired",
+        "op": 0,
+        "t": "C2C_MESSAGE_CREATE",
+        "d": {
+            "id": "message-recipient-expired",
+            "content": format!("绑定 {expired_code}"),
+            "author": {"user_openid": "B2C3D4E5F60718293A4B5C6D7E8F9012"},
+        },
+    });
+    let reply = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &expired_event)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 2);
+    let session = queries::recipient_bind_sessions::find_by_code_hash(
+        &fixture.pool,
+        &hash_token(&expired_code),
+    )
+    .await
+    .expect("查询过期绑定会话失败")
+    .expect("绑定会话不存在");
+    assert_eq!(session.status, "expired");
 }
