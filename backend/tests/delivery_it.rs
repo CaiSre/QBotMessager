@@ -46,6 +46,7 @@ use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 static ALERT_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static DELIVERY_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 type TargetTimelineRow = (
     Option<String>,
@@ -549,6 +550,7 @@ async fn leg_rows(pool: &MySqlPool, delivery_id: i64) -> Vec<(String, String, St
 
 #[tokio::test]
 async fn ingest_creates_single_failover_and_parallel_plans() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
         .naive_utc()
@@ -685,6 +687,7 @@ async fn ingest_creates_single_failover_and_parallel_plans() {
 
 #[tokio::test]
 async fn failover_primary_failure_creates_only_fallback_for_failed_recipient() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -797,6 +800,7 @@ async fn failover_primary_failure_creates_only_fallback_for_failed_recipient() {
 
 #[tokio::test]
 async fn wechat_pending_replay_is_ordered_encrypted_and_cancelled_by_qq_success() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -1010,6 +1014,7 @@ async fn wechat_pending_replay_is_ordered_encrypted_and_cancelled_by_qq_success(
 
 #[tokio::test]
 async fn manual_retry_copies_only_failed_targets_and_is_idempotent() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -1127,6 +1132,7 @@ async fn manual_retry_copies_only_failed_targets_and_is_idempotent() {
 
 #[tokio::test]
 async fn dispatch_recovery_uses_stable_leg_key_once() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -1233,6 +1239,7 @@ async fn dispatch_recovery_uses_stable_leg_key_once() {
 
 #[tokio::test]
 async fn account_deidentify_clears_identifiers_and_keeps_timeline() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
         .naive_utc()
@@ -1443,6 +1450,7 @@ async fn account_deidentify_clears_identifiers_and_keeps_timeline() {
 
 #[tokio::test]
 async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
         .naive_utc()
@@ -1571,6 +1579,7 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
 
 #[tokio::test]
 async fn alert_state_changes_send_once_and_p2_stays_in_app() {
+    let _delivery_guard = DELIVERY_TEST_MUTEX.lock().await;
     let _guard = ALERT_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
@@ -1674,6 +1683,7 @@ async fn alert_state_changes_send_once_and_p2_stays_in_app() {
 
 #[tokio::test]
 async fn p1_email_waits_cools_down_and_failure_keeps_alert_firing() {
+    let _delivery_guard = DELIVERY_TEST_MUTEX.lock().await;
     let _guard = ALERT_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
@@ -1739,6 +1749,7 @@ async fn p1_email_waits_cools_down_and_failure_keeps_alert_firing() {
 
 #[tokio::test]
 async fn alert_sync_raises_once_and_resolves_missing_managed_signal() {
+    let _delivery_guard = DELIVERY_TEST_MUTEX.lock().await;
     let _guard = ALERT_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
@@ -1791,6 +1802,7 @@ async fn alert_sync_raises_once_and_resolves_missing_managed_signal() {
 
 #[tokio::test]
 async fn alert_collector_reads_accounts_pending_and_delivery_messages() {
+    let _delivery_guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
         .naive_utc()
