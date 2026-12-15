@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/table";
 import { CopyButton, EmptyHint } from "@/components/ui";
 import { HOOK_TYPE_LABELS, type BotProfile, type Channel, type PluginInfo } from "@/lib/types";
+import { OwnerCell } from "./owner-cell";
 
 export function ChannelsCard({
   channels,
@@ -85,7 +86,6 @@ export function ChannelsCard({
                 <TableHead>推送来源</TableHead>
                 <TableHead>机器人</TableHead>
                 <TableHead>认证</TableHead>
-                <TableHead>Token</TableHead>
                 <TableHead>Webhook 地址</TableHead>
                 <TableHead>状态</TableHead>
                 {superAdmin ? <TableHead>所属用户</TableHead> : null}
@@ -95,18 +95,39 @@ export function ChannelsCard({
             <TableBody>
               {channels.map((channel) => (
                 <TableRow key={channel.id}>
-                  <TableCell>{hookLabel(channel.hook_type)}</TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-1">
+                      <span>{hookLabel(channel.hook_type)}</span>
+                      {!channel.plugin_available ? (
+                        <Badge
+                          variant="destructive"
+                          title="当前服务未注册该插件，通道无法接收新请求"
+                        >
+                          插件不可用
+                        </Badge>
+                      ) : null}
+                    </div>
+                  </TableCell>
                   <TableCell>
                     <span className="text-sm">{channel.push_source || "—"}</span>
                   </TableCell>
                   <TableCell>{botName(channel.bot_profile_id)}</TableCell>
                   <TableCell>
-                    <Badge variant={channel.auth_mode === "signature" ? "outline" : "secondary"}>
-                      {channel.auth_mode === "signature" ? "签名" : "Token"}
+                    <Badge
+                      variant={
+                        channel.auth_mode === "signature" && !channel.has_secret
+                          ? "destructive"
+                          : channel.auth_mode === "signature"
+                            ? "outline"
+                            : "secondary"
+                      }
+                    >
+                      {channel.auth_mode === "signature"
+                        ? channel.has_secret
+                          ? "签名"
+                          : "签名（缺密钥）"
+                        : "Token"}
                     </Badge>
-                  </TableCell>
-                  <TableCell>
-                    <span className="text-sm text-muted-foreground">仅创建/轮换时展示一次</span>
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-1">
@@ -132,7 +153,7 @@ export function ChannelsCard({
                   </TableCell>
                   {superAdmin ? (
                     <TableCell>
-                      <span className="text-sm">{channel.owner_email}</span>
+                      <OwnerCell name={channel.owner_name} email={channel.owner_email} />
                     </TableCell>
                   ) : null}
                   <TableCell>

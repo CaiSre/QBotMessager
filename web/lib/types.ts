@@ -81,6 +81,7 @@ export interface Channel {
   id: number;
   owner_user_id: number;
   owner_email: string;
+  owner_name: string;
   hook_type: HookType;
   push_source: string;
   bot_profile_id: number;

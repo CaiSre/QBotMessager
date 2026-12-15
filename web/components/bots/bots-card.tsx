@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/table";
 import { EmptyHint } from "@/components/ui";
 import type { BotProfile } from "@/lib/types";
+import { OwnerCell } from "./owner-cell";
 
 export function BotsCard({
   bots,
@@ -75,7 +76,9 @@ export function BotsCard({
                 <TableRow key={bot.id}>
                   <TableCell>{bot.name}</TableCell>
                   <TableCell>
-                    <span className="block max-w-32 truncate text-sm">{bot.qq_appid}</span>
+                    <span className="block max-w-32 truncate text-sm" title={bot.qq_appid}>
+                      {bot.qq_appid || "—"}
+                    </span>
                   </TableCell>
                   <TableCell>
                     <span className="block max-w-32 truncate text-sm">
@@ -83,16 +86,26 @@ export function BotsCard({
                     </span>
                   </TableCell>
                   <TableCell>
-                    <span className="block max-w-44 truncate text-sm">{bot.qq_host}</span>
+                    <span className="block max-w-44 truncate text-sm" title={bot.qq_host}>
+                      {bot.qq_host || "—"}
+                    </span>
                   </TableCell>
                   <TableCell>
-                    <span className="text-sm">
-                      {bot.default_group_openid
-                        ? `群 ${bot.default_group_openid}`
-                        : Array.isArray(bot.default_openids) && bot.default_openids.length > 0
-                          ? `${bot.default_openids.length} 个用户`
-                          : "未设置"}
-                    </span>
+                    {bot.default_group_openid ? (
+                      <span
+                        className="block max-w-44 truncate text-sm"
+                        title={bot.default_group_openid}
+                      >
+                        默认群
+                      </span>
+                    ) : Array.isArray(bot.default_openids) &&
+                      bot.default_openids.length > 0 ? (
+                      <span className="text-sm">
+                        {bot.default_openids.length} 个默认用户
+                      </span>
+                    ) : (
+                      <span className="text-sm text-muted-foreground">未设置</span>
+                    )}
                   </TableCell>
                   <TableCell>
                     {bot.enabled ? (
@@ -105,7 +118,7 @@ export function BotsCard({
                   </TableCell>
                   {superAdmin ? (
                     <TableCell>
-                      <span className="text-sm">{bot.owner_name}</span>
+                      <OwnerCell name={bot.owner_name} email={bot.owner_email} />
                     </TableCell>
                   ) : null}
                   <TableCell>
