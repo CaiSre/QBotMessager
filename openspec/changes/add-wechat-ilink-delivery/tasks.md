@@ -11,7 +11,7 @@
 
 ## 2. 路由、状态机与投递执行
 
-- [ ] 2.1 实现 provider/account/recipient/target 的领域校验：owner 隔离、单账号唯一 AppID、同一接收人在同一账号同一 provider 至多一条绑定、同账号平台身份唯一、QQ 群只允许 single/parallel；用单元测试覆盖每种冲突。
+- [x] 2.1 实现 provider/account/recipient/target 的领域校验：owner 隔离、单账号唯一 AppID、同一接收人在同一账号同一 provider 至多一条绑定、同账号平台身份唯一、QQ 群只允许 single/parallel；用单元测试覆盖每种冲突。
 - [ ] 2.2 实现 channel 模式校验与 delivery 目标快照：single、failover、parallel 共用/分侧目标；验证 failover 缺双边绑定、parallel 分侧空目标、运行时目标全失效分别被拒绝。
 - [ ] 2.3 实现 delivery/leg/target 状态转换与 delivery 行锁汇总，处理 parallel 并发完成、waiting_token、partial 和 both-failed；用并发单元测试或数据库集成测试验证不会覆盖终态。
 - [ ] 2.4 实现 failover 编排：仅失败且具备另一侧绑定的接收人进入 fallback leg；验证 primary 全成功时 fallback 为 `not_needed`，部分成功时只包含失败接收人。
