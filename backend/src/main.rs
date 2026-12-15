@@ -93,6 +93,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let backfill =
+        qbotmessager::db::backfill::run_legacy_backfill(&pool, config.app_secret_key.as_deref())
+            .await?;
+    if backfill.skipped {
+        tracing::debug!("legacy 投递数据已完成回填，跳过");
+    } else if backfill.delivery_accounts > 0 {
+        tracing::info!(
+            delivery_accounts = backfill.delivery_accounts,
+            recipients = backfill.recipients,
+            bindings = backfill.recipient_bindings,
+            destinations = backfill.channel_destinations,
+            recipient_targets = backfill.recipient_targets,
+            group_targets = backfill.group_targets,
+            push_logs_linked = backfill.push_logs_linked,
+            qq_bind_sessions_expired = backfill.qq_bind_sessions_expired,
+            "legacy 投递数据回填完成"
+        );
+    }
+
     let http = qbotmessager::services::http::client()?;
 
     // Web 与 worker 共享同一份 AppState：队列、限流器与运行期设置都只有一份。

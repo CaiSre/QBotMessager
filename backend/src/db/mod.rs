@@ -2,6 +2,7 @@
 //!
 //! 落地行结构体（`models`）、内嵌建表脚本与跨服务复用的参数化查询（`queries`）。
 
+pub mod backfill;
 pub mod models;
 pub mod queries;
 

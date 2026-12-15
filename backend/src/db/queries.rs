@@ -14,8 +14,11 @@ use serde_json::Value;
 use sqlx::{Executor, FromRow, MySql, QueryBuilder, Row};
 
 use crate::db::models::{
-    AdminAuditLog, AuthIdentity, BotProfile, Channel, CustomPluginRow, InviteCode, OAuthProvider,
-    PluginRow, PushLog, User,
+    AdminAuditLog, AuthIdentity, BotProfile, Channel, ChannelDeliveryConfig, ChannelDestination,
+    ChannelTarget, CustomPluginRow, Delivery, DeliveryAccount, DeliveryLeg, DeliveryLegTarget,
+    DeliveryNotice, InviteCode, OAuthProvider, PluginRow, PushLog, PushLogDeliveryLinks,
+    PushLogDeliveryLinksUpdate, QqAccount, Recipient, RecipientBindSession, RecipientBinding,
+    SystemAlert, User, WechatIlinkAccount, WechatLoginSession, WechatPendingOutbox,
 };
 
 /// 默认分页大小（与管理端日志接口一致）。
@@ -856,6 +859,23 @@ pub mod channels {
         .await
     }
 
+    /// 按主键读取通道的新投递模式配置。
+    pub async fn find_delivery_config<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<ChannelDeliveryConfig>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, ChannelDeliveryConfig>(
+            "SELECT id, mode, primary_provider, wechat_pending_ttl_seconds \
+             FROM channels WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
     /// 按 webhook token 哈希 + 钩子类型查询启用中的通道（Webhook 鉴权用）。
     pub async fn find_enabled_for_hook_type<'e, E>(
         executor: E,
@@ -997,6 +1017,321 @@ pub mod channels {
             .execute(executor)
             .await?;
         Ok(result.rows_affected())
+    }
+}
+
+/// 通用投递账号与 provider 私有配置。
+pub mod delivery_accounts {
+    use super::*;
+
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<DeliveryAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryAccount>(
+            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
+             created_at, updated_at FROM delivery_accounts WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按 legacy 机器人映射查询（回填与迁移核对使用）。
+    pub async fn find_by_legacy_bot_profile_id<'e, E>(
+        executor: E,
+        bot_profile_id: i64,
+    ) -> Result<Option<DeliveryAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryAccount>(
+            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
+             created_at, updated_at FROM delivery_accounts WHERE legacy_bot_profile_id = ?",
+        )
+        .bind(bot_profile_id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 列出某个所有者的全部投递账号。
+    pub async fn list_for_owner<'e, E>(
+        executor: E,
+        owner_user_id: i64,
+    ) -> Result<Vec<DeliveryAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let rows = sqlx::query_as::<_, DeliveryAccount>(
+            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
+             created_at, updated_at FROM delivery_accounts WHERE owner_user_id = ? \
+             ORDER BY id LIMIT ?",
+        )
+        .bind(owner_user_id)
+        .bind(NON_PAGINATED_LIST_LIMIT)
+        .fetch_all(executor)
+        .await?;
+        warn_if_list_truncated("delivery_accounts", &rows);
+        Ok(rows)
+    }
+}
+
+/// QQ 投递账号私有配置。
+pub mod qq_accounts {
+    use super::*;
+
+    /// 按投递账号查询。
+    pub async fn find_by_delivery_account_id<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+    ) -> Result<Option<QqAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, QqAccount>(
+            "SELECT delivery_account_id, qq_appid, qq_app_secret, qq_host, created_at, \
+             updated_at FROM qq_accounts WHERE delivery_account_id = ?",
+        )
+        .bind(delivery_account_id)
+        .fetch_optional(executor)
+        .await
+    }
+}
+
+/// 微信 iLink 投递账号私有配置。
+pub mod wechat_ilink_accounts {
+    use super::*;
+
+    /// 按投递账号查询。
+    pub async fn find_by_delivery_account_id<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+    ) -> Result<Option<WechatIlinkAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatIlinkAccount>(
+            "SELECT delivery_account_id, ilink_bot_id, ilink_user_id, bot_token, base_url, \
+             get_updates_buf, poller_state, login_state, last_success_poll_at, \
+             last_error_code, last_error_message, context_token_ttl_seconds, \
+             context_token_remind_before_seconds, created_at, updated_at \
+             FROM wechat_ilink_accounts WHERE delivery_account_id = ?",
+        )
+        .bind(delivery_account_id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按机器人标识查询。
+    pub async fn find_by_bot_id<'e, E>(
+        executor: E,
+        ilink_bot_id: &str,
+    ) -> Result<Option<WechatIlinkAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatIlinkAccount>(
+            "SELECT delivery_account_id, ilink_bot_id, ilink_user_id, bot_token, base_url, \
+             get_updates_buf, poller_state, login_state, last_success_poll_at, \
+             last_error_code, last_error_message, context_token_ttl_seconds, \
+             context_token_remind_before_seconds, created_at, updated_at \
+             FROM wechat_ilink_accounts WHERE ilink_bot_id = ?",
+        )
+        .bind(ilink_bot_id)
+        .fetch_optional(executor)
+        .await
+    }
+}
+
+/// 逻辑接收人。
+pub mod recipients {
+    use super::*;
+
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(executor: E, id: i64) -> Result<Option<Recipient>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, Recipient>(
+            "SELECT id, owner_user_id, name, enabled, legacy_identity_hash, created_at, \
+             updated_at FROM recipients WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按 legacy openid 哈希查询同一所有者下的逻辑接收人。
+    pub async fn find_by_legacy_identity<'e, E>(
+        executor: E,
+        owner_user_id: i64,
+        legacy_identity_hash: &str,
+    ) -> Result<Option<Recipient>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, Recipient>(
+            "SELECT id, owner_user_id, name, enabled, legacy_identity_hash, created_at, \
+             updated_at FROM recipients WHERE owner_user_id = ? AND legacy_identity_hash = ?",
+        )
+        .bind(owner_user_id)
+        .bind(legacy_identity_hash)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 列出某个所有者的全部逻辑接收人。
+    pub async fn list_for_owner<'e, E>(
+        executor: E,
+        owner_user_id: i64,
+    ) -> Result<Vec<Recipient>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let rows = sqlx::query_as::<_, Recipient>(
+            "SELECT id, owner_user_id, name, enabled, legacy_identity_hash, created_at, \
+             updated_at FROM recipients WHERE owner_user_id = ? ORDER BY id LIMIT ?",
+        )
+        .bind(owner_user_id)
+        .bind(NON_PAGINATED_LIST_LIMIT)
+        .fetch_all(executor)
+        .await?;
+        warn_if_list_truncated("recipients", &rows);
+        Ok(rows)
+    }
+}
+
+/// 平台接收人绑定与微信上下文。
+pub mod recipient_bindings {
+    use super::*;
+
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<RecipientBinding>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, RecipientBinding>(
+            "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
+             platform_user_hash, context_token, context_token_hash, \
+             context_token_captured_at, context_token_stale_at, created_at, updated_at \
+             FROM recipient_bindings WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按投递账号与平台用户哈希查询。
+    pub async fn find_for_account_identity<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+        provider: &str,
+        platform_user_hash: &str,
+    ) -> Result<Option<RecipientBinding>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, RecipientBinding>(
+            "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
+             platform_user_hash, context_token, context_token_hash, \
+             context_token_captured_at, context_token_stale_at, created_at, updated_at \
+             FROM recipient_bindings \
+             WHERE delivery_account_id = ? AND provider = ? AND platform_user_hash = ?",
+        )
+        .bind(delivery_account_id)
+        .bind(provider)
+        .bind(platform_user_hash)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 列出某个逻辑接收人的全部平台绑定。
+    pub async fn list_for_recipient<'e, E>(
+        executor: E,
+        recipient_id: i64,
+    ) -> Result<Vec<RecipientBinding>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, RecipientBinding>(
+            "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
+             platform_user_hash, context_token, context_token_hash, \
+             context_token_captured_at, context_token_stale_at, created_at, updated_at \
+             FROM recipient_bindings WHERE recipient_id = ? ORDER BY delivery_account_id, id",
+        )
+        .bind(recipient_id)
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// 通道到投递账号的映射。
+pub mod channel_destinations {
+    use super::*;
+
+    /// 列出通道的全部 provider destination。
+    pub async fn list_for_channel<'e, E>(
+        executor: E,
+        channel_id: i64,
+    ) -> Result<Vec<ChannelDestination>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, ChannelDestination>(
+            "SELECT id, channel_id, provider, delivery_account_id, created_at, updated_at \
+             FROM channel_destinations WHERE channel_id = ? ORDER BY provider, id",
+        )
+        .bind(channel_id)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 查询通道在指定 provider 下的 destination。
+    pub async fn find_for_channel_provider<'e, E>(
+        executor: E,
+        channel_id: i64,
+        provider: &str,
+    ) -> Result<Option<ChannelDestination>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, ChannelDestination>(
+            "SELECT id, channel_id, provider, delivery_account_id, created_at, updated_at \
+             FROM channel_destinations WHERE channel_id = ? AND provider = ?",
+        )
+        .bind(channel_id)
+        .bind(provider)
+        .fetch_optional(executor)
+        .await
+    }
+}
+
+/// 通道目标。
+pub mod channel_targets {
+    use super::*;
+
+    /// 列出通道的全部目标。
+    pub async fn list_for_channel<'e, E>(
+        executor: E,
+        channel_id: i64,
+    ) -> Result<Vec<ChannelTarget>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, ChannelTarget>(
+            "SELECT id, channel_id, provider, target_kind, recipient_id, qq_group_openid, \
+             created_at FROM channel_targets WHERE channel_id = ? ORDER BY id",
+        )
+        .bind(channel_id)
+        .fetch_all(executor)
+        .await
     }
 }
 
@@ -1814,6 +2149,441 @@ pub mod audit {
     }
 }
 
+/// 逻辑 delivery 与 leg/target 明细。
+pub mod deliveries {
+    use super::*;
+
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(executor: E, id: i64) -> Result<Option<Delivery>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, Delivery>(
+            "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
+             provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
+             push_source, source_msgtype, payload, content_text, content_len, status, \
+             total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
+             pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
+             completed_at FROM deliveries WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按请求幂等键查询。
+    pub async fn find_by_request_id<'e, E>(
+        executor: E,
+        request_id: &str,
+    ) -> Result<Option<Delivery>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, Delivery>(
+            "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
+             provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
+             push_source, source_msgtype, payload, content_text, content_len, status, \
+             total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
+             pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
+             completed_at FROM deliveries WHERE request_id = ?",
+        )
+        .bind(request_id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按通道与平台投递 ID 哈希查询，供 Webhook 幂等判重。
+    pub async fn find_by_provider_delivery_hash<'e, E>(
+        executor: E,
+        channel_id: i64,
+        provider_delivery_hash: &str,
+    ) -> Result<Option<Delivery>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, Delivery>(
+            "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
+             provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
+             push_source, source_msgtype, payload, content_text, content_len, status, \
+             total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
+             pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
+             completed_at FROM deliveries \
+             WHERE channel_id = ? AND provider_delivery_hash = ?",
+        )
+        .bind(channel_id)
+        .bind(provider_delivery_hash)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 最近 delivery；`owner_user_id` 为 `None` 时返回全站。
+    pub async fn list_recent_for_owner<'e, E>(
+        executor: E,
+        owner_user_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Delivery>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, Delivery>(
+            "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
+             provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
+             push_source, source_msgtype, payload, content_text, content_len, status, \
+             total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
+             pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
+             completed_at FROM deliveries \
+             WHERE (? IS NULL OR owner_user_id = ?) ORDER BY id DESC LIMIT ?",
+        )
+        .bind(owner_user_id)
+        .bind(owner_user_id)
+        .bind(limit)
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// 单个 provider/账号的投递尝试。
+pub mod delivery_legs {
+    use super::*;
+
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(executor: E, id: i64) -> Result<Option<DeliveryLeg>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryLeg>(
+            "SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+             dispatch_state, dispatch_attempts, attempt_count, target_count, \
+             delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
+             error_code, error_message, last_dispatched_at, started_at, completed_at, \
+             created_at, updated_at FROM delivery_legs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按 delivery 列出全部 leg。
+    pub async fn list_for_delivery<'e, E>(
+        executor: E,
+        delivery_id: i64,
+    ) -> Result<Vec<DeliveryLeg>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryLeg>(
+            "SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+             dispatch_state, dispatch_attempts, attempt_count, target_count, \
+             delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
+             error_code, error_message, last_dispatched_at, started_at, completed_at, \
+             created_at, updated_at FROM delivery_legs \
+             WHERE delivery_id = ? ORDER BY id",
+        )
+        .bind(delivery_id)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// worker 恢复派发：未完成的 leg 且派发状态为 ready/failed。
+    pub async fn list_ready_for_dispatch<'e, E>(
+        executor: E,
+        limit: i64,
+    ) -> Result<Vec<DeliveryLeg>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryLeg>(
+            "SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+             dispatch_state, dispatch_attempts, attempt_count, target_count, \
+             delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
+             error_code, error_message, last_dispatched_at, started_at, completed_at, \
+             created_at, updated_at FROM delivery_legs \
+             WHERE completed_at IS NULL AND dispatch_state IN ('ready', 'failed') \
+             ORDER BY id LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// 单个接收人或 QQ 群的投递结果。
+pub mod delivery_leg_targets {
+    use super::*;
+
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<DeliveryLegTarget>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryLegTarget>(
+            "SELECT id, delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, \
+             target_kind, platform_target, target_hash, target_label, status, attempts, \
+             error_code, error_message, duration_ms, provider_request_id, sent_at, \
+             completed_at, created_at, updated_at FROM delivery_leg_targets WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按 leg 列出全部 target。
+    pub async fn list_for_leg<'e, E>(
+        executor: E,
+        delivery_leg_id: i64,
+    ) -> Result<Vec<DeliveryLegTarget>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryLegTarget>(
+            "SELECT id, delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, \
+             target_kind, platform_target, target_hash, target_label, status, attempts, \
+             error_code, error_message, duration_ms, provider_request_id, sent_at, \
+             completed_at, created_at, updated_at FROM delivery_leg_targets \
+             WHERE delivery_leg_id = ? ORDER BY id",
+        )
+        .bind(delivery_leg_id)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 按 leg 读取全部 target ID，供派发任务以数组形式携带。
+    pub async fn list_ids_for_leg<'e, E>(
+        executor: E,
+        delivery_leg_id: i64,
+    ) -> Result<Vec<i64>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_scalar(
+            "SELECT id FROM delivery_leg_targets WHERE delivery_leg_id = ? ORDER BY id",
+        )
+        .bind(delivery_leg_id)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 按 delivery 列出全部 target，供时间线读取。
+    pub async fn list_for_delivery<'e, E>(
+        executor: E,
+        delivery_id: i64,
+    ) -> Result<Vec<DeliveryLegTarget>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryLegTarget>(
+            "SELECT id, delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, \
+             target_kind, platform_target, target_hash, target_label, status, attempts, \
+             error_code, error_message, duration_ms, provider_request_id, sent_at, \
+             completed_at, created_at, updated_at FROM delivery_leg_targets \
+             WHERE delivery_id = ? ORDER BY delivery_leg_id, id",
+        )
+        .bind(delivery_id)
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// 提醒与恢复确认。
+pub mod delivery_notices {
+    use super::*;
+
+    /// 按去重键查询。
+    pub async fn find_by_dedupe_key<'e, E>(
+        executor: E,
+        dedupe_key: &str,
+    ) -> Result<Option<DeliveryNotice>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryNotice>(
+            "SELECT id, owner_user_id, recipient_id, delivery_id, channel_id, \
+             recipient_binding_id, notice_type, dedupe_key, token_hash, status, title, body, \
+             error_message, sent_at, created_at, updated_at FROM delivery_notices \
+             WHERE dedupe_key = ?",
+        )
+        .bind(dedupe_key)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 最近提醒；`owner_user_id` 为 `None` 时返回全站。
+    pub async fn list_recent_for_owner<'e, E>(
+        executor: E,
+        owner_user_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<DeliveryNotice>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryNotice>(
+            "SELECT id, owner_user_id, recipient_id, delivery_id, channel_id, \
+             recipient_binding_id, notice_type, dedupe_key, token_hash, status, title, body, \
+             error_message, sent_at, created_at, updated_at FROM delivery_notices \
+             WHERE (? IS NULL OR owner_user_id = ?) ORDER BY id DESC LIMIT ?",
+        )
+        .bind(owner_user_id)
+        .bind(owner_user_id)
+        .bind(limit)
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// 微信 context_token 待补发队列。
+pub mod wechat_pending {
+    use super::*;
+
+    /// 按 target 查询唯一待补发记录。
+    pub async fn find_by_target<'e, E>(
+        executor: E,
+        delivery_leg_target_id: i64,
+    ) -> Result<Option<WechatPendingOutbox>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatPendingOutbox>(
+            "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, channel_id, \
+             recipient_id, recipient_binding_id, content, original_created_at, expires_at, \
+             status, cancel_reason, completed_at, created_at, updated_at \
+             FROM wechat_pending_outbox WHERE delivery_leg_target_id = ?",
+        )
+        .bind(delivery_leg_target_id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 某个绑定的活跃待补发，按原始时间从旧到新。
+    pub async fn list_pending_for_binding<'e, E>(
+        executor: E,
+        recipient_binding_id: i64,
+    ) -> Result<Vec<WechatPendingOutbox>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatPendingOutbox>(
+            "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, channel_id, \
+             recipient_id, recipient_binding_id, content, original_created_at, expires_at, \
+             status, cancel_reason, completed_at, created_at, updated_at \
+             FROM wechat_pending_outbox \
+             WHERE recipient_binding_id = ? AND status = 'pending' \
+             ORDER BY original_created_at, id",
+        )
+        .bind(recipient_binding_id)
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// QQ/微信一次性绑定会话。
+pub mod recipient_bind_sessions {
+    use super::*;
+
+    /// 按主键查询。
+    pub async fn find_by_id<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<RecipientBindSession>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, RecipientBindSession>(
+            "SELECT id, code_hash, created_by, recipient_id, delivery_account_id, provider, \
+             status, attempts, binding_id, created_at, updated_at, expires_at, completed_at \
+             FROM recipient_bind_sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 按绑定码哈希查询。
+    pub async fn find_by_code_hash<'e, E>(
+        executor: E,
+        code_hash: &str,
+    ) -> Result<Option<RecipientBindSession>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, RecipientBindSession>(
+            "SELECT id, code_hash, created_by, recipient_id, delivery_account_id, provider, \
+             status, attempts, binding_id, created_at, updated_at, expires_at, completed_at \
+             FROM recipient_bind_sessions WHERE code_hash = ?",
+        )
+        .bind(code_hash)
+        .fetch_optional(executor)
+        .await
+    }
+}
+
+/// 微信 iLink 二维码登录会话。
+pub mod wechat_login_sessions {
+    use super::*;
+
+    /// 按主键查询；调用方仍需校验所有者。
+    pub async fn find_by_id<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<WechatLoginSession>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatLoginSession>(
+            "SELECT id, owner_user_id, delivery_account_id, qrcode, qrcode_url, status, \
+             base_url, pending_base_url, refresh_count, ilink_bot_id, ilink_user_id, \
+             bot_token, last_error_code, last_error_message, created_at, updated_at, \
+             expires_at, confirmed_at FROM wechat_login_sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+}
+
+/// 站内告警与邮件去重。
+pub mod system_alerts {
+    use super::*;
+
+    /// 按去重键查询。
+    pub async fn find_by_dedupe_key<'e, E>(
+        executor: E,
+        dedupe_key: &str,
+    ) -> Result<Option<SystemAlert>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, SystemAlert>(
+            "SELECT id, severity, alert_type, dedupe_key, status, title, body, detail, \
+             first_seen_at, last_seen_at, resolved_at, last_notified_at, created_at, updated_at \
+             FROM system_alerts WHERE dedupe_key = ?",
+        )
+        .bind(dedupe_key)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 最近告警。
+    pub async fn list_recent<'e, E>(
+        executor: E,
+        limit: i64,
+    ) -> Result<Vec<SystemAlert>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, SystemAlert>(
+            "SELECT id, severity, alert_type, dedupe_key, status, title, body, detail, \
+             first_seen_at, last_seen_at, resolved_at, last_notified_at, created_at, updated_at \
+             FROM system_alerts ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(executor)
+        .await
+    }
+}
+
 /// 推送日志。
 pub mod push_logs {
     use super::*;
@@ -1898,6 +2668,67 @@ pub mod push_logs {
         .execute(executor)
         .await?;
         Ok(result.last_insert_id() as i64)
+    }
+
+    /// 插入推送日志并同时写入 delivery/leg/target/account 关联。
+    ///
+    /// 旧调用方继续使用 [`insert`]；新投递链路使用本函数，历史日志关联为空。
+    pub async fn insert_with_delivery_links<'e, E>(
+        executor: E,
+        log: &NewPushLog<'_>,
+        links: &PushLogDeliveryLinksUpdate,
+    ) -> Result<i64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "INSERT INTO push_logs (owner_user_id, channel_id, bot_profile_id, \
+             delivery_id, delivery_leg_id, delivery_leg_target_id, delivery_account_id, \
+             hook_type, push_source, source_msgtype, target, qq_msg_type, content_preview, \
+             content_len, status, error_code, error_message, duration_ms, request_id, \
+             created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(log.owner_user_id)
+        .bind(log.channel_id)
+        .bind(log.bot_profile_id)
+        .bind(links.delivery_id)
+        .bind(links.delivery_leg_id)
+        .bind(links.delivery_leg_target_id)
+        .bind(links.delivery_account_id)
+        .bind(log.hook_type)
+        .bind(log.push_source)
+        .bind(log.source_msgtype)
+        .bind(log.target)
+        .bind(log.qq_msg_type)
+        .bind(log.content_preview)
+        .bind(log.content_len)
+        .bind(log.status)
+        .bind(log.error_code)
+        .bind(log.error_message)
+        .bind(log.duration_ms)
+        .bind(log.request_id)
+        .bind(log.created_at)
+        .execute(executor)
+        .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    /// 读取一条日志的新投递关联。
+    pub async fn find_delivery_links<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<PushLogDeliveryLinks>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, PushLogDeliveryLinks>(
+            "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, \
+             delivery_account_id FROM push_logs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
     }
 
     /// 追加过滤条件（固定 SQL 片段 + 绑定参数）。
