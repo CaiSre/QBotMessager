@@ -657,6 +657,83 @@ async fn link_channel_to_bot(fixture: &Fixture, channel_id: i64, bot_id: i64) {
     }
 }
 
+async fn link_wechat_destination(fixture: &Fixture, channel_id: i64, bot_id: i64) {
+    let now = Utc::now().naive_utc();
+    let (owner_user_id, qq_account_id): (i64, i64) = sqlx::query_as(
+        "SELECT b.owner_user_id, a.id FROM bot_profiles b \
+         JOIN delivery_accounts a ON a.legacy_bot_profile_id = b.id \
+         WHERE b.id = ? AND a.provider = 'qq'",
+    )
+    .bind(bot_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询 QQ 测试账号失败");
+    let recipient_id: i64 = sqlx::query_scalar(
+        "SELECT recipient_id FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND provider = 'qq' ORDER BY id LIMIT 1",
+    )
+    .bind(qq_account_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询 QQ 测试接收人失败");
+
+    let account_id = sqlx::query(
+        "INSERT INTO delivery_accounts \
+         (owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'wechat_ilink', TRUE, ?, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(format!("{}-wechat", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入微信测试投递账号失败")
+    .last_insert_id() as i64;
+    sqlx::query(
+        "INSERT INTO wechat_ilink_accounts \
+         (delivery_account_id, ilink_bot_id, bot_token, poller_state, login_state, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, 'running', 'active', ?, ?)",
+    )
+    .bind(account_id)
+    .bind(format!("{}-ilink", fixture.prefix))
+    .bind(encrypt_secret("test-bot-token", Some(&fixture.fernet_key)))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入微信测试账号配置失败");
+
+    let platform_user_id = format!("wx-{}-{recipient_id}", fixture.prefix);
+    sqlx::query(
+        "INSERT INTO recipient_bindings \
+         (recipient_id, delivery_account_id, provider, platform_user_id, platform_user_hash, \
+          created_at, updated_at) VALUES (?, ?, 'wechat_ilink', ?, ?, ?, ?)",
+    )
+    .bind(recipient_id)
+    .bind(account_id)
+    .bind(encrypt_secret(&platform_user_id, Some(&fixture.fernet_key)))
+    .bind(hash_token(&platform_user_id))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入微信测试绑定失败");
+    sqlx::query(
+        "INSERT INTO channel_destinations \
+         (channel_id, provider, delivery_account_id, created_at, updated_at) \
+         VALUES (?, 'wechat_ilink', ?, ?, ?)",
+    )
+    .bind(channel_id)
+    .bind(account_id)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入微信测试通道账号失败");
+}
+
 #[actix_web::test]
 async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
     let _guard = TEST_LOCK.lock().await;
@@ -1903,27 +1980,30 @@ async fn queue_duplicate_delivery_is_acked() {
 #[actix_web::test]
 async fn sync_fallback_duplicate_delivery_is_acked_once() {
     let _guard = TEST_LOCK.lock().await;
-    // 未配置队列 → 同步回退。钉钉不声明 replay_guard，第二次投递不会在进入
-    // 同步路径前被进程内防重放挡住，只能依赖数据库投递占位判重。
+    // 未配置队列且单通道为 all 模式 → GitHub 同步回退。
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
-    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
-    let msgid = format!("{}-sync-dup", fixture.prefix);
-    let body = json!({
-        "msgtype": "text",
-        "text": {"content": "同步降级去重"},
-        "msgid": msgid,
-    });
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    let delivery = format!("msg-{}-sync-dup", fixture.prefix);
 
-    let first = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    let first = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
     assert_status!(first, StatusCode::OK);
     assert_eq!(fixture.mock.calls().len(), 1);
 
-    let duplicate = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    let duplicate = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
     let duplicate = assert_status!(duplicate, StatusCode::OK);
-    assert_eq!(duplicate.json()["errmsg"], json!("重复投递，已忽略"));
+    assert_eq!(duplicate.json(), json!({"ok": true}));
     assert_eq!(
         fixture.mock.calls().len(),
         1,
@@ -1938,30 +2018,70 @@ async fn sync_fallback_failed_delivery_can_be_resent() {
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
-    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
-    let msgid = format!("{}-sync-retry", fixture.prefix);
-    let body = json!({
-        "msgtype": "text",
-        "text": {"content": "同步降级失败重投"},
-        "msgid": msgid,
-    });
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    let delivery = format!("msg-{}-sync-retry", fixture.prefix);
 
     fixture
         .mock
         .fail("user:u-default", "50012", "机器人已被移除");
-    let failed = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    let failed = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
     assert_status!(failed, StatusCode::BAD_GATEWAY);
     assert_eq!(fixture.mock.calls().len(), 1);
 
     // 失败必须释放投递占位，QQ 恢复后同一 delivery 重投应真正重新发送。
     fixture.mock.clear_failures();
-    let retried = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
+    let retried = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
     let retried = assert_status!(retried, StatusCode::OK);
-    assert_eq!(retried.json()["errmsg"], json!("ok"));
+    assert_eq!(retried.json(), json!({"ok": true}));
     assert_eq!(
         fixture.mock.calls().len(),
         2,
         "失败后重投应重新推送，而不是被判为重复"
+    );
+}
+
+#[actix_web::test]
+async fn sync_fallback_partial_failure_returns_bad_gateway() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-ok", "u-bad"], None).await;
+    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    let delivery = format!("msg-{}-partial", fixture.prefix);
+
+    fixture.mock.fail("user:u-bad", "50012", "机器人已被移除");
+    let reply = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert_eq!(reply.json()["ok"], json!(false));
+    assert_eq!(reply.json()["error"], json!("部分目标推送失败"));
+
+    let mut targets = fixture
+        .mock
+        .calls()
+        .into_iter()
+        .map(|call| call.target)
+        .collect::<Vec<_>>();
+    targets.sort();
+    assert_eq!(
+        targets,
+        ["user:u-bad", "user:u-ok"],
+        "部分失败前仍应尝试全部目标"
     );
 }
 
@@ -2028,6 +2148,42 @@ async fn queue_full_asks_sender_to_retry() {
     let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["errcode"], json!(503));
     assert!(fixture.mock.calls().is_empty());
+}
+
+#[actix_web::test]
+async fn failover_and_parallel_queue_unavailable_return_503() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-queue"], None).await;
+    let (channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    link_wechat_destination(&fixture, channel_id, bot_id).await;
+
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    for (mode, primary_provider) in [("failover", Some("qq")), ("parallel", None)] {
+        sqlx::query("UPDATE channels SET mode = ?, primary_provider = ? WHERE id = ?")
+            .bind(mode)
+            .bind(primary_provider)
+            .bind(channel_id)
+            .execute(&fixture.pool)
+            .await
+            .expect("更新测试通道投递模式失败");
+        let delivery = format!("msg-{}-{mode}", fixture.prefix);
+        let reply = send!(
+            app,
+            github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+        );
+        let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reply.json()["ok"], json!(false));
+        assert_eq!(reply.json()["error"], json!("推送队列繁忙，请稍后重试"));
+    }
+    assert!(
+        fixture.mock.calls().is_empty(),
+        "failover/parallel 队列不可用时不得绕过队列同步发送"
+    );
 }
 
 #[actix_web::test]
