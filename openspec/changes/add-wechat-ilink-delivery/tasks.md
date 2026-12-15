@@ -69,7 +69,7 @@
 ## 8. 前端控制台
 
 - [x] 8.1 更新 `web/lib/types.ts`、`api.ts`、`hooks.ts` 与缓存失效逻辑，加入投递账号、绑定会话、channel 模式、delivery 时间线和 alert 类型；`bun run typecheck` 通过。
-- [ ] 8.2 将 `/bots` 改为投递中心 Tab，完成投递账号列表、创建 QQ 账号、微信扫码登录和状态展示；验证 `need_verifycode`、过期、重定向、login_expired 的交互。
+- [x] 8.2 将 `/bots` 改为投递中心 Tab，完成投递账号列表、创建 QQ 账号、微信扫码登录和状态展示；验证 `need_verifycode`、过期、重定向、login_expired 的交互。
 - [ ] 8.3 完成接收人列表与 QQ/微信绑定弹窗，复用 QQ 轮询交互并支持微信绑定码轮询、冲突和重绑确认；验证绑定后列表刷新和错误文案。
 - [ ] 8.4 改造 channel 弹窗为单页渐进式表单：模式、主 provider、账号、目标、分侧配置和警告；验证切换模式会清理不兼容选择。
 - [ ] 8.5 改造 `/logs` 为 delivery 列表与详情时间线，展示 leg/target、unconfirmed 黄色状态、fail/expired 和手动重试；验证分页、筛选和刷新。

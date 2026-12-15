@@ -23,6 +23,15 @@ import type { DeliveryAccount, WechatLoginSession } from "@/lib/types";
 
 const LOGIN_POLL_MS = 2000;
 
+const LOGIN_STEPS = [
+  { label: "获取二维码", statuses: ["wait"] },
+  {
+    label: "手机扫码确认",
+    statuses: ["scaned", "scaned_but_redirect", "need_verifycode"],
+  },
+  { label: "完成登录", statuses: ["confirmed"] },
+] as const;
+
 function isTerminalStatus(status: string): boolean {
   return [
     "confirmed",
@@ -32,6 +41,21 @@ function isTerminalStatus(status: string): boolean {
     "login_expired",
     "error",
   ].includes(status);
+}
+
+function loginStepState(
+  current: string,
+  step: (typeof LOGIN_STEPS)[number],
+): "done" | "active" | "pending" {
+  const currentIndex = LOGIN_STEPS.findIndex((item) =>
+    (item.statuses as readonly string[]).includes(current),
+  );
+  const stepIndex = LOGIN_STEPS.indexOf(step);
+  if (current === "confirmed" || (currentIndex >= 0 && stepIndex < currentIndex)) {
+    return "done";
+  }
+  if (stepIndex === currentIndex) return "active";
+  return "pending";
 }
 
 function statusText(session: WechatLoginSession): string {
@@ -239,6 +263,25 @@ export function WechatLoginDialog({
                 </AlertTitle>
                 <AlertDescription>{statusText(latest)}</AlertDescription>
               </Alert>
+              <ol className="grid w-full grid-cols-3 gap-2 text-center text-xs">
+                {LOGIN_STEPS.map((step) => {
+                  const state = loginStepState(latest.status, step);
+                  return (
+                    <li
+                      className={
+                        state === "done"
+                          ? "rounded-xl bg-emerald-600/10 px-2 py-2 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400"
+                          : state === "active"
+                            ? "rounded-xl bg-primary/10 px-2 py-2 font-medium text-primary"
+                            : "rounded-xl bg-muted px-2 py-2 text-muted-foreground"
+                      }
+                      key={step.label}
+                    >
+                      {step.label}
+                    </li>
+                  );
+                })}
+              </ol>
               <p className="text-sm text-muted-foreground">
                 状态：<code>{latest.status}</code>
                 {latest.expires_at
@@ -285,6 +328,15 @@ export function WechatLoginDialog({
         </div>
 
         <DialogFooter>
+          {latest && live.error && !terminal ? (
+            <Button
+              disabled={live.loading}
+              variant="outline"
+              onClick={() => void live.reload()}
+            >
+              重新检查状态
+            </Button>
+          ) : null}
           {canRetry ? (
             <Button onClick={() => setAttempt((value) => value + 1)}>重新获取二维码</Button>
           ) : null}
