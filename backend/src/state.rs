@@ -16,6 +16,7 @@ use crate::services::qq::QqClient;
 use crate::services::queue::{PushQueue, SentGuard};
 use crate::services::runtime_settings::{EMAIL_CODE_IP_WINDOW_SECONDS, RuntimeSettings};
 use crate::services::throttle::{AttemptLimiter, IssueLimiter, LimiterRegistry};
+use crate::services::wechat::WechatRuntime;
 
 /// `X-Forwarded-For` 请求头。
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
@@ -46,6 +47,8 @@ pub struct AppState {
     pub queue: Option<Arc<PushQueue>>,
     /// 推送幂等守卫
     pub sent_guard: SentGuard,
+    /// 微信 iLink poller 注册表；`worker` 与维护模式不启动任务。
+    pub wechat: Arc<WechatRuntime>,
     /// 版本号，用于 `/healthz` 与 `/readyz`。
     pub version: String,
 }
@@ -74,6 +77,7 @@ impl AppState {
             EMAIL_CODE_IP_WINDOW_SECONDS,
         );
         runtime.apply_side_effects(&limiters, &login_limiter, &issue_limiter);
+        let wechat = Arc::new(WechatRuntime::new(config.app_mode));
 
         Self {
             qq: QqClient::new(http.clone()),
@@ -86,6 +90,7 @@ impl AppState {
             login_limiter,
             issue_limiter,
             queue,
+            wechat,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }

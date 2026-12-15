@@ -1,0 +1,43 @@
+//! 微信 iLink 投递协议、登录、轮询与上下文生命周期。
+//!
+//! 模块边界：
+//! - `client`：HTTP 协议、安全 URL、请求头与错误分类；
+//! - `login`：二维码/PIN/重定向状态机与账号归并；
+//! - `binding`：一次性绑定码状态与配额；
+//! - `token`：上下文加密、待补发、提醒与恢复动作；
+//! - `poller`：游标、长轮询、消息解析、去重与健康；
+//! - `runtime`：按 `APP_MODE` 管理每账号 poller 生命周期。
+
+pub mod binding;
+pub mod client;
+pub mod login;
+pub mod poller;
+pub mod runtime;
+pub mod token;
+
+#[cfg(test)]
+mod test_support;
+
+pub use binding::{
+    BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, BindCode, BindingAttempt, BindingError, BindingSession,
+    BindingStatus, MAX_BIND_FAILURES, MAX_UNUSED_BIND_CODES, ensure_can_issue,
+};
+pub use client::{
+    ApiBase, BotCredentials, BotToken, ChannelVersion, ClientSettings, InboundMessage, LoginQrPoll,
+    LoginQrStatus, SendReceipt, UpdatesBatch, UserId, WechatClient, WechatError, WechatErrorKind,
+    stable_client_id,
+};
+pub use login::{
+    ExistingWechatAccount, LoginCredentials, LoginFailure, LoginMachine, LoginPhase,
+    LoginReconcile, reconcile_login,
+};
+pub use poller::{
+    InboundText, Poller, PollerBackend, PollerConfig, PollerExit, PollerHealthSnapshot,
+    PollerHealthUpdate, PollerStatus,
+};
+pub use runtime::{CancellationToken, PollerAccount, RuntimeReport, WechatRuntime};
+pub use token::{
+    ContextToken, NoticeLedger, NoticeType, PendingBook, PendingCancelReason, PendingMessage,
+    PendingStageOutcome, PendingStatus, RecoveryAction, ReminderChannel, StoredContextToken,
+    TokenError, TokenPolicy, delayed_body, near_expiry_reminder, recovery_confirmation,
+};
