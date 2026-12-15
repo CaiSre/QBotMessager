@@ -1,6 +1,8 @@
 "use client";
 
-import { Button } from "@/components/ui/button";
+import Link from "next/link";
+
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -90,7 +92,18 @@ export function ChannelResultDialog({
           <FieldDescription>
             令牌只显示这一次，关闭后无法再次查看；如需更换请使用通道列表中的「轮换」。
           </FieldDescription>
-          <div className="flex justify-end">
+          <FieldDescription>
+            投递目标由通道配置决定。可前往「推送调试」发送测试消息；请求体中的
+            openid、group_openid、wechat_user_id 会返回 400。
+          </FieldDescription>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Link
+              className={buttonVariants({ variant: "outline" })}
+              href="/debug"
+              onClick={() => onClose()}
+            >
+              发送测试消息
+            </Link>
             <Button onClick={() => onClose()}>知道了</Button>
           </div>
         </div>

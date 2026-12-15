@@ -1,10 +1,12 @@
 export class ApiError extends Error {
   readonly status: number;
+  readonly payload: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, payload: unknown = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -16,7 +18,8 @@ interface RequestOptions {
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 
-function detailOf(payload: unknown): string {
+/** 读取后端统一错误结构 `{"detail": ...}`，同时兼容字段校验数组。 */
+export function detailOf(payload: unknown): string {
   if (!payload || typeof payload !== "object") return "";
   const detail = (payload as { detail?: unknown }).detail;
   if (typeof detail === "string") return detail;
@@ -84,7 +87,7 @@ export async function api<T>(path: string, options: RequestOptions = {}): Promis
       ? "请求超时，请稍后重试"
       : `请求失败（HTTP ${response.status}）`;
     const message = detailOf(payload) || fallback;
-    throw new ApiError(response.status, message);
+    throw new ApiError(response.status, message, payload);
   }
   return payload as T;
 }
@@ -105,4 +108,16 @@ export function messageOf(error: unknown): string {
 
 export function isUnauthorized(error: unknown): boolean {
   return error instanceof ApiError && error.status === 401;
+}
+
+export function isForbidden(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 403;
+}
+
+export function isConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409;
+}
+
+export function isBadRequest(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 400;
 }

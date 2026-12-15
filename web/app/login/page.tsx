@@ -95,7 +95,9 @@ export default function LoginPage() {
       <div className="w-full max-w-sm">
         <div className="mb-6 text-center">
           <h1 className="font-heading text-2xl font-medium tracking-tight">QBotMessager</h1>
-          <p className="mt-1 text-sm text-muted-foreground">登录后管理机器人、通道与推送日志</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            登录后管理投递账号、接收人与投递记录
+          </p>
         </div>
 
         <Card>

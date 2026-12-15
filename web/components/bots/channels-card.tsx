@@ -19,28 +19,60 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { CopyButton, EmptyHint } from "@/components/ui";
-import { HOOK_TYPE_LABELS, type BotProfile, type Channel, type PluginInfo } from "@/lib/types";
+import {
+  CHANNEL_MODE_LABELS,
+  CHANNEL_SIDE_LABELS,
+  CHANNEL_TARGET_PROVIDER_LABELS,
+  HOOK_TYPE_LABELS,
+  type Channel,
+  type DeliveryAccount,
+  type PluginInfo,
+  type Recipient,
+} from "@/lib/types";
 import { OwnerCell } from "./owner-cell";
+
+function targetSummary(
+  channel: Channel,
+  recipients: Recipient[],
+): string {
+  const targets = channel.targets ?? [];
+  if (targets.length === 0) return "未配置";
+  return targets
+    .map((target) => {
+      if (target.target_kind === "qq_group") return "QQ 群";
+      const recipient =
+        target.recipient_id != null
+          ? recipients.find((item) => item.id === target.recipient_id)
+          : undefined;
+      const name = target.recipient_name ?? recipient?.name ?? "接收人";
+      return `${CHANNEL_TARGET_PROVIDER_LABELS[target.provider]} · ${name}`;
+    })
+    .join("；");
+}
 
 export function ChannelsCard({
   channels,
   loading,
-  bots,
+  accounts,
+  recipients,
   plugins,
   superAdmin,
   canCreate,
   onCreate,
+  onEdit,
   onRotate,
   onToggle,
   onDelete,
 }: {
   channels: Channel[];
   loading: boolean;
-  bots: BotProfile[];
+  accounts: DeliveryAccount[];
+  recipients: Recipient[];
   plugins: PluginInfo[];
   superAdmin: boolean;
   canCreate: boolean;
   onCreate: () => void;
+  onEdit: (channel: Channel) => void;
   onRotate: (channel: Channel) => void;
   onToggle: (channel: Channel) => void;
   onDelete: (channel: Channel) => void;
@@ -53,8 +85,19 @@ export function ChannelsCard({
     );
   }
 
-  function botName(id: number): string {
-    return bots.find((item) => item.id === id)?.name ?? `#${id}`;
+  function destinationSummary(channel: Channel): string {
+    const destinations = channel.destinations ?? [];
+    if (destinations.length === 0) return "未配置";
+    return destinations
+      .map((destination) => {
+        const account = accounts.find(
+          (item) => item.id === destination.delivery_account_id,
+        );
+        return `${destination.provider === "qq" ? "QQ" : "微信"} · ${
+          account?.name ?? destination.delivery_account_name ?? `#${destination.delivery_account_id}`
+        }`;
+      })
+      .join(" / ");
   }
 
   return (
@@ -62,10 +105,7 @@ export function ChannelsCard({
       <CardHeader>
         <CardTitle>Webhook 通道</CardTitle>
         <CardDescription>
-          接入地址由插件决定：例如钉钉 /webhook/dingtalk、企业微信 /webhook/wecom、飞书
-          /webhook/feishu；GitHub 使用 /webhook/github/{"{token}"}，token 已包含在 Payload URL
-          中，并需在 GitHub 侧配置 Secret；RustFS 使用 /webhook/rustfs，Token 通过
-          Authorization 头传递。令牌只在创建/轮换时展示一次，请及时保存。
+          接入地址由插件决定；投递模式、账号与目标由通道快照固定。令牌只在创建或轮换时展示一次。
         </CardDescription>
         <CardAction>
           <Button disabled={!canCreate} size="sm" onClick={onCreate}>
@@ -77,14 +117,20 @@ export function ChannelsCard({
         {loading && channels.length === 0 ? (
           <EmptyHint>加载中…</EmptyHint>
         ) : channels.length === 0 ? (
-          <EmptyHint>还没有接入通道</EmptyHint>
+          <EmptyHint>
+            {canCreate
+              ? "还没有接入通道"
+              : "创建通道前请先准备可用投递账号、接收人和已启用插件"}
+          </EmptyHint>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>钩子类型</TableHead>
                 <TableHead>推送来源</TableHead>
-                <TableHead>机器人</TableHead>
+                <TableHead>模式</TableHead>
+                <TableHead>投递账号</TableHead>
+                <TableHead>目标</TableHead>
                 <TableHead>认证</TableHead>
                 <TableHead>Webhook 地址</TableHead>
                 <TableHead>状态</TableHead>
@@ -93,84 +139,119 @@ export function ChannelsCard({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {channels.map((channel) => (
-                <TableRow key={channel.id}>
-                  <TableCell>
-                    <div className="flex items-center gap-1">
-                      <span>{hookLabel(channel.hook_type)}</span>
-                      {!channel.plugin_available ? (
-                        <Badge
-                          variant="destructive"
-                          title="当前服务未注册该插件，通道无法接收新请求"
-                        >
-                          插件不可用
-                        </Badge>
-                      ) : null}
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <span className="text-sm">{channel.push_source || "—"}</span>
-                  </TableCell>
-                  <TableCell>{botName(channel.bot_profile_id)}</TableCell>
-                  <TableCell>
-                    <Badge
-                      variant={
-                        channel.auth_mode === "signature" && !channel.has_secret
-                          ? "destructive"
-                          : channel.auth_mode === "signature"
-                            ? "outline"
-                            : "secondary"
-                      }
-                    >
-                      {channel.auth_mode === "signature"
-                        ? channel.has_secret
-                          ? "签名"
-                          : "签名（缺密钥）"
-                        : "Token"}
-                    </Badge>
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex items-center gap-1">
-                      <span
-                        className="min-w-0 max-w-56 truncate text-sm"
-                        title={channel.webhook_url}
-                      >
-                        {channel.webhook_url}
-                      </span>
-                      {channel.webhook_url.includes("{token}") ? null : (
-                        <CopyButton value={channel.webhook_url} />
-                      )}
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    {channel.enabled ? (
-                      <Badge className="bg-emerald-600/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
-                        启用
-                      </Badge>
-                    ) : (
-                      <Badge variant="outline">停用</Badge>
-                    )}
-                  </TableCell>
-                  {superAdmin ? (
+              {channels.map((channel) => {
+                const mode = channel.mode ?? "single";
+                const includesWechat = (channel.destinations ?? []).some(
+                  (destination) => destination.provider === "wechat_ilink",
+                );
+                return (
+                  <TableRow key={channel.id}>
                     <TableCell>
-                      <OwnerCell name={channel.owner_name} email={channel.owner_email} />
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span>{hookLabel(channel.hook_type)}</span>
+                        {!channel.plugin_available ? (
+                          <Badge
+                            title="当前服务未注册该插件，通道无法接收新请求"
+                            variant="destructive"
+                          >
+                            插件不可用
+                          </Badge>
+                        ) : null}
+                        {includesWechat ? <Badge variant="outline">实验性</Badge> : null}
+                      </div>
                     </TableCell>
-                  ) : null}
-                  <TableCell>
-                    <div className="flex gap-1">
-                      <Button size="sm" variant="ghost" onClick={() => onRotate(channel)}>
-                        轮换
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => onToggle(channel)}>
-                        {channel.enabled ? "停用" : "启用"}
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => onDelete(channel)}>
-                        删除
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))}
+                    <TableCell>
+                      <span className="text-sm">{channel.push_source || "—"}</span>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-col gap-1">
+                        <Badge variant="secondary">{CHANNEL_MODE_LABELS[mode]}</Badge>
+                        {mode === "failover" && channel.primary_provider ? (
+                          <span className="text-sm text-muted-foreground">
+                            主：{CHANNEL_SIDE_LABELS[channel.primary_provider]}
+                          </span>
+                        ) : null}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <span
+                        className="block max-w-52 truncate text-sm"
+                        title={destinationSummary(channel)}
+                      >
+                        {destinationSummary(channel)}
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      <span
+                        className="block max-w-64 truncate text-sm"
+                        title={targetSummary(channel, recipients)}
+                      >
+                        {targetSummary(channel, recipients)}
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={
+                          channel.auth_mode === "signature" && !channel.has_secret
+                            ? "destructive"
+                            : channel.auth_mode === "signature"
+                              ? "outline"
+                              : "secondary"
+                        }
+                      >
+                        {channel.auth_mode === "signature"
+                          ? channel.has_secret
+                            ? "签名"
+                            : "签名（缺密钥）"
+                          : "Token"}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1">
+                        <span
+                          className="min-w-0 max-w-52 truncate text-sm"
+                          title={channel.webhook_url}
+                        >
+                          {channel.webhook_url}
+                        </span>
+                        {channel.webhook_url.includes("{token}") ? null : (
+                          <CopyButton value={channel.webhook_url} />
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      {channel.enabled ? (
+                        <Badge className="bg-emerald-600/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
+                          启用
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline">停用</Badge>
+                      )}
+                    </TableCell>
+                    {superAdmin ? (
+                      <TableCell>
+                        <OwnerCell name={channel.owner_name} email={channel.owner_email} />
+                      </TableCell>
+                    ) : null}
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1">
+                        <Button size="sm" variant="ghost" onClick={() => onEdit(channel)}>
+                          配置
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => onRotate(channel)}>
+                          轮换
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => onToggle(channel)}>
+                          {channel.enabled ? "停用" : "启用"}
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => onDelete(channel)}>
+                          删除
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         )}

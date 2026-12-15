@@ -37,25 +37,49 @@ function Metric({ label, value, hint }: { label: string; value: string; hint?: s
   );
 }
 
+function percent(value: number | null | undefined): string {
+  return value == null ? "—" : formatPercent(value);
+}
+
 export default function DashboardPage() {
   const me = useMe();
   const { data, error, loading } = useApi<Stats>("/api/stats");
 
-  // 首帧或旧缓存可能缺字段/为 null，逐项兜底避免渲染时 TypeError 白屏。
   const today = data?.today ?? { total: 0, success: 0 };
-  const todayTotal = today.total ?? 0;
-  const todaySuccess = today.success ?? 0;
   const trend = data?.trend ?? [];
   const bySource = data?.by_source ?? [];
   const recentFailures = data?.recent_failures ?? [];
-  const successRate = data?.success_rate ?? 0;
+  const business = data?.business;
+  const operations = data?.operations;
+
+  const todayTotal = business?.today_total ?? business?.total ?? today.total ?? 0;
+  const businessDelivered = business?.delivered ?? business?.success ?? today.success ?? 0;
+  const businessRate = business?.success_rate ?? data?.success_rate ?? 0;
+  const waitingToken = business?.waiting_token ?? 0;
+  const businessFailed = business?.failed ?? 0;
   const weekTotal = trend.reduce((sum, day) => sum + (day.count ?? 0), 0);
+
+  const legsTotal = operations?.legs_total;
+  const legsSucceeded = operations?.legs_succeeded;
+  const targetsTotal = operations?.targets_total;
+  const targetsDelivered =
+    operations?.targets_delivered == null
+      ? undefined
+      : operations.targets_delivered +
+        (operations.targets_delivered_unconfirmed ?? 0);
+  const targetRate =
+    targetsTotal && targetsDelivered != null ? targetsDelivered / targetsTotal : null;
+  const unconfirmed = operations?.targets_delivered_unconfirmed ?? undefined;
 
   return (
     <div>
       <PageHeader
+        description={
+          me.role === "super_admin"
+            ? "全站业务投递结果与 provider 运维质量"
+            : "我的业务投递结果与 provider 运维质量"
+        }
         title="概览"
-        description={me.role === "super_admin" ? "全站今日的推送情况" : "我的今日推送情况"}
       />
       <ErrorAlert message={error} />
 
@@ -63,23 +87,96 @@ export default function DashboardPage() {
 
       {data ? (
         <div className="flex flex-col gap-6">
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <Metric label="今日推送" value={String(todayTotal)} hint="含成功与失败" />
-            <Metric label="今日成功" value={String(todaySuccess)} />
-            <Metric label="今日成功率" value={formatPercent(successRate)} />
-            <Metric label="近 7 日推送" value={String(weekTotal)} />
-          </div>
+          <section className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="font-heading text-lg font-medium">业务投递</h2>
+                <p className="text-sm text-muted-foreground">
+                  以 delivery 为单位；等待微信上下文与已取消不计入完全成功率分母。
+                </p>
+              </div>
+              <Badge variant="outline">今日</Badge>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <Metric
+                hint="逻辑消息数"
+                label="今日 delivery"
+                value={String(todayTotal)}
+              />
+              <Metric
+                hint={`失败 ${businessFailed}`}
+                label="完全送达"
+                value={String(businessDelivered)}
+              />
+              <Metric
+                hint="waiting_token 不进入分母"
+                label="完全成功率"
+                value={percent(businessRate)}
+              />
+              <Metric
+                hint="等待用户私聊恢复上下文"
+                label="等待微信上下文"
+                value={String(waitingToken)}
+              />
+            </div>
+          </section>
+
+          <section className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="font-heading text-lg font-medium">运维质量</h2>
+                <p className="text-sm text-muted-foreground">
+                  按 provider leg 与 target 分层；未确认计入送达，同时单独统计。
+                </p>
+              </div>
+              <Badge variant="secondary">provider</Badge>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <Metric
+                hint="成功 / 总数"
+                label="Provider legs"
+                value={
+                  legsTotal == null
+                    ? "—"
+                    : `${legsSucceeded ?? 0}/${legsTotal}`
+                }
+              />
+              <Metric
+                hint="送达 + 未确认 / target 总数"
+                label="Target 送达率"
+                value={percent(targetRate)}
+              />
+              <Metric
+                hint={
+                  operations?.fallback_count != null
+                    ? `fallback ${operations.fallback_count} 次`
+                    : "主备切换使用率"
+                }
+                label="Fallback 使用率"
+                value={percent(operations?.fallback_rate)}
+              />
+              <Metric
+                hint={
+                  operations?.unconfirmed_rate != null
+                    ? `比例 ${formatPercent(operations.unconfirmed_rate)}`
+                    : "微信成功但无消息 ID"
+                }
+                label="未确认送达"
+                value={unconfirmed == null ? "—" : String(unconfirmed)}
+              />
+            </div>
+          </section>
 
           <div className="grid gap-4 lg:grid-cols-5">
             <PushTrendChart className="lg:col-span-3" data={trend} />
 
             <Card className="lg:col-span-2">
               <CardHeader>
-                <CardTitle>今日推送来源</CardTitle>
+                <CardTitle>今日投递来源</CardTitle>
               </CardHeader>
               <CardContent>
                 {bySource.length === 0 ? (
-                  <EmptyHint>今日暂无推送</EmptyHint>
+                  <EmptyHint>今日暂无投递</EmptyHint>
                 ) : (
                   <ul className="flex flex-col gap-3">
                     {bySource.map((row) => (
@@ -94,13 +191,17 @@ export default function DashboardPage() {
             </Card>
           </div>
 
+          <p className="text-sm text-muted-foreground">
+            近 7 日共 {weekTotal} 条记录，其中 {todayTotal} 条发生在今天。
+          </p>
+
           <Card>
             <CardHeader>
               <CardTitle>最近失败</CardTitle>
               <CardDescription>
-                查看完整记录请前往{" "}
+                查看完整 delivery 时间线请前往{" "}
                 <Link className="text-primary hover:underline" href="/logs">
-                  推送日志
+                  投递记录
                 </Link>
               </CardDescription>
             </CardHeader>
@@ -122,9 +223,7 @@ export default function DashboardPage() {
                     {recentFailures.map((row) => (
                       <TableRow key={row.id}>
                         <TableCell>{formatDateTime(row.created_at)}</TableCell>
-                        <TableCell>
-                          {hookTypeLabel(row.hook_type)}
-                        </TableCell>
+                        <TableCell>{hookTypeLabel(row.hook_type)}</TableCell>
                         <TableCell>{row.target ?? "—"}</TableCell>
                         <TableCell>{row.error_code ?? "—"}</TableCell>
                         <TableCell>{truncate(row.error_message, 48)}</TableCell>

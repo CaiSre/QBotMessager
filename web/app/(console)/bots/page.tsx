@@ -2,78 +2,163 @@
 
 import { useState } from "react";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ConfirmDialog, ErrorAlert, PageHeader } from "@/components/ui";
-import { BotDialog } from "@/components/bots/bot-dialog";
-import { BotsCard } from "@/components/bots/bots-card";
 import { ChannelDialog } from "@/components/bots/channel-dialog";
 import {
   ChannelResultDialog,
   type ChannelResultState,
 } from "@/components/bots/channel-result-dialog";
 import { ChannelsCard } from "@/components/bots/channels-card";
-import { QrBindDialog } from "@/components/bots/qr-bind-dialog";
+import { DeliveryAccountDialog } from "@/components/bots/delivery-account-dialog";
+import { DeliveryAccountsCard } from "@/components/bots/delivery-accounts-card";
+import { RecipientBindDialog } from "@/components/bots/recipient-bind-dialog";
+import { RecipientDialog } from "@/components/bots/recipient-dialog";
+import { RecipientsCard } from "@/components/bots/recipients-card";
+import { WechatGuideDialog } from "@/components/bots/wechat-guide-dialog";
+import { WechatLoginDialog } from "@/components/bots/wechat-login-dialog";
 import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
-import { useApi } from "@/lib/hooks";
+import {
+  useApi,
+  useChannels,
+  useDeliveryAccounts,
+  useRecipients,
+} from "@/lib/hooks";
 import { isSuperAdmin, useMe } from "@/lib/me";
-import type { BotProfile, Channel, ChannelSecretResult, PluginInfo } from "@/lib/types";
+import { invalidateDeliveryCenterCache } from "@/lib/swr";
+import type {
+  Channel,
+  ChannelSecretResult,
+  DeliveryAccount,
+  DeliveryProvider,
+  PluginInfo,
+  Recipient,
+} from "@/lib/types";
 
-export default function BotsPage() {
+export default function DeliveryCenterPage() {
   const me = useMe();
   const superAdmin = isSuperAdmin(me.role);
-  const bots = useApi<BotProfile[]>("/api/bot-profiles");
-  const channels = useApi<Channel[]>("/api/channels");
+  const accounts = useDeliveryAccounts();
+  const recipients = useRecipients();
+  const channels = useChannels();
   const plugins = useApi<PluginInfo[]>("/api/plugins");
 
   const [error, setError] = useState<string | null>(null);
 
-  const [botOpen, setBotOpen] = useState(false);
-  const [editingBot, setEditingBot] = useState<BotProfile | null>(null);
-  const [bindingBot, setBindingBot] = useState<BotProfile | null>(null);
+  const [accountDialogOpen, setAccountDialogOpen] = useState(false);
+  const [accountProvider, setAccountProvider] = useState<DeliveryProvider>("qq");
+  const [editingAccount, setEditingAccount] = useState<DeliveryAccount | null>(null);
+  const [loginAccount, setLoginAccount] = useState<DeliveryAccount | null>(null);
+  const [guideAccount, setGuideAccount] = useState<DeliveryAccount | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const [recipientDialogOpen, setRecipientDialogOpen] = useState(false);
+  const [editingRecipient, setEditingRecipient] = useState<Recipient | null>(null);
+  const [bindingRecipient, setBindingRecipient] = useState<Recipient | null>(null);
 
   const [channelOpen, setChannelOpen] = useState(false);
+  const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [channelResult, setChannelResult] = useState<ChannelResultState | null>(null);
-
   const confirmDialog = useConfirm(setError);
 
-  const botList = bots.data ?? [];
+  const accountList = accounts.data ?? [];
+  const recipientList = recipients.data ?? [];
   const channelList = channels.data ?? [];
   const pluginList = plugins.data ?? [];
   const availablePlugins = pluginList.filter(
     (plugin) => plugin.available && plugin.installed && plugin.enabled,
   );
 
-  function openCreateBot() {
-    setEditingBot(null);
-    setError(null);
-    setBotOpen(true);
+  async function refreshCenter() {
+    await invalidateDeliveryCenterCache();
   }
 
-  function openEditBot(bot: BotProfile) {
-    setEditingBot(bot);
+  function openCreateAccount(provider: DeliveryProvider) {
+    setEditingAccount(null);
+    setAccountProvider(provider);
     setError(null);
-    setBotOpen(true);
+    setAccountDialogOpen(true);
   }
 
-  async function toggleBot(bot: BotProfile) {
+  function openEditAccount(account: DeliveryAccount) {
+    setEditingAccount(account);
+    setAccountProvider(account.provider);
+    setError(null);
+    setAccountDialogOpen(true);
+  }
+
+  async function handleAccountSaved(saved: DeliveryAccount) {
+    const wasNew = editingAccount === null;
+    if (
+      wasNew &&
+      (saved.provider === "wechat_ilink" || accountProvider === "wechat_ilink")
+    ) {
+      setLoginAccount(saved);
+    }
     try {
-      await api(`/api/bot-profiles/${bot.id}`, {
-        method: "PATCH",
-        body: { enabled: !bot.enabled },
-      });
-      await bots.reload();
+      await refreshCenter();
     } catch (err) {
       setError(messageOf(err));
     }
   }
 
-  function confirmDeleteBot(bot: BotProfile) {
+  async function toggleAccount(account: DeliveryAccount) {
+    try {
+      await api(`/api/delivery-accounts/${account.id}`, {
+        method: "PATCH",
+        body: { enabled: !account.enabled },
+      });
+      await refreshCenter();
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }
+
+  function confirmDeleteAccount(account: DeliveryAccount) {
     confirmDialog.ask({
-      title: "删除机器人",
-      description: `将同时删除「${bot.name}」关联的所有通道，操作不可恢复。`,
+      title: "删除投递账号",
+      description: `删除「${account.name}」会移除凭据、绑定与微信上下文；若仍被通道引用会返回 409，请先解除引用。`,
       action: async () => {
-        await api(`/api/bot-profiles/${bot.id}`, { method: "DELETE" });
-        await Promise.all([bots.reload(), channels.reload()]);
+        await api(`/api/delivery-accounts/${account.id}`, { method: "DELETE" });
+        await refreshCenter();
+      },
+    });
+  }
+
+  function openCreateRecipient() {
+    setEditingRecipient(null);
+    setError(null);
+    setRecipientDialogOpen(true);
+  }
+
+  function openEditRecipient(recipient: Recipient) {
+    setEditingRecipient(recipient);
+    setError(null);
+    setRecipientDialogOpen(true);
+  }
+
+  async function toggleRecipient(recipient: Recipient) {
+    try {
+      await api(`/api/recipients/${recipient.id}`, {
+        method: "PATCH",
+        body: { enabled: !recipient.enabled },
+      });
+      await refreshCenter();
+    } catch (err) {
+      setError(messageOf(err));
+    }
+  }
+
+  function confirmDeleteRecipient(recipient: Recipient) {
+    confirmDialog.ask({
+      title: "删除接收人",
+      description: `删除「${recipient.name}」会移除全部平台绑定与微信上下文；若仍被通道引用会返回 409，请先解除引用。`,
+      action: async () => {
+        await api(`/api/recipients/${recipient.id}`, { method: "DELETE" });
+        await refreshCenter();
       },
     });
   }
@@ -84,7 +169,7 @@ export default function BotsPage() {
         method: "PATCH",
         body: { enabled: !channel.enabled },
       });
-      await channels.reload();
+      await refreshCenter();
     } catch (err) {
       setError(messageOf(err));
     }
@@ -97,8 +182,7 @@ export default function BotsPage() {
         `/api/channels/${channel.id}/rotate`,
         { method: "POST" },
       );
-      await channels.reload();
-      // 轮换后的新令牌同样只返回一次。
+      await refreshCenter();
       setChannelResult({
         webhookUrl: result.webhook_url ?? "",
         token: result.webhook_token ?? "",
@@ -115,99 +199,205 @@ export default function BotsPage() {
   function confirmDeleteChannel(channel: Channel) {
     confirmDialog.ask({
       title: "删除通道",
-      description: "删除后该钩子类型的推送会立即失败。",
+      description: "删除后该钩子类型的推送会立即失败，历史 delivery 保留。",
       action: async () => {
         await api(`/api/channels/${channel.id}`, { method: "DELETE" });
-        await channels.reload();
+        await refreshCenter();
       },
     });
   }
 
   function openCreateChannel() {
+    setEditingChannel(null);
     setError(null);
     setChannelOpen(true);
   }
 
+  function openEditChannel(channel: Channel) {
+    setEditingChannel(channel);
+    setError(null);
+    setChannelOpen(true);
+  }
+
+  const canCreateChannel =
+    accountList.length > 0 &&
+    recipientList.length > 0 &&
+    availablePlugins.length > 0;
+
   return (
     <div>
-      <PageHeader title="机器人" description="配置 QQ 机器人凭据与对外 Webhook 通道" />
-      <ErrorAlert message={error ?? bots.error ?? channels.error ?? plugins.error} />
-
-      <div className="flex flex-col gap-6">
-        <BotsCard
-          bots={botList}
-          loading={bots.loading}
-          superAdmin={superAdmin}
-          onCreate={openCreateBot}
-          onEdit={openEditBot}
-          onBind={setBindingBot}
-          onToggle={(bot) => void toggleBot(bot)}
-          onDelete={confirmDeleteBot}
-        />
-
-        <ChannelsCard
-          channels={channelList}
-          loading={channels.loading}
-          bots={botList}
-          plugins={pluginList}
-          superAdmin={superAdmin}
-          canCreate={botList.length > 0 && availablePlugins.length > 0}
-          onCreate={openCreateChannel}
-          onRotate={(channel) =>
-            confirmDialog.ask({
-              title: "轮换通道凭据",
-              confirmLabel: "轮换",
-              description:
-                channel.auth_mode === "token"
-                  ? "轮换会使原 Webhook Token 立即失效，需要同步更新推送方的配置；token-only 模式不会生成签名密钥。确定继续吗？"
-                  : "轮换会使原 Webhook 地址中的令牌以及该插件的签名密钥立即失效，需要同步更新推送方的配置。确定继续吗？",
-              action: async () => {
-                await rotateChannel(channel);
-              },
-            })
-          }
-          onToggle={(channel) => void toggleChannel(channel)}
-          onDelete={confirmDeleteChannel}
-        />
-      </div>
-
-      <BotDialog
-        open={botOpen}
-        bot={editingBot}
-        onOpenChange={setBotOpen}
-        onSaved={async () => {
-          await bots.reload();
-        }}
-        onError={setError}
+      <PageHeader
+        action={
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setGuideAccount(null);
+              setGuideOpen(true);
+            }}
+          >
+            微信验证指引
+          </Button>
+        }
+        description="统一管理 QQ / 微信 iLink 投递账号、逻辑接收人与 Webhook 通道"
+        title="投递中心"
+      />
+      <ErrorAlert
+        message={
+          error ??
+          accounts.error ??
+          recipients.error ??
+          channels.error ??
+          plugins.error
+        }
       />
 
-      <QrBindDialog
-        open={bindingBot !== null}
-        bot={bindingBot}
+      <Tabs defaultValue="accounts" className="gap-4">
+        <TabsList className="max-w-full overflow-x-auto">
+          <TabsTrigger value="accounts">投递账号 ({accountList.length})</TabsTrigger>
+          <TabsTrigger value="recipients">接收人 ({recipientList.length})</TabsTrigger>
+          <TabsTrigger value="channels">Webhook 通道 ({channelList.length})</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="accounts">
+          <div className="flex flex-col gap-4">
+            <Alert>
+              <AlertTitle className="flex flex-wrap items-center gap-2">
+                微信 iLink
+                <span className="rounded-full border px-2 py-0.5 text-xs font-normal">
+                  实验性
+                </span>
+              </AlertTitle>
+              <AlertDescription>
+                微信主动发送依赖接收人最近一次私聊产生的
+                <code className="mx-1">context_token</code>。请用真实微信完成扫码、绑定和测试消息验证；登录失效的账号不会参与投递。
+              </AlertDescription>
+            </Alert>
+            <DeliveryAccountsCard
+              accounts={accountList}
+              loading={accounts.loading}
+              superAdmin={superAdmin}
+              onCreateQQ={() => openCreateAccount("qq")}
+              onCreateWechat={() => openCreateAccount("wechat_ilink")}
+              onDelete={confirmDeleteAccount}
+              onEdit={openEditAccount}
+              onToggle={(account) => void toggleAccount(account)}
+              onWechatGuide={(account) => {
+                setGuideAccount(account);
+                setGuideOpen(true);
+              }}
+              onWechatLogin={setLoginAccount}
+            />
+          </div>
+        </TabsContent>
+
+        <TabsContent value="recipients">
+          <RecipientsCard
+            accounts={accountList}
+            loading={recipients.loading}
+            recipients={recipientList}
+            superAdmin={superAdmin}
+            onBind={setBindingRecipient}
+            onCreate={openCreateRecipient}
+            onDelete={confirmDeleteRecipient}
+            onEdit={openEditRecipient}
+            onToggle={(recipient) => void toggleRecipient(recipient)}
+          />
+        </TabsContent>
+
+        <TabsContent value="channels">
+          <ChannelsCard
+            accounts={accountList}
+            canCreate={canCreateChannel}
+            channels={channelList}
+            loading={channels.loading}
+            plugins={pluginList}
+            recipients={recipientList}
+            superAdmin={superAdmin}
+            onCreate={openCreateChannel}
+            onDelete={confirmDeleteChannel}
+            onEdit={openEditChannel}
+            onRotate={(channel) =>
+              confirmDialog.ask({
+                title: "轮换通道凭据",
+                confirmLabel: "轮换",
+                description:
+                  channel.auth_mode === "token"
+                    ? "轮换会使原 Webhook Token 立即失效，需要同步更新推送方的配置；token-only 模式不会生成签名密钥。确定继续吗？"
+                    : "轮换会使原 Webhook 地址中的令牌以及该插件的签名密钥立即失效，需要同步更新推送方的配置。确定继续吗？",
+                action: async () => {
+                  await rotateChannel(channel);
+                },
+              })
+            }
+            onToggle={(channel) => void toggleChannel(channel)}
+          />
+        </TabsContent>
+      </Tabs>
+
+      <DeliveryAccountDialog
+        account={editingAccount}
+        onError={setError}
+        onOpenChange={setAccountDialogOpen}
+        onSaved={handleAccountSaved}
+        open={accountDialogOpen}
+        provider={accountProvider}
+      />
+
+      <WechatLoginDialog
+        account={loginAccount}
+        onLoggedIn={() => refreshCenter()}
         onOpenChange={(open) => {
-          if (!open) setBindingBot(null);
+          if (!open) setLoginAccount(null);
         }}
-        onBound={async () => {
-          await bots.reload();
+        open={loginAccount !== null}
+      />
+
+      <WechatGuideDialog
+        account={guideAccount}
+        onOpenChange={setGuideOpen}
+        open={guideOpen}
+      />
+
+      <RecipientDialog
+        onError={setError}
+        onOpenChange={setRecipientDialogOpen}
+        onSaved={async () => {
+          await refreshCenter();
         }}
+        open={recipientDialogOpen}
+        recipient={editingRecipient}
+      />
+
+      <RecipientBindDialog
+        accounts={accountList}
+        onChanged={refreshCenter}
+        onOpenChange={(open) => {
+          if (!open) setBindingRecipient(null);
+        }}
+        open={bindingRecipient !== null}
+        recipient={bindingRecipient}
       />
 
       <ChannelDialog
-        open={channelOpen}
-        plugins={availablePlugins}
-        bots={botList}
-        onOpenChange={setChannelOpen}
-        onCreated={async (result) => {
-          await channels.reload();
+        accounts={accountList}
+        channel={editingChannel}
+        onCreated={(result) => {
           setChannelResult(result);
+          void refreshCenter().catch((err: unknown) => setError(messageOf(err)));
         }}
         onError={setError}
+        onOpenChange={setChannelOpen}
+        onSaved={refreshCenter}
+        open={channelOpen}
+        plugins={pluginList}
+        recipients={recipientList}
       />
 
       <ChannelResultDialog
-        result={channelResult}
-        plugins={pluginList}
         onClose={() => setChannelResult(null)}
+        plugins={pluginList}
+        result={channelResult}
       />
 
       <ConfirmDialog {...confirmDialog.dialogProps} />

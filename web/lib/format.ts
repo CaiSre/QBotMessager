@@ -36,3 +36,56 @@ export const STATUS_VARIANTS: Record<string, "default" | "destructive" | "second
   failed: "destructive",
   partial: "secondary",
 };
+
+export const DELIVERY_STATUS_LABELS: Record<string, string> = {
+  pending: "等待中",
+  running: "投递中",
+  delivered: "已送达",
+  partial: "部分送达",
+  failed: "失败",
+  waiting_token: "等待微信上下文",
+  expired: "已过期",
+  cancelled: "已取消",
+};
+
+export const LEG_STATUS_LABELS: Record<string, string> = {
+  pending: "等待中",
+  running: "执行中",
+  succeeded: "成功",
+  failed: "失败",
+  skipped: "已跳过",
+  cancelled: "已取消",
+  not_needed: "无需执行",
+};
+
+export const TARGET_STATUS_LABELS: Record<string, string> = {
+  pending: "等待中",
+  running: "发送中",
+  delivered: "已送达",
+  delivered_unconfirmed: "已送达（未确认）",
+  failed: "失败",
+  cancelled: "已取消",
+  expired: "已过期",
+};
+
+export type StatusTone = "success" | "warning" | "danger" | "info" | "muted";
+
+export function deliveryStatusTone(status: string): StatusTone {
+  switch (status) {
+    case "delivered":
+    case "succeeded":
+      return "success";
+    case "delivered_unconfirmed":
+    case "partial":
+    case "waiting_token":
+      return "warning";
+    case "failed":
+    case "expired":
+      return "danger";
+    case "pending":
+    case "running":
+      return "info";
+    default:
+      return "muted";
+  }
+}

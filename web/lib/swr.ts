@@ -11,3 +11,33 @@ import { mutate } from "swr";
 export function clearApiCache(): Promise<void> {
   return mutate(() => true, undefined, { revalidate: false }).then(() => undefined);
 }
+
+function matchesPath(key: unknown, prefixes: readonly string[]): boolean {
+  if (typeof key !== "string") return false;
+  return prefixes.some(
+    (prefix) =>
+      key === prefix || key.startsWith(`${prefix}?`) || key.startsWith(`${prefix}/`),
+  );
+}
+
+/** 让匹配的 GET 缓存立即重新验证；用于跨资源变更后的全局刷新。 */
+export function invalidateApiCache(prefixes: readonly string[]): Promise<void> {
+  return mutate((key) => matchesPath(key, prefixes), undefined, {
+    revalidate: true,
+  }).then(() => undefined);
+}
+
+/** 投递账号、绑定或通道变化会影响彼此的目标可用性与引用关系。 */
+export function invalidateDeliveryCenterCache(): Promise<void> {
+  return invalidateApiCache([
+    "/api/delivery-accounts",
+    "/api/wechat-login-sessions",
+    "/api/recipients",
+    "/api/channels",
+  ]);
+}
+
+/** 投递记录与概览统计共享同一批业务数据。 */
+export function invalidateDeliveryRecordCache(): Promise<void> {
+  return invalidateApiCache(["/api/deliveries", "/api/stats"]);
+}
