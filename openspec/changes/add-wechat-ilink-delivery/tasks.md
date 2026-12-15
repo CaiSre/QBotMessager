@@ -64,7 +64,7 @@
 - [x] 7.3 实现配置读取与校验：全局运行期设置 `wechat_ilink_channel_version`、账号 TTL/提前量字段、通道 pending TTL 字段；验证全局设置热更新、账号/通道字段即时生效且非法值被拒绝。
 - [x] 7.4 实现 `system_alerts` 与邮件去重：P0 状态变化/恢复、P1 冷却 30 分钟、P2 站内；验证邮件失败不影响投递，且无 super_admin 邮箱时仅站内。
 - [x] 7.5 实现 P0/P1 判据：login_expired、poller 5 分钟无成功、readyz 失败、worker 心跳缺失、pending 积压、失败率、fallback 比例和 unconfirmed 异常；用固定时间窗口测试阈值边界。
-- [ ] 7.6 更新配置文档与 `.env.example`：`MAINTENANCE_MODE`、微信版本、迁移窗口、实验性说明和回滚边界；验证文档命令可在本地执行。
+- [x] 7.6 更新配置文档与 `.env.example`：`MAINTENANCE_MODE`、微信版本、迁移窗口、实验性说明和回滚边界；验证文档命令可在本地执行。
 
 ## 8. 前端控制台
 
