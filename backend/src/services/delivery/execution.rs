@@ -1,6 +1,7 @@
 //! 通用 leg target 执行器。
 
 use std::future::Future;
+use std::time::Instant;
 
 use crate::services::delivery::domain::{Provider, TargetStatus};
 use crate::services::delivery::provider::{ProviderFailure, ProviderSendOutcome};
@@ -43,16 +44,18 @@ impl LegTargetResult {
 }
 
 /// 单个 target 的执行记录。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LegExecutionTarget {
     /// target ID。
     pub target_id: i64,
     /// 执行结果。
     pub result: LegTargetResult,
+    /// 耗时（毫秒）。
+    pub duration_ms: f64,
 }
 
 /// 一次 leg 执行结果。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LegExecutionReport {
     /// provider 使用的账号。
     pub provider: Option<Provider>,
@@ -116,10 +119,12 @@ where
     let mut account_stopped = false;
 
     for target_id in target_ids {
+        let started = Instant::now();
         if account_stopped {
             report.targets.push(LegExecutionTarget {
                 target_id: *target_id,
                 result: LegTargetResult::SkippedAfterLoginExpired,
+                duration_ms: 0.0,
             });
             continue;
         }
@@ -129,6 +134,7 @@ where
                     report.targets.push(LegExecutionTarget {
                         target_id: *target_id,
                         result: LegTargetResult::SkippedByGuard,
+                        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                     });
                     continue;
                 }
@@ -183,6 +189,7 @@ where
         report.targets.push(LegExecutionTarget {
             target_id: *target_id,
             result,
+            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         });
     }
     report

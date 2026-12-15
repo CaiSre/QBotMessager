@@ -15,10 +15,11 @@ use sqlx::{Executor, FromRow, MySql, QueryBuilder, Row};
 
 use crate::db::models::{
     AdminAuditLog, AuthIdentity, BotProfile, Channel, ChannelDeliveryConfig, ChannelDestination,
-    ChannelTarget, CustomPluginRow, Delivery, DeliveryAccount, DeliveryLeg, DeliveryLegTarget,
-    DeliveryNotice, InviteCode, OAuthProvider, PluginRow, PushLog, PushLogDeliveryLinks,
-    PushLogDeliveryLinksUpdate, QqAccount, Recipient, RecipientBindSession, RecipientBinding,
-    SystemAlert, User, WechatIlinkAccount, WechatLoginSession, WechatPendingOutbox,
+    ChannelRuntimeState, ChannelTarget, CustomPluginRow, Delivery, DeliveryAccount, DeliveryLeg,
+    DeliveryLegTarget, DeliveryNotice, InviteCode, OAuthProvider, PluginRow, PushLog,
+    PushLogDeliveryLinks, PushLogDeliveryLinksUpdate, QqAccount, Recipient, RecipientBindSession,
+    RecipientBinding, SystemAlert, User, WechatIlinkAccount, WechatLoginSession,
+    WechatPendingOutbox,
 };
 
 /// 默认分页大小（与管理端日志接口一致）。
@@ -859,6 +860,23 @@ pub mod channels {
         .await
     }
 
+    /// 按主键读取投递执行所需的通道状态。
+    pub async fn find_runtime_state<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<Option<ChannelRuntimeState>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, ChannelRuntimeState>(
+            "SELECT id, bot_profile_id, hook_type, push_source, enabled \
+             FROM channels WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
     /// 按主键读取通道的新投递模式配置。
     pub async fn find_delivery_config<'e, E>(
         executor: E,
@@ -1145,6 +1163,108 @@ pub mod wechat_ilink_accounts {
         .fetch_optional(executor)
         .await
     }
+
+    /// 列出启用且登录有效的微信账号，供 `all`/`web` 模式启动 poller。
+    pub async fn list_active_for_polling<'e, E>(
+        executor: E,
+        limit: i64,
+    ) -> Result<Vec<WechatIlinkAccount>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, WechatIlinkAccount>(
+            "SELECT w.delivery_account_id, w.ilink_bot_id, w.ilink_user_id, w.bot_token, \
+             w.base_url, w.get_updates_buf, w.poller_state, w.login_state, \
+             w.last_success_poll_at, w.last_error_code, w.last_error_message, \
+             w.context_token_ttl_seconds, w.context_token_remind_before_seconds, \
+             w.created_at, w.updated_at \
+             FROM wechat_ilink_accounts w \
+             JOIN delivery_accounts a ON a.id = w.delivery_account_id \
+             WHERE a.enabled = TRUE AND w.login_state = 'active' \
+             ORDER BY w.delivery_account_id LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 持久化长轮询游标与成功时间；不修改账号登录版本。
+    pub async fn update_cursor_success<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+        cursor: &str,
+        polled_at: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE wechat_ilink_accounts SET get_updates_buf = ?, last_success_poll_at = ?, \
+             poller_state = 'running', last_error_code = NULL, last_error_message = NULL \
+             WHERE delivery_account_id = ?",
+        )
+        .bind(cursor)
+        .bind(polled_at)
+        .bind(delivery_account_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 记录 poller 健康状态。
+    pub async fn update_poller_health<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+        poller_state: &str,
+        login_state: Option<&str>,
+        last_success_poll_at: Option<NaiveDateTime>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE wechat_ilink_accounts SET poller_state = ?, \
+             login_state = COALESCE(?, login_state), \
+             last_success_poll_at = COALESCE(?, last_success_poll_at), \
+             last_error_code = ?, last_error_message = ?, updated_at = ? \
+             WHERE delivery_account_id = ?",
+        )
+        .bind(poller_state)
+        .bind(login_state)
+        .bind(last_success_poll_at)
+        .bind(error_code)
+        .bind(error_message)
+        .bind(now)
+        .bind(delivery_account_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 标记账号登录失效并停止 poller。
+    pub async fn mark_login_expired<'e, E>(
+        executor: E,
+        delivery_account_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE wechat_ilink_accounts SET login_state = 'login_expired', \
+             poller_state = 'stopped', last_error_code = '-14', \
+             last_error_message = '微信机器人登录已失效', updated_at = ? \
+             WHERE delivery_account_id = ?",
+        )
+        .bind(now)
+        .bind(delivery_account_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
 }
 
 /// 逻辑接收人。
@@ -1269,6 +1389,70 @@ pub mod recipient_bindings {
         .bind(recipient_id)
         .fetch_all(executor)
         .await
+    }
+
+    /// 插入微信绑定并返回主键。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_wechat<'e, E>(
+        executor: E,
+        recipient_id: i64,
+        delivery_account_id: i64,
+        platform_user_id: &str,
+        platform_user_hash: &str,
+        context_token: Option<&str>,
+        context_token_hash: Option<&str>,
+        captured_at: Option<NaiveDateTime>,
+        now: NaiveDateTime,
+    ) -> Result<i64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "INSERT INTO recipient_bindings \
+             (recipient_id, delivery_account_id, provider, platform_user_id, \
+              platform_user_hash, context_token, context_token_hash, context_token_captured_at, \
+              created_at, updated_at) \
+             VALUES (?, ?, 'wechat_ilink', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(recipient_id)
+        .bind(delivery_account_id)
+        .bind(platform_user_id)
+        .bind(platform_user_hash)
+        .bind(context_token)
+        .bind(context_token_hash)
+        .bind(captured_at)
+        .bind(now)
+        .bind(now)
+        .execute(executor)
+        .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    /// 刷新微信绑定的上下文 token。
+    pub async fn update_context_token<'e, E>(
+        executor: E,
+        id: i64,
+        cipher: &str,
+        hash: &str,
+        captured_at: NaiveDateTime,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE recipient_bindings SET context_token = ?, context_token_hash = ?, \
+             context_token_captured_at = ?, context_token_stale_at = NULL, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(cipher)
+        .bind(hash)
+        .bind(captured_at)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 
@@ -2153,6 +2337,140 @@ pub mod audit {
 pub mod deliveries {
     use super::*;
 
+    /// 新 delivery 的插入参数。
+    #[derive(Debug, Clone)]
+    pub struct NewDelivery<'a> {
+        /// 所属用户。
+        pub owner_user_id: i64,
+        /// 通道。
+        pub channel_id: Option<i64>,
+        /// 请求幂等标识。
+        pub request_id: &'a str,
+        /// 插件返回的平台投递 ID。
+        pub provider_delivery_id: Option<&'a str>,
+        /// 平台投递 ID 哈希。
+        pub provider_delivery_hash: Option<&'a str>,
+        /// 手动重试来源。
+        pub retry_of_delivery_id: Option<i64>,
+        /// 通道模式。
+        pub mode: &'a str,
+        /// 主备主 provider。
+        pub primary_provider: Option<&'a str>,
+        /// 钩子类型。
+        pub hook_type: &'a str,
+        /// 推送来源。
+        pub push_source: &'a str,
+        /// 来源消息类型。
+        pub source_msgtype: &'a str,
+        /// 原始消息快照。
+        pub payload: Option<&'a Value>,
+        /// 渲染正文。
+        pub content_text: &'a str,
+        /// 渲染格式。
+        pub content_msg_type: i32,
+        /// Markdown 正文。
+        pub content_markdown: Option<&'a str>,
+        /// 完整正文字符数。
+        pub content_len: i32,
+        /// 逻辑目标总数。
+        pub total_targets: i32,
+        /// 创建时间。
+        pub created_at: NaiveDateTime,
+        /// 最近更新时间。
+        pub updated_at: NaiveDateTime,
+    }
+
+    /// 插入 delivery，返回自增主键。
+    pub async fn insert<'e, E>(executor: E, delivery: &NewDelivery<'_>) -> Result<i64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "INSERT INTO deliveries \
+             (owner_user_id, channel_id, request_id, provider_delivery_id, \
+              provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
+              push_source, source_msgtype, payload, content_text, content_msg_type, \
+              content_markdown, content_len, status, total_targets, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+        )
+        .bind(delivery.owner_user_id)
+        .bind(delivery.channel_id)
+        .bind(delivery.request_id)
+        .bind(delivery.provider_delivery_id)
+        .bind(delivery.provider_delivery_hash)
+        .bind(delivery.retry_of_delivery_id)
+        .bind(delivery.mode)
+        .bind(delivery.primary_provider)
+        .bind(delivery.hook_type)
+        .bind(delivery.push_source)
+        .bind(delivery.source_msgtype)
+        .bind(delivery.payload)
+        .bind(delivery.content_text)
+        .bind(delivery.content_msg_type)
+        .bind(delivery.content_markdown)
+        .bind(delivery.content_len)
+        .bind(delivery.total_targets)
+        .bind(delivery.created_at)
+        .bind(delivery.updated_at)
+        .execute(executor)
+        .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    /// 在事务中锁定 delivery 行，供并行 leg 安全汇总。
+    pub async fn lock_by_id<'e, E>(executor: E, id: i64) -> Result<Option<Delivery>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, Delivery>(
+            "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
+             provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
+             push_source, source_msgtype, payload, content_text, content_msg_type, \
+             content_markdown, content_len, status, \
+             total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
+             pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
+             completed_at FROM deliveries WHERE id = ? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// 更新 delivery 汇总状态与计数。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_summary<'e, E>(
+        executor: E,
+        id: i64,
+        status: &str,
+        summary: &crate::services::delivery::domain::DeliverySummary,
+        completed_at: Option<NaiveDateTime>,
+        updated_at: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE deliveries SET status = ?, total_targets = ?, delivered_targets = ?, \
+             unconfirmed_targets = ?, failed_targets = ?, pending_targets = ?, \
+             cancelled_targets = ?, expired_targets = ?, completed_at = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(summary.total_targets)
+        .bind(summary.delivered_targets)
+        .bind(summary.unconfirmed_targets)
+        .bind(summary.failed_targets)
+        .bind(summary.pending_targets)
+        .bind(summary.cancelled_targets)
+        .bind(summary.expired_targets)
+        .bind(completed_at)
+        .bind(updated_at)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// 按主键查询。
     pub async fn find_by_id<'e, E>(executor: E, id: i64) -> Result<Option<Delivery>, sqlx::Error>
     where
@@ -2161,7 +2479,8 @@ pub mod deliveries {
         sqlx::query_as::<_, Delivery>(
             "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
              provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
-             push_source, source_msgtype, payload, content_text, content_len, status, \
+             push_source, source_msgtype, payload, content_text, content_msg_type, \
+             content_markdown, content_len, status, \
              total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
              pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
              completed_at FROM deliveries WHERE id = ?",
@@ -2182,7 +2501,8 @@ pub mod deliveries {
         sqlx::query_as::<_, Delivery>(
             "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
              provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
-             push_source, source_msgtype, payload, content_text, content_len, status, \
+             push_source, source_msgtype, payload, content_text, content_msg_type, \
+             content_markdown, content_len, status, \
              total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
              pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
              completed_at FROM deliveries WHERE request_id = ?",
@@ -2204,7 +2524,8 @@ pub mod deliveries {
         sqlx::query_as::<_, Delivery>(
             "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
              provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
-             push_source, source_msgtype, payload, content_text, content_len, status, \
+             push_source, source_msgtype, payload, content_text, content_msg_type, \
+             content_markdown, content_len, status, \
              total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
              pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
              completed_at FROM deliveries \
@@ -2214,6 +2535,24 @@ pub mod deliveries {
         .bind(provider_delivery_hash)
         .fetch_optional(executor)
         .await
+    }
+
+    /// 清除失败投递的平台投递哈希，允许上游用同一投递 ID 重投。
+    pub async fn clear_provider_delivery_hash<'e, E>(
+        executor: E,
+        id: i64,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE deliveries SET provider_delivery_hash = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(chrono::Utc::now().naive_utc())
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// 最近 delivery；`owner_user_id` 为 `None` 时返回全站。
@@ -2228,7 +2567,8 @@ pub mod deliveries {
         sqlx::query_as::<_, Delivery>(
             "SELECT id, owner_user_id, channel_id, request_id, provider_delivery_id, \
              provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, hook_type, \
-             push_source, source_msgtype, payload, content_text, content_len, status, \
+             push_source, source_msgtype, payload, content_text, content_msg_type, \
+             content_markdown, content_len, status, \
              total_targets, delivered_targets, unconfirmed_targets, failed_targets, \
              pending_targets, cancelled_targets, expired_targets, created_at, updated_at, \
              completed_at FROM deliveries \
@@ -2245,6 +2585,173 @@ pub mod deliveries {
 /// 单个 provider/账号的投递尝试。
 pub mod delivery_legs {
     use super::*;
+
+    /// 新 delivery leg 的插入参数。
+    #[derive(Debug, Clone)]
+    pub struct NewDeliveryLeg<'a> {
+        /// delivery。
+        pub delivery_id: i64,
+        /// 所属用户。
+        pub owner_user_id: i64,
+        /// provider。
+        pub provider: &'a str,
+        /// 投递账号。
+        pub delivery_account_id: Option<i64>,
+        /// leg 角色。
+        pub leg_role: &'a str,
+        /// 目标数。
+        pub target_count: i32,
+        /// 初始状态；主备无需执行的备用 leg 使用 `not_needed`。
+        pub status: &'a str,
+        /// 创建时间。
+        pub created_at: NaiveDateTime,
+    }
+
+    /// 插入 delivery leg，返回自增主键。
+    pub async fn insert<'e, E>(executor: E, leg: &NewDeliveryLeg<'_>) -> Result<i64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let dispatch_state = if leg.status == "not_needed" {
+            "queued"
+        } else {
+            "ready"
+        };
+        let result = sqlx::query(
+            "INSERT INTO delivery_legs \
+             (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+              dispatch_state, target_count, created_at, updated_at, completed_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(leg.delivery_id)
+        .bind(leg.owner_user_id)
+        .bind(leg.provider)
+        .bind(leg.delivery_account_id)
+        .bind(leg.leg_role)
+        .bind(leg.status)
+        .bind(dispatch_state)
+        .bind(leg.target_count)
+        .bind(leg.created_at)
+        .bind(leg.created_at)
+        .bind((leg.status == "not_needed").then_some(leg.created_at))
+        .execute(executor)
+        .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    /// 标记 leg 开始执行并增加尝试次数。
+    pub async fn mark_running<'e, E>(
+        executor: E,
+        id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_legs SET status = 'running', attempt_count = attempt_count + 1, \
+             started_at = COALESCE(started_at, ?), error_code = NULL, error_message = NULL, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 记录一次派发结果；`queued` 表示队列已接收，`failed` 等待维护补派。
+    pub async fn update_dispatch<'e, E>(
+        executor: E,
+        id: i64,
+        dispatch_state: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_legs SET dispatch_state = ?, dispatch_attempts = dispatch_attempts + 1, \
+             last_dispatched_at = ?, error_code = ?, error_message = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(dispatch_state)
+        .bind(now)
+        .bind(error_code)
+        .bind(error_message)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 更新 leg 汇总状态与计数。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_summary<'e, E>(
+        executor: E,
+        id: i64,
+        status: &str,
+        target_count: i32,
+        delivered: i32,
+        unconfirmed: i32,
+        failed: i32,
+        pending: i32,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        completed_at: Option<NaiveDateTime>,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_legs SET status = ?, target_count = ?, delivered_targets = ?, \
+             unconfirmed_targets = ?, failed_targets = ?, pending_targets = ?, \
+             error_code = ?, error_message = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(target_count)
+        .bind(delivered)
+        .bind(unconfirmed)
+        .bind(failed)
+        .bind(pending)
+        .bind(error_code)
+        .bind(error_message)
+        .bind(completed_at)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 按 delivery、provider 与角色查询 leg。
+    pub async fn find_by_delivery_provider_role<'e, E>(
+        executor: E,
+        delivery_id: i64,
+        provider: &str,
+        leg_role: &str,
+    ) -> Result<Option<DeliveryLeg>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as::<_, DeliveryLeg>(
+            "SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+             dispatch_state, dispatch_attempts, attempt_count, target_count, \
+             delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
+             error_code, error_message, last_dispatched_at, started_at, completed_at, \
+             created_at, updated_at FROM delivery_legs \
+             WHERE delivery_id = ? AND provider = ? AND leg_role = ?",
+        )
+        .bind(delivery_id)
+        .bind(provider)
+        .bind(leg_role)
+        .fetch_optional(executor)
+        .await
+    }
 
     /// 按主键查询。
     pub async fn find_by_id<'e, E>(executor: E, id: i64) -> Result<Option<DeliveryLeg>, sqlx::Error>
@@ -2311,6 +2818,137 @@ pub mod delivery_legs {
 pub mod delivery_leg_targets {
     use super::*;
 
+    /// 新 delivery target 的插入参数。
+    #[derive(Debug, Clone)]
+    pub struct NewDeliveryLegTarget<'a> {
+        /// delivery。
+        pub delivery_id: i64,
+        /// leg。
+        pub delivery_leg_id: i64,
+        /// 通道目标 ID。
+        pub channel_target_id: Option<i64>,
+        /// 逻辑接收人。
+        pub recipient_id: Option<i64>,
+        /// 创建时绑定。
+        pub recipient_binding_id: Option<i64>,
+        /// `recipient` / `qq_group`。
+        pub target_kind: &'a str,
+        /// 平台目标密文。
+        pub platform_target: Option<&'a str>,
+        /// 平台目标快照哈希。
+        pub target_hash: &'a str,
+        /// 去标识化展示文本。
+        pub target_label: &'a str,
+        /// 创建时间。
+        pub created_at: NaiveDateTime,
+    }
+
+    /// 插入 target，返回自增主键。
+    pub async fn insert<'e, E>(
+        executor: E,
+        target: &NewDeliveryLegTarget<'_>,
+    ) -> Result<i64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "INSERT INTO delivery_leg_targets \
+             (delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
+              recipient_binding_id, target_kind, platform_target, target_hash, target_label, \
+              status, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+        )
+        .bind(target.delivery_id)
+        .bind(target.delivery_leg_id)
+        .bind(target.channel_target_id)
+        .bind(target.recipient_id)
+        .bind(target.recipient_binding_id)
+        .bind(target.target_kind)
+        .bind(target.platform_target)
+        .bind(target.target_hash)
+        .bind(target.target_label)
+        .bind(target.created_at)
+        .bind(target.created_at)
+        .execute(executor)
+        .await?;
+        Ok(result.last_insert_id() as i64)
+    }
+
+    /// 更新单个 target 的执行结果。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_result<'e, E>(
+        executor: E,
+        id: i64,
+        status: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        duration_ms: f64,
+        provider_request_id: Option<&str>,
+        sent_at: Option<NaiveDateTime>,
+        completed_at: Option<NaiveDateTime>,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_leg_targets SET status = ?, attempts = attempts + 1, \
+             error_code = ?, error_message = ?, duration_ms = ?, provider_request_id = ?, \
+             sent_at = COALESCE(?, sent_at), completed_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status)
+        .bind(error_code)
+        .bind(error_message)
+        .bind(duration_ms)
+        .bind(provider_request_id)
+        .bind(sent_at)
+        .bind(completed_at)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 列出 leg 中仍需执行的 target ID；已送达、终止失败、取消与过期均不重试。
+    pub async fn list_retryable_ids_for_leg<'e, E>(
+        executor: E,
+        delivery_leg_id: i64,
+    ) -> Result<Vec<i64>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_scalar(
+            "SELECT id FROM delivery_leg_targets \
+             WHERE delivery_leg_id = ? AND status IN ('pending', 'running') ORDER BY id",
+        )
+        .bind(delivery_leg_id)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 把 leg 中尚未完成的 target 标记为过期。
+    pub async fn expire_pending<'e, E>(
+        executor: E,
+        delivery_leg_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_leg_targets SET status = 'expired', error_code = 'expired', \
+             error_message = '任务已过期', completed_at = ?, updated_at = ? \
+             WHERE delivery_leg_id = ? AND status IN ('pending', 'running')",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(delivery_leg_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// 按主键查询。
     pub async fn find_by_id<'e, E>(
         executor: E,
@@ -2320,7 +2958,8 @@ pub mod delivery_leg_targets {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, DeliveryLegTarget>(
-            "SELECT id, delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, \
+            "SELECT id, delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
+             recipient_binding_id, \
              target_kind, platform_target, target_hash, target_label, status, attempts, \
              error_code, error_message, duration_ms, provider_request_id, sent_at, \
              completed_at, created_at, updated_at FROM delivery_leg_targets WHERE id = ?",
@@ -2339,7 +2978,8 @@ pub mod delivery_leg_targets {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, DeliveryLegTarget>(
-            "SELECT id, delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, \
+            "SELECT id, delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
+             recipient_binding_id, \
              target_kind, platform_target, target_hash, target_label, status, attempts, \
              error_code, error_message, duration_ms, provider_request_id, sent_at, \
              completed_at, created_at, updated_at FROM delivery_leg_targets \
@@ -2375,7 +3015,8 @@ pub mod delivery_leg_targets {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, DeliveryLegTarget>(
-            "SELECT id, delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, \
+            "SELECT id, delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
+             recipient_binding_id, \
              target_kind, platform_target, target_hash, target_label, status, attempts, \
              error_code, error_message, duration_ms, provider_request_id, sent_at, \
              completed_at, created_at, updated_at FROM delivery_leg_targets \
@@ -2516,6 +3157,29 @@ pub mod recipient_bind_sessions {
         .bind(code_hash)
         .fetch_optional(executor)
         .await
+    }
+
+    /// 将绑定会话标记为已完成。
+    pub async fn mark_bound<'e, E>(
+        executor: E,
+        id: i64,
+        binding_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE recipient_bind_sessions SET status = 'bound', binding_id = ?, \
+             completed_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+        )
+        .bind(binding_id)
+        .bind(now)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 

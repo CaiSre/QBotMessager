@@ -8,7 +8,11 @@ pub mod domain;
 pub mod execution;
 pub mod job;
 pub mod provider;
+pub mod queue_ops;
+pub mod runner;
 pub mod shard;
+pub mod snapshot;
+pub mod submit;
 
 pub use dispatch::{DispatchOutcome, DispatchReport, ReadyLeg, dispatch_ready_legs};
 pub use domain::{
@@ -23,6 +27,11 @@ pub use execution::{LegExecutionReport, LegExecutionTarget, LegTargetResult, exe
 pub use job::{DeliveryLegJob, JobError, MAX_LEG_TARGETS, RenderedLegContent};
 pub use provider::{
     BINDING_CHANGED_ERROR_CODE, BINDING_MISSING_ERROR_CODE, ProviderFailure, ProviderFailureKind,
-    ProviderSendOutcome, qq_send_outcome,
+    ProviderSendOutcome, qq_send_outcome, wechat_send_outcome,
+};
+pub use queue_ops::{
+    DispatchError, LegDispatch, RecoveryReport, dispatch_leg, redispatch_ready_legs,
 };
 pub use shard::{AccountShardIdentity, account_shard_of, provider_account_identity};
+pub use snapshot::{LoadedAccount, LoadedChannel, SnapshotError, load_channel};
+pub use submit::{DeliverySubmission, SubmitError, SubmitOutcome, submit_delivery};

@@ -1,6 +1,7 @@
 //! provider 发送结果分类。
 
 use crate::services::qq::{QqError, QqTarget};
+use crate::services::wechat::{WechatError, WechatErrorKind};
 
 /// 执行前发现目标缺少 provider 账号绑定。
 pub const BINDING_MISSING_ERROR_CODE: &str = "binding_missing";
@@ -142,6 +143,44 @@ pub fn qq_send_outcome(
     }
 }
 
+/// 把微信客户端结果映射为 provider 结果。
+pub fn wechat_send_outcome(
+    result: Result<crate::services::wechat::SendReceipt, WechatError>,
+) -> ProviderSendOutcome {
+    match result {
+        Ok(crate::services::wechat::SendReceipt::Delivered { .. }) => {
+            ProviderSendOutcome::Delivered
+        }
+        Ok(crate::services::wechat::SendReceipt::DeliveredUnconfirmed) => {
+            ProviderSendOutcome::DeliveredUnconfirmed
+        }
+        Err(error) => {
+            let code = error
+                .code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| format!("{:?}", error.kind));
+            match error.kind {
+                WechatErrorKind::ContextExpired => {
+                    ProviderSendOutcome::context_expired(code, error.message)
+                }
+                WechatErrorKind::ContextMissing => {
+                    ProviderSendOutcome::context_missing(code, error.message)
+                }
+                WechatErrorKind::LoginExpired => {
+                    ProviderSendOutcome::login_expired(code, error.message)
+                }
+                WechatErrorKind::Network | WechatErrorKind::Server => {
+                    ProviderSendOutcome::retryable(code, error.message)
+                }
+                WechatErrorKind::Http
+                | WechatErrorKind::InvalidResponse
+                | WechatErrorKind::Business
+                | WechatErrorKind::Endpoint => ProviderSendOutcome::terminal(code, error.message),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +248,45 @@ mod tests {
             assert_eq!(failure.code, code);
             assert_eq!(failure.kind, ProviderFailureKind::Terminal);
         }
+    }
+
+    #[test]
+    fn wechat_error_kinds_map_to_retry_and_terminal_outcomes() {
+        use crate::services::wechat::{WechatError, WechatErrorKind};
+
+        let error = |kind, code, retryable| WechatError {
+            kind,
+            code,
+            retryable,
+            http_status: None,
+            message: "微信发送失败".to_string(),
+        };
+        assert_eq!(
+            wechat_send_outcome(Ok(crate::services::wechat::SendReceipt::Delivered {
+                message_id: "m1".to_string(),
+            })),
+            ProviderSendOutcome::Delivered
+        );
+        assert!(
+            wechat_send_outcome(Err(error(WechatErrorKind::Network, None, true))).is_retryable()
+        );
+        assert!(
+            wechat_send_outcome(Err(error(WechatErrorKind::Server, None, true))).is_retryable()
+        );
+        assert!(
+            !wechat_send_outcome(Err(error(WechatErrorKind::Business, Some(123), false)))
+                .is_retryable()
+        );
+        assert!(
+            wechat_send_outcome(Err(error(WechatErrorKind::LoginExpired, Some(-14), false)))
+                .stops_account()
+        );
+        assert!(matches!(
+            wechat_send_outcome(Err(error(WechatErrorKind::ContextExpired, Some(-2), false))),
+            ProviderSendOutcome::Failed(ProviderFailure {
+                kind: ProviderFailureKind::ContextExpired,
+                ..
+            })
+        ));
     }
 }

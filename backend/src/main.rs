@@ -48,6 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app = %config.app_name,
         version = env!("CARGO_PKG_VERSION"),
         mode = ?config.app_mode,
+        maintenance = config.maintenance_mode,
         shards = config.worker_shards,
         "QBotMessager 后端启动中"
     );
@@ -132,6 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http,
         Some(queue),
     ));
+    let _ = qbotmessager::services::wechat::spawn_poller_supervisor(state.clone());
 
     match mode {
         AppMode::Worker => run_worker_only(state).await,
@@ -142,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `web` 模式：只提供 HTTP，推送由独立 worker 进程消费。
 async fn run_http_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
+    let wechat = state.wechat.clone();
     let server = build_server(state)?;
 
     let handle = server.handle();
@@ -151,6 +154,7 @@ async fn run_http_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::E
     });
 
     server.await?;
+    wechat.stop_all().await;
     tracing::info!("QBotMessager 后端已停止");
     Ok(())
 }
@@ -249,6 +253,7 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
     });
 
     server.await?;
+    release_state.wechat.stop_all().await;
 
     // 关停预算 25s = HTTP 5s + worker 20s，compose 的 stop_grace_period 为 30s，
     // 留 5s 余量。HTTP 已停止收尾后，在这里等监督任务发出 worker 结束通知。

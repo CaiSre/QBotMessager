@@ -26,11 +26,13 @@ use tower::retry::Policy;
 
 use crate::config::AppMode;
 use crate::error::AppError;
-use crate::services::push::{PushJob, execute_push};
+use crate::services::delivery::job::DeliveryLegJob;
+use crate::services::delivery::queue_ops;
+use crate::services::delivery::runner::execute_leg;
 use crate::services::queue::{
-    JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, job_retry_delay, job_timeout,
-    purge_expired_pending, purge_stale_shard_jobs, queue_name, recover_worker_registration,
-    release_worker_registration, vacuum_finished, worker_name,
+    JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, ensure_no_legacy_active_jobs,
+    job_retry_delay, job_timeout, purge_expired_pending, purge_stale_shard_jobs, queue_name,
+    recover_worker_registration, release_worker_registration, vacuum_finished, worker_name,
 };
 use crate::services::retention;
 use crate::state::AppState;
@@ -45,6 +47,8 @@ pub const SENT_GUARD_CLEANUP_SECONDS: u64 = 300;
 pub const EXPIRED_JOBS_PURGE_SECONDS: u64 = 60;
 /// 已终结任务行（Done/Killed/Failed）清理间隔（秒）。
 pub const VACUUM_INTERVAL_SECONDS: u64 = 3600;
+/// 未派发或派发失败的 leg 补派间隔（秒）。
+pub const LEG_DISPATCH_RECOVERY_SECONDS: u64 = 60;
 /// 空闲时轮询队列的间隔（毫秒）。
 ///
 /// MySQL 没有类似 PG LISTEN/NOTIFY 的入队通知，默认只有 30 秒心跳会顺带查库，
@@ -115,6 +119,10 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     MySqlStorage::<()>::setup(&state.pool)
         .await
         .map_err(|err| AppError::internal(format!("初始化推送队列表失败：{err}")))?;
+    if let Err(err) = ensure_no_legacy_active_jobs(&state.pool).await {
+        tracing::error!(error = %err, "推送队列启动校验失败，拒绝启动");
+        return Err(AppError::internal("推送队列启动校验失败"));
+    }
 
     let shards = state.config.worker_shards.max(1);
     let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
@@ -194,6 +202,7 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
         (state.config.app_mode == AppMode::Worker).then(|| spawn_settings_refresh(state.clone()));
     let cleanup_task = spawn_sent_guard_cleanup(state.clone());
     let purge_task = spawn_expired_jobs_purge(state.clone());
+    let dispatch_task = spawn_leg_dispatch_recovery(state.clone());
     let vacuum_task = spawn_jobs_vacuum(state.clone());
     let retention_task = spawn_retention(state.clone());
 
@@ -232,6 +241,7 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     }
     cleanup_task.abort();
     purge_task.abort();
+    dispatch_task.abort();
     vacuum_task.abort();
     retention_task.abort();
 
@@ -266,7 +276,7 @@ async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
     let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
 
     let config = apalis_mysql::Config::default().queue(&queue);
-    let backend = MySqlStorage::<PushJob>::new(&state.pool).with_config(config);
+    let backend = MySqlStorage::<DeliveryLegJob>::new(&state.pool).with_config(config);
 
     // 双驱动拾取：入队通知优先（Webhook 入队成功即唤醒，拾取延迟压到通知
     // 投递 + 一次查库），间隔轮询兜底（通知因通道满或无人订阅丢失时，
@@ -302,7 +312,7 @@ async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
         .concurrency(WORKER_CONCURRENCY)
         .retry(FixedDelayRetryPolicy::new(JOB_RETRIES, job_retry_delay()))
         .timeout(job_timeout())
-        .build(push_bot_message);
+        .build(push_delivery_leg);
 
     tracing::info!(
         shard,
@@ -329,36 +339,40 @@ async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
     result.map_err(|err| AppError::internal(format!("推送 worker（{name}）异常退出：{err}")))
 }
 
-/// 推送任务处理器。
-pub async fn push_bot_message(job: PushJob, state: WorkerData) -> Result<(), WorkerError> {
-    let state = state.0.clone();
-    let settings = state.settings().clone();
-    let limiter = state.limiters.get(&job.qq_account_key(&settings));
-
-    let outcome = execute_push(
-        &state.pool,
-        &job,
-        &settings,
-        &state.qq,
-        &limiter,
-        Some(&state.sent_guard),
-    )
-    .await;
-
-    if outcome.is_success() {
+/// 投递 leg 任务处理器。
+pub async fn push_delivery_leg(job: DeliveryLegJob, state: WorkerData) -> Result<(), WorkerError> {
+    if !job.is_current() {
+        tracing::warn!(
+            delivery_id = job.delivery_id,
+            leg_id = job.leg_id,
+            job_version = job.job_version,
+            "忽略非当前版本的投递任务"
+        );
         return Ok(());
     }
-    let failures = outcome.failed();
-    if outcome.any_retryable() {
-        // 只要存在任一可重试失败就整体重排；重试沿用同一 request_id，
-        // 已成功的目标由 SentGuard 跳过，不会重复推送。
-        return Err(format!("QQ 推送失败，等待重试：{}", failures.join("；")).into());
+    let state = state.0.clone();
+    let outcome = execute_leg(&state, &job, false)
+        .await
+        .map_err(|err| format!("执行投递 leg 失败：{err}"))?;
+    if outcome.any_retryable {
+        return Err(format!(
+            "投递 leg 存在可重试失败，等待重试：delivery={} leg={}",
+            job.delivery_id, job.leg_id
+        )
+        .into());
     }
-    tracing::warn!(
-        request_id = %job.request_id,
-        failures = ?failures,
-        "推送存在不可重试的失败"
-    );
+    if outcome.failed > 0 {
+        tracing::warn!(
+            delivery_id = job.delivery_id,
+            leg_id = job.leg_id,
+            provider = ?job.provider,
+            delivered = outcome.delivered,
+            failed = outcome.failed,
+            pending = outcome.pending,
+            login_expired = outcome.login_expired,
+            "投递 leg 存在不可重试失败"
+        );
+    }
     Ok(())
 }
 
@@ -445,6 +459,32 @@ fn spawn_expired_jobs_purge(state: Arc<AppState>) -> JoinHandle<()> {
             ticker.tick().await;
             if let Err(err) = purge_expired_jobs(data.clone()).await {
                 tracing::warn!(error = %err, "worker 清理过期排队任务失败");
+            }
+        }
+    })
+}
+
+/// 启动未派发 leg 补派定时任务（首个 tick 立即执行一次）。
+fn spawn_leg_dispatch_recovery(state: Arc<AppState>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(LEG_DISPATCH_RECOVERY_SECONDS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            match queue_ops::redispatch_ready_legs(&state, 200).await {
+                Ok(report) if report.failed > 0 => tracing::warn!(
+                    dispatched = report.dispatched,
+                    skipped = report.skipped,
+                    failed = report.failed,
+                    "投递 leg 补派部分失败，等待下一轮"
+                ),
+                Ok(report) if report.dispatched > 0 => tracing::info!(
+                    dispatched = report.dispatched,
+                    skipped = report.skipped,
+                    "已补派投递 leg"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "扫描待补派投递 leg 失败"),
             }
         }
     })

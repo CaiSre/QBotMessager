@@ -40,9 +40,10 @@ use qbotmessager::crypto::{encrypt_secret, hash_token};
 use qbotmessager::db::queries;
 use qbotmessager::markdown::{degrade_tables, sanitize_markdown, sanitize_text};
 use qbotmessager::renderer::{MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT, render_qq, render_qq_with_limits};
-use qbotmessager::services::push::{PushJob, execute_push};
-use qbotmessager::services::qq::QqTarget;
-use qbotmessager::services::queue::{PushQueue, QueueError, dedupe_key};
+use qbotmessager::services::delivery::domain::Provider;
+use qbotmessager::services::delivery::job::DeliveryLegJob;
+use qbotmessager::services::delivery::runner::execute_leg;
+use qbotmessager::services::queue::{PushQueue, QueueError, leg_dedupe_key};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
 use serde_json::{Value, json};
@@ -261,6 +262,7 @@ async fn setup_with_queue_limits(
         push_queue_max: 20,
         push_queue_max_per_user: 20,
         app_mode: Default::default(),
+        maintenance_mode: false,
         worker_shards: 1,
         worker_shard_indices: vec![0],
         retention: Default::default(),
@@ -471,7 +473,8 @@ async fn make_bot(
 ) -> i64 {
     let default_openids = serde_json::to_value(openids).expect("序列化默认目标失败");
     let secret = encrypt_secret("test-app-secret", Some(&fixture.fernet_key));
-    sqlx::query(
+    let now = Utc::now().naive_utc();
+    let bot_id = sqlx::query(
         "INSERT INTO bot_profiles (owner_user_id, name, qq_appid, qq_app_secret, qq_host, \
          default_openids, default_group_openid, enabled, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, TRUE, ?)",
@@ -479,15 +482,74 @@ async fn make_bot(
     .bind(owner_user_id)
     .bind(format!("{}-bot", fixture.prefix))
     .bind(format!("{}-app", fixture.prefix))
-    .bind(secret)
+    .bind(&secret)
     .bind(fixture.mock.base_url.clone())
     .bind(default_openids)
     .bind(group)
-    .bind(Utc::now().naive_utc())
+    .bind(now)
     .execute(&fixture.pool)
     .await
     .expect("插入测试机器人失败")
-    .last_insert_id() as i64
+    .last_insert_id() as i64;
+    let account_id = sqlx::query(
+        "INSERT INTO delivery_accounts \
+         (owner_user_id, name, provider, enabled, legacy_bot_profile_id, created_at, updated_at) \
+         VALUES (?, ?, 'qq', TRUE, ?, ?, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(format!("{}-account-{bot_id}", fixture.prefix))
+    .bind(bot_id)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入测试投递账号失败")
+    .last_insert_id() as i64;
+    sqlx::query(
+        "INSERT INTO qq_accounts \
+         (delivery_account_id, qq_appid, qq_app_secret, qq_host, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(account_id)
+    .bind(format!("{}-app", fixture.prefix))
+    .bind(&secret)
+    .bind(fixture.mock.base_url.clone())
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入测试 QQ 账号失败");
+    for (index, openid) in openids.iter().enumerate() {
+        let recipient_id = sqlx::query(
+            "INSERT INTO recipients \
+             (owner_user_id, name, enabled, legacy_identity_hash, created_at, updated_at) \
+             VALUES (?, ?, TRUE, ?, ?, ?)",
+        )
+        .bind(owner_user_id)
+        .bind(format!("{}-recipient-{bot_id}-{index}", fixture.prefix))
+        .bind(hash_token(openid))
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("插入测试接收人失败")
+        .last_insert_id() as i64;
+        sqlx::query(
+            "INSERT INTO recipient_bindings \
+             (recipient_id, delivery_account_id, provider, platform_user_id, platform_user_hash, \
+              created_at, updated_at) VALUES (?, ?, 'qq', ?, ?, ?, ?)",
+        )
+        .bind(recipient_id)
+        .bind(account_id)
+        .bind(encrypt_secret(openid, Some(&fixture.fernet_key)))
+        .bind(hash_token(openid))
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("插入测试 QQ 绑定失败");
+    }
+    bot_id
 }
 
 /// 创建通道；GitHub 通道同时生成签名密钥并加密存入 `extra`。
@@ -517,6 +579,7 @@ async fn make_channel(
     .await
     .expect("插入测试通道失败")
     .last_insert_id() as i64;
+    link_channel_to_bot(fixture, id, bot_id).await;
     (id, token, secret)
 }
 
@@ -535,7 +598,63 @@ async fn make_token_only_channel(fixture: &Fixture, bot_id: i64, hook_type: &str
     .await
     .expect("插入 token-only 通道失败")
     .last_insert_id() as i64;
+    link_channel_to_bot(fixture, id, bot_id).await;
     (id, token)
+}
+
+/// 把 legacy 机器人对应的新投递账号、接收人和群目标挂到通道上。
+async fn link_channel_to_bot(fixture: &Fixture, channel_id: i64, bot_id: i64) {
+    let now = Utc::now().naive_utc();
+    let account_id: i64 =
+        sqlx::query_scalar("SELECT id FROM delivery_accounts WHERE legacy_bot_profile_id = ?")
+            .bind(bot_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询测试投递账号失败");
+    sqlx::query(
+        "INSERT INTO channel_destinations \
+         (channel_id, provider, delivery_account_id, created_at, updated_at) \
+         VALUES (?, 'qq', ?, ?, ?)",
+    )
+    .bind(channel_id)
+    .bind(account_id)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入测试通道账号失败");
+    sqlx::query(
+        "INSERT INTO channel_targets \
+         (channel_id, provider, target_kind, recipient_id, qq_group_openid, created_at) \
+         SELECT ?, 'both', 'recipient', b.recipient_id, NULL, ? \
+         FROM recipient_bindings b WHERE b.delivery_account_id = ? AND b.provider = 'qq'",
+    )
+    .bind(channel_id)
+    .bind(now)
+    .bind(account_id)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入测试通道接收人失败");
+    if let Some(group) = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT default_group_openid FROM bot_profiles WHERE id = ?",
+    )
+    .bind(bot_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询测试默认群失败")
+    {
+        sqlx::query(
+            "INSERT INTO channel_targets \
+             (channel_id, provider, target_kind, recipient_id, qq_group_openid, created_at) \
+             VALUES (?, 'qq', 'qq_group', NULL, ?, ?)",
+        )
+        .bind(channel_id)
+        .bind(group)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("插入测试通道群目标失败");
+    }
 }
 
 #[actix_web::test]
@@ -674,7 +793,7 @@ async fn text_pushes_to_default_openid() {
         app,
         webhook_request(
             "/webhook/dingtalk",
-            &json!({"msgtype": "text", "text": {"content": "磁盘告警"}}),
+            &json!({"msgtype": "text", "text": {"content": "磁盘消息"}}),
             &token,
         )
     );
@@ -688,7 +807,7 @@ async fn text_pushes_to_default_openid() {
         calls[0].body,
         json!({
             "msg_type": 0,
-            "content": "「消息来源」集成测试\n磁盘告警",
+            "content": "「消息来源」集成测试\n磁盘消息",
             "msg_id": "",
             "msg_seq": 1,
         })
@@ -1447,7 +1566,7 @@ async fn queue_accepts_before_any_send() {
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
-    let (channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
 
     let reply = send!(
         app,
@@ -1467,26 +1586,23 @@ async fn queue_accepts_before_any_send() {
     .await
     .expect("查询队列任务失败");
     assert_eq!(rows.len(), 1);
-    let job: PushJob = serde_json::from_slice(&rows[0].0).expect("队列任务必须是 PushJob");
-    assert_eq!(job.bot_id, bot_id);
-    assert_eq!(job.content, "「消息来源」集成测试\n入队即确认");
-    assert_eq!(job.push_source, "集成测试");
+    let job: DeliveryLegJob =
+        serde_json::from_slice(&rows[0].0).expect("队列任务必须是 DeliveryLegJob");
+    assert_eq!(job.provider, Provider::Qq);
+    assert_eq!(job.content.text(), "「消息来源」集成测试\n入队即确认");
     let key = rows[0].1.clone().expect("队列任务缺少 idempotency_key");
     assert_eq!(key.len(), 36);
     assert!(
         key.chars()
             .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
     );
-    assert_eq!(
-        key,
-        dedupe_key("dingtalk", channel_id, None, &job.request_id)
-    );
+    assert_eq!(key, leg_dedupe_key(job.delivery_id, job.leg_id));
 
     clear_push_jobs(&fixture.pool).await;
 }
 
 #[actix_web::test]
-async fn queued_push_rechecks_bot_and_channel_state() {
+async fn queued_push_rechecks_account_and_channel_state() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup_with_queue(Some(20)).await;
     clear_push_jobs(&fixture.pool).await;
@@ -1509,61 +1625,57 @@ async fn queued_push_rechecks_bot_and_channel_state() {
             .fetch_all(&fixture.pool)
             .await
             .expect("查询队列任务失败");
-    let job: PushJob = serde_json::from_slice(&rows[0].0).expect("队列任务必须是 PushJob");
+    let job: DeliveryLegJob =
+        serde_json::from_slice(&rows[0].0).expect("队列任务必须是 DeliveryLegJob");
+    let account_id: i64 =
+        sqlx::query_scalar("SELECT id FROM delivery_accounts WHERE legacy_bot_profile_id = ?")
+            .bind(bot_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询投递账号失败");
 
-    let settings = fixture.state.settings().clone();
-    let limiter = fixture.state.limiters.get(&job.qq_account_key(&settings));
-
-    sqlx::query("UPDATE bot_profiles SET enabled = FALSE WHERE id = ?")
-        .bind(bot_id)
+    reset_delivery_target(&fixture.pool, job.delivery_id, job.leg_id).await;
+    sqlx::query("UPDATE delivery_accounts SET enabled = FALSE WHERE id = ?")
+        .bind(account_id)
         .execute(&fixture.pool)
         .await
-        .expect("停用机器人失败");
-    let outcome = execute_push(
-        &fixture.pool,
-        &job,
-        &settings,
-        &fixture.state.qq,
-        &limiter,
-        None,
-    )
-    .await;
-    assert!(!outcome.is_success());
-    assert!(!outcome.any_retryable(), "停用后不应重试");
+        .expect("停用投递账号失败");
+    let outcome = execute_leg(&fixture.state, &job, true)
+        .await
+        .expect("执行 leg 失败");
+    assert_eq!(outcome.failed, 1);
+    assert!(!outcome.any_retryable, "停用后不应重试");
     assert!(fixture.mock.calls().is_empty(), "停用后不应请求 QQ");
     let (status, code, bot_ref, channel_ref): (String, Option<String>, Option<i64>, Option<i64>) =
         sqlx::query_as(
             "SELECT status, error_code, bot_profile_id, channel_id FROM push_logs \
-         WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
+             WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
         )
         .bind(owner)
         .fetch_one(&fixture.pool)
         .await
         .expect("查询推送日志失败");
     assert_eq!(status, "failed");
-    assert_eq!(code.as_deref(), Some("bot_disabled"));
+    assert_eq!(code.as_deref(), Some("account_disabled"));
     assert_eq!(bot_ref, Some(bot_id));
-    assert_eq!(channel_ref, None);
+    assert_eq!(channel_ref, Some(channel_id));
 
-    sqlx::query("UPDATE bot_profiles SET enabled = TRUE WHERE id = ?")
-        .bind(bot_id)
+    reset_delivery_target(&fixture.pool, job.delivery_id, job.leg_id).await;
+    sqlx::query("UPDATE delivery_accounts SET enabled = TRUE WHERE id = ?")
+        .bind(account_id)
         .execute(&fixture.pool)
         .await
-        .expect("启用机器人失败");
+        .expect("启用投递账号失败");
     sqlx::query("UPDATE channels SET enabled = FALSE WHERE id = ?")
         .bind(channel_id)
         .execute(&fixture.pool)
         .await
         .expect("停用通道失败");
-    execute_push(
-        &fixture.pool,
-        &job,
-        &settings,
-        &fixture.state.qq,
-        &limiter,
-        None,
-    )
-    .await;
+    let outcome = execute_leg(&fixture.state, &job, true)
+        .await
+        .expect("执行 leg 失败");
+    assert_eq!(outcome.failed, 1);
+    assert!(!outcome.any_retryable);
     let (code, bot_ref, channel_ref): (Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT error_code, bot_profile_id, channel_id FROM push_logs \
          WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
@@ -1576,20 +1688,17 @@ async fn queued_push_rechecks_bot_and_channel_state() {
     assert_eq!(bot_ref, Some(bot_id));
     assert_eq!(channel_ref, Some(channel_id));
 
+    reset_delivery_target(&fixture.pool, job.delivery_id, job.leg_id).await;
     sqlx::query("DELETE FROM channels WHERE id = ?")
         .bind(channel_id)
         .execute(&fixture.pool)
         .await
         .expect("删除通道失败");
-    execute_push(
-        &fixture.pool,
-        &job,
-        &settings,
-        &fixture.state.qq,
-        &limiter,
-        None,
-    )
-    .await;
+    let outcome = execute_leg(&fixture.state, &job, true)
+        .await
+        .expect("执行 leg 失败");
+    assert_eq!(outcome.failed, 1);
+    assert!(!outcome.any_retryable);
     let (code, bot_ref, channel_ref): (Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT error_code, bot_profile_id, channel_id FROM push_logs \
          WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
@@ -1601,35 +1710,34 @@ async fn queued_push_rechecks_bot_and_channel_state() {
     assert_eq!(code.as_deref(), Some("channel_missing"));
     assert_eq!(bot_ref, Some(bot_id));
     assert_eq!(channel_ref, None);
-
-    sqlx::query("DELETE FROM bot_profiles WHERE id = ?")
-        .bind(bot_id)
-        .execute(&fixture.pool)
-        .await
-        .expect("删除机器人失败");
-    execute_push(
-        &fixture.pool,
-        &job,
-        &settings,
-        &fixture.state.qq,
-        &limiter,
-        None,
-    )
-    .await;
-    let (code, bot_ref, channel_ref): (Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT error_code, bot_profile_id, channel_id FROM push_logs \
-         WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
-    )
-    .bind(owner)
-    .fetch_one(&fixture.pool)
-    .await
-    .expect("查询机器人删除日志失败");
-    assert_eq!(code.as_deref(), Some("bot_missing"));
-    assert_eq!(bot_ref, None);
-    assert_eq!(channel_ref, None);
     assert!(fixture.mock.calls().is_empty(), "上下文失效时不应请求 QQ");
 
     clear_push_jobs(&fixture.pool).await;
+}
+
+async fn reset_delivery_target(pool: &MySqlPool, delivery_id: i64, leg_id: i64) {
+    sqlx::query(
+        "UPDATE delivery_leg_targets SET status = 'pending', error_code = NULL, \
+         error_message = NULL, completed_at = NULL, attempts = 0 \
+         WHERE delivery_leg_id = ?",
+    )
+    .bind(leg_id)
+    .execute(pool)
+    .await
+    .expect("重置 target 失败");
+    sqlx::query(
+        "UPDATE delivery_legs SET status = 'pending', completed_at = NULL, attempt_count = 0, \
+         error_code = NULL, error_message = NULL WHERE id = ?",
+    )
+    .bind(leg_id)
+    .execute(pool)
+    .await
+    .expect("重置 leg 失败");
+    sqlx::query("UPDATE deliveries SET status = 'pending', completed_at = NULL WHERE id = ?")
+        .bind(delivery_id)
+        .execute(pool)
+        .await
+        .expect("重置 delivery 失败");
 }
 
 #[actix_web::test]
@@ -1691,7 +1799,7 @@ async fn queue_duplicate_delivery_is_acked() {
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
-    let (channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
     let msgid = format!("{}-dup", fixture.prefix);
     let body = json!({
         "msgtype": "text",
@@ -1712,15 +1820,11 @@ async fn queue_duplicate_delivery_is_acked() {
     );
     assert!(fixture.mock.calls().is_empty());
 
-    let key = dedupe_key("dingtalk", channel_id, Some(&msgid), "request-id-ignored");
-    let count: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
-         WHERE job_type = 'push' AND idempotency_key = ?",
-    )
-    .bind(&key)
-    .fetch_one(&fixture.pool)
-    .await
-    .expect("统计队列任务失败");
+    let count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE job_type = 'push'")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计队列任务失败");
     assert_eq!(count, 1);
 
     clear_push_jobs(&fixture.pool).await;
@@ -1800,8 +1904,8 @@ async fn queue_dedupe_key_is_scoped_per_channel() {
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
     // 同一机器人挂两个相同钩子类型的通道：钩子类型的投递 ID 相同也不互相压制。
-    let (channel_a, token_a, _) = make_channel(&fixture, bot_id, "dingtalk").await;
-    let (channel_b, token_b, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let (_channel_a, token_a, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let (_channel_b, token_b, _) = make_channel(&fixture, bot_id, "dingtalk").await;
     let msgid = format!("{}-cross", fixture.prefix);
     let body = json!({
         "msgtype": "text",
@@ -1817,24 +1921,19 @@ async fn queue_dedupe_key_is_scoped_per_channel() {
     assert_eq!(second.json()["errmsg"], json!("ok"));
     assert!(fixture.mock.calls().is_empty());
 
-    let mut keys: Vec<String> = sqlx::query_scalar(
-        "SELECT idempotency_key FROM jobs \
-         WHERE job_type = 'push' AND status = 'Pending'",
+    let jobs: Vec<DeliveryLegJob> = sqlx::query_as::<_, (Vec<u8>,)>(
+        "SELECT job FROM jobs WHERE job_type = 'push' AND status = 'Pending'",
     )
     .fetch_all(&fixture.pool)
     .await
     .expect("查询队列任务失败")
     .into_iter()
-    .map(|key: Option<String>| key.expect("队列任务缺少 idempotency_key"))
+    .map(|(job,)| serde_json::from_slice::<DeliveryLegJob>(&job).expect("队列任务格式错误"))
     .collect();
-    assert_eq!(keys.len(), 2, "两个通道的相同投递 ID 应各自入队");
-    let key_a = dedupe_key("dingtalk", channel_a, Some(&msgid), "r");
-    let key_b = dedupe_key("dingtalk", channel_b, Some(&msgid), "r");
-    assert_ne!(key_a, key_b, "跨通道的幂等键必须包含通道维度");
-    keys.sort();
-    let mut expected = vec![key_a, key_b];
-    expected.sort();
-    assert_eq!(keys, expected);
+    assert_eq!(jobs.len(), 2, "两个通道的相同投递 ID 应各自入队");
+    let key_a = leg_dedupe_key(jobs[0].delivery_id, jobs[0].leg_id);
+    let key_b = leg_dedupe_key(jobs[1].delivery_id, jobs[1].leg_id);
+    assert_ne!(key_a, key_b, "跨通道的投递任务必须使用独立 delivery");
 
     clear_push_jobs(&fixture.pool).await;
 }
@@ -1907,23 +2006,32 @@ async fn queue_per_user_limit_does_not_block_other_users() {
     let fixture = setup_with_queue_limits(Some(10), 2).await;
     clear_push_jobs(&fixture.pool).await;
     let queue = fixture.state.queue.as_ref().expect("测试夹具必须配置队列");
-
-    let job = |owner_user_id: i64, request_id: String| PushJob {
-        request_id,
-        hook_type: "dingtalk".to_string(),
-        push_source: "集成测试".to_string(),
-        channel_id: None,
-        bot_id: 1,
-        owner_user_id,
-        bot_host: "https://api.bot.qq.com".to_string(),
-        bot_appid: "app".to_string(),
-        app_secret_cipher: "cipher".to_string(),
-        source_msgtype: "text".to_string(),
-        msg_type: 0,
-        content: "队列公平性".to_string(),
-        markdown: None,
-        targets: vec![QqTarget::user("u")],
-        enqueued_at: Utc::now().timestamp(),
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-queue"], None).await;
+    let account_id: i64 =
+        sqlx::query_scalar("SELECT id FROM delivery_accounts WHERE legacy_bot_profile_id = ?")
+            .bind(bot_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询投递账号失败");
+    let mut leg_id = 0_i64;
+    let mut job = |owner_user_id: i64| {
+        leg_id += 1;
+        DeliveryLegJob::new(
+            1,
+            leg_id,
+            Provider::Qq,
+            account_id,
+            owner_user_id,
+            vec![1],
+            qbotmessager::services::delivery::job::RenderedLegContent {
+                msg_type: 0,
+                content: "队列公平性".to_string(),
+                markdown: None,
+            },
+            Utc::now().timestamp(),
+        )
+        .expect("队列任务必须有效")
     };
 
     let owner_a = 900_001;
@@ -1933,20 +2041,20 @@ async fn queue_per_user_limit_does_not_block_other_users() {
         let id = key();
         assert!(
             queue
-                .enqueue(job(owner_a, id.clone()), &id)
+                .enqueue(job(owner_a), &id)
                 .await
                 .expect("用户 A 的前两条应入队")
         );
     }
     let over = key();
     assert!(matches!(
-        queue.enqueue(job(owner_a, over.clone()), &over).await,
+        queue.enqueue(job(owner_a), &over).await,
         Err(QueueError::OwnerFull(2))
     ));
     let other = key();
     assert!(
         queue
-            .enqueue(job(owner_b, other.clone()), &other)
+            .enqueue(job(owner_b), &other)
             .await
             .expect("其他用户不应被单用户配额阻塞")
     );
@@ -2061,14 +2169,14 @@ fn sanitize_text_removes_control_chars_and_blank_lines() {
 
 #[test]
 fn markdown_message_uses_msg_type_2_with_empty_content() {
-    let payload = render_qq(&UnifiedMessage::markdown("**磁盘** 90%").with_title("告警"));
+    let payload = render_qq(&UnifiedMessage::markdown("**磁盘** 90%").with_title("消息"));
     assert_eq!(payload.msg_type, MSG_TYPE_MARKDOWN);
     let body = payload.to_dict();
     assert_eq!(body["msg_type"], json!(2));
     assert_eq!(body["content"], json!(""));
     assert_eq!(
         body["markdown"]["content"],
-        json!("### 告警\n\n**磁盘** 90%")
+        json!("### 消息\n\n**磁盘** 90%")
     );
 }
 
@@ -2145,13 +2253,13 @@ fn dingtalk_text_with_mentions() {
         "dingtalk",
         &json!({
             "msgtype": "text",
-            "text": {"content": "磁盘告警"},
+            "text": {"content": "磁盘消息"},
             "at": {"atMobiles": ["user-a"], "isAtAll": false},
         }),
     )
     .expect("解析成功");
     assert_eq!(message.fmt, FMT_TEXT);
-    assert_eq!(message.body, "磁盘告警 @user-a");
+    assert_eq!(message.body, "磁盘消息 @user-a");
     assert_eq!(message.mentions, ["user-a"]);
     assert_eq!(message.source_msgtype, "text");
 }
@@ -2162,14 +2270,14 @@ fn dingtalk_markdown_keeps_title_separate() {
         "dingtalk",
         &json!({
             "msgtype": "markdown",
-            "markdown": {"title": "告警", "text": "### 磁盘\n> 90%"},
+            "markdown": {"title": "消息", "text": "### 磁盘\n> 90%"},
             "at": {"atUserIds": ["user-b"]},
         }),
     )
     .expect("解析成功");
     assert_eq!(message.fmt, FMT_MARKDOWN);
-    assert_eq!(message.title.as_deref(), Some("告警"));
-    assert!(!message.body.contains("### 告警"));
+    assert_eq!(message.title.as_deref(), Some("消息"));
+    assert!(!message.body.contains("### 消息"));
     assert_eq!(message.mentions, ["user-b"]);
     assert!(message.body.ends_with("@user-b"));
 }

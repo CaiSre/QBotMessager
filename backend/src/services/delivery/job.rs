@@ -7,6 +7,8 @@ use crate::services::delivery::domain::Provider;
 
 /// 单个 leg 最多携带的目标数，与通道单次 fanout 上限一致。
 pub const MAX_LEG_TARGETS: usize = 50;
+/// 当前队列任务版本。
+pub const JOB_VERSION: u8 = 1;
 
 /// provider 无关的渲染结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +60,9 @@ impl From<QqPayload> for RenderedLegContent {
 /// 出现 openid、微信 user_id 或 token。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryLegJob {
+    /// 任务版本；旧 `PushJob` 缺失该字段，worker 启动校验会拒绝。
+    #[serde(default)]
+    pub job_version: u8,
     /// delivery 主键。
     pub delivery_id: i64,
     /// delivery leg 主键。
@@ -78,7 +83,7 @@ pub struct DeliveryLegJob {
 }
 
 /// 构造 leg 任务时的参数错误。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum JobError {
     /// 任务缺少 target。
     #[error("delivery leg 至少需要一个 target")]
@@ -89,6 +94,9 @@ pub enum JobError {
     /// ID 必须为正数。
     #[error("{field} 必须为正数")]
     InvalidId { field: &'static str },
+    /// provider 无法解析。
+    #[error("投递 provider 非法：{0}")]
+    InvalidProvider(String),
 }
 
 impl DeliveryLegJob {
@@ -134,6 +142,7 @@ impl DeliveryLegJob {
             return Err(JobError::InvalidId { field: "target_id" });
         }
         Ok(Self {
+            job_version: JOB_VERSION,
             delivery_id,
             leg_id,
             provider,
@@ -149,6 +158,11 @@ impl DeliveryLegJob {
     pub fn is_expired(&self, now: i64, ttl_seconds: u64) -> bool {
         now.saturating_sub(self.enqueued_at) > ttl_seconds as i64
     }
+
+    /// 是否为当前版本任务。
+    pub fn is_current(&self) -> bool {
+        self.job_version == JOB_VERSION
+    }
 }
 
 #[cfg(test)]
@@ -158,7 +172,7 @@ mod tests {
     fn content() -> RenderedLegContent {
         RenderedLegContent {
             msg_type: 0,
-            content: "告警".to_string(),
+            content: "消息".to_string(),
             markdown: None,
         }
     }
@@ -181,6 +195,7 @@ mod tests {
     fn serde_round_trip_contains_no_credentials() {
         let job = job(vec![9, 7]);
         let json = serde_json::to_value(&job).expect("序列化失败");
+        assert_eq!(json["job_version"], JOB_VERSION);
         assert_eq!(json["provider"], "qq");
         assert_eq!(json["target_ids"], serde_json::json!([7, 9]));
         assert!(json.get("app_secret").is_none());
@@ -207,6 +222,8 @@ mod tests {
         });
         let decoded: DeliveryLegJob = serde_json::from_value(value).expect("反序列化失败");
         assert_eq!(decoded.enqueued_at, 0);
+        assert_eq!(decoded.job_version, 0);
+        assert!(!decoded.is_current());
         assert!(decoded.is_expired(1_700_000_100, 900));
     }
 
@@ -245,10 +262,10 @@ mod tests {
         let content = RenderedLegContent {
             msg_type: 2,
             content: String::new(),
-            markdown: Some("**告警**".to_string()),
+            markdown: Some("**消息**".to_string()),
         };
-        assert_eq!(content.text(), "**告警**");
-        assert_eq!(content.preview(4), "**告警");
+        assert_eq!(content.text(), "**消息**");
+        assert_eq!(content.preview(4), "**消息");
         assert_eq!(content.content_len(), 6);
     }
 }

@@ -424,21 +424,16 @@ impl QqClient {
                     .and_then(|value| value.to_str().ok()),
             );
             let body = safe_json(response).await;
-            let code = extract_code(&body).unwrap_or_else(|| format!("http_{}", status.as_u16()));
-            let message =
-                extract_message(&body).unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-
-            if code == ERR_DUPLICATE.to_string() {
-                tracing::info!(code = %code, "QQ 返回消息去重（视为成功）");
+            let failure = classify_error_response(status, &body);
+            if failure.duplicate {
+                tracing::info!(code = %failure.code, "QQ 返回消息去重（视为成功）");
                 return Ok(body);
             }
 
-            let rate_limited = code == ERR_RATE_LIMIT.to_string();
-            let retryable = status.is_server_error() || rate_limited;
-            if retryable && attempt < max_retries {
+            if failure.retryable && attempt < max_retries {
                 attempt += 1;
                 let mut delay = retry_after.unwrap_or(backoff);
-                if rate_limited {
+                if failure.code == ERR_RATE_LIMIT.to_string() {
                     delay = delay.max(2.0);
                 }
                 tokio::time::sleep(backoff_duration(delay)).await;
@@ -446,7 +441,11 @@ impl QqClient {
                 continue;
             }
 
-            return Err(QqError::new(code, message, retryable));
+            return Err(QqError::new(
+                failure.code,
+                failure.message,
+                failure.retryable,
+            ));
         }
     }
 
@@ -611,6 +610,28 @@ fn extract_message(body: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// 非 200 响应的稳定分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ErrorResponse {
+    code: String,
+    message: String,
+    retryable: bool,
+    duplicate: bool,
+}
+
+fn classify_error_response(status: reqwest::StatusCode, body: &Value) -> ErrorResponse {
+    let code = extract_code(body).unwrap_or_else(|| format!("http_{}", status.as_u16()));
+    let message = extract_message(body).unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+    let duplicate = code == ERR_DUPLICATE.to_string();
+    let retryable = status.is_server_error() || code == ERR_RATE_LIMIT.to_string();
+    ErrorResponse {
+        code,
+        message,
+        retryable,
+        duplicate,
+    }
 }
 
 /// 尽量把响应体解析成 JSON 对象；失败时保留前 500 个字符。
@@ -825,6 +846,40 @@ mod tests {
         // 去重视为成功、超频可重试的错误码字符串与平台返回一致
         assert_eq!(ERR_DUPLICATE.to_string(), "40054005");
         assert_eq!(ERR_RATE_LIMIT.to_string(), "40034100");
+    }
+
+    #[test]
+    fn non_200_responses_keep_success_retry_and_terminal_classification() {
+        let duplicate = classify_error_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            &serde_json::json!({ "code": ERR_DUPLICATE }),
+        );
+        assert!(duplicate.duplicate);
+        assert!(!duplicate.retryable);
+
+        let rate_limited = classify_error_response(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &serde_json::json!({ "code": ERR_RATE_LIMIT, "message": "频率受限" }),
+        );
+        assert!(!rate_limited.duplicate);
+        assert!(rate_limited.retryable);
+        assert_eq!(rate_limited.code, "40034100");
+
+        let server = classify_error_response(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            &serde_json::json!({}),
+        );
+        assert!(server.retryable);
+        assert_eq!(server.code, "http_500");
+        assert_eq!(server.message, "HTTP 500");
+
+        let terminal = classify_error_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            &serde_json::json!({ "code": 40000, "message": "参数错误" }),
+        );
+        assert!(!terminal.retryable);
+        assert!(!terminal.duplicate);
+        assert_eq!(terminal.code, "40000");
     }
 
     #[test]

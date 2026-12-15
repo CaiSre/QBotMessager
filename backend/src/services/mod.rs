@@ -22,7 +22,6 @@ pub mod throttle;
 pub mod users;
 pub mod wechat;
 
-pub use push::{PushJob, PushOutcome};
 pub use qq::{QqClient, QqError, QqTarget};
 pub use queue::{PushQueue, QueueError, SentGuard};
 pub use runtime_settings::{

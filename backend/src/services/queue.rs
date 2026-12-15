@@ -11,8 +11,9 @@
 //! - 用 `INSERT IGNORE` 判首次；读取失败按「未发送」处理；
 //! - worker 内定时任务清理过期行。
 //!
-//! 分片：单分片沿用队列名 `push`；多分片按 `bot_host + bot_appid` 的 SHA-256
-//! 稳定映射到 `push-{shards}-{shard}`，保证同一机器人只由一个 worker 消费。
+//! 分片：单分片沿用队列名 `push`；多分片按投递账号稳定身份（QQ 为
+//! `qq:{host}:{appid}`，微信为 `wechat_ilink:{ilink_bot_id}`）的 SHA-256
+//! 映射到 `push-{shards}-{shard}`，保证同一账号只由一个 worker 消费。
 
 use std::time::Duration;
 
@@ -25,8 +26,9 @@ use sqlx::{MySql, MySqlPool, QueryBuilder};
 use crate::config::AppMode;
 use crate::crypto::hex_lower;
 use crate::error::AppError;
-use crate::services::delivery::domain::ChannelMode;
-use crate::services::push::PushJob;
+use crate::services::delivery::domain::{ChannelMode, Provider};
+use crate::services::delivery::job::DeliveryLegJob;
+use crate::services::delivery::shard::{AccountShardIdentity, account_shard_of};
 
 /// 默认队列任务类型（apalis 的 `job_type`）；单分片时沿用该名称。
 pub const QUEUE_NAME: &str = "push";
@@ -67,6 +69,9 @@ pub enum QueueError {
     /// 数据库中的分片拓扑已变化，当前进程持有旧配置。
     #[error("推送分片拓扑已变化，拒绝写入旧队列")]
     TopologyChanged,
+    /// 队列中还有旧版 `PushJob` 活跃任务。
+    #[error("推送队列中仍有 {0} 个旧版 PushJob 活跃任务，请先用旧 worker 排空队列")]
+    LegacyJobs(i64),
 }
 
 /// 数据库中已激活的推送拓扑。
@@ -163,7 +168,7 @@ pub fn shard_of(bot_host: &str, bot_appid: &str, shards: u32) -> u32 {
 pub struct PushQueue {
     /// 每个分片一个 apalis 存储；`push_task` 需要 `&mut`，故用互斥锁保护。
     /// 单分片时只有下标 0，队列名为 `push`。
-    storages: Vec<tokio::sync::Mutex<MySqlStorage<PushJob>>>,
+    storages: Vec<tokio::sync::Mutex<MySqlStorage<DeliveryLegJob>>>,
     /// 与 `storages` 一一对应的队列名。
     queue_names: Vec<String>,
     /// 分片总数。
@@ -194,6 +199,7 @@ impl PushQueue {
         MySqlStorage::<()>::setup(&pool)
             .await
             .map_err(|err| QueueError::Backend(err.to_string()))?;
+        ensure_no_legacy_active_jobs(&pool).await?;
 
         // 队列名固定（单分片为 `push`），保证 Web 进程入队与 worker 消费的是同一个队列。
         let shards = shards.max(1);
@@ -206,7 +212,9 @@ impl PushQueue {
             .iter()
             .map(|name| {
                 let config = apalis_mysql::Config::default().queue(name);
-                tokio::sync::Mutex::new(MySqlStorage::<PushJob>::new(&pool).with_config(config))
+                tokio::sync::Mutex::new(
+                    MySqlStorage::<DeliveryLegJob>::new(&pool).with_config(config),
+                )
             })
             .collect();
         let (wake_tx, _) = tokio::sync::broadcast::channel(WAKE_CHANNEL_CAPACITY);
@@ -280,11 +288,12 @@ impl PushQueue {
         Ok(count.max(0) as usize)
     }
 
-    /// 入队；返回 `false` 表示同一投递仍在队列中（重复投递）。
-    pub async fn enqueue(&self, job: PushJob, job_id: &str) -> Result<bool, QueueError> {
-        // 机器人只由一个分片消费：入队按 `bot_host + bot_appid` 选队列，
-        // 与 worker 的分片算法一致。
-        let shard = shard_of(&job.bot_host, &job.bot_appid, self.shards);
+    /// 入队；返回 `false` 表示同一 leg 仍在队列中（重复派发）。
+    pub async fn enqueue(&self, job: DeliveryLegJob, job_id: &str) -> Result<bool, QueueError> {
+        // 同一投递账号只由一个分片消费：入队前从 provider 子表读取公开稳定身份。
+        let identity =
+            account_shard_identity(&self.pool, job.delivery_account_id, job.provider).await?;
+        let shard = account_shard_of(&identity, self.shards);
 
         // 入队的检查（过期清理、积压计数、同键结束行清理）与写入全程在
         // 闸门内串行，check-then-act 之间无并发窗口：积压计数跨全部分片，
@@ -380,6 +389,62 @@ impl PushQueue {
             return Err(QueueError::TopologyChanged);
         }
         Ok(transaction)
+    }
+}
+
+/// 读取投递账号的分片身份。
+pub async fn account_shard_identity(
+    pool: &MySqlPool,
+    delivery_account_id: i64,
+    provider: Provider,
+) -> Result<AccountShardIdentity, QueueError> {
+    match provider {
+        Provider::Qq => {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT qq_host, qq_appid FROM qq_accounts WHERE delivery_account_id = ?",
+            )
+            .bind(delivery_account_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| QueueError::Backend(err.to_string()))?;
+            let (host, app_id) =
+                row.ok_or_else(|| QueueError::Backend("QQ 投递账号不存在".to_string()))?;
+            Ok(AccountShardIdentity::Qq { host, app_id })
+        }
+        Provider::WechatIlink => {
+            let bot_id: Option<String> = sqlx::query_scalar(
+                "SELECT ilink_bot_id FROM wechat_ilink_accounts WHERE delivery_account_id = ?",
+            )
+            .bind(delivery_account_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| QueueError::Backend(err.to_string()))?;
+            let ilink_bot_id =
+                bot_id.ok_or_else(|| QueueError::Backend("微信投递账号不存在".to_string()))?;
+            Ok(AccountShardIdentity::WechatIlink { ilink_bot_id })
+        }
+    }
+}
+
+/// 启动时拒绝仍在队列中的旧版 `PushJob`。
+///
+/// 新旧任务共用 `push*` 队列名，但 JSON 结构不兼容；升级窗口必须由旧 worker
+/// 排空后才能启动新二进制。终态旧任务不影响消费，后续 vacuum 会清理。
+pub async fn ensure_no_legacy_active_jobs(pool: &MySqlPool) -> Result<(), QueueError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE job_type LIKE 'push%' \
+         AND status IN ('Pending', 'Queued', 'Running') AND ( \
+           JSON_EXTRACT(CAST(job AS CHAR CHARACTER SET utf8mb4), '$.delivery_id') IS NULL \
+           OR COALESCE(JSON_EXTRACT(CAST(job AS CHAR CHARACTER SET utf8mb4), '$.job_version'), 0) <> 1 \
+         )",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|err| QueueError::Backend(err.to_string()))?;
+    if count > 0 {
+        Err(QueueError::LegacyJobs(count))
+    } else {
+        Ok(())
     }
 }
 

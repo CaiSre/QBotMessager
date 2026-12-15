@@ -391,6 +391,10 @@ pub struct Delivery {
     pub payload: Option<Value>,
     /// 渲染后的正文；保留期到期后清空。
     pub content_text: Option<String>,
+    /// 渲染格式：0 纯文本 / 2 Markdown。
+    pub content_msg_type: i32,
+    /// Markdown 正文；纯文本消息为空。
+    pub content_markdown: Option<String>,
     /// 完整正文字符数。
     pub content_len: i32,
     /// 投递汇总状态。
@@ -475,6 +479,8 @@ pub struct DeliveryLegTarget {
     pub delivery_id: i64,
     /// 所属 leg。
     pub delivery_leg_id: i64,
+    /// 通道目标 ID，同一 delivery 内的逻辑 target 键。
+    pub channel_target_id: Option<i64>,
     /// 逻辑接收人（删除后置空）。
     pub recipient_id: Option<i64>,
     /// 创建时绑定（删除后置空）。
@@ -705,6 +711,21 @@ pub struct Channel {
     pub extra: Option<Value>,
     /// 创建时间。
     pub created_at: NaiveDateTime,
+}
+
+/// 投递执行所需的通道状态；不读取 legacy 机器人必填列。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ChannelRuntimeState {
+    /// 主键。
+    pub id: i64,
+    /// legacy 机器人；新通道可以为空。
+    pub bot_profile_id: Option<i64>,
+    /// 钩子类型。
+    pub hook_type: String,
+    /// 推送来源。
+    pub push_source: String,
+    /// 是否启用。
+    pub enabled: bool,
 }
 
 /// 兼容推送日志到新投递聚合的关联。

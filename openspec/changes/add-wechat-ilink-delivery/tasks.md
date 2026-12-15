@@ -44,7 +44,7 @@
 - [ ] 5.3 实现私聊消息解析：记录 `from_user_id`、message_id、原始时间与 `context_token`，忽略 `group_id` 并记录 `unsupported_group`；验证空消息和无文本消息不刷新 token。
 - [ ] 5.4 实现 token 捕获、加密、哈希、stale 标记和 30 天清空；用测试验证绑定消息、普通私聊刷新、重新登录 stale、删除接收人清空。
 - [ ] 5.5 实现 `context_expired` 待补发、其他 provider 成功后取消 pending、窗口过期、顺序补发、原始时间前缀和取消；用 mock 验证恢复后只补发未被其他 provider 送达的消息、过期后不再发送。
-- [ ] 5.6 实现临近失效判定、提醒附加在告警正文、定时保活提醒、notice 去重与恢复确认；验证单微信不额外提醒、双通道经 QQ 提醒、有 pending 时不先发恢复确认。
+- [ ] 5.6 实现临近失效判定、提醒附加在消息正文、定时保活提醒、notice 去重与恢复确认；验证单微信不额外提醒、双通道经 QQ 提醒、有 pending 时不先发恢复确认。
 - [ ] 5.7 将 poller 健康接入管理台与 `system_alerts`，但排除 `/readyz`；验证 poller 5 分钟无成功触发 P0、恢复后按去重规则解除。
 
 ## 6. 管理 API 与 Webhook

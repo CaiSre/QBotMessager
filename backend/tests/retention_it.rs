@@ -9,8 +9,8 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use qbotmessager::config::RetentionPolicy;
-use qbotmessager::services::push::PushJob;
-use qbotmessager::services::qq::QqTarget;
+use qbotmessager::services::delivery::domain::Provider;
+use qbotmessager::services::delivery::job::{DeliveryLegJob, RenderedLegContent};
 use qbotmessager::services::queue::{
     self, PushQueue, PushTopologyError, QueueError, RegistrationRecoveryError,
 };
@@ -292,7 +292,42 @@ async fn queue_pool() -> MySqlPool {
                 .expect("初始化 apalis 队列表失败");
         })
         .await;
+    seed_queue_account(&pool).await;
     pool
+}
+
+/// 队列按投递账号查分片身份，为拓扑测试准备一个固定 QQ 账号。
+async fn seed_queue_account(pool: &MySqlPool) {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO users (id, email, name, password_hash, role, status, created_at) \
+         VALUES (1, 'queue-owner@example.com', 'queue-owner', NULL, 'user', 'active', ?) \
+         ON DUPLICATE KEY UPDATE id = id",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入队列测试用户失败");
+    sqlx::query(
+        "INSERT INTO delivery_accounts (id, owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (1, 1, 'queue-test', 'qq', TRUE, ?, ?) \
+         ON DUPLICATE KEY UPDATE id = id",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入队列测试投递账号失败");
+    sqlx::query(
+        "INSERT INTO qq_accounts (delivery_account_id, qq_appid, qq_app_secret, qq_host, created_at, updated_at) \
+         VALUES (1, 'queue-app', 'cipher', 'https://api.bot.qq.com', ?, ?) \
+         ON DUPLICATE KEY UPDATE delivery_account_id = delivery_account_id",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入队列测试 QQ 配置失败");
 }
 
 /// 插入一个心跳与启动标记都已过期的 worker 注册行。
@@ -366,24 +401,22 @@ async fn count_push_job(pool: &MySqlPool, id: &str) -> i64 {
         .expect("统计推送任务失败")
 }
 
-fn topology_push_job(id: &str) -> PushJob {
-    PushJob {
-        request_id: id.to_string(),
-        hook_type: "dingtalk".to_string(),
-        push_source: "拓扑测试".to_string(),
-        channel_id: None,
-        bot_id: 1,
-        owner_user_id: 1,
-        bot_host: "https://api.bot.qq.com".to_string(),
-        bot_appid: "topology-test".to_string(),
-        app_secret_cipher: "cipher".to_string(),
-        source_msgtype: "text".to_string(),
-        msg_type: 0,
-        content: "拓扑 fencing".to_string(),
-        markdown: None,
-        targets: vec![QqTarget::user("u")],
-        enqueued_at: Utc::now().timestamp(),
-    }
+fn topology_push_job(_id: &str) -> DeliveryLegJob {
+    DeliveryLegJob::new(
+        1,
+        1,
+        Provider::Qq,
+        1,
+        1,
+        vec![1],
+        RenderedLegContent {
+            msg_type: 0,
+            content: "拓扑 fencing".to_string(),
+            markdown: None,
+        },
+        Utc::now().timestamp(),
+    )
+    .expect("拓扑任务必须有效")
 }
 
 /// 分片拓扑是单行状态，相关用例串行执行并自行复位。

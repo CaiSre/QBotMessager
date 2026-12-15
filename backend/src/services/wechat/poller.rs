@@ -206,6 +206,19 @@ pub enum PollerStatus {
     Stopped,
 }
 
+impl PollerStatus {
+    /// 写入账号状态时使用的稳定字符串。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Healthy => "running",
+            Self::Stalled => "stalled",
+            Self::LoginExpired => "login_expired",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 /// poller 健康快照。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollerHealthSnapshot {

@@ -12,6 +12,7 @@ pub mod binding;
 pub mod client;
 pub mod login;
 pub mod poller;
+pub mod production;
 pub mod runtime;
 pub mod token;
 
@@ -35,6 +36,7 @@ pub use poller::{
     InboundText, Poller, PollerBackend, PollerConfig, PollerExit, PollerHealthSnapshot,
     PollerHealthUpdate, PollerStatus,
 };
+pub use production::{POLLER_SYNC_SECONDS, spawn_poller_supervisor, sync_active_accounts};
 pub use runtime::{CancellationToken, PollerAccount, RuntimeReport, WechatRuntime};
 pub use token::{
     ContextToken, NoticeLedger, NoticeType, PendingBook, PendingCancelReason, PendingMessage,
