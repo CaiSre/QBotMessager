@@ -1786,10 +1786,12 @@ pub mod wechat_ilink_accounts {
     {
         let result = sqlx::query(
             "UPDATE wechat_ilink_accounts SET get_updates_buf = ?, last_success_poll_at = ?, \
-             poller_state = 'running', last_error_code = NULL, last_error_message = NULL \
+             poller_state = 'running', last_error_code = NULL, last_error_message = NULL, \
+             updated_at = ? \
              WHERE delivery_account_id = ?",
         )
         .bind(cursor)
+        .bind(polled_at)
         .bind(polled_at)
         .bind(delivery_account_id)
         .execute(executor)

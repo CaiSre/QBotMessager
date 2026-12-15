@@ -8,6 +8,7 @@
 //! - `token`：上下文加密、待补发、提醒与恢复动作；
 //! - `poller`：游标、长轮询、消息解析、去重与健康；
 //! - `runtime`：按 `APP_MODE` 管理每账号 poller 生命周期。
+//! - `production`：生产 poller 后端与进程级监督任务。
 
 pub mod account;
 pub mod binding;

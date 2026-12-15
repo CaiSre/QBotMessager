@@ -460,6 +460,52 @@ async fn owner_change_requires_confirmation_then_updates() {
 }
 
 #[tokio::test]
+async fn poller_cursor_persists_and_login_expiry_stops_account() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-poller-state").await;
+    let account = fixture.add_wechat_account(owner, "poller-state").await;
+    let polled_at = Utc::now().naive_utc();
+    queries::wechat_ilink_accounts::update_cursor_success(
+        &fixture.pool,
+        account,
+        "cursor-before-restart",
+        polled_at,
+    )
+    .await
+    .unwrap();
+
+    let active = queries::wechat_ilink_accounts::list_active_for_polling(&fixture.pool, 10_000)
+        .await
+        .unwrap();
+    let restored = active
+        .iter()
+        .find(|row| row.delivery_account_id == account)
+        .expect("active 账号应返回游标");
+    assert_eq!(
+        restored.get_updates_buf.as_deref(),
+        Some("cursor-before-restart")
+    );
+    assert_eq!(restored.poller_state, "running");
+    assert!(restored.last_success_poll_at.is_some());
+
+    queries::wechat_ilink_accounts::mark_login_expired(
+        &fixture.pool,
+        account,
+        Utc::now().naive_utc(),
+    )
+    .await
+    .unwrap();
+    let expired = fixture.account(account).await;
+    assert_eq!(expired.login_state, "login_expired");
+    assert_eq!(expired.poller_state, "stopped");
+    assert_eq!(expired.last_error_code.as_deref(), Some("-14"));
+    let active = queries::wechat_ilink_accounts::list_active_for_polling(&fixture.pool, 10_000)
+        .await
+        .unwrap();
+    assert!(active.iter().all(|row| row.delivery_account_id != account));
+}
+
+#[tokio::test]
 async fn binding_sessions_store_hashes_and_enforce_unused_quota() {
     let fixture = Fixture::new().await;
     let owner = fixture.user("owner-bind-quota").await;

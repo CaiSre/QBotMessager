@@ -1,8 +1,7 @@
 //! 微信 poller 的生产后端与进程级监督任务。
 //!
-//! 只有 `all`/`web` 且未处于维护模式时启动。监督任务每 60 秒重新读取 active
-//! 账号并同步到 [`WechatRuntime`]；账号停用、删除、登录失效或重新登录都由
-//! runtime 取消旧任务后再按需启动新任务。
+//! 只有 `all`/`web` 且运行时允许 poller 时才启动。监督任务每 60 秒同步一次
+//! active 账号；账号停用、删除、登录失效或重新登录后，runtime 会取消旧任务。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +14,7 @@ use crate::crypto::{decrypt_secret, hash_token, try_encrypt_secret};
 use crate::db::models::WechatIlinkAccount;
 use crate::db::queries;
 use crate::services::wechat::binding::BindCode;
+use crate::services::wechat::binding_store::{BindingConsumeOutcome, WechatBindingService};
 use crate::services::wechat::client::{
     ApiBase, BotCredentials, BotToken, ClientSettings, UpdatesBatch, WechatClient, WechatError,
     WechatErrorKind,
@@ -38,7 +38,7 @@ pub fn spawn_poller_supervisor(state: Arc<AppState>) -> Option<JoinHandle<()>> {
     if !state.wechat.pollers_enabled() {
         tracing::info!(
             mode = ?state.config.app_mode,
-            maintenance = state.config.maintenance_mode,
+            maintenance = state.wechat.maintenance_mode(),
             "当前模式不启动微信 poller"
         );
         return None;
@@ -230,13 +230,9 @@ impl ProductionBackend {
         let Some(context_token) = text.context_token.as_ref() else {
             return Ok(());
         };
-        let from_hash = hash_token(text.from_user_id.expose());
-        let now = Utc::now().naive_utc();
-        let mut transaction = self.pool.begin().await.map_err(|_| storage_error())?;
-        let Some(account) =
-            queries::delivery_accounts::find_by_id(&mut *transaction, self.account_id)
-                .await
-                .map_err(|_| storage_error())?
+        let Some(account) = queries::delivery_accounts::find_by_id(&self.pool, self.account_id)
+            .await
+            .map_err(|_| storage_error())?
         else {
             return Ok(());
         };
@@ -244,8 +240,10 @@ impl ProductionBackend {
             return Ok(());
         }
 
+        let from_hash = hash_token(text.from_user_id.expose());
+        let now = Utc::now().naive_utc();
         if let Some(binding) = queries::recipient_bindings::find_for_account_identity(
-            &mut *transaction,
+            &self.pool,
             self.account_id,
             "wechat_ilink",
             &from_hash,
@@ -255,77 +253,39 @@ impl ProductionBackend {
         {
             let cipher = try_encrypt_secret(context_token.expose(), self.secret_key.as_deref())
                 .map_err(|_| storage_error())?;
-            let hash = hash_token(context_token.expose());
             queries::recipient_bindings::update_context_token(
-                &mut *transaction,
+                &self.pool,
                 binding.id,
                 &cipher,
-                &hash,
+                &hash_token(context_token.expose()),
                 now,
                 now,
             )
             .await
             .map_err(|_| storage_error())?;
-            transaction.commit().await.map_err(|_| storage_error())?;
             return Ok(());
         }
 
         let Some(code) = BindCode::from_message(&text.text) else {
             return Ok(());
         };
-        let Some(session) =
-            queries::recipient_bind_sessions::find_by_code_hash(&mut *transaction, &code.hash())
-                .await
-                .map_err(|_| storage_error())?
-        else {
-            return Ok(());
-        };
-        if session.status != "pending"
-            || session.provider != "wechat_ilink"
-            || session.delivery_account_id != self.account_id
-            || session.expires_at <= now
+        let service = WechatBindingService::new(self.pool.clone(), self.secret_key.clone());
+        match service
+            .consume(
+                self.account_id,
+                "wechat_ilink",
+                &code,
+                text.from_user_id.expose(),
+                Some(context_token.expose()),
+                Utc::now(),
+            )
+            .await
         {
-            return Ok(());
+            Ok(BindingConsumeOutcome::Bound { .. })
+            | Ok(BindingConsumeOutcome::AlreadyBound { .. })
+            | Ok(BindingConsumeOutcome::Unavailable) => Ok(()),
+            Err(_) => Err(storage_error()),
         }
-        let Some(recipient) =
-            queries::recipients::find_by_id(&mut *transaction, session.recipient_id)
-                .await
-                .map_err(|_| storage_error())?
-        else {
-            return Ok(());
-        };
-        if !recipient.enabled || recipient.owner_user_id != account.owner_user_id {
-            return Ok(());
-        }
-        let platform_user_id =
-            try_encrypt_secret(text.from_user_id.expose(), self.secret_key.as_deref())
-                .map_err(|_| storage_error())?;
-        let context_cipher = try_encrypt_secret(context_token.expose(), self.secret_key.as_deref())
-            .map_err(|_| storage_error())?;
-        let context_hash = hash_token(context_token.expose());
-        let binding_id = queries::recipient_bindings::insert_wechat(
-            &mut *transaction,
-            session.recipient_id,
-            self.account_id,
-            &platform_user_id,
-            &from_hash,
-            Some(&context_cipher),
-            Some(&context_hash),
-            Some(now),
-            now,
-        )
-        .await
-        .map_err(|_| storage_error())?;
-        queries::recipient_bind_sessions::mark_bound(
-            &mut *transaction,
-            session.id,
-            binding_id,
-            now,
-        )
-        .await
-        .map_err(|_| storage_error())?;
-        transaction.commit().await.map_err(|_| storage_error())?;
-        Ok(())
     }
 
     async fn persist_health(&self, update: PollerHealthUpdate) -> Result<(), WechatError> {
