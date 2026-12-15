@@ -8,7 +8,7 @@
 
 ## 项目速览
 
-QBotMessager 是插件化的 Webhook → QQ 推送服务。外部平台（钉钉、企业微信、飞书、GitHub、RustFS，以及自定义插件）把消息投递到 `/webhook/*`，服务统一解析后经 MySQL 队列推送到 QQ。
+QBotMessager 是插件化的 Webhook → QQ / 微信 iLink 投递服务。外部平台（钉钉、企业微信、飞书、GitHub、RustFS，以及自定义插件）把消息投递到 `/webhook/*`，服务统一解析后按通道配置经 MySQL 队列投递到 QQ 或微信。
 
 - `backend/`：Rust 2024 + Actix Web 4 + sqlx 0.9 + apalis（MySQL 队列），单二进制，AGPL-3.0。
 - `web/`：Next.js 16（App Router、`output: "export"`）+ React 19 + Tailwind v4 + shadcn/ui，Bun 构建，产物由后端同服托管。
@@ -19,13 +19,13 @@ QBotMessager 是插件化的 Webhook → QQ 推送服务。外部平台（钉钉
 | 路径 | 职责 |
 |---|---|
 | `backend/src/main.rs` | 启动顺序、进程模式、HTTP/worker 监督与关停预算 |
-| `backend/src/api/` | `health`、`auth`、`admin`、`webhook`、`qqbot` 路由与处理器 |
+| `backend/src/api/` | `health`、`auth`、`delivery`、`admin`、`webhook`、`qqbot` 路由与处理器 |
 | `backend/src/plugins/` | `HookPlugin` 注册表、五个内置插件、自定义插件 |
 | `backend/src/adapters/` | 各平台消息 → `UnifiedMessage` |
-| `backend/src/services/` | 队列、推送执行、QQ API、频控、运行期设置、邮件等 |
-| `backend/src/db/` | 行结构、参数化查询、迁移执行 |
+| `backend/src/services/` | delivery 编排、QQ / 微信 API、告警、队列、频控、运行期设置、邮件等 |
+| `backend/src/db/` | 行结构、参数化查询、迁移执行、legacy 回填 |
 | `backend/migrations/` | 编译期内嵌的 SQL 迁移 |
-| `backend/tests/` | 七组集成测试与公共夹具 |
+| `backend/tests/` | 八组集成测试与公共夹具 |
 | `web/app/` | App Router 页面；控制台在 `(console)/` |
 | `web/lib/` | `api()`、SWR hooks、类型、step-up、缓存清理 |
 | `.github/workflows/` | PR/main 质量门禁与 tag 发布 |
@@ -42,18 +42,19 @@ cargo test --all-features --no-run       # 编译全部测试
 cargo test --all-features                # 单元 + 集成测试，需要 MySQL/MariaDB
 ```
 
-集成测试按套件独立建库：`admin_it`、`auth_it`、`bootstrap_it`、`delivery_it`、`qqbot_it`、`retention_it`、`webhook_it`，对应 `qbot_test_<suite>`。`MYSQL_URL` 只提供服务器与凭据，库名由测试代码替换；连接本地容器时优先使用容器 IP。
+集成测试按套件独立建库：`admin_it`、`auth_it`、`bootstrap_it`、`delivery_it`、`qqbot_it`、`retention_it`、`webhook_it`、`wechat_it`，对应 `qbot_test_<suite>`。`MYSQL_URL` 只提供服务器与凭据，库名由测试代码替换；连接本地容器时优先使用容器 IP。
 
 ```bash
 MYSQL_URL='mysql://user:password@<容器IP>:3306/qbot_test_auth' \
   cargo test --test auth_it --all-features
 cargo test --lib <name>
 cargo test --test webhook_it <name> -- --nocapture
+cargo test --test wechat_it --all-features
 ```
 
 #### 本地集成测试数据库
 
-集成测试不会自动建库，需先准备七个空库：`qbot_test_admin`、`qbot_test_auth`、`qbot_test_bootstrap`、`qbot_test_delivery`、`qbot_test_qqbot`、`qbot_test_retention`、`qbot_test_webhook`。本地可用 podman 或 docker 拉起临时容器，镜像分别使用 `mysql:latest`、`mariadb:latest`。
+集成测试不会自动建库，需先准备八个空库：`qbot_test_admin`、`qbot_test_auth`、`qbot_test_bootstrap`、`qbot_test_delivery`、`qbot_test_qqbot`、`qbot_test_retention`、`qbot_test_webhook`、`qbot_test_wechat`。本地可用 podman 或 docker 拉起临时容器，镜像分别使用 `mysql:latest`、`mariadb:latest`。
 
 ```bash
 # 任选一种引擎，容器名与密码按需替换
@@ -76,7 +77,8 @@ CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap;
 CREATE DATABASE IF NOT EXISTS qbot_test_delivery;
 CREATE DATABASE IF NOT EXISTS qbot_test_qqbot;
 CREATE DATABASE IF NOT EXISTS qbot_test_retention;
-CREATE DATABASE IF NOT EXISTS qbot_test_webhook;"
+CREATE DATABASE IF NOT EXISTS qbot_test_webhook;
+CREATE DATABASE IF NOT EXISTS qbot_test_wechat;"
 
 MYSQL_URL="mysql://root:<password>@${IP}:3306/qbot_test_auth" \
   cargo test --test auth_it --all-features
@@ -124,40 +126,43 @@ docker compose up -d --build
 
 ### 启动与进程
 
-- 启动顺序固定：`dotenvy` → tracing → 安装 rustls ring provider → `Config::from_env` → 连接池 → 迁移 →（仅 HTTP 模式）安装插件、加载运行期设置、`bootstrap::run` → 队列 → `AppState` → 按 `APP_MODE` 启动。
+- 启动顺序固定：`dotenvy` → tracing → 安装 rustls ring provider → `Config::from_env` → 连接池 → 迁移 →（仅 HTTP 模式）安装插件 → 加载运行期设置 →（仅 HTTP 模式）`bootstrap::run` → legacy 回填 → 队列 → `AppState` → 微信 poller supervisor → 按 `APP_MODE` 启动。
 - **rustls provider 必须先于任何 reqwest / lettre 客户端安装**；依赖使用 `rustls-no-provider`，否则首次 TLS 握手会 panic。
 - worker 异常退出时进程以非零码退出；`/readyz` 同时检查数据库与 `workers` 心跳，避免“HTTP 还在、队列无人消费”。
 - 插件安装与首次引导只在 `all` / `web` 模式执行。
-- HTTP 路由顺序：`health` → `auth` → `admin` → `webhook` → `qqbot`，最后是静态资源与 SPA 回退。
+- HTTP 路由顺序：`health` → `auth` → `delivery` → `admin` → `webhook` → `qqbot`，最后是静态资源与 SPA 回退。
 - 关停预算：HTTP 最多 5s，`all` 模式下 worker 最多再收尾 20s（合计 25s），与 compose 的 30s `stop_grace_period` 对齐；`worker` 模式只绑回环健康端口，最多等 25s。
 
 ### 配置与密钥
 
 - `backend/src/config.rs`：环境变量、启动后不可变。
-- `backend/src/services/runtime_settings.rs`：31 项运行配置存 `system_settings`，管理台修改即时生效；敏感项加密入库，缓存保留明文。同名环境变量只在库中尚无该项时一次性导入，之后以数据库为准。
+- `backend/src/services/runtime_settings.rs`：32 项运行配置存 `system_settings`，管理台修改即时生效；敏感项加密入库，缓存保留明文。同名环境变量只在库中尚无该项时一次性导入，之后以数据库为准。
 - 拆分 `worker` 收不到 PATCH，每 60s 重载并 `apply_side_effects` 重建限流器。
-- QQ AppSecret、OAuth Client Secret、SMTP 密码用 Fernet 加密；缺少 `APP_SECRET_KEY` 默认拒绝启动，`ALLOW_PLAINTEXT_SECRETS=true` 只用于本地调试。
+- QQ AppSecret、微信机器人 token / iLink 用户 ID / 平台用户 ID / `context_token` / 待补发正文、OAuth Client Secret、SMTP 密码用 Fernet 加密；缺少 `APP_SECRET_KEY` 默认拒绝启动，`ALLOW_PLAINTEXT_SECRETS=true` 只用于本地调试。
 - Webhook token 只存 SHA-256 哈希，明文仅在创建/轮换时展示一次。
 
 ### Webhook 与插件
 
 - `plugins/mod.rs` 定义 `HookPlugin` 与注册表；五个内置插件在 HTTP 模式启动时安装，`plugins` 表只保存安装/启停状态；自定义插件存 `custom_plugins`，管理端增删改后热重载。
-- 主流程只做通用部分：查注册表 → 查启用状态 → 提取 token（路径 > `X-Webhook-Token` > Bearer > 可选 `?token=`）→ 按哈希查通道 → 校验 `Content-Length` 与 `body_limit` → 插件 `verify` → 投递防重放 → `parse` → 解析目标 → 渲染 → 入队或降级。
+- 主流程只做通用部分：查注册表 → 查启用状态 → 提取 token（路径 > `X-Webhook-Token` > Bearer > 可选 `?token=`）→ 按哈希查通道 → 校验 `Content-Length` 与 `body_limit` → 插件 `verify` → 投递防重放 → `parse` → 渲染 → 读取通道目标快照并生成 delivery/leg/target → 入队或降级。请求体顶层 `openid` / `group_openid` 已停用，出现时返回 400。
 - 自定义插件 ID 为 `custom-{slug}`；仅接受 JSON，`delivery_headers` 的第一个非空头作为投递 ID，`message_rules` 做字段映射；`auth_mode` 为 HMAC（默认）或 token-only。
 - 平台解析统一在 `adapters/`，插件不重复转换。新增平台 = 一个 `HookPlugin` + 一个 `Adapter` + 在 `plugins::registry()` 注册，主流程无需改动。
 - 队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件（GitHub）走同步发送；队列不可用时 `all` 模式同步降级，`web`/`worker` 拆分模式一律 503，避免绕过 worker 分片内的频控。
 
-### 队列与推送
+### 队列与投递
 
 - apalis-mysql，队列表与业务表同库；入队后广播唤醒，100ms 轮询兜底。
-- 单分片队列名 `push`；多分片按 `bot_host + bot_appid` 的 SHA-256 映射到 `push-{shards}-{shard}`，最多 64 片；同一机器人只由一个 worker 分片消费。
+- 单分片队列名 `push`；多分片按投递账号稳定身份映射到 `push-{shards}-{shard}`，最多 64 片。QQ 身份为 `qq:{host}:{appid}`，微信身份为 `wechat_ilink:{ilink_bot_id}`；同一投递账号只由一个 worker 分片消费。
 - worker 并发 8、任务超时 180s、失败重试 2 次（固定 5s）、入队 900s 未执行即丢弃；启动时回收崩溃残留。
-- 幂等两层：`jobs.idempotency_key` 去重；发送成功后写 `sent_guards`（`request_id:target`，TTL 900s）。同步降级另用 `delivery:{sha256(channel_id:delivery_id)}` 抢占投递权。
-- `services/push.rs` 是同步回退与 worker 共用的执行逻辑；任一目标可重试就整体重排，已成功目标由 guard 跳过。
+- 队列任务是 `DeliveryLegJob`；启动时检测旧 `PushJob` 活跃任务并拒绝启动，升级窗口必须先用旧 worker 排空。
+- 幂等两层：`jobs.idempotency_key` 去重；target 发送成功后写 `sent_guards`（`request_id:target`，TTL 900s）。同步降级另用 `delivery:{sha256(channel_id:delivery_id)}` 抢占投递权。
+- `services/delivery/runner.rs` 是 worker 侧 leg 执行入口，执行前重载账号与目标快照；`services/push.rs` 是同步回退与 worker 共用的 QQ / 微信发送适配。任一 target 可重试就整体重排，已成功 target 由 guard 跳过。
+- `failover` 只在主 provider 失败且逻辑接收人具备备用侧绑定时生成备用 leg；`parallel` 会为共用接收人生成两侧 leg，可能各收到一条消息。
 
 ### 数据库
 
 - `sqlx::migrate!` 编译期内嵌，启动自动执行；记录表是 `_qbot_migrations`，不要与 apalis 的 `_sqlx_migrations` 合并。
+- legacy 回填位于 `backend/src/db/backfill.rs`，只在升级窗口把 `bot_profiles` / `channels` / `push_logs` 映射到投递账号、接收人、绑定、destination 与 target；回填失败必须中止启动。
 - MySQL 与 MariaDB 差异集中在初始迁移的用户名唯一索引；`db/mod.rs` 在 MariaDB 下改写为生成列 + 唯一索引，并用断言防止文本漂移。**不要重排/改格式初始迁移 SQL**。
 - 查询集中在 `db/queries.rs`：`?` 绑定、动态过滤用 `QueryBuilder`、对 `Executor` 泛型以支持事务。
 - 分页统一用 `normalize_pagination`（默认 20，上限 200）。
@@ -166,7 +171,7 @@ docker compose up -d --build
 
 - 会话 Cookie + PBKDF2 + OAuth2 授权码 + WebAuthn；角色只有 `super_admin` 与 `user`。
 - 普通用户按 `owner_user_id` 隔离；用户级路由挂 `require_user_mw`，`/api/admin/*` 挂 `require_super_admin_mw`。
-- 用户级接口为 `/api/bot-profiles`、`/api/channels`、`/api/logs`、`/api/stats`、`GET /api/plugins`。
+- 用户级接口为 `/api/delivery-accounts`、`/api/wechat-login-sessions`、`/api/recipients`、`/api/deliveries`、`/api/channels`、`GET /api/plugins`；`/api/bot-profiles`、`/api/logs`、`/api/stats` 是 legacy / 兼容接口。
 - 超管写操作、OAuth 绑定/解绑、Passkey 注册/删除、无密码账号设置首个密码等要求 10 分钟内 step-up；改密/换邮箱用当前密码校验。
 - OAuth 邀请码先由 `POST /api/auth/oauth/{provider_key}/prepare` 写入短时 HttpOnly Cookie，`/start` 消费后清除，不放在 URL。
 - 认证与管理 API 错误统一 `{"detail": "<中文信息>"}`；前端 `detailOf()` 依赖该结构。Webhook 响应由插件决定。
@@ -176,6 +181,7 @@ docker compose up -d --build
 - 静态导出：不能用 Next 的 headers/rewrites/服务端 API；数据请求由浏览器走 `/api/*`，推送调试页直接 POST `/webhook/{plugin}`。安全头与按页面内联脚本哈希生成的 CSP 由 `backend/src/web.rs` 注入。
 - 控制台页面全部是客户端组件；`(console)/layout.tsx` 通过 `/api/auth/me` 做登录重定向与超管菜单。
 - 统一用 `lib/api.ts` 的 `api<T>()`（`credentials: "include"`、`no-store`、`ApiError`）；列表用 `lib/hooks.ts` 的 `useApi`（SWR）；类型放 `lib/types.ts`。
+- 控制台主导航为概览、投递中心、消息调试、投递记录、安全设置、个人中心；投递中心包含投递账号、逻辑接收人与 Webhook 通道三个 Tab。
 - 登录/登出调用 `clearApiCache()`；敏感操作 403 走 `withStepUp`（验证后只重试一次）。
 - Next.js 16 有破坏性变更：写前端代码前读 `web/node_modules/next/dist/docs/`；`web/AGENTS.md` 的 `nextjs-agent-rules` 块由 `next dev` 维护，保留不要删。
 
@@ -199,7 +205,7 @@ docker compose up -d --build
 
 ## CI 与发布
 
-- `.github/workflows/ci.yml`：`changes` 按 diff 判定范围；`backend-audit`、`backend-check`（fmt/clippy/单测）、`backend-it`（MySQL 8.4 + MariaDB 11.8，七套件）、`frontend` 并行；`quality-gate` 聚合，`ci-gate` 是 required check。
+- `.github/workflows/ci.yml`：`changes` 按 diff 判定范围；`backend-audit`、`backend-check`（fmt/clippy/单测）、`backend-it`（MySQL 8.4 + MariaDB 11.8，当前显式运行除 `wechat_it` 外的七套件）、`frontend` 并行；`quality-gate` 聚合，`ci-gate` 是 required check。本地完整集成验证仍需单独准备并运行 `wechat_it`。
 - main / dispatch 上 `image-build` 与测试并行，只推 `sha-*`；门禁通过后 `image-promote` 晋升 `main`/`latest`。PR 只在 Dockerfile、compose、依赖锁文件或前端构建配置变化时跑 `image-pr`。
 - `.github/workflows/release.yml` 处理 `v*` tag：先确认 tag commit 在 main 且其 main CI 成功，再把已有 `sha-*` 晋升为版本标签，不重新构建。
 - `backend/.cargo/audit.toml` 的两条 advisory 是有说明的显式豁免，不要无故删除。
@@ -207,6 +213,6 @@ docker compose up -d --build
 
 ## 已知限制
 
-- QQ 频控、token 缓存、限流器、投递防重放都是进程内状态；水平扩容前必须先重新设计。`all` 模式只能单副本。
+- QQ 频控、QQ token 缓存、微信账号状态、限流器、投递防重放都是进程内状态；水平扩容前必须先重新设计。`all` 模式只能单副本。
 - 拆分部署时各 worker 的 `WORKER_SHARDS` 必须一致，`WORKER_SHARD_INDEX` 必须全覆盖且不重叠。
 - GitHub webhook 不自动重投；拆分模式下队列不可用会返回 503，需要人工 redeliver。
