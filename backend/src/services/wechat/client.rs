@@ -1242,7 +1242,7 @@ mod tests {
                 &target,
                 Some("context-value"),
                 &client_id,
-                "消息正文",
+                "业务消息正文",
             )
             .await
             .unwrap();
@@ -1262,7 +1262,7 @@ mod tests {
         assert_eq!(request.body["msg"]["context_token"], "context-value");
         assert_eq!(
             request.body["msg"]["item_list"][0]["text_item"]["text"],
-            "消息正文"
+            "业务消息正文"
         );
         assert_eq!(
             request.headers.get("authorization").map(String::as_str),

@@ -679,7 +679,7 @@ pub enum ReminderChannel {
     Qq,
 }
 
-/// 在真实消息正文后追加提醒；没有业务消息时调用方不应单独发送。
+/// 在真实业务消息正文后追加提醒；没有业务消息时调用方不应单独发送。
 pub fn append_reminder(body: &str, reminder: &str) -> String {
     if body.trim().is_empty() {
         reminder.to_string()
@@ -1044,8 +1044,8 @@ mod tests {
     #[test]
     fn reminder_is_appended_only_to_real_body() {
         assert_eq!(
-            append_reminder("消息正文", WECHAT_NEAR_EXPIRY_NOTICE),
-            format!("消息正文\n\n{WECHAT_NEAR_EXPIRY_NOTICE}")
+            append_reminder("业务消息正文", WECHAT_NEAR_EXPIRY_NOTICE),
+            format!("业务消息正文\n\n{WECHAT_NEAR_EXPIRY_NOTICE}")
         );
         assert_eq!(
             append_reminder("", WECHAT_NEAR_EXPIRY_NOTICE),

@@ -697,8 +697,10 @@ pub struct SystemAlert {
 pub struct Channel {
     /// 主键。
     pub id: i64,
-    /// 所属机器人。
-    pub bot_profile_id: i64,
+    /// 所属用户。
+    pub owner_user_id: i64,
+    /// legacy 机器人；回滚窗口内保留，新通道可为空。
+    pub bot_profile_id: Option<i64>,
     /// 钩子类型。
     pub hook_type: String,
     /// 推送来源（用户自填）。
@@ -709,6 +711,12 @@ pub struct Channel {
     pub enabled: bool,
     /// 钩子附加配置（JSON）。
     pub extra: Option<Value>,
+    /// `single` / `failover` / `parallel`。
+    pub mode: String,
+    /// 主备模式的主 provider。
+    pub primary_provider: Option<String>,
+    /// 微信 `context_expired` 待补发窗口（秒）。
+    pub wechat_pending_ttl_seconds: i32,
     /// 创建时间。
     pub created_at: NaiveDateTime,
 }
@@ -809,6 +817,14 @@ pub struct PushLog {
     pub channel_id: Option<i64>,
     /// 机器人（删除机器人后置空）。
     pub bot_profile_id: Option<i64>,
+    /// 逻辑 delivery（历史日志可为空）。
+    pub delivery_id: Option<i64>,
+    /// delivery leg（历史日志可为空）。
+    pub delivery_leg_id: Option<i64>,
+    /// delivery target（历史日志可为空）。
+    pub delivery_leg_target_id: Option<i64>,
+    /// 投递账号（删除账号后置空）。
+    pub delivery_account_id: Option<i64>,
     /// 钩子类型。
     pub hook_type: String,
     /// 推送来源（用户自填）。

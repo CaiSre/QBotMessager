@@ -170,8 +170,8 @@ fn optional_text(value: Option<&str>) -> Option<&str> {
 struct TargetNames {
     users: HashMap<i64, String>,
     bots: HashMap<i64, String>,
-    /// 通道 ID →（接入平台, 所属机器人 ID）。
-    channels: HashMap<i64, (String, i64)>,
+    /// 通道 ID →（接入平台, legacy 机器人 ID）。
+    channels: HashMap<i64, (String, Option<i64>)>,
     custom_plugins: HashMap<String, String>,
     oauth_providers: HashMap<String, String>,
 }
@@ -207,7 +207,7 @@ impl TargetNames {
         sorted_unique(&mut provider_keys);
 
         let channels = queries::audit::channel_refs(pool, &channel_ids).await?;
-        bot_ids.extend(channels.values().map(|(_, bot_id)| *bot_id));
+        bot_ids.extend(channels.values().filter_map(|(_, bot_id)| *bot_id));
         sorted_unique(&mut bot_ids);
 
         Ok(Self {
@@ -234,11 +234,16 @@ impl TargetNames {
                 Some(id) => match self.channels.get(&id) {
                     Some((hook_type, bot_id)) => {
                         let platform = plugin_name(hook_type).unwrap_or_else(|| hook_type.clone());
-                        let bot = self
-                            .bots
-                            .get(bot_id)
-                            .map_or_else(|| format!("#{bot_id}"), Clone::clone);
-                        format!("通道 #{id}（{platform} · 机器人 {bot}）")
+                        match *bot_id {
+                            Some(bot_id) => {
+                                let bot = self
+                                    .bots
+                                    .get(&bot_id)
+                                    .map_or_else(|| format!("#{bot_id}"), Clone::clone);
+                                format!("通道 #{id}（{platform} · 机器人 {bot}）")
+                            }
+                            None => format!("通道 #{id}（{platform}）"),
+                        }
                     }
                     None => format!("通道 #{id}（已删除）"),
                 },
@@ -429,7 +434,7 @@ mod tests {
     fn target_label_describes_channel_with_platform_and_bot() {
         let names = TargetNames {
             bots: HashMap::from([(3, "MyBot".to_string())]),
-            channels: HashMap::from([(5, ("feishu".to_string(), 3))]),
+            channels: HashMap::from([(5, ("feishu".to_string(), Some(3)))]),
             ..TargetNames::default()
         };
         assert_eq!(

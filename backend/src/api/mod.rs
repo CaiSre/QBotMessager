@@ -23,6 +23,7 @@ use crate::state::AppState;
 
 pub mod admin;
 pub mod auth;
+pub mod delivery;
 pub mod health;
 pub mod qqbot;
 pub mod webhook;
@@ -31,6 +32,7 @@ pub mod webhook;
 pub fn configure(cfg: &mut actix_web::web::ServiceConfig) {
     health::configure(cfg);
     auth::configure(cfg);
+    delivery::configure(cfg);
     admin::configure(cfg);
     webhook::configure(cfg);
     qqbot::configure(cfg);

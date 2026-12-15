@@ -36,7 +36,10 @@ use sqlx::{MySql, QueryBuilder};
 use super::{AuthUser, require_super_admin_step_up_mw, require_user_mw};
 
 use crate::crypto::{encrypt_secret, hash_token, mask_stored_secret, random_token};
-use crate::db::models::{BotProfile, Channel, CustomPluginRow, PluginRow, PushLog, User};
+use crate::db::models::{
+    ACCOUNT_PROVIDER_QQ, ACCOUNT_PROVIDER_WECHAT_ILINK, BotProfile, Channel, ChannelTarget,
+    CustomPluginRow, PluginRow, PushLog, User,
+};
 use crate::db::queries;
 use crate::db::queries::bots::NewBotProfile;
 use crate::db::queries::channels::NewChannel;
@@ -44,6 +47,11 @@ use crate::db::queries::invites::NewInviteCode;
 use crate::error::AppError;
 use crate::plugins::{self, HookPlugin};
 use crate::services::audit::{self, AuditEntry};
+use crate::services::delivery::{
+    AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
+    PlanError, Provider, RecipientSnapshot, TargetKind, TargetProvider,
+    validate_channel_configuration,
+};
 use crate::services::qq;
 use crate::services::qq_bind;
 use crate::services::runtime_settings::{
@@ -212,7 +220,8 @@ struct BotPatch {
 #[derive(Debug, Deserialize)]
 struct ChannelIn {
     hook_type: String,
-    bot_profile_id: i64,
+    #[serde(default)]
+    bot_profile_id: Option<i64>,
     #[serde(default)]
     push_source: String,
     #[serde(default = "default_true")]
@@ -221,6 +230,16 @@ struct ChannelIn {
     secret: Option<String>,
     #[serde(default)]
     auth_mode: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    primary_provider: Option<String>,
+    #[serde(default)]
+    wechat_pending_ttl_seconds: Option<i32>,
+    #[serde(default)]
+    destinations: Option<Vec<ChannelDestinationIn>>,
+    #[serde(default)]
+    targets: Option<Vec<ChannelTargetIn>>,
 }
 
 /// 修改通道。
@@ -230,6 +249,36 @@ struct ChannelPatch {
     enabled: Option<bool>,
     #[serde(default)]
     bot_profile_id: Option<i64>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    primary_provider: Option<String>,
+    #[serde(default)]
+    wechat_pending_ttl_seconds: Option<i32>,
+    #[serde(default)]
+    destinations: Option<Vec<ChannelDestinationIn>>,
+    #[serde(default)]
+    targets: Option<Vec<ChannelTargetIn>>,
+}
+
+/// 通道使用的投递账号。
+#[derive(Debug, Clone, Deserialize)]
+struct ChannelDestinationIn {
+    provider: String,
+    delivery_account_id: i64,
+}
+
+/// 通道目标。
+#[derive(Debug, Clone, Deserialize)]
+struct ChannelTargetIn {
+    provider: String,
+    target_kind: String,
+    #[serde(default)]
+    recipient_id: Option<i64>,
+    #[serde(default)]
+    group_openid: Option<String>,
+    #[serde(default)]
+    qq_group_openid: Option<String>,
 }
 
 /// 启停插件。
@@ -502,13 +551,321 @@ async fn owned_channel(
     let Some(channel) = queries::channels::find_by_id(&state.pool, channel_id).await? else {
         return Err(AppError::not_found("通道不存在"));
     };
-    let Some(bot) = queries::bots::find_by_id(&state.pool, channel.bot_profile_id).await? else {
-        return Err(AppError::not_found("通道不存在"));
-    };
-    if bot.owner_user_id != actor.id && !users::is_super_admin(actor) {
+    if channel.owner_user_id != actor.id && !users::is_super_admin(actor) {
         return Err(AppError::not_found("通道不存在"));
     }
     Ok(channel)
+}
+
+/// 已校验的通道投递配置；持久化只使用这里解析后的值。
+struct ValidatedChannelConfiguration {
+    mode: ChannelMode,
+    primary_provider: Option<Provider>,
+    wechat_pending_ttl_seconds: i32,
+    destinations: Vec<(String, i64)>,
+    targets: Vec<ValidatedChannelTarget>,
+}
+
+struct ValidatedChannelTarget {
+    provider: String,
+    target_kind: String,
+    recipient_id: Option<i64>,
+    qq_group_openid: Option<String>,
+}
+
+async fn validate_channel_configuration_input(
+    state: &AppState,
+    owner_user_id: i64,
+    destinations: &[ChannelDestinationIn],
+    targets: &[ChannelTargetIn],
+    mode_raw: &str,
+    primary_raw: Option<&str>,
+    wechat_pending_ttl_seconds: i32,
+) -> Result<ValidatedChannelConfiguration, AppError> {
+    const MAX_PENDING_TTL: i32 = 30 * 24 * 60 * 60;
+    if !(0..=MAX_PENDING_TTL).contains(&wechat_pending_ttl_seconds) {
+        return Err(AppError::validation(format!(
+            "微信待补发窗口需在 0 到 {MAX_PENDING_TTL} 秒之间"
+        )));
+    }
+    let mode = mode_raw
+        .parse::<ChannelMode>()
+        .map_err(AppError::validation)?;
+    let expected_destinations = match mode {
+        ChannelMode::Single => 1,
+        ChannelMode::Failover | ChannelMode::Parallel => 2,
+    };
+    if destinations.len() != expected_destinations {
+        return Err(AppError::validation(format!(
+            "{mode} 模式需要 {expected_destinations} 个投递账号"
+        )));
+    }
+    if targets.is_empty() {
+        return Err(AppError::validation("通道至少需要一个投递目标"));
+    }
+    if targets.len() > MAX_DEFAULT_TARGETS {
+        return Err(AppError::validation(format!(
+            "单条通道最多配置 {MAX_DEFAULT_TARGETS} 个目标"
+        )));
+    }
+
+    let primary_provider = match mode {
+        ChannelMode::Failover => Some(match primary_raw.unwrap_or(ACCOUNT_PROVIDER_QQ) {
+            "qq" => Provider::Qq,
+            "wechat" | ACCOUNT_PROVIDER_WECHAT_ILINK => Provider::WechatIlink,
+            other => {
+                return Err(AppError::validation(format!(
+                    "主 provider 仅支持 qq 或 wechat：{other}"
+                )));
+            }
+        }),
+        _ => None,
+    };
+    let mut accounts = Vec::with_capacity(destinations.len());
+    let mut account_ids = HashMap::new();
+    let mut resolved_destinations = Vec::with_capacity(destinations.len());
+    for destination in destinations {
+        let provider = destination
+            .provider
+            .parse::<Provider>()
+            .map_err(AppError::validation)?;
+        if account_ids.contains_key(&provider) {
+            return Err(AppError::validation("同一 provider 只能配置一个投递账号"));
+        }
+        let Some(account) =
+            queries::delivery_accounts::find_by_id(&state.pool, destination.delivery_account_id)
+                .await?
+        else {
+            return Err(AppError::not_found("投递账号不存在"));
+        };
+        if account.owner_user_id != owner_user_id {
+            return Err(AppError::not_found("投递账号不属于通道所有者"));
+        }
+        if !account.enabled {
+            return Err(AppError::validation(format!(
+                "投递账号 {} 已停用",
+                account.name
+            )));
+        }
+        if account.provider != provider.as_str() {
+            return Err(AppError::validation("投递账号类型与 destination 不一致"));
+        }
+        let public_identity = match provider {
+            Provider::Qq => {
+                queries::qq_accounts::find_by_delivery_account_id(&state.pool, account.id)
+                    .await?
+                    .map(|qq| qq.qq_appid)
+            }
+            Provider::WechatIlink => {
+                match queries::wechat_ilink_accounts::find_by_delivery_account_id(
+                    &state.pool,
+                    account.id,
+                )
+                .await?
+                {
+                    Some(wechat) if wechat.login_state == "active" => Some(wechat.ilink_bot_id),
+                    Some(_) => {
+                        return Err(AppError::validation(format!(
+                            "微信账号 {} 尚未完成扫码登录",
+                            account.name
+                        )));
+                    }
+                    None => {
+                        return Err(AppError::validation(format!(
+                            "微信账号 {} 尚未完成扫码登录",
+                            account.name
+                        )));
+                    }
+                }
+            }
+        }
+        .filter(|identity| !identity.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::validation(format!("投递账号 {} 缺少 provider 身份", account.name))
+        })?;
+        account_ids.insert(provider, account.id);
+        resolved_destinations.push((provider.as_str().to_string(), account.id));
+        accounts.push(AccountSnapshot {
+            id: account.id,
+            owner_user_id: account.owner_user_id,
+            provider,
+            public_identity,
+            enabled: account.enabled,
+        });
+    }
+
+    let mut recipient_map: HashMap<i64, RecipientSnapshot> = HashMap::new();
+    let mut target_snapshots = Vec::with_capacity(targets.len());
+    let mut resolved_targets = Vec::with_capacity(targets.len());
+    for (index, target) in targets.iter().enumerate() {
+        let provider = target
+            .provider
+            .parse::<TargetProvider>()
+            .map_err(AppError::validation)?;
+        let kind = match target.target_kind.as_str() {
+            "recipient" => TargetKind::Recipient,
+            "qq_group" => TargetKind::QqGroup,
+            _ => return Err(AppError::validation("目标类型仅支持 recipient 或 qq_group")),
+        };
+        let (recipient_id, group_openid) = match kind {
+            TargetKind::Recipient => {
+                let recipient_id = target
+                    .recipient_id
+                    .ok_or_else(|| AppError::validation("接收人目标缺少 recipient_id"))?;
+                let Some(recipient) =
+                    queries::recipients::find_by_id(&state.pool, recipient_id).await?
+                else {
+                    return Err(AppError::not_found("接收人不存在"));
+                };
+                if recipient.owner_user_id != owner_user_id {
+                    return Err(AppError::not_found("接收人不属于通道所有者"));
+                }
+                if !recipient.enabled {
+                    return Err(AppError::validation(format!(
+                        "接收人 {} 已停用",
+                        recipient.name
+                    )));
+                }
+                recipient_map
+                    .entry(recipient.id)
+                    .or_insert(RecipientSnapshot {
+                        id: recipient.id,
+                        owner_user_id: recipient.owner_user_id,
+                        enabled: recipient.enabled,
+                    });
+                (Some(recipient.id), None)
+            }
+            TargetKind::QqGroup => {
+                let group = target
+                    .group_openid
+                    .as_deref()
+                    .or(target.qq_group_openid.as_deref())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| AppError::validation("QQ 群目标缺少 group_openid"))?;
+                if !crate::services::qq::is_valid_target(group) {
+                    return Err(AppError::validation(
+                        "QQ 群 group_openid 只能包含字母、数字、下划线与连字符，且不超过 128 字符",
+                    ));
+                }
+                (None, Some(group.to_string()))
+            }
+        };
+        target_snapshots.push(ChannelTargetSnapshot {
+            // 保存前的临时 ID 只用于领域校验；真正主键由插入后生成。
+            id: index as i64 + 1,
+            kind,
+            provider,
+            recipient_id,
+            qq_group_id: group_openid.clone(),
+        });
+        resolved_targets.push(ValidatedChannelTarget {
+            provider: provider.as_str().to_string(),
+            target_kind: kind.as_str().to_string(),
+            recipient_id,
+            qq_group_openid: group_openid,
+        });
+    }
+
+    let mut bindings = Vec::new();
+    for recipient in recipient_map.values() {
+        for account in &accounts {
+            if let Some(binding) = queries::recipient_bindings::find_for_recipient_account_provider(
+                &state.pool,
+                recipient.id,
+                account.id,
+                account.provider.as_str(),
+            )
+            .await?
+            {
+                bindings.push(BindingSnapshot {
+                    id: binding.id,
+                    recipient_id: binding.recipient_id,
+                    delivery_account_id: binding.delivery_account_id,
+                    provider: account.provider,
+                    platform_identity_hash: binding.platform_user_hash,
+                    enabled: true,
+                });
+            }
+        }
+    }
+
+    let snapshot = ChannelSnapshot {
+        channel_id: 0,
+        owner_user_id,
+        mode,
+        primary_provider,
+        accounts,
+        recipients: recipient_map.into_values().collect(),
+        targets: target_snapshots,
+        bindings,
+    };
+    validate_channel_configuration(&snapshot).map_err(plan_error)?;
+    Ok(ValidatedChannelConfiguration {
+        mode,
+        primary_provider,
+        wechat_pending_ttl_seconds,
+        destinations: resolved_destinations,
+        targets: resolved_targets,
+    })
+}
+
+async fn insert_channel_configuration(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    channel_id: i64,
+    configuration: &ValidatedChannelConfiguration,
+    now: NaiveDateTime,
+) -> Result<(), AppError> {
+    for (provider, account_id) in &configuration.destinations {
+        queries::channel_destinations::insert(
+            &mut **tx,
+            &queries::channel_destinations::NewChannelDestination {
+                channel_id,
+                provider,
+                delivery_account_id: *account_id,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await?;
+    }
+    for target in &configuration.targets {
+        queries::channel_targets::insert(
+            &mut **tx,
+            &queries::channel_targets::NewChannelTarget {
+                channel_id,
+                provider: &target.provider,
+                target_kind: &target.target_kind,
+                recipient_id: target.recipient_id,
+                qq_group_openid: target.qq_group_openid.as_deref(),
+                created_at: now,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn channel_target_input(target: ChannelTarget) -> ChannelTargetIn {
+    ChannelTargetIn {
+        provider: target.provider,
+        target_kind: target.target_kind,
+        recipient_id: target.recipient_id,
+        group_openid: target.qq_group_openid.clone(),
+        qq_group_openid: target.qq_group_openid,
+    }
+}
+
+fn plan_error(error: PlanError) -> AppError {
+    AppError::validation(format!("通道配置无效：{error}"))
+}
+
+fn display_channel_provider(provider: &str) -> &str {
+    if provider == ACCOUNT_PROVIDER_WECHAT_ILINK {
+        "wechat"
+    } else {
+        provider
+    }
 }
 
 /// 写入审计记录（同事务）。
@@ -1092,11 +1449,37 @@ struct ChannelView {
     owner_name: String,
     hook_type: String,
     push_source: String,
-    bot_profile_id: i64,
+    bot_profile_id: Option<i64>,
     webhook_url: String,
     has_secret: bool,
     auth_mode: String,
     plugin_available: bool,
+    enabled: bool,
+    mode: String,
+    primary_provider: Option<String>,
+    wechat_pending_ttl_seconds: i32,
+    destinations: Vec<ChannelDestinationView>,
+    targets: Vec<ChannelTargetView>,
+}
+
+/// 通道 destination 展示项。
+#[derive(Debug, Serialize)]
+struct ChannelDestinationView {
+    provider: String,
+    delivery_account_id: i64,
+    delivery_account_name: Option<String>,
+}
+
+/// 通道目标展示项。
+#[derive(Debug, Serialize)]
+struct ChannelTargetView {
+    id: i64,
+    provider: String,
+    target_kind: String,
+    recipient_id: Option<i64>,
+    recipient_name: Option<String>,
+    group_openid: Option<String>,
+    qq_group_openid: Option<String>,
     enabled: bool,
 }
 
@@ -1125,22 +1508,9 @@ async fn list_channels(
     } else {
         Some(actor.id)
     };
-    let rows = queries::channels::list_with_bot(&state.pool, owner).await?;
-
-    let mut owners: HashMap<i64, (String, String)> = HashMap::new();
+    let rows = queries::channels::list_with_owner(&state.pool, owner).await?;
     let mut items = Vec::with_capacity(rows.len());
-    for (channel, bot) in rows {
-        let (owner_email, owner_name) = match owners.get(&bot.owner_user_id) {
-            Some((email, name)) => (email.clone(), name.clone()),
-            None => {
-                let (email, name) = queries::users::find_by_id(&state.pool, bot.owner_user_id)
-                    .await?
-                    .map(|user| (user.email, user.name))
-                    .unwrap_or_default();
-                owners.insert(bot.owner_user_id, (email.clone(), name.clone()));
-                (email, name)
-            }
-        };
+    for (channel, owner_email, owner_name) in rows {
         let plugin_available = plugins::registry().get(&channel.hook_type).is_some();
         let webhook_url = match plugins::registry().get(&channel.hook_type) {
             Some(plugin) => plugin.webhook_url(&base, WEBHOOK_TOKEN_PLACEHOLDER),
@@ -1148,9 +1518,44 @@ async fn list_channels(
         };
         let has_secret = channel_has_secret(&channel);
         let auth_mode = channel_auth_mode(&channel).to_string();
+        let mut destinations = Vec::new();
+        for destination in
+            queries::channel_destinations::list_for_channel(&state.pool, channel.id).await?
+        {
+            let account_name = queries::delivery_accounts::find_by_id(
+                &state.pool,
+                destination.delivery_account_id,
+            )
+            .await?
+            .map(|account| account.name);
+            destinations.push(ChannelDestinationView {
+                provider: destination.provider,
+                delivery_account_id: destination.delivery_account_id,
+                delivery_account_name: account_name,
+            });
+        }
+        let mut targets = Vec::new();
+        for target in queries::channel_targets::list_for_channel(&state.pool, channel.id).await? {
+            let recipient_name = match target.recipient_id {
+                Some(id) => queries::recipients::find_by_id(&state.pool, id)
+                    .await?
+                    .map(|recipient| recipient.name),
+                None => None,
+            };
+            targets.push(ChannelTargetView {
+                id: target.id,
+                provider: target.provider,
+                target_kind: target.target_kind,
+                recipient_id: target.recipient_id,
+                recipient_name,
+                group_openid: target.qq_group_openid.clone(),
+                qq_group_openid: target.qq_group_openid,
+                enabled: true,
+            });
+        }
         items.push(ChannelView {
             id: channel.id,
-            owner_user_id: bot.owner_user_id,
+            owner_user_id: channel.owner_user_id,
             owner_email,
             owner_name,
             hook_type: channel.hook_type,
@@ -1162,6 +1567,13 @@ async fn list_channels(
             auth_mode,
             plugin_available,
             enabled: channel.enabled,
+            mode: channel.mode,
+            primary_provider: channel
+                .primary_provider
+                .map(|provider| display_channel_provider(&provider).to_string()),
+            wechat_pending_ttl_seconds: channel.wechat_pending_ttl_seconds,
+            destinations,
+            targets,
         });
     }
     Ok(HttpResponse::Ok().json(items))
@@ -1186,7 +1598,50 @@ async fn create_channel(
     if push_source.chars().count() > 64 {
         return Err(AppError::bad_request("推送来源最长为 64 个字符"));
     }
-    owned_bot(&state, &actor, data.bot_profile_id).await?;
+    if let Some(bot_profile_id) = data.bot_profile_id {
+        owned_bot(&state, &actor, bot_profile_id).await?;
+    }
+
+    let has_configuration = data.mode.is_some()
+        || data.primary_provider.is_some()
+        || data.wechat_pending_ttl_seconds.is_some()
+        || data.destinations.is_some()
+        || data.targets.is_some();
+    let (mode, primary_provider, wechat_pending_ttl_seconds, validated) = if has_configuration {
+        let destinations = data
+            .destinations
+            .as_deref()
+            .ok_or_else(|| AppError::validation("通道必须配置投递账号"))?;
+        let targets = data
+            .targets
+            .as_deref()
+            .ok_or_else(|| AppError::validation("通道必须配置投递目标"))?;
+        let validated = validate_channel_configuration_input(
+            &state,
+            actor.id,
+            destinations,
+            targets,
+            data.mode.as_deref().unwrap_or("single"),
+            data.primary_provider.as_deref(),
+            data.wechat_pending_ttl_seconds.unwrap_or(3600),
+        )
+        .await?;
+        (
+            validated.mode.as_str().to_string(),
+            validated
+                .primary_provider
+                .map(Provider::as_str)
+                .map(str::to_string),
+            validated.wechat_pending_ttl_seconds,
+            Some(validated),
+        )
+    } else {
+        if data.bot_profile_id.is_none() {
+            return Err(AppError::validation("通道必须配置投递账号和目标"));
+        }
+        // 升级窗口内的旧请求：保留 legacy 机器人关联，由回填任务补齐新配置。
+        ("single".to_string(), None, 3600, None)
+    };
 
     let requested_auth_mode = match data.auth_mode.as_deref() {
         Some(value) => plugins::ChannelAuthMode::parse(value)
@@ -1222,6 +1677,7 @@ async fn create_channel(
     let channel_id = queries::channels::insert(
         &mut *tx,
         &NewChannel {
+            owner_user_id: actor.id,
             bot_profile_id: data.bot_profile_id,
             hook_type: &data.hook_type,
             push_source,
@@ -1229,10 +1685,16 @@ async fn create_channel(
             webhook_token_hash: &hash_token(&token),
             enabled: data.enabled,
             extra: extra.as_ref(),
+            mode: &mode,
+            primary_provider: primary_provider.as_deref(),
+            wechat_pending_ttl_seconds,
             created_at: now,
         },
     )
     .await?;
+    if let Some(validated) = validated.as_ref() {
+        insert_channel_configuration(&mut tx, channel_id, validated, now).await?;
+    }
     audit_tx(
         &mut tx,
         &actor,
@@ -1274,11 +1736,76 @@ async fn patch_channel(
         bot_profile_id = Some(bot.id);
     }
     let enabled = data.enabled;
+    let config_touched = data.mode.is_some()
+        || data.primary_provider.is_some()
+        || data.wechat_pending_ttl_seconds.is_some()
+        || data.destinations.is_some()
+        || data.targets.is_some();
+    let mut validated = None;
+    let mut mode = channel.mode.clone();
+    let mut primary_provider = channel.primary_provider.clone();
+    let mut pending_ttl = channel.wechat_pending_ttl_seconds;
+    if config_touched {
+        mode = data.mode.clone().unwrap_or_else(|| channel.mode.clone());
+        primary_provider = if mode == "failover" {
+            data.primary_provider
+                .clone()
+                .or_else(|| {
+                    (data.mode.is_none())
+                        .then(|| channel.primary_provider.clone())
+                        .flatten()
+                })
+                .or_else(|| Some("qq".to_string()))
+        } else {
+            data.primary_provider.clone()
+        };
+        pending_ttl = data
+            .wechat_pending_ttl_seconds
+            .unwrap_or(channel.wechat_pending_ttl_seconds);
+        let destinations = match data.destinations.clone() {
+            Some(destinations) => destinations,
+            None => queries::channel_destinations::list_for_channel(&state.pool, channel.id)
+                .await?
+                .into_iter()
+                .map(|destination| ChannelDestinationIn {
+                    provider: destination.provider,
+                    delivery_account_id: destination.delivery_account_id,
+                })
+                .collect(),
+        };
+        let targets = match data.targets.clone() {
+            Some(targets) => targets,
+            None => queries::channel_targets::list_for_channel(&state.pool, channel.id)
+                .await?
+                .into_iter()
+                .map(channel_target_input)
+                .collect(),
+        };
+        validated = Some(
+            validate_channel_configuration_input(
+                &state,
+                channel.owner_user_id,
+                &destinations,
+                &targets,
+                &mode,
+                primary_provider.as_deref(),
+                pending_ttl,
+            )
+            .await?,
+        );
+        let checked = validated.as_ref().expect("刚写入的配置");
+        mode = checked.mode.as_str().to_string();
+        primary_provider = checked
+            .primary_provider
+            .map(Provider::as_str)
+            .map(str::to_string);
+        pending_ttl = checked.wechat_pending_ttl_seconds;
+    }
 
     let ip = state.client_ip(&req);
     let mut tx = state.pool.begin().await?;
     let mut fields: Vec<&'static str> = Vec::new();
-    if bot_profile_id.is_some() || enabled.is_some() {
+    if bot_profile_id.is_some() || enabled.is_some() || config_touched {
         let mut update = QueryBuilder::<MySql>::new("UPDATE channels SET ");
         let mut separator = "";
         if let Some(value) = bot_profile_id {
@@ -1291,10 +1818,30 @@ async fn patch_channel(
         }
         if let Some(value) = enabled {
             update.push(separator).push("enabled = ").push_bind(value);
+            separator = ", ";
             fields.push("enabled");
+        }
+        if config_touched {
+            update
+                .push(separator)
+                .push("mode = ")
+                .push_bind(&mode)
+                .push(", primary_provider = ")
+                .push_bind(&primary_provider)
+                .push(", wechat_pending_ttl_seconds = ")
+                .push_bind(pending_ttl);
+            fields.extend(["mode", "primary_provider", "wechat_pending_ttl_seconds"]);
+            fields.push("destinations");
+            fields.push("targets");
         }
         update.push(" WHERE id = ").push_bind(channel.id);
         update.build().execute(&mut *tx).await?;
+    }
+    if let Some(validated) = validated.as_ref() {
+        queries::channel_destinations::delete_for_channel(&mut *tx, channel.id).await?;
+        queries::channel_targets::delete_for_channel(&mut *tx, channel.id).await?;
+        insert_channel_configuration(&mut tx, channel.id, validated, Utc::now().naive_utc())
+            .await?;
     }
     audit_tx(
         &mut tx,
@@ -1811,6 +2358,10 @@ struct PushLogView {
     id: i64,
     owner_user_id: i64,
     owner_email: Option<String>,
+    delivery_id: Option<i64>,
+    delivery_leg_id: Option<i64>,
+    delivery_leg_target_id: Option<i64>,
+    delivery_account_id: Option<i64>,
     hook_type: String,
     push_source: String,
     source_msgtype: String,
@@ -1832,6 +2383,10 @@ impl PushLogView {
             id: row.id,
             owner_user_id: row.owner_user_id,
             owner_email,
+            delivery_id: row.delivery_id,
+            delivery_leg_id: row.delivery_leg_id,
+            delivery_leg_target_id: row.delivery_leg_target_id,
+            delivery_account_id: row.delivery_account_id,
             hook_type: row.hook_type.clone(),
             push_source: row.push_source.clone(),
             source_msgtype: row.source_msgtype.clone(),
@@ -2811,6 +3366,39 @@ struct StatsFailure {
     created_at: String,
 }
 
+/// 今日业务 delivery 统计。
+#[derive(Debug, Serialize)]
+struct StatsBusiness {
+    total: i64,
+    today_total: i64,
+    delivered: i64,
+    success: i64,
+    partial: i64,
+    failed: i64,
+    waiting_token: i64,
+    expired: i64,
+    cancelled: i64,
+    success_rate: f64,
+}
+
+/// 今日 leg/target 运维统计。
+#[derive(Debug, Serialize)]
+struct StatsOperations {
+    legs_total: i64,
+    legs_succeeded: i64,
+    legs_failed: i64,
+    legs_skipped: i64,
+    targets_total: i64,
+    targets_delivered: i64,
+    targets_delivered_unconfirmed: i64,
+    targets_failed: i64,
+    targets_expired: i64,
+    fallback_count: i64,
+    fallback_rate: f64,
+    unconfirmed_count: i64,
+    unconfirmed_rate: f64,
+}
+
 /// 概览统计；字段与 `web/lib/types.ts` 的 `Stats` 对齐。
 #[derive(Debug, Serialize)]
 struct StatsView {
@@ -2820,6 +3408,8 @@ struct StatsView {
     by_source: Vec<StatsSource>,
     trend: Vec<StatsTrendPoint>,
     recent_failures: Vec<StatsFailure>,
+    business: StatsBusiness,
+    operations: StatsOperations,
 }
 
 /// `GET /api/stats`
@@ -2844,6 +3434,18 @@ async fn get_stats(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpRe
     let by_source =
         queries::push_logs::push_source_counts_between(&state.pool, owner_user_id, start, end)
             .await?;
+    let delivery_counts =
+        queries::deliveries::status_counts_between(&state.pool, owner_user_id, start, end).await?;
+    let leg_counts =
+        queries::delivery_legs::status_counts_between(&state.pool, owner_user_id, start, end)
+            .await?;
+    let target_counts = queries::delivery_leg_targets::status_counts_between(
+        &state.pool,
+        owner_user_id,
+        start,
+        end,
+    )
+    .await?;
 
     let mut trend = Vec::with_capacity(7);
     for offset in (0..7).rev() {
@@ -2880,6 +3482,29 @@ async fn get_stats(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpRe
             created_at: isoformat(row.created_at),
         })
         .collect();
+    let business_denominator = delivery_counts.delivered
+        + delivery_counts.partial
+        + delivery_counts.failed
+        + delivery_counts.expired;
+    let business_rate = if business_denominator > 0 {
+        (delivery_counts.delivered as f64 / business_denominator as f64 * 10_000.0).round()
+            / 10_000.0
+    } else {
+        0.0
+    };
+    let fallback_rate = if leg_counts.total > 0 {
+        (leg_counts.fallback as f64 / leg_counts.total as f64 * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+    let delivered_with_unconfirmed = target_counts.delivered + target_counts.delivered_unconfirmed;
+    let unconfirmed_rate = if delivered_with_unconfirmed > 0 {
+        (target_counts.delivered_unconfirmed as f64 / delivered_with_unconfirmed as f64 * 10_000.0)
+            .round()
+            / 10_000.0
+    } else {
+        0.0
+    };
 
     Ok(HttpResponse::Ok().json(StatsView {
         scope: if super_admin { "all" } else { "mine" },
@@ -2891,6 +3516,33 @@ async fn get_stats(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpRe
         by_source: sources,
         trend,
         recent_failures: failures,
+        business: StatsBusiness {
+            total: delivery_counts.total,
+            today_total: delivery_counts.total,
+            delivered: delivery_counts.delivered,
+            success: delivery_counts.delivered,
+            partial: delivery_counts.partial,
+            failed: delivery_counts.failed,
+            waiting_token: delivery_counts.waiting_token,
+            expired: delivery_counts.expired,
+            cancelled: delivery_counts.cancelled,
+            success_rate: business_rate,
+        },
+        operations: StatsOperations {
+            legs_total: leg_counts.total,
+            legs_succeeded: leg_counts.succeeded,
+            legs_failed: leg_counts.failed,
+            legs_skipped: leg_counts.skipped,
+            targets_total: target_counts.total,
+            targets_delivered: target_counts.delivered,
+            targets_delivered_unconfirmed: target_counts.delivered_unconfirmed,
+            targets_failed: target_counts.failed,
+            targets_expired: target_counts.expired,
+            fallback_count: leg_counts.fallback,
+            fallback_rate,
+            unconfirmed_count: target_counts.delivered_unconfirmed,
+            unconfirmed_rate,
+        },
     }))
 }
 
@@ -3076,6 +3728,10 @@ mod tests {
             owner_user_id: 3,
             channel_id: None,
             bot_profile_id: None,
+            delivery_id: None,
+            delivery_leg_id: None,
+            delivery_leg_target_id: None,
+            delivery_account_id: None,
             hook_type: "dingtalk".to_string(),
             push_source: "订单".to_string(),
             source_msgtype: "text".to_string(),
@@ -3133,12 +3789,17 @@ mod tests {
             owner_name: "owner".to_string(),
             hook_type: "feishu".to_string(),
             push_source: "监控".to_string(),
-            bot_profile_id: 1,
+            bot_profile_id: Some(1),
             webhook_url: "/webhook/feishu".to_string(),
             has_secret: false,
             auth_mode: "token".to_string(),
             plugin_available: true,
             enabled: true,
+            mode: "single".to_string(),
+            primary_provider: None,
+            wechat_pending_ttl_seconds: 3600,
+            destinations: Vec::new(),
+            targets: Vec::new(),
         };
         assert_fields(
             &serde_json::to_value(&channel).unwrap(),
@@ -3155,6 +3816,11 @@ mod tests {
                 "auth_mode",
                 "plugin_available",
                 "enabled",
+                "mode",
+                "primary_provider",
+                "wechat_pending_ttl_seconds",
+                "destinations",
+                "targets",
             ],
         );
 
@@ -3180,6 +3846,10 @@ mod tests {
                 "id",
                 "owner_user_id",
                 "owner_email",
+                "delivery_id",
+                "delivery_leg_id",
+                "delivery_leg_target_id",
+                "delivery_account_id",
                 "hook_type",
                 "push_source",
                 "source_msgtype",
@@ -3231,6 +3901,33 @@ mod tests {
                 error_message: None,
                 created_at: "2026-12-02T00:00:00".to_string(),
             }],
+            business: StatsBusiness {
+                total: 0,
+                today_total: 0,
+                delivered: 0,
+                success: 0,
+                partial: 0,
+                failed: 0,
+                waiting_token: 0,
+                expired: 0,
+                cancelled: 0,
+                success_rate: 0.0,
+            },
+            operations: StatsOperations {
+                legs_total: 0,
+                legs_succeeded: 0,
+                legs_failed: 0,
+                legs_skipped: 0,
+                targets_total: 0,
+                targets_delivered: 0,
+                targets_delivered_unconfirmed: 0,
+                targets_failed: 0,
+                targets_expired: 0,
+                fallback_count: 0,
+                fallback_rate: 0.0,
+                unconfirmed_count: 0,
+                unconfirmed_rate: 0.0,
+            },
         };
         let value = serde_json::to_value(&stats).unwrap();
         assert_fields(
@@ -3242,6 +3939,8 @@ mod tests {
                 "by_source",
                 "trend",
                 "recent_failures",
+                "business",
+                "operations",
             ],
         );
         assert_fields(&value["today"], &["total", "success"]);
@@ -3257,6 +3956,39 @@ mod tests {
                 "error_code",
                 "error_message",
                 "created_at",
+            ],
+        );
+        assert_fields(
+            &value["business"],
+            &[
+                "total",
+                "today_total",
+                "delivered",
+                "success",
+                "partial",
+                "failed",
+                "waiting_token",
+                "expired",
+                "cancelled",
+                "success_rate",
+            ],
+        );
+        assert_fields(
+            &value["operations"],
+            &[
+                "legs_total",
+                "legs_succeeded",
+                "legs_failed",
+                "legs_skipped",
+                "targets_total",
+                "targets_delivered",
+                "targets_delivered_unconfirmed",
+                "targets_failed",
+                "targets_expired",
+                "fallback_count",
+                "fallback_rate",
+                "unconfirmed_count",
+                "unconfirmed_rate",
             ],
         );
     }

@@ -3,9 +3,11 @@
 //! 这里只处理 provider、通道模式、目标快照和 delivery/leg/target 状态，
 //! 不读写数据库，便于 API、worker 与单元测试共用同一套约束。
 
+pub mod binding;
 pub mod dispatch;
 pub mod domain;
 pub mod execution;
+pub mod ingest;
 pub mod job;
 pub mod provider;
 pub mod queue_ops;
@@ -24,6 +26,9 @@ pub use domain::{
     retry_request_id, select_fallback_targets, summarize_delivery, validate_channel_configuration,
 };
 pub use execution::{LegExecutionReport, LegExecutionTarget, LegTargetResult, execute_leg_targets};
+pub use ingest::{
+    IngestDelivery, IngestError, IngestOutcome, ingest_delivery, load_channel_snapshot,
+};
 pub use job::{DeliveryLegJob, JobError, MAX_LEG_TARGETS, RenderedLegContent};
 pub use provider::{
     BINDING_CHANGED_ERROR_CODE, BINDING_MISSING_ERROR_CODE, ProviderFailure, ProviderFailureKind,

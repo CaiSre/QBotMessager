@@ -194,6 +194,17 @@ async fn receive(
             }
         }
     };
+    if payload.as_object().is_some_and(|object| {
+        ["openid", "group_openid", "wechat_user_id"]
+            .into_iter()
+            .any(|key| object.contains_key(key))
+    }) {
+        return Ok(plugin.respond(
+            StatusCode::BAD_REQUEST,
+            400,
+            "请求体不能包含 openid、group_openid 或 wechat_user_id，投递目标必须由通道配置决定",
+        ));
+    }
 
     // 投递 ID 由插件统一给出：GitHub 读请求头，钉钉/企业微信/飞书读消息体。
     // 同一份 ID 既用于防重放，也用于队列与同步降级的幂等。

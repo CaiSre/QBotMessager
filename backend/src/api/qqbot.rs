@@ -15,9 +15,10 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::crypto::decrypt_secret;
-use crate::db::models::BotProfile;
+use crate::db::models::{BotProfile, DeliveryAccount, QqAccount};
 use crate::db::queries;
 use crate::error::AppError;
+use crate::services::delivery::binding::{RecipientBindOutcome, consume_recipient_bind_code};
 use crate::services::qq::is_valid_target;
 use crate::services::qq_bind;
 use crate::state::AppState;
@@ -54,13 +55,15 @@ async fn handle_callback(
     }
 
     let profiles = queries::bots::find_by_appid(&state.pool, app_id).await?;
-    if profiles.is_empty() {
+    let accounts =
+        queries::qq_accounts::find_enabled_by_appid_with_owner(&state.pool, app_id).await?;
+    if profiles.is_empty() && accounts.is_empty() {
         return Err(AppError::not_found("未找到对应的机器人配置"));
     }
     let secret_key = state.config.app_secret_key.as_deref();
 
     if op == 13 {
-        return validation_response(&payload, &profiles, secret_key);
+        return validation_response(&payload, &profiles, &accounts, secret_key);
     }
 
     let signature = required_header(&req, "x-signature-ed25519")?;
@@ -69,6 +72,12 @@ async fn handle_callback(
         secret_of(profile, secret_key).is_some_and(|secret| {
             qq_bind::verify_event_signature(&secret, timestamp, &body, signature)
         })
+    }) || accounts.iter().any(|(qq, _)| {
+        decrypt_secret(&qq.qq_app_secret, secret_key)
+            .ok()
+            .is_some_and(|secret| {
+                qq_bind::verify_event_signature(&secret, timestamp, &body, signature)
+            })
     });
     if !verified {
         return Err(AppError::unauthorized("回调签名校验失败"));
@@ -89,7 +98,7 @@ async fn handle_callback(
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
             if let (Some(openid), Some(code)) = (openid, code) {
-                complete_binding(&state, app_id, code, openid).await;
+                complete_binding(&state, app_id, &accounts, code, openid).await;
             }
         }
         "C2C_MESSAGE_CREATE" => {
@@ -108,7 +117,7 @@ async fn handle_callback(
                 .and_then(Value::as_str)
                 .and_then(qq_bind::parse_bind_code);
             if let (Some(openid), Some(code)) = (openid, code) {
-                complete_binding(&state, app_id, &code, openid).await;
+                complete_binding(&state, app_id, &accounts, &code, openid).await;
             }
         }
         _ => {}
@@ -121,6 +130,7 @@ async fn handle_callback(
 fn validation_response(
     payload: &Value,
     profiles: &[BotProfile],
+    accounts: &[(QqAccount, DeliveryAccount)],
     secret_key: Option<&str>,
 ) -> Result<HttpResponse, AppError> {
     let data = payload
@@ -149,14 +159,61 @@ fn validation_response(
             })));
         }
     }
+    for (qq, _) in accounts {
+        if let Ok(secret) = decrypt_secret(&qq.qq_app_secret, secret_key)
+            && let Some(signature) = qq_bind::validation_signature(&secret, event_ts, plain_token)
+        {
+            return Ok(HttpResponse::Ok().json(json!({
+                "plain_token": plain_token,
+                "signature": signature,
+            })));
+        }
+    }
     Err(AppError::Internal(
         "机器人 AppSecret 无法解密，无法完成回调验证".to_string(),
     ))
 }
 
 /// 执行一次绑定；事件失败只记录日志，仍向平台 ACK。
-async fn complete_binding(state: &AppState, app_id: &str, code: &str, openid: &str) {
+async fn complete_binding(
+    state: &AppState,
+    app_id: &str,
+    accounts: &[(QqAccount, DeliveryAccount)],
+    code: &str,
+    openid: &str,
+) {
     let now = Utc::now().naive_utc();
+    for (_qq, account) in accounts {
+        match consume_recipient_bind_code(
+            &state.pool,
+            account.id,
+            "qq",
+            code,
+            openid,
+            state.config.app_secret_key.as_deref(),
+            now,
+        )
+        .await
+        {
+            Ok(RecipientBindOutcome::Bound { .. } | RecipientBindOutcome::AlreadyBound { .. }) => {
+                return;
+            }
+            Ok(RecipientBindOutcome::Conflict) => {
+                tracing::debug!(app_id, account_id = account.id, "平台身份已绑定其他接收人");
+                return;
+            }
+            Ok(RecipientBindOutcome::Unavailable) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    app_id,
+                    account_id = account.id,
+                    "接收人绑定写入失败"
+                );
+                return;
+            }
+        }
+    }
     match qq_bind::complete_binding(&state.pool, app_id, code, openid, now).await {
         Ok(qq_bind::BindOutcome::Bound { .. }) => {}
         Ok(qq_bind::BindOutcome::AlreadyBound { .. }) => {}

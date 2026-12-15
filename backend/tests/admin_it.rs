@@ -31,7 +31,10 @@ use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use hmac::{Hmac, Mac};
 use qbotmessager::auth::{passwords, sessions};
 use qbotmessager::config::Config;
-use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
+use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
+use qbotmessager::db::models::{
+    PushLogDeliveryLinksUpdate, ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED,
+};
 use qbotmessager::db::queries;
 use qbotmessager::plugins::custom;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
@@ -2001,6 +2004,131 @@ async fn logs_pagination_and_filters() {
     assert_eq!(other_scope["total"], json!(1));
 }
 
+/// 历史日志关联为空，新链路日志可写入 delivery/leg/target/account 关联。
+#[actix_web::test]
+async fn push_logs_delivery_links_are_backward_compatible() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (owner, owner_token) = make_user(&fixture, "loglinks").await;
+    let auth = cookies(&owner_token);
+    let now = Utc::now().naive_utc();
+
+    let legacy_id = insert_push_log(
+        &fixture,
+        owner.id,
+        "dingtalk",
+        "历史",
+        "success",
+        "旧日志",
+        &format!("{}-legacy", fixture.prefix),
+        now,
+    )
+    .await;
+    let legacy = send!(app, get_with(&format!("/api/logs/{legacy_id}"), &auth));
+    let legacy = assert_status!(legacy, StatusCode::OK).json();
+    assert_eq!(legacy["delivery_id"], Value::Null);
+    assert_eq!(legacy["delivery_leg_id"], Value::Null);
+    assert_eq!(legacy["delivery_leg_target_id"], Value::Null);
+    assert_eq!(legacy["delivery_account_id"], Value::Null);
+
+    let account_id = sqlx::query(
+        "INSERT INTO delivery_accounts \
+         (owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'qq', TRUE, ?, ?)",
+    )
+    .bind(owner.id)
+    .bind(format!("{}-account", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入投递账号失败")
+    .last_insert_id() as i64;
+    let delivery_id = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, channel_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_len, status, created_at, updated_at) \
+         VALUES (?, NULL, ?, 'single', 'dingtalk', '新链路', 'text', 3, 'delivered', ?, ?)",
+    )
+    .bind(owner.id)
+    .bind(format!("{}-delivery", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 delivery 失败")
+    .last_insert_id() as i64;
+    let leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          dispatch_state, created_at, updated_at) \
+         VALUES (?, ?, 'qq', ?, 'primary', 'succeeded', 'queued', ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(owner.id)
+    .bind(account_id)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 delivery leg 失败")
+    .last_insert_id() as i64;
+    let target_id = sqlx::query(
+        "INSERT INTO delivery_leg_targets \
+         (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+          created_at, updated_at) \
+         VALUES (?, ?, 'recipient', ?, '已脱敏', 'delivered', ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(format!("hash-{}", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 delivery target 失败")
+    .last_insert_id() as i64;
+
+    let request_id = format!("{}-linked", fixture.prefix);
+    let log_id = queries::push_logs::insert_with_delivery_links(
+        &fixture.pool,
+        &queries::push_logs::NewPushLog {
+            owner_user_id: owner.id,
+            channel_id: None,
+            bot_profile_id: None,
+            hook_type: "dingtalk",
+            push_source: "新链路",
+            source_msgtype: "text",
+            target: "user:masked",
+            qq_msg_type: Some(0),
+            content_preview: "新日志",
+            content_len: 3,
+            status: "success",
+            error_code: None,
+            error_message: None,
+            duration_ms: 1.0,
+            request_id: &request_id,
+            created_at: now,
+        },
+        &PushLogDeliveryLinksUpdate {
+            delivery_id: Some(delivery_id),
+            delivery_leg_id: Some(leg_id),
+            delivery_leg_target_id: Some(target_id),
+            delivery_account_id: Some(account_id),
+        },
+    )
+    .await
+    .expect("写入带关联的推送日志失败");
+
+    let detail = send!(app, get_with(&format!("/api/logs/{log_id}"), &auth));
+    let detail = assert_status!(detail, StatusCode::OK).json();
+    assert_eq!(detail["delivery_id"], json!(delivery_id));
+    assert_eq!(detail["delivery_leg_id"], json!(leg_id));
+    assert_eq!(detail["delivery_leg_target_id"], json!(target_id));
+    assert_eq!(detail["delivery_account_id"], json!(account_id));
+}
+
 // ------------------------------------------------------------------------- 用户
 
 #[actix_web::test]
@@ -3208,4 +3336,1196 @@ async fn admin_input_limits_reject_oversize_fields() {
         "{}",
         empty_name.detail()
     );
+}
+
+// --------------------------------------------------------------- 投递中心夹具
+
+async fn create_delivery_account_row(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    name: &str,
+    provider: &str,
+    enabled: bool,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    queries::delivery_accounts::insert(
+        &fixture.pool,
+        &queries::delivery_accounts::NewDeliveryAccount {
+            owner_user_id,
+            name,
+            provider,
+            enabled,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入投递账号失败")
+}
+
+async fn create_qq_account_row(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    name: &str,
+    appid: &str,
+    secret: &str,
+) -> i64 {
+    let account_id = create_delivery_account_row(fixture, owner_user_id, name, "qq", true).await;
+    let now = Utc::now().naive_utc();
+    queries::qq_accounts::insert(
+        &fixture.pool,
+        &queries::qq_accounts::NewQqAccount {
+            delivery_account_id: account_id,
+            qq_appid: appid,
+            qq_app_secret: &encrypt_secret(secret, Some(&fixture.fernet_key)),
+            qq_host: "https://api.bot.qq.com",
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入 QQ 账号失败");
+    account_id
+}
+
+async fn create_wechat_account_row(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    name: &str,
+    bot_id: &str,
+    login_state: &str,
+) -> i64 {
+    let account_id =
+        create_delivery_account_row(fixture, owner_user_id, name, "wechat_ilink", true).await;
+    let now = Utc::now().naive_utc();
+    queries::wechat_ilink_accounts::insert(
+        &fixture.pool,
+        &queries::wechat_ilink_accounts::NewWechatIlinkAccount {
+            delivery_account_id: account_id,
+            ilink_bot_id: bot_id,
+            ilink_user_id: Some(&encrypt_secret("wechat-user", Some(&fixture.fernet_key))),
+            bot_token: &encrypt_secret("wechat-token", Some(&fixture.fernet_key)),
+            base_url: "https://ilinkai.weixin.qq.com",
+            login_state,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入微信账号失败");
+    account_id
+}
+
+async fn create_recipient_row(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    name: &str,
+    enabled: bool,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    queries::recipients::insert(
+        &fixture.pool,
+        &queries::recipients::NewRecipient {
+            owner_user_id,
+            name,
+            enabled,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入接收人失败")
+}
+
+async fn create_binding_row(
+    fixture: &Fixture,
+    recipient_id: i64,
+    account_id: i64,
+    provider: &str,
+    identity: &str,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    queries::recipient_bindings::insert(
+        &fixture.pool,
+        &queries::recipient_bindings::NewRecipientBinding {
+            recipient_id,
+            delivery_account_id: account_id,
+            provider,
+            platform_user_id: &encrypt_secret(identity, Some(&fixture.fernet_key)),
+            platform_user_hash: &hash_token(identity),
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入接收人绑定失败")
+}
+
+async fn create_channel_row(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    mode: &str,
+    primary_provider: Option<&str>,
+    destinations: &[(&str, i64)],
+    targets: &[(&str, i64)],
+) -> (i64, String) {
+    let now = Utc::now().naive_utc();
+    let token = format!("{}-{}", fixture.prefix, uuid::Uuid::new_v4().simple());
+    let extra = json!({"auth_mode": "token"});
+    let channel_id = queries::channels::insert(
+        &fixture.pool,
+        &queries::channels::NewChannel {
+            owner_user_id,
+            bot_profile_id: None,
+            hook_type: "dingtalk",
+            push_source: "投递中心测试",
+            webhook_token_hash: &hash_token(&token),
+            enabled: true,
+            extra: Some(&extra),
+            mode,
+            primary_provider,
+            wechat_pending_ttl_seconds: 3600,
+            created_at: now,
+        },
+    )
+    .await
+    .expect("插入通道失败");
+    for (provider, account_id) in destinations {
+        queries::channel_destinations::insert(
+            &fixture.pool,
+            &queries::channel_destinations::NewChannelDestination {
+                channel_id,
+                provider,
+                delivery_account_id: *account_id,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .expect("插入通道 destination 失败");
+    }
+    for (provider, recipient_id) in targets {
+        queries::channel_targets::insert(
+            &fixture.pool,
+            &queries::channel_targets::NewChannelTarget {
+                channel_id,
+                provider,
+                target_kind: "recipient",
+                recipient_id: Some(*recipient_id),
+                qq_group_openid: None,
+                created_at: now,
+            },
+        )
+        .await
+        .expect("插入通道目标失败");
+    }
+    (channel_id, token)
+}
+
+async fn create_delivery_row(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    channel_id: Option<i64>,
+    status: &str,
+    total_targets: i32,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, channel_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_text, content_len, status, total_targets, created_at, updated_at) \
+         VALUES (?, ?, ?, 'single', 'dingtalk', '投递中心测试', 'text', '测试正文', 4, ?, ?, ?, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(channel_id)
+    .bind(format!(
+        "{}-{}",
+        fixture.prefix,
+        uuid::Uuid::new_v4().simple()
+    ))
+    .bind(status)
+    .bind(total_targets)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 delivery 失败")
+    .last_insert_id() as i64
+}
+
+async fn create_leg_row(
+    fixture: &Fixture,
+    delivery_id: i64,
+    owner_user_id: i64,
+    account_id: i64,
+    role: &str,
+    status: &str,
+    target_count: i32,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          target_count, pending_targets, created_at, updated_at) \
+         VALUES (?, ?, 'qq', ?, ?, ?, ?, 0, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(owner_user_id)
+    .bind(account_id)
+    .bind(role)
+    .bind(status)
+    .bind(target_count)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 delivery leg 失败")
+    .last_insert_id() as i64
+}
+
+async fn create_target_row(
+    fixture: &Fixture,
+    delivery_id: i64,
+    leg_id: i64,
+    status: &str,
+    hash_seed: &str,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO delivery_leg_targets \
+         (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+          created_at, updated_at) \
+         VALUES (?, ?, 'qq_group', ?, '测试群', ?, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(hash_token(hash_seed))
+    .bind(status)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 delivery target 失败")
+    .last_insert_id() as i64
+}
+
+#[actix_web::test]
+async fn delivery_routes_enforce_auth_owner_scope_and_response_shape() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user, token) = make_user(&fixture, "delivery-scope").await;
+    let (_other, other_token) = make_user(&fixture, "delivery-other").await;
+    let (_admin, admin_token) = make_admin(&fixture, "delivery-admin").await;
+    let auth = cookies(&token);
+    let other_auth = cookies(&other_token);
+
+    for uri in [
+        "/api/delivery-accounts",
+        "/api/recipients",
+        "/api/deliveries",
+        "/api/deliveries/999999",
+        "/api/wechat-login-sessions/999999",
+        "/api/admin/alerts",
+    ] {
+        let reply = send!(app, get_with(uri, &[]));
+        let reply = assert_status!(reply, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.detail(), "未登录", "{uri}");
+    }
+    let create_without_login = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": "未登录账号",
+                "provider": "qq",
+                "qq_appid": "unauthorized-app",
+                "qq_app_secret": "unauthorized-secret",
+            }),
+            &[]
+        )
+    );
+    assert_status!(create_without_login, StatusCode::UNAUTHORIZED);
+
+    let created = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": "范围测试账号",
+                "provider": "qq",
+                "qq_appid": format!("scope-{}", fixture.prefix),
+                "qq_app_secret": "scope-secret",
+                "qq_host": "https://api.bot.qq.com",
+            }),
+            &auth
+        )
+    );
+    let created = assert_status!(created, StatusCode::CREATED).json();
+    let account_id = created["id"].as_i64().expect("账号响应缺少 id");
+    assert_eq!(created["owner_user_id"], json!(user.id));
+    assert_eq!(created["owner_email"], json!(user.email));
+    assert_eq!(created["provider"], json!("qq"));
+    assert_eq!(created["status"], json!("active"));
+    assert_eq!(created["has_secret"], json!(true));
+    assert_eq!(created["qq_app_secret_masked"], json!("********"));
+    assert!(created.get("qq_app_secret").is_none());
+
+    let own_list = send!(app, get_with("/api/delivery-accounts", &auth));
+    let own_list = assert_status!(own_list, StatusCode::OK).json();
+    assert_eq!(own_list.as_array().unwrap().len(), 1);
+    assert_eq!(own_list[0]["id"], json!(account_id));
+    let other_list = send!(app, get_with("/api/delivery-accounts", &other_auth));
+    assert_eq!(assert_status!(other_list, StatusCode::OK).json(), json!([]));
+
+    let forbidden_patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/delivery-accounts/{account_id}"),
+            &json!({"name": "越权修改"}),
+            &other_auth
+        )
+    );
+    assert_status!(forbidden_patch, StatusCode::NOT_FOUND);
+    let forbidden_delete = send!(
+        app,
+        delete_with(&format!("/api/delivery-accounts/{account_id}"), &other_auth)
+    );
+    assert_status!(forbidden_delete, StatusCode::NOT_FOUND);
+
+    let recipient = send!(
+        app,
+        post_json_with("/api/recipients", &json!({"name": "范围接收人"}), &auth)
+    );
+    let recipient = assert_status!(recipient, StatusCode::CREATED).json();
+    assert_eq!(recipient["owner_user_id"], json!(user.id));
+    assert_eq!(recipient["bindings"], json!([]));
+    let recipient_id = recipient["id"].as_i64().expect("接收人响应缺少 id");
+    let recipient_patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/recipients/{recipient_id}"),
+            &json!({"enabled": false}),
+            &other_auth
+        )
+    );
+    assert_status!(recipient_patch, StatusCode::NOT_FOUND);
+
+    let wechat_account = create_wechat_account_row(
+        &fixture,
+        user.id,
+        "登录会话账号",
+        &format!("login-{}", fixture.prefix),
+        "inactive",
+    )
+    .await;
+    let now = Utc::now().naive_utc();
+    let session_id = queries::wechat_login_sessions::insert(
+        &fixture.pool,
+        &queries::wechat_login_sessions::NewWechatLoginSession {
+            owner_user_id: user.id,
+            delivery_account_id: wechat_account,
+            qrcode: "qr-test",
+            qrcode_url: Some("https://example.invalid/qr"),
+            status: "error",
+            base_url: "https://ilinkai.weixin.qq.com",
+            created_at: now,
+            updated_at: now,
+            expires_at: now + ChronoDuration::minutes(5),
+        },
+    )
+    .await
+    .expect("插入微信登录会话失败");
+    let login_view = send!(
+        app,
+        get_with(&format!("/api/wechat-login-sessions/{session_id}"), &auth)
+    );
+    let login_view = assert_status!(login_view, StatusCode::OK).json();
+    assert_eq!(login_view["id"], json!(session_id));
+    assert_eq!(login_view["delivery_account_id"], json!(wechat_account));
+    assert_eq!(login_view["status"], json!("error"));
+    assert_eq!(login_view["qrcode"], json!("qr-test"));
+    let other_login_view = send!(
+        app,
+        get_with(
+            &format!("/api/wechat-login-sessions/{session_id}"),
+            &other_auth
+        )
+    );
+    assert_status!(other_login_view, StatusCode::NOT_FOUND);
+
+    sqlx::query(
+        "INSERT INTO system_alerts \
+         (severity, alert_type, dedupe_key, status, title, body, first_seen_at, \
+          last_seen_at, created_at, updated_at) \
+         VALUES ('P1', 'delivery_test', ?, 'firing', '测试告警', '告警正文', ?, ?, ?, ?)",
+    )
+    .bind(format!("alert-{}", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入系统告警失败");
+
+    let forbidden_alerts = send!(app, get_with("/api/admin/alerts", &auth));
+    let forbidden_alerts = assert_status!(forbidden_alerts, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden_alerts.detail(), "仅超级管理员可操作");
+    let alerts = send!(app, get_with("/api/admin/alerts", &cookies(&admin_token)));
+    let alerts = assert_status!(alerts, StatusCode::OK).json();
+    let alert = alerts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|alert| alert["kind"] == json!("delivery_test"))
+        .expect("告警响应缺少测试告警");
+    assert_eq!(alert["level"], json!("P1"));
+    assert_eq!(alert["status"], json!("active"));
+    assert_eq!(alert["count"], json!(1));
+    assert!(alert.get("created_at").is_some());
+    assert!(alert.get("updated_at").is_some());
+    assert!(alert.get("recovered_at").is_some());
+
+    let missing = send!(app, get_with("/api/deliveries/999999", &auth));
+    assert_status!(missing, StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn delivery_accounts_crud_masking_and_reference_protection() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user, token) = make_user(&fixture, "account-crud").await;
+    let auth = cookies(&token);
+    let appid = format!("account-{}", fixture.prefix);
+    let secret = "account-secret".to_string();
+
+    let created = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": "主账号",
+                "provider": "qq",
+                "qq_appid": appid,
+                "qq_app_secret": secret,
+                "qq_host": "https://api.bot.qq.com",
+            }),
+            &auth
+        )
+    );
+    let created = assert_status!(created, StatusCode::CREATED);
+    let created_body = created.text();
+    assert!(!created_body.contains(&secret), "响应泄露了 AppSecret");
+    let created = created.json();
+    let account_id = created["id"].as_i64().expect("账号响应缺少 id");
+    assert_eq!(created["qq_appid"], json!(appid));
+    assert_eq!(created["qq_app_secret_masked"], json!("********"));
+    assert_eq!(created["has_secret"], json!(true));
+
+    let stored: String =
+        sqlx::query_scalar("SELECT qq_app_secret FROM qq_accounts WHERE delivery_account_id = ?")
+            .bind(account_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 AppSecret 失败");
+    assert!(stored.starts_with("enc1:"));
+    assert_ne!(stored, secret);
+    assert_eq!(
+        decrypt_secret(&stored, Some(&fixture.fernet_key)).unwrap(),
+        secret
+    );
+
+    let duplicate_name = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": "主账号",
+                "provider": "qq",
+                "qq_appid": format!("other-{}", fixture.prefix),
+                "qq_app_secret": "other-secret",
+                "qq_host": "https://api.bot.qq.com",
+            }),
+            &auth
+        )
+    );
+    let duplicate_name = assert_status!(duplicate_name, StatusCode::CONFLICT);
+    assert!(duplicate_name.detail().contains("名称"));
+
+    let duplicate_appid = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": "另一方账号",
+                "provider": "qq",
+                "qq_appid": appid,
+                "qq_app_secret": "other-secret",
+                "qq_host": "https://api.bot.qq.com",
+            }),
+            &auth
+        )
+    );
+    let duplicate_appid = assert_status!(duplicate_appid, StatusCode::CONFLICT);
+    assert!(duplicate_appid.detail().contains("AppID"));
+
+    let patched = send!(
+        app,
+        patch_json_with(
+            &format!("/api/delivery-accounts/{account_id}"),
+            &json!({
+                "name": "改名账号",
+                "qq_app_secret": "rotated-secret",
+            }),
+            &auth
+        )
+    );
+    let patched = assert_status!(patched, StatusCode::OK).json();
+    assert_eq!(patched["name"], json!("改名账号"));
+    assert_eq!(patched["qq_app_secret_masked"], json!("********"));
+    let rotated: String =
+        sqlx::query_scalar("SELECT qq_app_secret FROM qq_accounts WHERE delivery_account_id = ?")
+            .bind(account_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询轮换后的 AppSecret 失败");
+    assert_eq!(
+        decrypt_secret(&rotated, Some(&fixture.fernet_key)).unwrap(),
+        "rotated-secret"
+    );
+
+    let wechat = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({"name": "待登录微信", "provider": "wechat_ilink"}),
+            &auth
+        )
+    );
+    let wechat = assert_status!(wechat, StatusCode::CREATED).json();
+    assert_eq!(wechat["provider"], json!("wechat_ilink"));
+    assert_eq!(wechat["status"], json!("pending_login"));
+    assert_eq!(wechat["login_status"], json!("inactive"));
+    assert_eq!(wechat["has_secret"], json!(false));
+
+    let recipient = send!(
+        app,
+        post_json_with("/api/recipients", &json!({"name": "引用接收人"}), &auth)
+    );
+    let recipient_id = assert_status!(recipient, StatusCode::CREATED).json()["id"]
+        .as_i64()
+        .unwrap();
+    create_binding_row(
+        &fixture,
+        recipient_id,
+        account_id,
+        "qq",
+        &format!("openid-{}", fixture.prefix),
+    )
+    .await;
+    let (channel_id, _) = create_channel_row(
+        &fixture,
+        user.id,
+        "single",
+        None,
+        &[("qq", account_id)],
+        &[("qq", recipient_id)],
+    )
+    .await;
+
+    let referenced = send!(
+        app,
+        delete_with(&format!("/api/delivery-accounts/{account_id}"), &auth)
+    );
+    let referenced = assert_status!(referenced, StatusCode::CONFLICT);
+    assert!(
+        referenced.detail().contains("通道"),
+        "{}",
+        referenced.detail()
+    );
+
+    let deleted_channel = send!(
+        app,
+        delete_with(&format!("/api/channels/{channel_id}"), &auth)
+    );
+    assert_status!(deleted_channel, StatusCode::OK);
+    let deleted_binding = send!(
+        app,
+        delete_with(
+            &format!("/api/recipients/{recipient_id}/bindings/qq/{account_id}"),
+            &auth
+        )
+    );
+    assert_status!(deleted_binding, StatusCode::OK);
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/delivery-accounts/{account_id}"), &auth)
+    );
+    assert_status!(deleted, StatusCode::OK);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts WHERE id = ?")
+            .bind(account_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询账号删除结果失败");
+    assert_eq!(remaining, 0);
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
+         WHERE action = 'delivery_account.create' AND target_id = ?",
+    )
+    .bind(account_id.to_string())
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询账号审计失败");
+    assert!(audit_count >= 1);
+
+    let _ = user;
+}
+
+#[actix_web::test]
+async fn recipient_bindings_owner_scope_and_delete_protection() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user, token) = make_user(&fixture, "recipient-crud").await;
+    let (_other, other_token) = make_user(&fixture, "recipient-other").await;
+    let auth = cookies(&token);
+    let other_auth = cookies(&other_token);
+    let qq_account = create_qq_account_row(
+        &fixture,
+        user.id,
+        "接收人 QQ 账号",
+        &format!("recipient-qq-{}", fixture.prefix),
+        "recipient-qq-secret",
+    )
+    .await;
+    let wechat_account = create_wechat_account_row(
+        &fixture,
+        user.id,
+        "接收人微信账号",
+        &format!("recipient-wechat-{}", fixture.prefix),
+        "active",
+    )
+    .await;
+
+    let created = send!(
+        app,
+        post_json_with("/api/recipients", &json!({"name": "主接收人"}), &auth)
+    );
+    let created = assert_status!(created, StatusCode::CREATED).json();
+    let recipient_id = created["id"].as_i64().expect("接收人响应缺少 id");
+    assert_eq!(created["owner_email"], json!(user.email));
+    assert_eq!(created["bindings"], json!([]));
+
+    let duplicate = send!(
+        app,
+        post_json_with("/api/recipients", &json!({"name": "主接收人"}), &auth)
+    );
+    assert_status!(duplicate, StatusCode::CONFLICT);
+    let list = send!(app, get_with("/api/recipients", &auth));
+    let list = assert_status!(list, StatusCode::OK).json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(
+        assert_status!(
+            send!(app, get_with("/api/recipients", &other_auth)),
+            StatusCode::OK
+        )
+        .json(),
+        json!([])
+    );
+    let forbidden_patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/recipients/{recipient_id}"),
+            &json!({"enabled": false}),
+            &other_auth
+        )
+    );
+    assert_status!(forbidden_patch, StatusCode::NOT_FOUND);
+    let forbidden_delete = send!(
+        app,
+        delete_with(&format!("/api/recipients/{recipient_id}"), &other_auth)
+    );
+    assert_status!(forbidden_delete, StatusCode::NOT_FOUND);
+
+    let qq_identity = format!("qq-openid-{}", fixture.prefix);
+    let wechat_identity = format!("wx-openid-{}", fixture.prefix);
+    create_binding_row(&fixture, recipient_id, qq_account, "qq", &qq_identity).await;
+    let wechat_binding = create_binding_row(
+        &fixture,
+        recipient_id,
+        wechat_account,
+        "wechat_ilink",
+        &wechat_identity,
+    )
+    .await;
+    let now = Utc::now().naive_utc();
+    let context = encrypt_secret("context-token", Some(&fixture.fernet_key));
+    sqlx::query(
+        "UPDATE recipient_bindings SET context_token = ?, context_token_hash = ?, \
+         context_token_captured_at = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&context)
+    .bind(hash_token("context-token"))
+    .bind(now)
+    .bind(now)
+    .bind(wechat_binding)
+    .execute(&fixture.pool)
+    .await
+    .expect("写入微信上下文失败");
+
+    let detail = send!(app, get_with("/api/recipients", &auth));
+    let detail = assert_status!(detail, StatusCode::OK);
+    let detail_text = detail.text();
+    assert!(!detail_text.contains(&qq_identity), "响应泄露 QQ openid");
+    assert!(
+        !detail_text.contains(&wechat_identity),
+        "响应泄露微信 user_id"
+    );
+    assert!(
+        !detail_text.contains("context-token"),
+        "响应泄露 context_token"
+    );
+    let detail = detail.json();
+    let detail = detail
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == json!(recipient_id))
+        .expect("接收人列表缺少测试接收人");
+    assert_eq!(detail["bindings"].as_array().unwrap().len(), 2);
+    let wechat_view = detail["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["provider"] == json!("wechat"))
+        .expect("缺少微信绑定");
+    assert_eq!(wechat_view["token_state"], json!("active"));
+    assert_eq!(wechat_view["status"], json!("active"));
+    assert!(wechat_view["user_id_masked"].as_str().is_some());
+
+    let session = send!(
+        app,
+        post_json_with(
+            &format!("/api/recipients/{recipient_id}/bindings/wechat"),
+            &json!({"delivery_account_id": wechat_account}),
+            &auth
+        )
+    );
+    let duplicate_session = assert_status!(session, StatusCode::CONFLICT);
+    assert!(duplicate_session.detail().contains("已有绑定"));
+
+    let mismatch = send!(
+        app,
+        post_json_with(
+            &format!("/api/recipients/{recipient_id}/bindings/qq"),
+            &json!({"delivery_account_id": wechat_account}),
+            &auth
+        )
+    );
+    assert_status!(mismatch, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let second = send!(
+        app,
+        post_json_with("/api/recipients", &json!({"name": "待绑定接收人"}), &auth)
+    );
+    let second_id = assert_status!(second, StatusCode::CREATED).json()["id"]
+        .as_i64()
+        .unwrap();
+    let first_session = send!(
+        app,
+        post_json_with(
+            &format!("/api/recipients/{second_id}/bindings/wechat"),
+            &json!({"delivery_account_id": wechat_account}),
+            &auth
+        )
+    );
+    let first_session = assert_status!(first_session, StatusCode::CREATED).json();
+    let session_id = first_session["id"].as_i64().expect("绑定会话缺少 id");
+    let code = first_session["code"]
+        .as_str()
+        .expect("绑定会话缺少绑定码")
+        .to_string();
+    assert_eq!(code.chars().count(), 8);
+    assert_eq!(first_session["status"], json!("pending"));
+    assert!(first_session["url"].is_null());
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT code_hash FROM recipient_bind_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询绑定码哈希失败");
+    assert_eq!(stored_hash, hash_token(&code));
+    assert_ne!(stored_hash, code);
+
+    let session_view = send!(
+        app,
+        get_with(
+            &format!("/api/recipients/{second_id}/binding-sessions/{session_id}"),
+            &auth
+        )
+    );
+    let session_view = assert_status!(session_view, StatusCode::OK).json();
+    assert_eq!(session_view["status"], json!("pending"));
+    assert!(session_view["code"].is_null());
+    assert_eq!(session_view["recipient_id"], json!(second_id));
+    let other_session_view = send!(
+        app,
+        get_with(
+            &format!("/api/recipients/{second_id}/binding-sessions/{session_id}"),
+            &other_auth
+        )
+    );
+    assert_status!(other_session_view, StatusCode::NOT_FOUND);
+
+    for _ in 0..4 {
+        let created_session = send!(
+            app,
+            post_json_with(
+                &format!("/api/recipients/{second_id}/bindings/wechat"),
+                &json!({"delivery_account_id": wechat_account}),
+                &auth
+            )
+        );
+        assert_status!(created_session, StatusCode::CREATED);
+    }
+    let too_many = send!(
+        app,
+        post_json_with(
+            &format!("/api/recipients/{second_id}/bindings/wechat"),
+            &json!({"delivery_account_id": wechat_account}),
+            &auth
+        )
+    );
+    let too_many = assert_status!(too_many, StatusCode::CONFLICT);
+    assert!(too_many.detail().contains("上限"));
+
+    let unbound = send!(
+        app,
+        delete_with(
+            &format!("/api/recipients/{recipient_id}/bindings/wechat/{wechat_account}"),
+            &auth
+        )
+    );
+    assert_status!(unbound, StatusCode::OK);
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings \
+         WHERE recipient_id = ? AND delivery_account_id = ? AND provider = 'wechat_ilink'",
+    )
+    .bind(recipient_id)
+    .bind(wechat_account)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询解绑结果失败");
+    assert_eq!(binding_count, 0);
+
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/recipients/{recipient_id}"), &auth)
+    );
+    assert_status!(deleted, StatusCode::OK);
+
+    let (channel_id, _) = create_channel_row(
+        &fixture,
+        user.id,
+        "single",
+        None,
+        &[("wechat_ilink", wechat_account)],
+        &[("wechat", second_id)],
+    )
+    .await;
+    let referenced = send!(
+        app,
+        delete_with(&format!("/api/recipients/{second_id}"), &auth)
+    );
+    let referenced = assert_status!(referenced, StatusCode::CONFLICT);
+    assert!(referenced.detail().contains("通道目标"));
+    let deleted_channel = send!(
+        app,
+        delete_with(&format!("/api/channels/{channel_id}"), &auth)
+    );
+    assert_status!(deleted_channel, StatusCode::OK);
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/recipients/{second_id}"), &auth)
+    );
+    assert_status!(deleted, StatusCode::OK);
+}
+
+#[actix_web::test]
+async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user, token) = make_user(&fixture, "channel-modes").await;
+    let (other, other_token) = make_user(&fixture, "channel-modes-other").await;
+    let auth = cookies(&token);
+    let other_auth = cookies(&other_token);
+    let qq_account = create_qq_account_row(
+        &fixture,
+        user.id,
+        "模式 QQ 账号",
+        &format!("mode-qq-{}", fixture.prefix),
+        "mode-qq-secret",
+    )
+    .await;
+    let wechat_account = create_wechat_account_row(
+        &fixture,
+        user.id,
+        "模式微信账号",
+        &format!("mode-wechat-{}", fixture.prefix),
+        "active",
+    )
+    .await;
+    let dual = create_recipient_row(&fixture, user.id, "双边接收人", true).await;
+    create_binding_row(
+        &fixture,
+        dual,
+        qq_account,
+        "qq",
+        &format!("dual-qq-{}", fixture.prefix),
+    )
+    .await;
+    create_binding_row(
+        &fixture,
+        dual,
+        wechat_account,
+        "wechat_ilink",
+        &format!("dual-wechat-{}", fixture.prefix),
+    )
+    .await;
+    let qq_only = create_recipient_row(&fixture, user.id, "单边接收人", true).await;
+    create_binding_row(
+        &fixture,
+        qq_only,
+        qq_account,
+        "qq",
+        &format!("single-qq-{}", fixture.prefix),
+    )
+    .await;
+    let other_account = create_qq_account_row(
+        &fixture,
+        other.id,
+        "他人 QQ 账号",
+        &format!("mode-other-qq-{}", fixture.prefix),
+        "other-qq-secret",
+    )
+    .await;
+
+    let single = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": "dingtalk",
+                "mode": "single",
+                "destinations": [{"provider": "qq", "delivery_account_id": qq_account}],
+                "targets": [{
+                    "provider": "qq",
+                    "target_kind": "recipient",
+                    "recipient_id": qq_only,
+                }],
+            }),
+            &auth
+        )
+    );
+    let single = assert_status!(single, StatusCode::CREATED);
+    let single_body = single.json();
+    let single_id = single_body["id"].as_i64().unwrap();
+    let single_token = single_body["webhook_token"]
+        .as_str()
+        .expect("创建通道缺少一次性 token")
+        .to_string();
+    assert!(single_body.get("secret").is_none());
+
+    let channels = send!(app, get_with("/api/channels", &auth));
+    let channels = assert_status!(channels, StatusCode::OK);
+    let channels_text = channels.text();
+    assert!(!channels_text.contains(&single_token));
+    assert!(!channels_text.contains("mode-qq-secret"));
+    let channels = channels.json();
+    let single_view = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|channel| channel["id"] == json!(single_id))
+        .expect("通道列表缺少单通道");
+    assert_eq!(single_view["mode"], json!("single"));
+    assert!(single_view["primary_provider"].is_null());
+    assert_eq!(single_view["destinations"].as_array().unwrap().len(), 1);
+    assert_eq!(single_view["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        single_view["destinations"][0]["delivery_account_id"],
+        json!(qq_account)
+    );
+    assert_eq!(single_view["targets"][0]["recipient_id"], json!(qq_only));
+    assert!(single_view.get("webhook_token").is_none());
+    assert!(single_view.get("secret").is_none());
+
+    let failover = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": "dingtalk",
+                "mode": "failover",
+                "primary_provider": "wechat",
+                "destinations": [
+                    {"provider": "qq", "delivery_account_id": qq_account},
+                    {"provider": "wechat_ilink", "delivery_account_id": wechat_account},
+                ],
+                "targets": [{
+                    "provider": "both",
+                    "target_kind": "recipient",
+                    "recipient_id": dual,
+                }],
+            }),
+            &auth
+        )
+    );
+    let failover = assert_status!(failover, StatusCode::CREATED);
+    let failover_id = failover.json()["id"].as_i64().unwrap();
+    let channels = send!(app, get_with("/api/channels", &auth));
+    let channels = assert_status!(channels, StatusCode::OK).json();
+    let failover_view = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|channel| channel["id"] == json!(failover_id))
+        .expect("通道列表缺少主备通道");
+    assert_eq!(failover_view["mode"], json!("failover"));
+    assert_eq!(failover_view["primary_provider"], json!("wechat"));
+    assert_eq!(failover_view["wechat_pending_ttl_seconds"], json!(3600));
+    assert_eq!(failover_view["destinations"].as_array().unwrap().len(), 2);
+
+    let parallel = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": "dingtalk",
+                "mode": "parallel",
+                "destinations": [
+                    {"provider": "qq", "delivery_account_id": qq_account},
+                    {"provider": "wechat_ilink", "delivery_account_id": wechat_account},
+                ],
+                "targets": [{
+                    "provider": "both",
+                    "target_kind": "recipient",
+                    "recipient_id": dual,
+                }],
+            }),
+            &auth
+        )
+    );
+    let parallel = assert_status!(parallel, StatusCode::CREATED);
+    let parallel_id = parallel.json()["id"].as_i64().unwrap();
+    let channels = send!(app, get_with("/api/channels", &auth));
+    let channels = assert_status!(channels, StatusCode::OK).json();
+    let parallel_view = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|channel| channel["id"] == json!(parallel_id))
+        .expect("通道列表缺少并行通道");
+    assert_eq!(parallel_view["mode"], json!("parallel"));
+    assert!(parallel_view["primary_provider"].is_null());
+
+    let invalid_single = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": "dingtalk",
+                "mode": "single",
+                "destinations": [
+                    {"provider": "qq", "delivery_account_id": qq_account},
+                    {"provider": "wechat_ilink", "delivery_account_id": wechat_account},
+                ],
+                "targets": [{
+                    "provider": "qq",
+                    "target_kind": "recipient",
+                    "recipient_id": qq_only,
+                }],
+            }),
+            &auth
+        )
+    );
+    assert_status!(invalid_single, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let failover_group = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": "dingtalk",
+                "mode": "failover",
+                "destinations": [
+                    {"provider": "qq", "delivery_account_id": qq_account},
+                    {"provider": "wechat_ilink", "delivery_account_id": wechat_account},
+                ],
+                "targets": [{
+                    "provider": "qq",
+                    "target_kind": "qq_group",
+                    "group_openid": format!("group-{}", fixture.prefix),
+                }],
+            }),
+            &auth
+        )
+    );
+    let failover_group = assert_status!(failover_group, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(failover_group.detail().contains("主备"));
+
+    let parallel_missing = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &json!({
+                "hook_type": "dingtalk",
+                "mode": "parallel",
+                "destinations": [
+                    {"provider": "qq", "delivery_account_id": qq_account},
+                    {"provider": "wechat_ilink", "delivery_account_id": wechat_account},
+                ],
+                "targets": [{
+                    "provider": "both",
+                    "target_kind": "recipient",
+                    "recipient_id": qq_only,
+                }],
+            }),
+            &auth
+        )
+    );
+    assert_status!(parallel_missing, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let foreign_account_patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/channels/{single_id}"),
+            &json!({
+                "destinations": [
+                    {"provider": "qq", "delivery_account_id": other_account},
+                ],
+                "targets": [{
+                    "provider": "qq",
+                    "target_kind": "recipient",
+                    "recipient_id": qq_only,
+                }],
+            }),
+            &auth
+        )
+    );
+    assert_status!(foreign_account_patch, StatusCode::NOT_FOUND);
+    let foreign_patch_as_other = send!(
+        app,
+        patch_json_with(
+            &format!("/api/channels/{single_id}"),
+            &json!({"enabled": false}),
+            &other_auth
+        )
+    );
+    assert_status!(foreign_patch_as_other, StatusCode::NOT_FOUND);
 }

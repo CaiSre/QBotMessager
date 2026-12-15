@@ -3,11 +3,11 @@
 ## 1. Schema、迁移与基础模型
 
 - [x] 1.1 新增按日期排序的迁移，创建 `delivery_accounts`、`qq_accounts`、`wechat_ilink_accounts`、`recipients`、`recipient_bindings`、`channel_destinations`、`channel_targets`、`deliveries`、`delivery_legs`、`delivery_leg_targets`、`delivery_notices`、`wechat_pending_outbox`、`recipient_bind_sessions`、`wechat_login_sessions`、`system_alerts`；在空 MySQL 与 MariaDB 上执行全部迁移成功。
-- [ ] 1.2 为 `channels` 增加 `owner_user_id`、`mode`、`primary_provider`、`wechat_pending_ttl_seconds` 与必要索引，保留旧 `bot_profile_id` 为 nullable legacy 字段；验证新旧列并存时应用启动和回滚演练 SQL 均可执行。
+- [x] 1.2 为 `channels` 增加 `owner_user_id`、`mode`、`primary_provider`、`wechat_pending_ttl_seconds` 与必要索引，保留旧 `bot_profile_id` 为 nullable legacy 字段；验证新旧列并存时应用启动和回滚演练 SQL 均可执行。
 - [ ] 1.3 编写 legacy 回填：`bot_profiles` 到账号与 QQ 账号、默认 openid 到接收人/绑定/通道目标、默认群到 QQ 群目标、`channels` 到 destination、`push_logs` 到 delivery account；用固定夹具验证数量与唯一约束。
 - [ ] 1.4 增加回填后核对查询与失败即停逻辑，覆盖重复 openid、空默认目标、多通道复用同一 bot、已过期 QQ 绑定会话；在 fixture 上验证不一致会阻止切换。
 - [ ] 1.5 更新 `db/models.rs` 与 `db/queries.rs` 的账号、接收人、绑定、通道目标、delivery/leg/target、notice、pending、login/bind session 行结构；为查询编写单元测试或 SQL 编译检查。
-- [ ] 1.6 为 `push_logs` 增加 `delivery_id`、`delivery_leg_id`、`delivery_leg_target_id`、`delivery_account_id`，保留旧字段；验证历史日志读取与新日志写入均可工作。
+- [x] 1.6 为 `push_logs` 增加 `delivery_id`、`delivery_leg_id`、`delivery_leg_target_id`、`delivery_account_id`，保留旧字段；验证历史日志读取与新日志写入均可工作。
 
 ## 2. 路由、状态机与投递执行
 
@@ -49,7 +49,7 @@
 
 ## 6. 管理 API 与 Webhook
 
-- [ ] 6.1 新增 `api/delivery.rs` 并注册投递账号、微信登录、接收人、绑定、delivery、alert 路由；用路由级测试验证鉴权顺序、404/403 和响应结构。
+- [x] 6.1 新增 `api/delivery.rs` 并注册投递账号、微信登录、接收人、绑定、delivery、alert 路由；用路由级测试验证鉴权顺序、404/403 和响应结构。
 - [ ] 6.2 实现账号 CRUD、微信扫码登录状态 API、账号删除引用保护与审计；用 `admin_it` 覆盖 owner 隔离、409 引用列表和敏感字段掩码。
 - [ ] 6.3 实现接收人 CRUD、QQ/微信绑定与账号级解绑 API、QQ 回调写入 `recipient_bindings`；用 `admin_it`/`qqbot_it` 覆盖绑定成功、冲突、过期、解绑和删除保护。
 - [ ] 6.4 实现 channel 创建/更新/轮换的新模式、账号和目标校验，以及目标快照；用 `admin_it` 覆盖三种模式、无效组合、改绑他人账号和凭据一次性返回。
