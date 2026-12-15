@@ -1,0 +1,265 @@
+# Spec Delta
+
+## REMOVED Requirements
+
+### Requirement: 创建机器人
+
+**Reason**: QQ 专用机器人模型由通用投递账号、QQ 账号和逻辑接收人模型替代。
+
+**Migration**: 维护窗口内把现有机器人迁移为投递账号及 QQ 账号，原有默认目标迁移为接收人、绑定与通道目标；旧表在回滚窗口内保留。
+
+### Requirement: 机器人列表、更新与删除
+
+**Reason**: 列表、更新与删除需要同时覆盖 QQ、微信账号及引用保护，旧接口语义不再适用。
+
+**Migration**: 使用投递账号管理接口；迁移脚本保留原账号归属、名称、QQ 凭据、令牌缓存失效语义与审计记录。
+
+### Requirement: 生成绑定码
+
+**Reason**: 绑定对象从机器人默认目标改为逻辑接收人，且 QQ 与微信使用不同的绑定流程。
+
+**Migration**: 生成绑定码改为针对逻辑接收人和指定投递账号；旧绑定会话在维护窗口中失效，已绑定默认目标迁移为接收人绑定。
+
+### Requirement: 查询绑定码状态
+
+**Reason**: 绑定状态需要返回接收人绑定结果，而不是机器人默认目标 `openid`。
+
+**Migration**: 新查询返回绑定会话状态和对应的逻辑接收人；历史已绑定结果由迁移脚本转换为接收人绑定。
+
+### Requirement: 处理 QQ 绑定事件
+
+**Reason**: QQ 回调需要把 `openid` 写入指定接收人的绑定，而不是追加机器人默认目标。
+
+**Migration**: 迁移后按绑定码关联的接收人写入 `recipient_bindings`；旧默认目标数据在迁移时已转换为绑定，重复事件保持幂等。
+
+## ADDED Requirements
+
+### Requirement: 投递账号管理
+
+系统 SHALL 支持由所有者或超管创建、列出、更新、停用和删除 QQ/微信投递账号。账号 SHALL 归属单一用户，名称在同一所有者内唯一；敏感凭据 SHALL 加密保存且列表只返回掩码或存在性标记。
+
+#### Scenario: 创建 QQ 投递账号
+
+- **WHEN** 所有者提交合法名称、QQ AppID、AppSecret 和允许的 QQ 主机
+- **THEN** 系统创建投递账号与 QQ 账号并返回 201
+
+#### Scenario: 账号列表隔离
+
+- **WHEN** 普通用户请求投递账号列表
+- **THEN** 系统只返回该用户拥有的账号
+
+#### Scenario: AppID 冲突
+
+- **WHEN** 同一所有者已存在相同 QQ AppID 的账号
+- **THEN** 系统返回 409
+
+### Requirement: 投递账号更新与删除
+
+更新投递账号 SHALL 对缺省字段保持不变；修改 QQ AppID、主机或密钥后 SHALL 清理该账号令牌缓存。删除前 SHALL 检查通道引用；存在引用时返回 409 与引用列表。解除引用后删除 SHALL 移除账号凭据、绑定和上下文，取消待补发，但保留去标识化的历史投递记录与逻辑接收人。
+
+#### Scenario: 更新 QQ 密钥
+
+- **WHEN** 所有者修改 QQ AppSecret
+- **THEN** 系统加密替换密钥并清理该账号相关令牌缓存
+
+#### Scenario: 删除被引用的账号
+
+- **WHEN** 投递账号仍被任一通道引用
+- **THEN** 系统返回 409 并列出引用通道
+
+#### Scenario: 删除未被引用的账号
+
+- **WHEN** 投递账号不再被通道引用且用户确认删除
+- **THEN** 系统删除账号凭据、绑定与上下文字段，并取消其待补发消息
+
+### Requirement: 逻辑接收人与平台绑定
+
+系统 SHALL 允许所有者创建逻辑接收人，并在一个或多个投递账号下分别绑定 QQ `openid` 或微信 `user_id`。同一逻辑接收人在同一投递账号的同一 provider 下 SHALL 至多有一条绑定；同一平台账号在同一投递账号下 SHALL 最多绑定一个逻辑接收人。一个逻辑接收人 SHALL 可被多个通道引用，通道解析时 SHALL 只使用与通道投递账号匹配的绑定。
+
+#### Scenario: 双边绑定
+
+- **WHEN** 用户为同一逻辑接收人分别完成 QQ 与微信绑定
+- **THEN** 该接收人可用于主备和并行投递
+
+#### Scenario: 单边绑定
+
+- **WHEN** 逻辑接收人只有 QQ 或只有微信绑定
+- **THEN** 该接收人只能用于单通道或对应单边的并行目标
+
+#### Scenario: 同一接收人绑定多个账号
+
+- **WHEN** 同一逻辑接收人在两个 QQ 投递账号下分别绑定不同的 `openid`
+- **THEN** 系统保留两条账号级绑定，并按通道选择的账号解析目标
+
+#### Scenario: 平台账号重复绑定
+
+- **WHEN** 同一 QQ `openid` 或微信 `user_id` 已绑定到同一账号下的其他接收人
+- **THEN** 系统拒绝重复绑定并返回冲突
+
+### Requirement: 接收人修改与删除
+
+系统 SHALL 允许修改接收人名称、启停状态，并允许显式解绑单个账号级平台绑定。存在通道引用时删除 SHALL 返回 409 与引用列表；解除引用后删除 SHALL 立即移除绑定和上下文、取消待补发，并保留去标识化的历史投递与日志。
+
+#### Scenario: 被通道引用
+
+- **WHEN** 用户删除仍被通道引用的接收人
+- **THEN** 系统返回 409 并列出引用通道
+
+#### Scenario: 解除引用后删除
+
+- **WHEN** 接收人不再被任何通道引用
+- **THEN** 系统删除绑定与上下文并取消待补发消息
+
+#### Scenario: 解绑单个平台
+
+- **WHEN** 用户删除该接收人在指定投递账号下的 QQ 或微信绑定
+- **THEN** 系统移除该绑定和微信上下文，保留接收人及其他账号绑定
+
+### Requirement: QQ 接收人绑定码
+
+系统 SHALL 为指定 QQ 投递账号和逻辑接收人生成 8 位一次性绑定码，有效期 600 秒，字符集排除易混淆字符，数据库只保存哈希。生成前 SHALL 获取有效 QQ 分享链接；分享链接失败 SHALL 删除刚创建的会话并返回 502。
+
+#### Scenario: 生成 QQ 绑定码
+
+- **WHEN** 用户为归属正确的 QQ 账号和接收人请求绑定
+- **THEN** 系统返回 600 秒有效的绑定码与 QQ 分享链接
+
+#### Scenario: 分享链接失败
+
+- **WHEN** QQ 分享链接接口失败
+- **THEN** 系统删除刚创建的绑定会话并返回 502
+
+### Requirement: QQ 绑定回调
+
+`POST /qqbot/callback` 收到好友添加或私聊绑定码时，系统 SHALL 校验回调 AppID 与绑定会话所属 QQ 账号一致，并把事件中的 `openid` 写入该会话指定的逻辑接收人。已完成的绑定 SHALL 幂等返回；过期、跨账号或不存在 SHALL 返回不可用。事件处理失败 SHALL 只记日志并仍 ACK。
+
+#### Scenario: 好友添加完成绑定
+
+- **WHEN** 好友添加事件的 `scene_param` 对应有效 QQ 绑定码
+- **THEN** 系统把事件 `openid` 绑定到会话指定的接收人
+
+#### Scenario: 私聊发送绑定码
+
+- **WHEN** QQ 私聊消息正文包含有效绑定码
+- **THEN** 系统按消息发送者 `openid` 完成接收人绑定
+
+#### Scenario: 跨账号绑定码
+
+- **WHEN** 回调 AppID 与会话所属 QQ 账号不一致
+- **THEN** 系统拒绝绑定并仍返回 ACK
+
+### Requirement: 通道投递模式
+
+每条通道 SHALL 配置 `single`、`failover` 或 `parallel` 三种模式之一，默认 `single`。`single` SHALL 只配置一个投递 provider；`failover` SHALL 配置 QQ 与微信两侧并只在接收人粒度切换；`parallel` SHALL 同时发送到两侧，且允许两侧使用不同目标。
+
+#### Scenario: 单通道
+
+- **WHEN** 通道模式为 `single`
+- **THEN** 系统只允许配置一个投递 provider 及其目标
+
+#### Scenario: 主备
+
+- **WHEN** 通道模式为 `failover`
+- **THEN** 系统要求 QQ 与微信账号均存在，并要求参与切换的接收人具有双边绑定
+
+#### Scenario: 并行
+
+- **WHEN** 通道模式为 `parallel`
+- **THEN** 系统并行创建 QQ 与微信 leg，并在界面提示同一接收人可能收到两条消息
+
+### Requirement: 通道目标校验
+
+通道创建与更新 SHALL 校验模式与目标组合：`single` 至少有一个可用目标；`failover` 至少有一个在两侧投递账号均有绑定的接收人且不得包含 QQ 群；`parallel` 共用接收人时至少有一个在两侧投递账号均有绑定的接收人，分侧配置时两侧各至少有一个目标。目标全部失效时 SHALL 拒绝保存并返回可读错误。
+
+#### Scenario: 主备包含 QQ 群
+
+- **WHEN** 用户把 QQ 群加入 `failover` 通道
+- **THEN** 系统拒绝保存
+
+#### Scenario: 并行共用目标
+
+- **WHEN** 用户选择并行共用接收人但没有任何双边绑定接收人
+- **THEN** 系统拒绝保存
+
+#### Scenario: 目标已删除
+
+- **WHEN** 通道引用的接收人或目标在保存时均不可用
+- **THEN** 系统拒绝保存
+
+### Requirement: 通道目标快照
+
+创建 delivery 时，系统 SHALL 快照通道模式、账号、接收人、平台目标和渲染所需数据。之后修改通道 SHALL 只影响新 delivery；执行时仍 SHALL 校验账号、通道、接收人和绑定是否停用或删除。
+
+#### Scenario: 修改通道后执行旧任务
+
+- **WHEN** 通道在 delivery 创建后被修改
+- **THEN** 旧 delivery 按其创建时快照执行
+
+#### Scenario: 接收人在执行前被停用
+
+- **WHEN** delivery 执行时某接收人或绑定已停用
+- **THEN** 系统跳过该目标并记录可解释状态
+
+## MODIFIED Requirements
+
+### Requirement: 管理端请求体与字段上限
+
+管理端 JSON 请求体 SHALL 限制为 128 KiB；Content-Type 错误或反序列化失败返回 422，超过上限返回 400。字段长度 SHALL 按字符数校验：投递账号、接收人和通道名称不超过 128，QQ AppID 不超过 128，AppSecret 不超过 512，单条通道目标最多 50 个。
+
+#### Scenario: 请求体超限
+
+- **WHEN** 管理端请求体超过 128 KiB
+- **THEN** 系统返回 400
+
+#### Scenario: 字段过长
+
+- **WHEN** 投递账号或接收人名称超过 128 字符
+- **THEN** 系统返回 422
+
+#### Scenario: 通道目标过多
+
+- **WHEN** 单条通道提交超过 50 个目标
+- **THEN** 系统返回 422
+
+### Requirement: 创建接入通道
+
+创建通道 SHALL 要求插件存在且已启用；`push_source` 不超过 64 字符；`auth_mode` 只接受 `signature` 或 `token`，缺省为 `signature`。创建 SHALL 要求合法投递模式、账号归属和至少一个可用目标。成功返回 201，Webhook token 与签名密钥 SHALL 只在该响应中出现一次，数据库只存 token 的 SHA-256。
+
+#### Scenario: 插件未启用
+
+- **WHEN** 为未安装或已停用的插件创建通道
+- **THEN** 系统拒绝创建
+
+#### Scenario: 创建成功
+
+- **WHEN** 参数、账号、模式和目标校验通过
+- **THEN** 系统返回 201 与一次性明文凭据，数据库只保存 token 摘要
+
+#### Scenario: 使用他人投递账号
+
+- **WHEN** 通道引用了不属于当前用户的投递账号或接收人
+- **THEN** 系统拒绝创建
+
+### Requirement: 通道列表、更新、轮换与删除
+
+通道列表 SHALL 不返回明文 token；路径凭据插件 SHALL 以 `{token}` 占位符展示。`webhook_base` SHALL 只使用运行期 `public_base_url`，未配置时返回相对路径，不得信任请求 Host。PATCH SHALL 支持修改 `enabled`、投递模式、投递账号和目标，并在每次保存时重新校验归属与模式约束。轮换 SHALL 重新生成 token 并按插件逻辑轮换签名密钥。删除 SHALL 写审计。
+
+#### Scenario: 未配置公开地址
+
+- **WHEN** `public_base_url` 为空
+- **THEN** Webhook 地址返回相对路径
+
+#### Scenario: 切换到主备模式
+
+- **WHEN** 用户把已有通道切换为 `failover` 但目标没有双边绑定
+- **THEN** 系统拒绝更新并保留原配置
+
+#### Scenario: 轮换凭据
+
+- **WHEN** 管理员轮换通道
+- **THEN** 系统生成新 token 与新签名密钥，并只在响应中返回一次
+
+#### Scenario: 改绑机器人
+
+- **WHEN** PATCH 把通道改绑到不属于当前用户的投递账号
+- **THEN** 系统拒绝该操作
