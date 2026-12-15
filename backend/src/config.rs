@@ -155,6 +155,12 @@ pub struct RetentionPolicy {
     pub push_logs_days: u32,
     /// 推送日志内容预览保留天数。
     pub push_preview_days: u32,
+    /// delivery notice 保留天数。
+    pub delivery_notice_days: u32,
+    /// system alert 保留天数。
+    pub system_alert_days: u32,
+    /// 终态微信待补发记录保留天数。
+    pub wechat_pending_days: u32,
     /// 清理任务执行间隔（小时）。
     pub interval_hours: u32,
 }
@@ -168,6 +174,9 @@ impl Default for RetentionPolicy {
             audit_days: 180,
             push_logs_days: 90,
             push_preview_days: 7,
+            delivery_notice_days: 30,
+            system_alert_days: 30,
+            wechat_pending_days: 7,
             interval_hours: 24,
         }
     }
@@ -196,6 +205,18 @@ impl RetentionPolicy {
                 "RETENTION_PUSH_PREVIEW_DAYS",
                 defaults.push_preview_days,
             )?,
+            delivery_notice_days: parse_retention_days(
+                "RETENTION_DELIVERY_NOTICE_DAYS",
+                defaults.delivery_notice_days,
+            )?,
+            system_alert_days: parse_retention_days(
+                "RETENTION_SYSTEM_ALERT_DAYS",
+                defaults.system_alert_days,
+            )?,
+            wechat_pending_days: parse_retention_days(
+                "RETENTION_WECHAT_PENDING_DAYS",
+                defaults.wechat_pending_days,
+            )?,
             interval_hours: parse_retention_hours(
                 "RETENTION_INTERVAL_HOURS",
                 defaults.interval_hours,
@@ -211,6 +232,9 @@ impl RetentionPolicy {
             || self.audit_days > 0
             || self.push_logs_days > 0
             || self.push_preview_days > 0
+            || self.delivery_notice_days > 0
+            || self.system_alert_days > 0
+            || self.wechat_pending_days > 0
     }
 }
 
