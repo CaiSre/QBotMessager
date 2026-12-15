@@ -443,43 +443,44 @@ async fn seed_provider_account(
     account_id
 }
 
-async fn insert_channel(
-    pool: &MySqlPool,
+struct ChannelSeed<'a> {
     owner_user_id: i64,
-    mode: &str,
-    primary_provider: Option<&str>,
-    destinations: &[(&str, i64)],
+    mode: &'a str,
+    primary_provider: Option<&'a str>,
+    destinations: &'a [(&'a str, i64)],
     recipient_id: i64,
-    suffix: &str,
+    suffix: &'a str,
     now: NaiveDateTime,
-) -> i64 {
+}
+
+async fn insert_channel(pool: &MySqlPool, seed: ChannelSeed<'_>) -> i64 {
     let channel_id = queries::channels::insert(
         pool,
         &queries::channels::NewChannel {
-            owner_user_id,
+            owner_user_id: seed.owner_user_id,
             bot_profile_id: None,
             hook_type: "dingtalk",
             push_source: "投递集成测试",
-            webhook_token_hash: &hash_token(&format!("token-{suffix}")),
+            webhook_token_hash: &hash_token(&format!("token-{}", seed.suffix)),
             enabled: true,
             extra: Some(&serde_json::json!({"auth_mode": "token"})),
-            mode,
-            primary_provider,
+            mode: seed.mode,
+            primary_provider: seed.primary_provider,
             wechat_pending_ttl_seconds: 3600,
-            created_at: now,
+            created_at: seed.now,
         },
     )
     .await
     .expect("插入投递测试通道失败");
-    for (provider, account_id) in destinations {
+    for (provider, account_id) in seed.destinations {
         queries::channel_destinations::insert(
             pool,
             &queries::channel_destinations::NewChannelDestination {
                 channel_id,
                 provider,
                 delivery_account_id: *account_id,
-                created_at: now,
-                updated_at: now,
+                created_at: seed.now,
+                updated_at: seed.now,
             },
         )
         .await
@@ -491,9 +492,9 @@ async fn insert_channel(
             channel_id,
             provider: "both",
             target_kind: "recipient",
-            recipient_id: Some(recipient_id),
+            recipient_id: Some(seed.recipient_id),
             qq_group_openid: None,
-            created_at: now,
+            created_at: seed.now,
         },
     )
     .await
@@ -582,35 +583,41 @@ async fn ingest_creates_single_failover_and_parallel_plans() {
 
     let single_channel = insert_channel(
         &pool,
-        owner,
-        "single",
-        None,
-        &[("qq", qq_account)],
-        recipient,
-        &format!("{suffix}-single"),
-        now,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "single",
+            primary_provider: None,
+            destinations: &[("qq", qq_account)],
+            recipient_id: recipient,
+            suffix: &format!("{suffix}-single"),
+            now,
+        },
     )
     .await;
     let failover_channel = insert_channel(
         &pool,
-        owner,
-        "failover",
-        Some("qq"),
-        &[("qq", qq_account), ("wechat_ilink", wechat_account)],
-        recipient,
-        &format!("{suffix}-failover"),
-        now,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "failover",
+            primary_provider: Some("qq"),
+            destinations: &[("qq", qq_account), ("wechat_ilink", wechat_account)],
+            recipient_id: recipient,
+            suffix: &format!("{suffix}-failover"),
+            now,
+        },
     )
     .await;
     let parallel_channel = insert_channel(
         &pool,
-        owner,
-        "parallel",
-        None,
-        &[("qq", qq_account), ("wechat_ilink", wechat_account)],
-        recipient,
-        &format!("{suffix}-parallel"),
-        now,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "parallel",
+            primary_provider: None,
+            destinations: &[("qq", qq_account), ("wechat_ilink", wechat_account)],
+            recipient_id: recipient,
+            suffix: &format!("{suffix}-parallel"),
+            now,
+        },
     )
     .await;
 
@@ -706,13 +713,15 @@ async fn failover_primary_failure_creates_only_fallback_for_failed_recipient() {
     .await;
     let channel_id = insert_channel(
         &pool,
-        owner,
-        "failover",
-        Some("qq"),
-        &[("qq", qq_account), ("wechat_ilink", wechat_account)],
-        recipient,
-        &suffix,
-        now,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "failover",
+            primary_provider: Some("qq"),
+            destinations: &[("qq", qq_account), ("wechat_ilink", wechat_account)],
+            recipient_id: recipient,
+            suffix: &suffix,
+            now,
+        },
     )
     .await;
     let state = make_app_state(&pool, &format!("key-{suffix}")).await;
