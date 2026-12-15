@@ -2127,6 +2127,28 @@ async fn push_logs_delivery_links_are_backward_compatible() {
     assert_eq!(detail["delivery_leg_id"], json!(leg_id));
     assert_eq!(detail["delivery_leg_target_id"], json!(target_id));
     assert_eq!(detail["delivery_account_id"], json!(account_id));
+
+    // 列表同时返回历史日志与新日志，前端可据关联字段跳转 delivery 时间线。
+    let list = send!(app, get_with("/api/logs?page=1&page_size=20", &auth));
+    let list = assert_status!(list, StatusCode::OK).json();
+    assert_eq!(list["total"], json!(2));
+    let items = list["items"].as_array().expect("日志列表缺少 items");
+    let legacy_item = items
+        .iter()
+        .find(|item| item["id"] == json!(legacy_id))
+        .expect("列表缺少历史日志");
+    assert_eq!(legacy_item["delivery_id"], Value::Null);
+    assert_eq!(legacy_item["delivery_leg_id"], Value::Null);
+    assert_eq!(legacy_item["delivery_leg_target_id"], Value::Null);
+    assert_eq!(legacy_item["delivery_account_id"], Value::Null);
+    let linked_item = items
+        .iter()
+        .find(|item| item["id"] == json!(log_id))
+        .expect("列表缺少新链路日志");
+    assert_eq!(linked_item["delivery_id"], json!(delivery_id));
+    assert_eq!(linked_item["delivery_leg_id"], json!(leg_id));
+    assert_eq!(linked_item["delivery_leg_target_id"], json!(target_id));
+    assert_eq!(linked_item["delivery_account_id"], json!(account_id));
 }
 
 // ------------------------------------------------------------------------- 用户
