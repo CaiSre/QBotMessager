@@ -5,16 +5,22 @@
 
 mod common;
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
-use qbotmessager::config::RetentionPolicy;
+use qbotmessager::config::{Config, RetentionPolicy};
 use qbotmessager::services::delivery::domain::Provider;
 use qbotmessager::services::delivery::job::{DeliveryLegJob, RenderedLegContent};
+use qbotmessager::services::delivery::queue_ops;
 use qbotmessager::services::queue::{
-    self, PushQueue, PushTopologyError, QueueError, RegistrationRecoveryError,
+    self, PushQueue, PushTopologyError, QueueError, RegistrationRecoveryError, SentGuard,
+    leg_dedupe_key,
 };
 use qbotmessager::services::retention;
+use qbotmessager::services::runtime_settings::RuntimeSettings;
+use qbotmessager::state::AppState;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -330,6 +336,54 @@ async fn seed_queue_account(pool: &MySqlPool) {
     .expect("插入队列测试 QQ 配置失败");
 }
 
+async fn recovery_state(pool: &MySqlPool) -> Arc<AppState> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = Config {
+        mysql_url: database_url(),
+        app_secret_key: None,
+        app_name: "QBotMessager".to_string(),
+        cookie_name: "sid".to_string(),
+        bootstrap_admin_email: String::new(),
+        bootstrap_admin_password: String::new(),
+        qq_appid: String::new(),
+        qq_app_secret: String::new(),
+        openids: Vec::new(),
+        qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
+        db_pool_size: 5,
+        db_max_overflow: 5,
+        db_pool_timeout: 10,
+        push_queue_max: 20,
+        push_queue_max_per_user: 20,
+        app_mode: Default::default(),
+        maintenance_mode: false,
+        worker_shards: 1,
+        worker_shard_indices: vec![0],
+        retention: RetentionPolicy::default(),
+        trust_proxy: false,
+        trusted_proxies: Vec::new(),
+        static_dir: PathBuf::from("./web/out"),
+        http_port: 3000,
+        worker_health_addr: None,
+        actix_workers: 1,
+    };
+    let http = reqwest::Client::builder()
+        .timeout(StdDuration::from_secs(10))
+        .build()
+        .expect("构造 HTTP 客户端失败");
+    let queue = Arc::new(
+        PushQueue::connect(pool.clone(), 20, 20, 1)
+            .await
+            .expect("连接补派测试队列失败"),
+    );
+    Arc::new(AppState::new(
+        pool.clone(),
+        Arc::new(config),
+        RuntimeSettings::new(None),
+        http,
+        Some(queue),
+    ))
+}
+
 /// 插入一个心跳与启动标记都已过期的 worker 注册行。
 async fn insert_expired_worker(pool: &MySqlPool, worker: &str) {
     sqlx::query(
@@ -417,6 +471,205 @@ fn topology_push_job(_id: &str) -> DeliveryLegJob {
         Utc::now().timestamp(),
     )
     .expect("拓扑任务必须有效")
+}
+
+#[tokio::test]
+async fn worker_maintenance_cleans_guards_expired_and_terminal_rows() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let now = Utc::now().naive_utc();
+
+    let expired_guard = format!("msg-expired-guard-{}", &suffix[..16]);
+    let live_guard = format!("msg-live-guard-{}", &suffix[..16]);
+    sqlx::query(
+        "INSERT INTO sent_guards (guard_key, expires_at, created_at) VALUES \
+         (?, ?, ?), (?, ?, ?)",
+    )
+    .bind(&expired_guard)
+    .bind(now - Duration::minutes(1))
+    .bind(now - Duration::minutes(10))
+    .bind(&live_guard)
+    .bind(now + Duration::minutes(10))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入发送 guard 失败");
+    let removed = SentGuard::new(pool.clone())
+        .cleanup_expired()
+        .await
+        .expect("清理过期发送 guard 失败");
+    assert!(removed >= 1);
+    let expired_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sent_guards WHERE guard_key = ?")
+            .bind(&expired_guard)
+            .fetch_one(&pool)
+            .await
+            .expect("统计过期 guard 失败");
+    let live_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sent_guards WHERE guard_key = ?")
+            .bind(&live_guard)
+            .fetch_one(&pool)
+            .await
+            .expect("统计有效 guard 失败");
+    assert_eq!(expired_count, 0);
+    assert_eq!(live_count, 1);
+
+    let expired_id = format!("msg-expired-{}", &suffix[..18]);
+    let active_id = format!("msg-active-{}", &suffix[..19]);
+    let done_id = format!("msg-done-{}", &suffix[..20]);
+    let killed_id = format!("msg-killed-{}", &suffix[..18]);
+    let failed_id = format!("msg-failed-{}", &suffix[..18]);
+    for (id, status, attempts, stale) in [
+        (expired_id.as_str(), "Pending", 0, true),
+        (active_id.as_str(), "Pending", 0, false),
+        (done_id.as_str(), "Done", 1, false),
+        (killed_id.as_str(), "Killed", 1, false),
+        (failed_id.as_str(), "Failed", 1, false),
+    ] {
+        let run_at = if stale { now - Duration::hours(1) } else { now };
+        sqlx::query(
+            "INSERT INTO jobs \
+             (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+             VALUES (X'7B7D', ?, 'push', ?, ?, 1, ?, ?)",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(attempts)
+        .bind(run_at)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("插入维护测试任务失败");
+    }
+
+    let purged = queue::purge_expired_pending(&pool, 1)
+        .await
+        .expect("清理过期排队任务失败");
+    assert!(purged >= 1);
+    assert_eq!(count_push_job(&pool, &expired_id).await, 0);
+    assert_eq!(count_push_job(&pool, &active_id).await, 1);
+
+    let vacuumed = queue::vacuum_finished(&pool, 1)
+        .await
+        .expect("清理终态任务失败");
+    assert!(vacuumed >= 3);
+    assert_eq!(count_push_job(&pool, &done_id).await, 0);
+    assert_eq!(count_push_job(&pool, &killed_id).await, 0);
+    assert_eq!(count_push_job(&pool, &failed_id).await, 0);
+    assert_eq!(count_push_job(&pool, &active_id).await, 1);
+
+    sqlx::query("DELETE FROM sent_guards WHERE guard_key = ?")
+        .bind(&live_guard)
+        .execute(&pool)
+        .await
+        .expect("清理测试 guard 失败");
+    remove_push_job(&pool, &active_id).await;
+}
+
+#[tokio::test]
+async fn worker_redispatch_recovers_ready_leg_once() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 1).await;
+    let state = recovery_state(&pool).await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let now = Utc::now().naive_utc();
+    let request_id = format!("msg-recovery-{}", &suffix[..18]);
+
+    let delivery_id = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, channel_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_text, content_len, status, total_targets, created_at, updated_at) \
+         VALUES (1, NULL, ?, 'single', 'github', '消息恢复', 'ping', '补派消息', 4, \
+                 'pending', 1, ?, ?)",
+    )
+    .bind(&request_id)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入补派 delivery 失败")
+    .last_insert_id() as i64;
+    let leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          dispatch_state, target_count, created_at, updated_at) \
+         VALUES (?, 1, 'qq', 1, 'primary', 'failed', 'ready', 1, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入补派 leg 失败")
+    .last_insert_id() as i64;
+    sqlx::query(
+        "INSERT INTO delivery_leg_targets \
+         (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+          created_at, updated_at) \
+         VALUES (?, ?, 'recipient', ?, '补派接收人', 'pending', ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(format!("msg-target-{}", &suffix[..16]))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入补派 target 失败");
+
+    let key = leg_dedupe_key(delivery_id, leg_id);
+    let first = queue_ops::redispatch_ready_legs(&state, 200)
+        .await
+        .expect("首次补派失败");
+    assert!(first.dispatched >= 1);
+    let job_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
+         WHERE job_type = 'push' AND idempotency_key = ?",
+    )
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("统计补派任务失败");
+    assert_eq!(job_count, 1);
+    let dispatch_state: String =
+        sqlx::query_scalar("SELECT dispatch_state FROM delivery_legs WHERE id = ?")
+            .bind(leg_id)
+            .fetch_one(&pool)
+            .await
+            .expect("查询补派状态失败");
+    assert_eq!(dispatch_state, "queued");
+
+    sqlx::query("UPDATE delivery_legs SET dispatch_state = 'ready' WHERE id = ?")
+        .bind(leg_id)
+        .execute(&pool)
+        .await
+        .expect("重置补派状态失败");
+    let again = queue_ops::redispatch_ready_legs(&state, 200)
+        .await
+        .expect("重复补派失败");
+    assert!(again.dispatched >= 1);
+    let job_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
+         WHERE job_type = 'push' AND idempotency_key = ?",
+    )
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("统计重复补派任务失败");
+    assert_eq!(job_count, 1, "稳定幂等键必须阻止第二次入队");
+
+    sqlx::query("DELETE FROM jobs WHERE job_type = 'push' AND idempotency_key = ?")
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .expect("清理补派任务失败");
+    sqlx::query("DELETE FROM deliveries WHERE id = ?")
+        .bind(delivery_id)
+        .execute(&pool)
+        .await
+        .expect("清理补派 delivery 失败");
 }
 
 /// 分片拓扑是单行状态，相关用例串行执行并自行复位。
