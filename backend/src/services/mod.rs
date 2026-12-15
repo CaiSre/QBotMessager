@@ -7,6 +7,7 @@
 //! - `retention`：按保留策略清理历史数据。
 
 pub mod audit;
+pub mod delivery;
 pub mod email_codes;
 pub mod http;
 pub mod mail;

@@ -24,6 +24,7 @@ use crate::db::queries::{
     push_logs::{self, NewPushLog},
 };
 use crate::renderer::QqPayload;
+use crate::services::delivery::provider::{ProviderSendOutcome, qq_send_outcome};
 use crate::services::qq::{DEFAULT_MAX_ATTEMPTS, QqClient, QqTarget};
 use crate::services::queue::{JOB_EXPIRES_SECONDS, SentGuard};
 use crate::services::runtime_settings::RuntimeSettings;
@@ -398,30 +399,34 @@ pub async fn execute_push(
         let mut retryable = false;
 
         // 频控许可在 QqClient 内部于每次实际请求前获取（含 401 刷新与退避重试）。
-        match client
-            .send(
-                &token_key,
-                host,
-                &job.bot_appid,
-                &app_secret,
-                target,
-                &payload,
-                limiter,
-                DEFAULT_MAX_ATTEMPTS,
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(err) => {
+        let send_outcome = qq_send_outcome(
+            client
+                .send(
+                    &token_key,
+                    host,
+                    &job.bot_appid,
+                    &app_secret,
+                    target,
+                    &payload,
+                    limiter,
+                    DEFAULT_MAX_ATTEMPTS,
+                )
+                .await,
+            target,
+        );
+        match send_outcome {
+            ProviderSendOutcome::Delivered | ProviderSendOutcome::DeliveredUnconfirmed => {}
+            ProviderSendOutcome::Failed(failure) => {
+                let failure_retryable = failure.retryable();
                 tracing::warn!(
                     target = %target.label(),
-                    code = %err.code,
-                    message = %err.message,
+                    code = %failure.code,
+                    message = %failure.message,
                     "QQ 推送失败"
                 );
-                error = Some(err.message);
-                error_code = Some(err.code);
-                retryable = err.retryable;
+                error = Some(failure.message);
+                error_code = Some(failure.code);
+                retryable = failure_retryable;
             }
         }
 

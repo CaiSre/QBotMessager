@@ -22,8 +22,10 @@ use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{MySql, MySqlPool, QueryBuilder};
 
+use crate::config::AppMode;
 use crate::crypto::hex_lower;
 use crate::error::AppError;
+use crate::services::delivery::domain::ChannelMode;
 use crate::services::push::PushJob;
 
 /// 默认队列任务类型（apalis 的 `job_type`）；单分片时沿用该名称。
@@ -725,6 +727,17 @@ impl SentGuard {
         Ok(row.is_some_and(|(expires_at,)| guard_valid(expires_at, Utc::now().naive_utc())))
     }
 
+    /// 指定 target 是否已在当前 delivery leg 中发送成功。
+    pub async fn leg_target_done(
+        &self,
+        delivery_id: i64,
+        leg_id: i64,
+        target_id: i64,
+    ) -> Result<bool, AppError> {
+        self.done(&leg_target_guard_key(delivery_id, leg_id, target_id))
+            .await
+    }
+
     /// 标记该目标已发送成功。
     pub async fn mark(&self, guard_key: &str) -> Result<(), AppError> {
         let now = Utc::now().naive_utc();
@@ -740,6 +753,17 @@ impl SentGuard {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 标记 delivery leg target 已发送成功。
+    pub async fn mark_leg_target(
+        &self,
+        delivery_id: i64,
+        leg_id: i64,
+        target_id: i64,
+    ) -> Result<(), AppError> {
+        self.mark(&leg_target_guard_key(delivery_id, leg_id, target_id))
+            .await
     }
 
     /// 清理过期行，返回删除数量。
@@ -864,6 +888,26 @@ pub fn dedupe_key(
     hex_lower(&digest)[..DEDUPE_KEY_MAX_LEN].to_string()
 }
 
+/// delivery leg 的队列幂等键。
+///
+/// 由 delivery 与 leg ID 稳定生成，长度压缩到 `jobs.idempotency_key` 的
+/// `varchar(36)` 上限；重复派发只会命中同一任务。
+pub fn leg_dedupe_key(delivery_id: i64, leg_id: i64) -> String {
+    let raw = format!("push:delivery:{delivery_id}:leg:{leg_id}");
+    let digest = Sha256::digest(raw.as_bytes());
+    hex_lower(&digest)[..DEDUPE_KEY_MAX_LEN].to_string()
+}
+
+/// delivery leg target 的发送守卫键。
+pub fn leg_target_guard_key(delivery_id: i64, leg_id: i64, target_id: i64) -> String {
+    format!("{delivery_id}:{leg_id}:{target_id}")
+}
+
+/// 同步回退是否允许：仅 `all` 模式下的 `single` 通道。
+pub const fn sync_fallback_allowed(app_mode: AppMode, channel_mode: ChannelMode) -> bool {
+    matches!(app_mode, AppMode::All) && matches!(channel_mode, ChannelMode::Single)
+}
+
 /// 任务超时。
 pub fn job_timeout() -> Duration {
     Duration::from_secs(JOB_TIMEOUT_SECONDS)
@@ -926,6 +970,29 @@ mod tests {
         assert_eq!(key, "1294d46df1a8e8653f4c44165abab585aab8");
         assert_eq!(key, dedupe_key("dingtalk", 9, None, "request-1"));
         assert_ne!(key, dedupe_key("dingtalk", 9, None, "request-2"));
+    }
+
+    #[test]
+    fn leg_dedupe_key_is_stable_bounded_and_distinct() {
+        let key = leg_dedupe_key(42, 7);
+        assert_eq!(key.len(), DEDUPE_KEY_MAX_LEN);
+        assert_eq!(key, leg_dedupe_key(42, 7));
+        assert_ne!(key, leg_dedupe_key(42, 8));
+        assert_ne!(key, leg_dedupe_key(43, 7));
+    }
+
+    #[test]
+    fn leg_target_guard_key_contains_delivery_leg_and_target() {
+        assert_eq!(leg_target_guard_key(42, 7, 99), "42:7:99");
+    }
+
+    #[test]
+    fn sync_fallback_is_limited_to_all_single() {
+        assert!(sync_fallback_allowed(AppMode::All, ChannelMode::Single));
+        assert!(!sync_fallback_allowed(AppMode::Web, ChannelMode::Single));
+        assert!(!sync_fallback_allowed(AppMode::Worker, ChannelMode::Single));
+        assert!(!sync_fallback_allowed(AppMode::All, ChannelMode::Failover));
+        assert!(!sync_fallback_allowed(AppMode::All, ChannelMode::Parallel));
     }
 
     #[test]
