@@ -7,6 +7,7 @@
 //! - `wechat`：微信 iLink 协议、登录、绑定码、poller 与 context token 生命周期。
 //! - `retention`：按保留策略清理历史数据。
 
+pub mod alerts;
 pub mod audit;
 pub mod delivery;
 pub mod email_codes;
@@ -22,7 +23,6 @@ pub mod throttle;
 pub mod users;
 pub mod wechat;
 
-pub use push::{PushJob, PushOutcome};
 pub use qq::{QqClient, QqError, QqTarget};
 pub use queue::{PushQueue, QueueError, SentGuard};
 pub use runtime_settings::{

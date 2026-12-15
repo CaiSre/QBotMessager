@@ -55,12 +55,23 @@ export function WechatGuideDialog({
               到“Webhook 通道”页选择单通道、主备或并行；主备和并行共用目标都要求 QQ 与微信双边绑定。
             </li>
             <li>
-              创建通道后保存一次性 Webhook Token，到“推送调试”页选择该通道发送测试消息。
+              创建通道后保存一次性 Webhook Token，到“消息调试”页选择该通道发送测试消息。
             </li>
             <li>
               在“投递记录”详情时间线检查 QQ/微信 leg 与每个接收人的目标状态；微信未确认成功时显示黄色“已送达（未确认）”。
             </li>
           </ol>
+          <Alert>
+            <AlertTitle>测试消息结果判读</AlertTitle>
+            <AlertDescription>
+              <ul className="mt-2 flex list-disc flex-col gap-1 pl-4">
+                <li><code>delivered</code>：微信返回成功且包含消息 ID。</li>
+                <li><code>delivered_unconfirmed</code>：返回成功但无消息 ID，按黄色状态展示且不会自动重试。</li>
+                <li><code>waiting_token</code>：上下文已过期，等待目标微信再次私聊机器人后补发。</li>
+                <li><code>failed</code> / <code>expired</code>：展开 target 错误码；确认通道目标后可从详情手动重试失败目标。</li>
+              </ul>
+            </AlertDescription>
+          </Alert>
           <Alert>
             <AlertTitle>测试消息入口</AlertTitle>
             <AlertDescription>
@@ -71,7 +82,14 @@ export function WechatGuideDialog({
         </div>
         <DialogFooter>
           <Link className={buttonVariants()} href="/debug" onClick={() => onOpenChange(false)}>
-            前往推送调试
+            发送测试消息
+          </Link>
+          <Link
+            className={buttonVariants({ variant: "outline" })}
+            href="/logs"
+            onClick={() => onOpenChange(false)}
+          >
+            查看投递记录
           </Link>
           <button
             className={buttonVariants({ variant: "outline" })}

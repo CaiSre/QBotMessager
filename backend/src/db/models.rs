@@ -274,6 +274,8 @@ pub struct Recipient {
     pub name: String,
     /// 是否启用。
     pub enabled: bool,
+    /// 微信定时保活提醒间隔（秒）；0 表示关闭。
+    pub keepalive_interval_seconds: i32,
     /// legacy openid 查找哈希；新接收人为空。
     pub legacy_identity_hash: Option<String>,
     /// 创建时间。
@@ -391,6 +393,10 @@ pub struct Delivery {
     pub payload: Option<Value>,
     /// 渲染后的正文；保留期到期后清空。
     pub content_text: Option<String>,
+    /// 渲染格式：0 纯文本 / 2 Markdown。
+    pub content_msg_type: i32,
+    /// Markdown 正文；纯文本消息为空。
+    pub content_markdown: Option<String>,
     /// 完整正文字符数。
     pub content_len: i32,
     /// 投递汇总状态。
@@ -475,6 +481,8 @@ pub struct DeliveryLegTarget {
     pub delivery_id: i64,
     /// 所属 leg。
     pub delivery_leg_id: i64,
+    /// 通道目标 ID，同一 delivery 内的逻辑 target 键。
+    pub channel_target_id: Option<i64>,
     /// 逻辑接收人（删除后置空）。
     pub recipient_id: Option<i64>,
     /// 创建时绑定（删除后置空）。
@@ -579,6 +587,57 @@ pub struct WechatPendingOutbox {
     pub created_at: NaiveDateTime,
     /// 最近更新时间。
     pub updated_at: NaiveDateTime,
+}
+
+/// `context_expired` 暂存待补发所需的投递快照。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WechatPendingStageContext {
+    /// 所属 delivery。
+    pub delivery_id: i64,
+    /// 所属 leg。
+    pub delivery_leg_id: i64,
+    /// 通道（删除后置空）。
+    pub channel_id: Option<i64>,
+    /// 逻辑接收人。
+    pub recipient_id: Option<i64>,
+    /// 微信绑定。
+    pub recipient_binding_id: Option<i64>,
+    /// 原始消息时间，取 delivery 创建时间。
+    pub original_created_at: NaiveDateTime,
+    /// 通道配置的待补发窗口（秒）。
+    pub pending_ttl_seconds: i32,
+}
+
+/// 微信临近失效提醒所需的投递目标快照。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WechatReminderContext {
+    /// 所属用户。
+    pub owner_user_id: i64,
+    /// 所属 delivery。
+    pub delivery_id: i64,
+    /// 通道（删除后置空）。
+    pub channel_id: Option<i64>,
+    /// 逻辑接收人。
+    pub recipient_id: i64,
+    /// 用于判断上下文的微信绑定。
+    pub recipient_binding_id: i64,
+    /// 当前 leg 的 provider。
+    pub target_provider: String,
+}
+
+/// 到期待发送的微信保活提醒候选。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WechatKeepaliveCandidate {
+    /// 所属用户。
+    pub owner_user_id: i64,
+    /// 逻辑接收人。
+    pub recipient_id: i64,
+    /// 微信绑定。
+    pub recipient_binding_id: i64,
+    /// 投递账号。
+    pub delivery_account_id: i64,
+    /// 当前 token 版本哈希。
+    pub context_token_hash: String,
 }
 
 /// QQ/微信接收人一次性绑定会话；只保存绑定码哈希。
@@ -691,8 +750,10 @@ pub struct SystemAlert {
 pub struct Channel {
     /// 主键。
     pub id: i64,
-    /// 所属机器人。
-    pub bot_profile_id: i64,
+    /// 所属用户。
+    pub owner_user_id: i64,
+    /// legacy 机器人；回滚窗口内保留，新通道可为空。
+    pub bot_profile_id: Option<i64>,
     /// 钩子类型。
     pub hook_type: String,
     /// 推送来源（用户自填）。
@@ -703,8 +764,29 @@ pub struct Channel {
     pub enabled: bool,
     /// 钩子附加配置（JSON）。
     pub extra: Option<Value>,
+    /// `single` / `failover` / `parallel`。
+    pub mode: String,
+    /// 主备模式的主 provider。
+    pub primary_provider: Option<String>,
+    /// 微信 `context_expired` 待补发窗口（秒）。
+    pub wechat_pending_ttl_seconds: i32,
     /// 创建时间。
     pub created_at: NaiveDateTime,
+}
+
+/// 投递执行所需的通道状态；不读取 legacy 机器人必填列。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ChannelRuntimeState {
+    /// 主键。
+    pub id: i64,
+    /// legacy 机器人；新通道可以为空。
+    pub bot_profile_id: Option<i64>,
+    /// 钩子类型。
+    pub hook_type: String,
+    /// 推送来源。
+    pub push_source: String,
+    /// 是否启用。
+    pub enabled: bool,
 }
 
 /// 兼容推送日志到新投递聚合的关联。
@@ -788,6 +870,14 @@ pub struct PushLog {
     pub channel_id: Option<i64>,
     /// 机器人（删除机器人后置空）。
     pub bot_profile_id: Option<i64>,
+    /// 逻辑 delivery（历史日志可为空）。
+    pub delivery_id: Option<i64>,
+    /// delivery leg（历史日志可为空）。
+    pub delivery_leg_id: Option<i64>,
+    /// delivery target（历史日志可为空）。
+    pub delivery_leg_target_id: Option<i64>,
+    /// 投递账号（删除账号后置空）。
+    pub delivery_account_id: Option<i64>,
     /// 钩子类型。
     pub hook_type: String,
     /// 推送来源（用户自填）。

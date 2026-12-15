@@ -54,9 +54,17 @@ export default function DashboardPage() {
 
   const todayTotal = business?.today_total ?? business?.total ?? today.total ?? 0;
   const businessDelivered = business?.delivered ?? business?.success ?? today.success ?? 0;
-  const businessRate = business?.success_rate ?? data?.success_rate ?? 0;
   const waitingToken = business?.waiting_token ?? 0;
   const businessFailed = business?.failed ?? 0;
+  const businessExpired = business?.expired ?? 0;
+  const completedDeliveries = business
+    ? (business.delivered ?? 0) +
+      (business.partial ?? 0) +
+      (business.failed ?? 0) +
+      (business.expired ?? 0)
+    : todayTotal;
+  const businessRate =
+    completedDeliveries > 0 ? (business?.success_rate ?? data?.success_rate ?? 0) : null;
   const weekTotal = trend.reduce((sum, day) => sum + (day.count ?? 0), 0);
 
   const legsTotal = operations?.legs_total;
@@ -70,6 +78,7 @@ export default function DashboardPage() {
   const targetRate =
     targetsTotal && targetsDelivered != null ? targetsDelivered / targetsTotal : null;
   const unconfirmed = operations?.targets_delivered_unconfirmed ?? undefined;
+  const fallbackRate = legsTotal ? operations?.fallback_rate : null;
 
   return (
     <div>
@@ -104,7 +113,7 @@ export default function DashboardPage() {
                 value={String(todayTotal)}
               />
               <Metric
-                hint={`失败 ${businessFailed}`}
+                hint={`失败 ${businessFailed} · 过期 ${businessExpired}`}
                 label="完全送达"
                 value={String(businessDelivered)}
               />
@@ -153,7 +162,7 @@ export default function DashboardPage() {
                     : "主备切换使用率"
                 }
                 label="Fallback 使用率"
-                value={percent(operations?.fallback_rate)}
+                value={percent(fallbackRate)}
               />
               <Metric
                 hint={

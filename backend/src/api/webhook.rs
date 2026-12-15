@@ -15,27 +15,23 @@ use std::time::{Duration, Instant};
 use actix_web::http::StatusCode;
 use actix_web::http::header::{AUTHORIZATION, CONTENT_LENGTH};
 use actix_web::{HttpRequest, HttpResponse, web};
-use chrono::Utc;
 use dashmap::DashMap;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::adapters::AdapterError;
-use crate::config::AppMode;
-use crate::crypto::{decrypt_secret, hash_token};
-use crate::db::models::BotProfile;
+use crate::crypto::hash_token;
 use crate::db::queries;
 use crate::error::AppError;
 use crate::markdown::{strip_html, truncate};
 use crate::plugins::{self, HookPlugin, Inbound, QueueFullPolicy};
 use crate::renderer::{MSG_TYPE_MARKDOWN, QqPayload, render_qq_with_limits};
-use crate::services::push::{PushJob, execute_push};
-use crate::services::qq::QqTarget;
-use crate::services::queue::{QueueError, dedupe_key};
+use crate::services::delivery::job::RenderedLegContent;
+use crate::services::delivery::submit::{
+    DeliverySubmission, SubmitError, SubmitOutcome, submit_delivery,
+};
 use crate::state::AppState;
 
-/// 默认目标数量上限。
-const MAX_FANOUT: usize = 50;
 /// Webhook 凭据头。
 const WEBHOOK_TOKEN_HEADER: &str = "X-Webhook-Token";
 /// 推送调试标记头：存在时来源标注固定为「推送调试」。
@@ -198,6 +194,17 @@ async fn receive(
             }
         }
     };
+    if payload.as_object().is_some_and(|object| {
+        ["openid", "group_openid", "wechat_user_id"]
+            .into_iter()
+            .any(|key| object.contains_key(key))
+    }) {
+        return Ok(plugin.respond(
+            StatusCode::BAD_REQUEST,
+            400,
+            "请求体不能包含 openid、group_openid 或 wechat_user_id，投递目标必须由通道配置决定",
+        ));
+    }
 
     // 投递 ID 由插件统一给出：GitHub 读请求头，钉钉/企业微信/飞书读消息体。
     // 同一份 ID 既用于防重放，也用于队列与同步降级的幂等。
@@ -223,17 +230,6 @@ async fn receive(
         return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
     }
 
-    let bot = match queries::bots::find_enabled_by_id(&state.pool, channel.bot_profile_id).await {
-        Ok(Some(bot)) => bot,
-        Ok(None) => {
-            return Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, "机器人配置不可用"));
-        }
-        Err(err) => {
-            tracing::error!(error = %err, bot_id = channel.bot_profile_id, "查询机器人配置失败");
-            return Ok(internal_error(plugin.as_ref()));
-        }
-    };
-
     let event = plugin.event(req).unwrap_or_default();
     let message = match plugin.parse(&payload, &event) {
         Ok(message) => message,
@@ -246,23 +242,6 @@ async fn receive(
             return Ok(plugin.respond(StatusCode::BAD_REQUEST, 400, reason.0.as_str()));
         }
     };
-
-    let targets = resolve_targets(&payload, &bot, plugin.body_targets());
-    if targets.is_empty() {
-        return Ok(plugin.respond(
-            StatusCode::BAD_REQUEST,
-            400,
-            "未指定推送目标且机器人未配置默认目标",
-        ));
-    }
-
-    if decrypt_secret(&bot.qq_app_secret, state.config.app_secret_key.as_deref()).is_err() {
-        return Ok(plugin.respond(
-            StatusCode::BAD_GATEWAY,
-            502,
-            "机器人密钥无法解密，请检查 APP_SECRET_KEY",
-        ));
-    }
 
     let request_id = Uuid::new_v4().simple().to_string();
     let push_source = if req.headers().contains_key(DEBUG_PUSH_HEADER) {
@@ -279,142 +258,73 @@ async fn receive(
     } else {
         message.source_msgtype.clone()
     };
-    let job = PushJob {
+    let submission = DeliverySubmission {
+        channel_id: channel.id,
         request_id: request_id.clone(),
+        provider_delivery_id: delivery.clone(),
         hook_type: channel.hook_type.clone(),
         push_source,
-        channel_id: Some(channel.id),
-        bot_id: bot.id,
-        owner_user_id: bot.owner_user_id,
-        bot_host: bot.qq_host.clone(),
-        bot_appid: bot.qq_appid.clone(),
-        app_secret_cipher: bot.qq_app_secret.clone(),
         source_msgtype,
-        msg_type: qq_payload.msg_type,
-        content: qq_payload.content,
-        markdown: qq_payload.markdown,
-        targets,
-        enqueued_at: Utc::now().timestamp(),
+        payload: Some(payload),
+        content: RenderedLegContent::from(qq_payload),
+        sync_fallback: meta.queue_full == QueueFullPolicy::SyncFallback,
     };
 
-    if let Some(queue) = state.queue.as_ref() {
-        // 通道并入去重键：同一条钩子投递可配置到多个通道，各通道独立计数。
-        let job_id = dedupe_key(&meta.id, channel.id, delivery.as_deref(), &request_id);
-        match queue.enqueue(job.clone(), &job_id).await {
-            Ok(false) => {
+    match submit_delivery(state, submission).await {
+        Ok(SubmitOutcome::Queued { .. }) => Ok(plugin.respond(StatusCode::OK, 0, "ok")),
+        Ok(SubmitOutcome::Duplicate { .. }) => {
+            remember_delivery(delivery_key, Instant::now());
+            Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"))
+        }
+        Ok(SubmitOutcome::SyncFinished {
+            delivered,
+            failed,
+            pending,
+            ..
+        }) => {
+            if failed == 0 && pending == 0 {
                 remember_delivery(delivery_key, Instant::now());
-                return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
-            }
-            Ok(true) => {
                 return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
             }
-            Err(QueueError::Full(_) | QueueError::OwnerFull(_)) => {
-                tracing::warn!(
-                    plugin_id,
-                    request_id = %request_id,
-                    "推送队列积压，拒绝入队"
-                );
-                // 不重试的插件在 all 模式下改走同步发送，避免事件丢失；
-                // 拆分模式不满足该条件，随后统一返回 503。
-                if meta.queue_full == QueueFullPolicy::Reject503 {
-                    return Ok(plugin.respond(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        503,
-                        "推送队列繁忙，请稍后重试",
-                    ));
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    plugin_id,
-                    request_id = %request_id,
-                    "推送队列不可用，准备回退（仅 all 模式会同步发送）"
-                );
-            }
+            tracing::warn!(
+                request_id = %request_id,
+                delivered,
+                failed,
+                pending,
+                "同步回退存在失败目标"
+            );
+            let message = if delivered == 0 {
+                "推送失败，请稍后重试"
+            } else {
+                "部分目标推送失败"
+            };
+            Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, message))
         }
-    }
-
-    // 拆分部署（web/worker）下 HTTP 与 worker 分属不同进程，各自持有独立的
-    // 进程内 QQ 限流器；若 Web 进程在此同步发送，会绕过 worker 分片内的频控，
-    // 同一机器人可能超出 QQ 限速。因此只有单进程 all 模式允许同步回退。
-    // 拆分模式在队列满/不可用时返回 503：钉钉/企业微信等会重投，但 GitHub
-    // 不会自动重投（见 services::queue 模块头与 plugins 的 SyncFallback 定义），
-    // 该事件需人工 redeliver。这是「宁可 503、不绕过跨进程频控」的取舍。
-    if state.config.app_mode != AppMode::All {
-        tracing::warn!(
-            plugin_id,
-            request_id = %request_id,
-            "拆分模式不支持同步回退，队列不可用时返回 503"
-        );
-        return Ok(plugin.respond(
+        Ok(SubmitOutcome::QueueUnavailable { delivery_id }) => {
+            tracing::warn!(
+                plugin_id,
+                request_id = %request_id,
+                delivery_id,
+                "推送队列不可用且不允许同步回退"
+            );
+            Ok(plugin.respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                503,
+                "推送队列繁忙，请稍后重试",
+            ))
+        }
+        Err(SubmitError::Invalid(message)) => {
+            Ok(plugin.respond(StatusCode::BAD_REQUEST, 400, &message))
+        }
+        Err(SubmitError::Unavailable(message)) => {
+            Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, &message))
+        }
+        Err(SubmitError::Database) => Ok(plugin.respond(
             StatusCode::SERVICE_UNAVAILABLE,
             503,
-            "推送队列繁忙，请稍后重试",
-        ));
+            "服务内部错误，请稍后重试",
+        )),
     }
-
-    // 未配置队列（或队列不可用）时同步发送。同步路径的 request_id 每请求都新生成，
-    // 目标级 `request_id:target` 守卫无法识别同一 delivery 的重投；这里先用
-    // `channel_id + delivery_id` 在数据库抢占投递权，保证并发/重投只发送一次。
-    let delivery_claim = match delivery.as_deref() {
-        Some(delivery_id) => match state
-            .sent_guard
-            .claim_delivery(channel.id, delivery_id)
-            .await
-        {
-            Ok(Some(claim)) => Some(claim),
-            Ok(None) => {
-                remember_delivery(delivery_key, Instant::now());
-                return Ok(plugin.respond(StatusCode::OK, 0, "重复投递，已忽略"));
-            }
-            // 数据库不可用时无法保证投递级幂等；降级发送本身已是异常路径，
-            // 记录日志后继续，宁可重发也不丢消息。
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    request_id = %request_id,
-                    "同步降级的投递幂等占位失败"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-
-    let limiter = state.limiters.get(&job.qq_account_key(&settings));
-    let outcome = execute_push(
-        &state.pool,
-        &job,
-        &settings,
-        &state.qq,
-        &limiter,
-        Some(&state.sent_guard),
-    )
-    .await;
-    let failures = outcome.failed();
-    if failures.is_empty() {
-        remember_delivery(delivery_key, Instant::now());
-        return Ok(plugin.respond(StatusCode::OK, 0, "ok"));
-    }
-    // 发送失败时释放占位，让提供方重投后可以再次处理。
-    //
-    // 取舍：重投会拿到新的 request_id，目标级守卫无法识别上一轮已成功的目标，
-    // 因此部分失败后重投可能把已成功目标再发一次；这是同步降级「至少一次」
-    // 的固有边界，优先保证失败目标不丢。
-    if let Some(claim) = delivery_claim.as_ref()
-        && let Err(err) = state.sent_guard.release_delivery(claim).await
-    {
-        tracing::warn!(error = %err, request_id = %request_id, "释放同步投递占位失败");
-    }
-    // 具体失败原因只进日志与 push_logs（execute_push 已落库），对外固定文案。
-    tracing::warn!(failures = ?failures, request_id = %request_id, "同步推送存在失败");
-    let message = if failures.len() == outcome.errors.len() {
-        "推送失败，请稍后重试"
-    } else {
-        "部分目标推送失败"
-    };
-    Ok(plugin.respond(StatusCode::BAD_GATEWAY, 502, message))
 }
 
 // ------------------------------------------------------------------ 辅助函数
@@ -490,60 +400,6 @@ fn extract_token(req: &HttpRequest, path_token: Option<&str>, allow_query: bool)
         return value.into_owned();
     }
     String::new()
-}
-
-/// 请求体优先，缺省使用机器人的默认目标。
-///
-/// `body_targets` 为 false 的插件（自定义插件）不读请求体字段：它的回调来自
-/// 第三方，同名 `openid` 只是巧合，误读会把消息静默发到错误目标。
-fn resolve_targets(payload: &Value, bot: &BotProfile, body_targets: bool) -> Vec<QqTarget> {
-    if body_targets && let Some(object) = payload.as_object() {
-        let group_openid = object
-            .get("group_openid")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if !group_openid.is_empty() {
-            return if crate::services::qq::is_valid_target(group_openid) {
-                vec![QqTarget::group(group_openid)]
-            } else {
-                Vec::new()
-            };
-        }
-        let openid = object
-            .get("openid")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if !openid.is_empty() {
-            return if crate::services::qq::is_valid_target(openid) {
-                vec![QqTarget::user(openid)]
-            } else {
-                Vec::new()
-            };
-        }
-    }
-
-    let group_default = bot.default_group_openid.as_deref().unwrap_or("").trim();
-    if !group_default.is_empty() {
-        return if crate::services::qq::is_valid_target(group_default) {
-            vec![QqTarget::group(group_default)]
-        } else {
-            Vec::new()
-        };
-    }
-    bot.default_openids
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .take(MAX_FANOUT)
-                .filter_map(Value::as_str)
-                .filter(|openid| crate::services::qq::is_valid_target(openid))
-                .map(QqTarget::user)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// 防重放窗口；窗口内同一条投递只会被处理一次。

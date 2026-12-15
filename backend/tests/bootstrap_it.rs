@@ -14,19 +14,26 @@ mod common;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
+use actix_web::http::StatusCode;
+use actix_web::test::TestRequest;
+use actix_web::{App, web};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use chrono::Utc;
 use qbotmessager::auth::passwords::{hash_password_async, verify_password_async};
 use qbotmessager::bootstrap;
 use qbotmessager::config::Config;
-use qbotmessager::crypto::decrypt_secret;
+use qbotmessager::crypto::{ENC_PREFIX, decrypt_secret};
+use qbotmessager::db::backfill::{LegacyBackfillError, run_legacy_backfill};
 use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::db::queries::users::NewUser;
+use qbotmessager::services::queue::{QueueError, ensure_no_legacy_active_jobs};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
+use qbotmessager::state::AppState;
 use serde_json::json;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use std::sync::Arc;
 
 /// 测试管理员密码。
 const ADMIN_PASSWORD: &str = "BootstrapPassw0rd!";
@@ -76,21 +83,36 @@ async fn test_pool() -> MySqlPool {
 
 /// 清空引导涉及的表（先子表后父表）。
 async fn reset(pool: &MySqlPool) {
-    sqlx::query("DELETE FROM channels")
-        .execute(pool)
-        .await
-        .expect("清空 channels 失败");
-    sqlx::query("DELETE FROM bot_profiles")
-        .execute(pool)
-        .await
-        .expect("清空 bot_profiles 失败");
+    reset_backfill(pool).await;
     sqlx::query("DELETE FROM users")
         .execute(pool)
         .await
         .expect("清空 users 失败");
 }
 
-fn test_config(fernet_key: Option<String>) -> Config {
+/// 清空 legacy 回填涉及的聚合表；顺序先子表后父表。
+async fn reset_backfill(pool: &MySqlPool) {
+    for sql in [
+        "DELETE FROM system_settings WHERE `key` = 'delivery_legacy_backfill_v1'",
+        "DELETE FROM push_logs",
+        "DELETE FROM channel_targets",
+        "DELETE FROM channel_destinations",
+        "DELETE FROM recipient_bindings",
+        "DELETE FROM recipients",
+        "DELETE FROM qq_accounts",
+        "DELETE FROM delivery_accounts",
+        "DELETE FROM channels",
+        "DELETE FROM qq_bind_sessions",
+        "DELETE FROM bot_profiles",
+    ] {
+        sqlx::query(sql)
+            .execute(pool)
+            .await
+            .expect("清空 legacy 回填表失败");
+    }
+}
+
+fn test_config_with_maintenance(fernet_key: Option<String>, maintenance_mode: bool) -> Config {
     Config {
         mysql_url: database_url(),
         app_secret_key: fernet_key,
@@ -108,6 +130,7 @@ fn test_config(fernet_key: Option<String>) -> Config {
         push_queue_max: 20,
         push_queue_max_per_user: 20,
         app_mode: Default::default(),
+        maintenance_mode,
         worker_shards: 1,
         worker_shard_indices: vec![0],
         retention: Default::default(),
@@ -118,6 +141,10 @@ fn test_config(fernet_key: Option<String>) -> Config {
         worker_health_addr: None,
         actix_workers: 2,
     }
+}
+
+fn test_config(fernet_key: Option<String>) -> Config {
+    test_config_with_maintenance(fernet_key, false)
 }
 
 fn suffix() -> String {
@@ -158,6 +185,82 @@ async fn insert_user(pool: &MySqlPool, email: &str, role: &str, status: &str) ->
     .await
     .expect("插入测试账号失败");
     (id, password_hash)
+}
+
+/// 插入一个带两个默认接收人、一个默认群、一条历史日志和待绑定会话的 legacy 夹具。
+async fn insert_legacy_fixture(
+    pool: &MySqlPool,
+    owner_user_id: i64,
+    now: chrono::NaiveDateTime,
+) -> i64 {
+    let marker = suffix();
+    let bind_code = format!("bind{}", &marker[..12]);
+    let bot_id = sqlx::query(
+        "INSERT INTO bot_profiles \
+         (owner_user_id, name, qq_appid, qq_app_secret, qq_host, default_openids, \
+          default_group_openid, enabled, created_at) \
+         VALUES (?, ?, ?, ?, 'https://api.bot.qq.com', ?, ?, TRUE, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(format!("legacy-bot-{marker}"))
+    .bind(format!("legacy-appid-{marker}"))
+    .bind("legacy-app-secret")
+    .bind(json!([
+        format!("legacy-openid-a-{marker}"),
+        format!("legacy-openid-b-{marker}")
+    ]))
+    .bind(format!("legacy-group-{marker}"))
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入 legacy 机器人失败")
+    .last_insert_id() as i64;
+
+    let channel_id = sqlx::query(
+        "INSERT INTO channels \
+         (owner_user_id, bot_profile_id, hook_type, webhook_token_hash, push_source, enabled, \
+          extra, created_at) \
+         VALUES (?, ?, 'dingtalk', ?, 'legacy', TRUE, NULL, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(bot_id)
+    .bind(format!("legacy-token-hash-{marker}"))
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入 legacy 通道失败")
+    .last_insert_id() as i64;
+
+    sqlx::query(
+        "INSERT INTO push_logs \
+         (owner_user_id, channel_id, bot_profile_id, hook_type, push_source, source_msgtype, \
+          target, status, request_id, created_at) \
+         VALUES (?, ?, ?, 'dingtalk', 'legacy', 'text', 'legacy-target', 'delivered', ?, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(channel_id)
+    .bind(bot_id)
+    .bind(format!("legacy-request-{marker}"))
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入 legacy 日志失败");
+
+    sqlx::query(
+        "INSERT INTO qq_bind_sessions \
+         (code, bot_profile_id, created_by, status, bound_openid, created_at, expires_at) \
+         VALUES (?, ?, ?, 'pending', NULL, ?, ?)",
+    )
+    .bind(bind_code)
+    .bind(bot_id)
+    .bind(owner_user_id)
+    .bind(now)
+    .bind(now + chrono::Duration::hours(1))
+    .execute(pool)
+    .await
+    .expect("插入 legacy 绑定会话失败");
+
+    bot_id
 }
 
 // --------------------------------------------------------------------------- 用例
@@ -493,4 +596,327 @@ async fn does_not_promote_without_matching_password() {
         .expect("账号丢失");
     assert_eq!(user.role, ROLE_USER);
     assert_eq!(count(&pool, "bot_profiles").await, 0);
+}
+
+/// legacy 夹具回填后数量一致、唯一约束成立，重复执行只读取完成标记。
+#[tokio::test]
+async fn legacy_backfill_maps_fixture_and_is_idempotent() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_backfill(&pool).await;
+
+    let email = format!("backfill{}@example.com", suffix());
+    let (owner_user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
+    let now = Utc::now().naive_utc();
+    let bot_id = insert_legacy_fixture(&pool, owner_user_id, now).await;
+    let secret_key = fernet::Fernet::generate_key();
+
+    let report = run_legacy_backfill(&pool, Some(&secret_key))
+        .await
+        .expect("legacy 回填失败");
+    assert!(!report.skipped);
+    assert_eq!(report.delivery_accounts, 1);
+    assert_eq!(report.qq_accounts, 1);
+    assert_eq!(report.recipients, 2);
+    assert_eq!(report.recipient_bindings, 2);
+    assert_eq!(report.channel_destinations, 1);
+    assert_eq!(report.recipient_targets, 2);
+    assert_eq!(report.group_targets, 1);
+    assert_eq!(report.push_logs_linked, 1);
+    assert_eq!(report.qq_bind_sessions_expired, 1);
+
+    let delivery_account: (i64, i64) = sqlx::query_as(
+        "SELECT CAST(COUNT(*) AS SIGNED), \
+         CAST(SUM(id = (SELECT delivery_account_id FROM qq_accounts LIMIT 1)) AS SIGNED) \
+         FROM delivery_accounts WHERE legacy_bot_profile_id = ?",
+    )
+    .bind(bot_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取回填账号失败");
+    assert_eq!(delivery_account, (1, 1));
+
+    let bindings: Vec<String> =
+        sqlx::query_scalar("SELECT platform_user_id FROM recipient_bindings ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("读取回填绑定失败");
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.iter().all(|cipher| cipher.starts_with(ENC_PREFIX)));
+
+    let duplicate_bindings: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM ( \
+           SELECT delivery_account_id, provider, platform_user_hash FROM recipient_bindings \
+           GROUP BY delivery_account_id, provider, platform_user_hash HAVING COUNT(*) > 1 \
+         ) duplicates",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("核对绑定唯一性失败");
+    assert_eq!(duplicate_bindings, 0);
+
+    let target_counts: (i64, i64) = sqlx::query_as(
+        "SELECT CAST(SUM(target_kind = 'recipient') AS SIGNED), \
+         CAST(SUM(target_kind = 'qq_group') AS SIGNED) FROM channel_targets",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("读取通道目标失败");
+    assert_eq!(target_counts, (2, 1));
+
+    let linked_logs: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs WHERE delivery_account_id IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("核对历史日志失败");
+    assert_eq!(linked_logs, 1);
+
+    let marker: String = sqlx::query_scalar(
+        "SELECT `value` FROM system_settings WHERE `key` = 'delivery_legacy_backfill_v1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("读取回填标记失败");
+    assert_eq!(marker, "done");
+
+    let repeated = run_legacy_backfill(&pool, Some(&secret_key))
+        .await
+        .expect("重复回填失败");
+    assert!(repeated.skipped);
+    let account_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts")
+            .fetch_one(&pool)
+            .await
+            .expect("重复回填后统计账号失败");
+    assert_eq!(account_count, 1);
+}
+
+/// 回填核对失败时必须整体回滚，不能写入完成标记或半迁移数据。
+#[tokio::test]
+async fn legacy_backfill_verification_failure_rolls_back() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_backfill(&pool).await;
+
+    let email = format!("backfill-fail{}@example.com", suffix());
+    let (owner_user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
+    let now = Utc::now().naive_utc();
+    insert_legacy_fixture(&pool, owner_user_id, now).await;
+
+    sqlx::query(
+        "INSERT INTO recipients \
+         (owner_user_id, name, enabled, legacy_identity_hash, created_at, updated_at) \
+         VALUES (?, '额外接收人', TRUE, 'unexpected-legacy-identity', ?, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入核对冲突接收人失败");
+
+    let error = run_legacy_backfill(&pool, None)
+        .await
+        .expect_err("核对不一致不应提交");
+    assert!(
+        matches!(error, LegacyBackfillError::Verification(ref message) if message.contains("接收人数不一致")),
+        "{error:?}"
+    );
+
+    for (label, sql) in [
+        (
+            "delivery_accounts",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts",
+        ),
+        (
+            "recipient_bindings",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings",
+        ),
+        (
+            "channel_destinations",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_destinations",
+        ),
+        (
+            "channel_targets",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_targets",
+        ),
+        (
+            "linked_push_logs",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs WHERE delivery_account_id IS NOT NULL",
+        ),
+        (
+            "backfill_marker",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM system_settings \
+             WHERE `key` = 'delivery_legacy_backfill_v1'",
+        ),
+    ] {
+        let total: i64 = sqlx::query_scalar(sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|err| panic!("统计 {label} 失败：{err}"));
+        assert_eq!(total, 0, "{label} 应随核对失败回滚");
+    }
+
+    let pending_sessions: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM qq_bind_sessions WHERE status = 'pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("统计绑定会话失败");
+    assert_eq!(pending_sessions, 1);
+
+    sqlx::query("DELETE FROM recipients WHERE legacy_identity_hash = 'unexpected-legacy-identity'")
+        .execute(&pool)
+        .await
+        .expect("清理核对冲突失败");
+    let recovered = run_legacy_backfill(&pool, None)
+        .await
+        .expect("回滚后修正数据应可恢复回填");
+    assert!(!recovered.skipped);
+    assert_eq!(recovered.delivery_accounts, 1);
+    assert_eq!(recovered.recipients, 2);
+    assert_eq!(recovered.recipient_bindings, 2);
+}
+
+/// 新 worker 只允许在旧 `PushJob` 队列完全排空后启动。
+#[tokio::test]
+async fn legacy_push_queue_must_drain_before_new_worker() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    apalis_mysql::MySqlStorage::<()>::setup(&pool)
+        .await
+        .expect("初始化推送队列表失败");
+    let suffix = suffix();
+    let job_id = format!("legacy-job-{}", &suffix[..20]);
+    sqlx::query(
+        "INSERT INTO jobs \
+         (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+         VALUES (X'7B7D', ?, 'push', 'Pending', 0, 1, NOW(), ?)",
+    )
+    .bind(&job_id)
+    .bind(&job_id)
+    .execute(&pool)
+    .await
+    .expect("插入旧版 PushJob 失败");
+
+    let error = ensure_no_legacy_active_jobs(&pool)
+        .await
+        .expect_err("旧队列未排空时不应启动新 worker");
+    assert!(
+        matches!(error, QueueError::LegacyJobs(1)),
+        "期望 LegacyJobs(1)，实际 {error:?}"
+    );
+    sqlx::query("DELETE FROM jobs WHERE id = ?")
+        .bind(&job_id)
+        .execute(&pool)
+        .await
+        .expect("排空旧版 PushJob 失败");
+    ensure_no_legacy_active_jobs(&pool)
+        .await
+        .expect("旧队列排空后应允许启动新 worker");
+
+    let current_id = format!("current-job-{}", &suffix[..18]);
+    let current_job = serde_json::to_vec(&json!({
+        "delivery_id": 1,
+        "job_version": 1,
+    }))
+    .expect("序列化新版任务失败");
+    sqlx::query(
+        "INSERT INTO jobs \
+         (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+         VALUES (?, ?, 'push', 'Pending', 0, 1, NOW(), ?)",
+    )
+    .bind(&current_job)
+    .bind(&current_id)
+    .bind(&current_id)
+    .execute(&pool)
+    .await
+    .expect("插入新版 DeliveryLegJob 失败");
+    ensure_no_legacy_active_jobs(&pool)
+        .await
+        .expect("新版任务不应被误判为旧队列格式");
+    sqlx::query("DELETE FROM jobs WHERE id = ?")
+        .bind(&current_id)
+        .execute(&pool)
+        .await
+        .expect("清理新版任务失败");
+}
+
+/// 维护模式保留健康与只读诊断，阻断 Webhook 和 API 写入。
+#[tokio::test]
+async fn maintenance_mode_blocks_writes_and_pollers() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = Arc::new(test_config_with_maintenance(None, true));
+    let http = reqwest::Client::new();
+    let state = Arc::new(AppState::new(
+        pool,
+        config,
+        RuntimeSettings::new(None),
+        http,
+        None,
+    ));
+    assert!(!state.wechat.pollers_enabled());
+    assert!(state.wechat.maintenance_mode());
+
+    let app = actix_web::test::init_service(
+        App::new()
+            .wrap(actix_web::middleware::from_fn(
+                qbotmessager::api::maintenance_mw,
+            ))
+            .app_data(web::Data::from(state))
+            .configure(qbotmessager::api::configure),
+    )
+    .await;
+
+    let health = TestRequest::get().uri("/healthz").send_request(&app).await;
+    assert_eq!(health.status(), StatusCode::OK);
+    let read = TestRequest::get()
+        .uri("/api/deliveries")
+        .send_request(&app)
+        .await;
+    assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
+
+    for uri in ["/api/auth/logout", "/webhook/github"] {
+        let blocked = TestRequest::post().uri(uri).send_request(&app).await;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        let body: serde_json::Value = actix_web::test::read_body_json(blocked).await;
+        assert_eq!(body, json!({"detail": "系统维护中，请稍后重试"}));
+    }
+}
+
+/// 迁移结果必须具备 delivery 结构，且版本记录不允许重复。
+#[tokio::test]
+async fn migrated_database_has_delivery_schema_and_unique_versions() {
+    let pool = test_pool().await;
+    let versions: (i64, i64) = sqlx::query_as(
+        "SELECT CAST(COUNT(*) AS SIGNED), CAST(COUNT(DISTINCT version) AS SIGNED) \
+         FROM _qbot_migrations",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("读取迁移记录失败");
+    assert!(versions.0 > 0);
+    assert_eq!(versions.0, versions.1);
+    for table in [
+        "delivery_accounts",
+        "recipient_bindings",
+        "channel_targets",
+        "deliveries",
+        "delivery_legs",
+        "delivery_leg_targets",
+        "wechat_pending_outbox",
+    ] {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.tables \
+             WHERE table_schema = DATABASE() AND table_name = ?",
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|err| panic!("检查 {table} 失败：{err}"));
+        assert_eq!(exists, 1, "迁移后缺少 {table}");
+    }
 }

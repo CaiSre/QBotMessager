@@ -62,7 +62,7 @@
 | 队列 | apalis + apalis-mysql；进程内 worker，无额外中间件 |
 | 前端 | Next.js 16（App Router、静态导出）、React 19、Tailwind CSS v4、shadcn/ui；Bun 构建 |
 | 部署 | 多阶段构建：Bun 构建前端 → Rust musl 静态二进制 → Alpine 运行时单进程 |
-| 测试 | `cargo test`（单元 + 六组 MySQL 集成测试，含真实 ES256 签名的 Passkey 全路径）、`bun run typecheck` / `bun run build` |
+| 测试 | `cargo test`（单元 + 七组 MySQL 集成测试，含真实 ES256 签名的 Passkey 全路径）、`bun run typecheck` / `bun run build` |
 
 ## 系统架构
 
@@ -198,6 +198,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
+| `MAINTENANCE_MODE` | 启动时禁止微信 iLink poller，并将 Webhook 与 `/api` 写请求改为 503；健康检查与 GET/HEAD 诊断保留；修改后需重启 | `false` |
 | `WORKER_SHARDS` / `WORKER_SHARD_INDEX` | 消费分片数与本进程分片索引（1~64，索引可逗号分隔多个）；拆分部署时各 worker 分片数需一致，索引需全覆盖且不重叠 | `1` / `0` |
 | `WORKER_HEALTH_BIND` | worker-only 模式本地健康探针地址；缺省绑定 `127.0.0.1:$PORT` | `127.0.0.1:3000` |
 | `WORKERS` | Actix worker 线程数；留空按 CPU 核数但最多 2，降低容器常驻内存 | 最多 2 |
@@ -229,6 +230,28 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | QQ API 域名（`QQ_HOST`） | 机器人未单独配置时使用的默认地址 | `https://api.bot.qq.com` |
 | QQ 频控（`QQ_QPS` / `QQ_QPM` / `QQ_MIN_INTERVAL`） | 按 `host + AppID` 的账号级频控，保存后更新参数并保留已有滑动窗口 | `5` / `30` / `0.21` |
 | 内容长度上限（`MARKDOWN_MAX_LEN` / `TEXT_MAX_LEN`） | 下发内容长度上限 | `4000` / `2000` |
+| 微信渠道版本（`WECHAT_ILINK_CHANNEL_VERSION`） | iLink 请求的 `base_info.channel_version`，三段数字、可带 `v` 前缀；新请求立即生效 | `2.4.10` |
+
+### 微信 iLink（实验性）升级与回滚
+
+微信 iLink 是首版实验性投递能力。协议字段、`ret=0` 的确认语义与 `context_token` 有效期都依赖真实账号验证；当前没有全站功能开关，止损方式是停用对应微信账号或通道。正式放开前应先备份、在 staging 演练，并用一个真实微信账号完成扫码、绑定、测试发送、`single` / `failover` / `parallel`、上下文失效与恢复补发验证。
+
+`wechat_ilink_channel_version` 默认 `2.4.10`，可在「系统设置 → 微信 iLink」修改；`WECHAT_ILINK_CHANNEL_VERSION` 只在库中尚无该设置时作为初始值导入。版本号必须包含三段数字，可带 `v` 前缀，非法值会被拒绝。
+
+升级窗口：
+
+1. 完成全库备份，并在 staging 用生产备份演练迁移与回滚。
+2. 由部署层停止外部 HTTP/写流量，保留旧 worker 消费旧 `PushJob` 队列，最多等待 20 分钟；未排空则重启旧版本并中止升级。
+3. 停止旧 worker，确认旧队列为空，再做一次最终备份。
+4. 以 `MAINTENANCE_MODE=true` 启动新二进制。启动会自动执行数据库迁移与 legacy 回填，并禁止新的微信 poller；该模式不拦截 webhook/写 API，入口仍必须保持停止。
+5. 核对账号数、QQ 账号数、通道 destination 数、用户/群目标数与 `push_logs` 关联数，并检查 `/healthz`、`/readyz` 与迁移记录；不一致立即停止。
+6. 关闭维护模式并重启，先启用一个测试微信账号/通道，验证后再逐步放开用户。
+
+回滚边界：
+
+1. 将新实例切回维护模式或停止，停止 worker，确认没有新的 delivery 正在执行。
+2. 恢复升级前全库备份，回退旧二进制与旧 worker/web；旧队列格式与旧版本必须匹配。
+3. 这是冷回滚。切换后到回滚前写入的新 delivery、账号、绑定与设置不会保留；发布说明和值班手册必须明确该数据丢失边界。
 
 ## 使用指南
 
@@ -330,7 +353,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要六个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention / qqbot）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `AGENTS.md` 的「本地集成测试数据库」一节，不在此展开。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
+集成测试需要七个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention / qqbot / delivery）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `AGENTS.md` 的「本地集成测试数据库」一节，不在此展开。CI 使用 MySQL 8.4 service 容器并逐套件注入连接串，同时运行 MariaDB 11.8 兼容任务；前端检查：
 
 ```bash
 cd web
@@ -352,7 +375,7 @@ bun run build
 │   ├── src/services/       QQ 客户端、邮件、频控、推送队列与执行
 │   ├── src/worker.rs       apalis 推送 worker 与定时任务
 │   ├── migrations/         sqlx 迁移（编译期内嵌，启动时执行）
-│   └── tests/              认证 / 管理 / Webhook / QQ 绑定 / 启动引导 / 数据保留集成测试
+│   └── tests/              认证 / 管理 / Webhook / QQ 绑定 / 启动引导 / 数据保留 / 投递集成测试
 ├── openspec/               规格驱动开发（specs / changes / schemas）
 ├── web/                    Next.js 控制台（静态导出）
 │   ├── app/                页面入口：控制台与登录 / 注册 / 找回密码 / OAuth 回跳

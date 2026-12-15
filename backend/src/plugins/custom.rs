@@ -776,12 +776,16 @@ mod tests {
     fn custom_channel(extra: Option<Value>) -> crate::db::models::Channel {
         crate::db::models::Channel {
             id: 1,
-            bot_profile_id: 1,
+            owner_user_id: 1,
+            bot_profile_id: Some(1),
             hook_type: "custom-demo".to_string(),
             push_source: String::new(),
             webhook_token_hash: String::new(),
             enabled: true,
             extra,
+            mode: "single".to_string(),
+            primary_provider: None,
+            wechat_pending_ttl_seconds: 3600,
             created_at: chrono::Utc::now().naive_utc(),
         }
     }

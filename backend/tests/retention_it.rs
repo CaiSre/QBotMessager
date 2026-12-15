@@ -5,19 +5,26 @@
 
 mod common;
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
-use qbotmessager::config::RetentionPolicy;
-use qbotmessager::services::push::PushJob;
-use qbotmessager::services::qq::QqTarget;
+use qbotmessager::config::{Config, RetentionPolicy};
+use qbotmessager::services::delivery::domain::Provider;
+use qbotmessager::services::delivery::job::{DeliveryLegJob, RenderedLegContent};
+use qbotmessager::services::delivery::queue_ops;
 use qbotmessager::services::queue::{
-    self, PushQueue, PushTopologyError, QueueError, RegistrationRecoveryError,
+    self, PushQueue, PushTopologyError, QueueError, RegistrationRecoveryError, SentGuard,
+    leg_dedupe_key,
 };
 use qbotmessager::services::retention;
+use qbotmessager::services::runtime_settings::RuntimeSettings;
+use qbotmessager::state::AppState;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static CLEANUP_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn database_url() -> String {
     let url = std::env::var("MYSQL_URL")
@@ -61,6 +68,7 @@ async fn count(pool: &MySqlPool, sql: &'static str, value: &str) -> i64 {
 
 #[tokio::test]
 async fn cleanup_respects_retention_days_and_clears_previews() {
+    let _guard = CLEANUP_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -170,15 +178,7 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
         .expect("插入推送日志失败");
     }
 
-    let policy = RetentionPolicy {
-        sessions_days: 30,
-        email_codes_days: 7,
-        email_guards_days: 7,
-        audit_days: 180,
-        push_logs_days: 90,
-        push_preview_days: 7,
-        interval_hours: 24,
-    };
+    let policy = RetentionPolicy::default();
     let report = retention::cleanup_once(&pool, &policy, now)
         .await
         .expect("执行保留清理失败");
@@ -276,6 +276,561 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
     assert_eq!(again.push_previews_cleared, 0);
 }
 
+#[tokio::test]
+async fn cleanup_covers_deliveries_and_system_alerts_sessions_and_stale_tokens() {
+    let _guard = CLEANUP_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let user_id = sqlx::query(
+        "INSERT INTO users (email, name, password_hash, role, status, created_at) \
+         VALUES (?, ?, NULL, 'user', 'active', ?)",
+    )
+    .bind(format!("retention-delivery-{suffix}@example.com"))
+    .bind(format!("retention-delivery-{suffix}"))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入测试用户失败")
+    .last_insert_id() as i64;
+
+    let account_id = sqlx::query(
+        "INSERT INTO delivery_accounts \
+         (owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'wechat_ilink', TRUE, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(format!("retention-account-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入投递账号失败")
+    .last_insert_id() as i64;
+
+    let recipient_id = sqlx::query(
+        "INSERT INTO recipients (owner_user_id, name, enabled, created_at, updated_at) \
+         VALUES (?, ?, TRUE, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(format!("retention-recipient-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入接收人失败")
+    .last_insert_id() as i64;
+    let fresh_recipient_id = sqlx::query(
+        "INSERT INTO recipients (owner_user_id, name, enabled, created_at, updated_at) \
+         VALUES (?, ?, TRUE, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(format!("retention-recipient-fresh-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入第二个接收人失败")
+    .last_insert_id() as i64;
+
+    let mut delivery_ids = Vec::new();
+    for (label, created_at) in [
+        ("old", now - Duration::days(100)),
+        ("recent", now - Duration::days(10)),
+        ("fresh", now - Duration::days(1)),
+    ] {
+        let delivery_id = sqlx::query(
+            "INSERT INTO deliveries \
+             (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
+              payload, content_text, content_len, status, total_targets, created_at, updated_at) \
+             VALUES (?, ?, 'single', 'github', 'retention', 'push', ?, ?, ?, 'delivered', 1, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(format!("retention-{label}-{suffix}"))
+        .bind(serde_json::json!({"body": format!("payload-{label}")}))
+        .bind(format!("content-{label}"))
+        .bind(12_i32)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("插入 delivery 失败")
+        .last_insert_id() as i64;
+        delivery_ids.push((label, delivery_id, created_at));
+    }
+
+    let old_delivery_id = delivery_ids[0].1;
+    let old_leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, leg_role, status, target_count, created_at, updated_at) \
+         VALUES (?, ?, 'wechat_ilink', 'parallel', 'succeeded', 1, ?, ?)",
+    )
+    .bind(old_delivery_id)
+    .bind(user_id)
+    .bind(now - Duration::days(100))
+    .bind(now - Duration::days(100))
+    .execute(&pool)
+    .await
+    .expect("插入 delivery leg 失败")
+    .last_insert_id() as i64;
+    for (label, created_at) in [
+        ("notice-old", now - Duration::days(40)),
+        ("notice-recent", now - Duration::days(10)),
+    ] {
+        sqlx::query(
+            "INSERT INTO delivery_notices \
+             (owner_user_id, notice_type, dedupe_key, status, title, created_at, updated_at) \
+             VALUES (?, 'keepalive', ?, 'sent', '保留测试', ?, ?)",
+        )
+        .bind(user_id)
+        .bind(format!("{label}-{suffix}"))
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&pool)
+        .await
+        .expect("插入 delivery notice 失败");
+    }
+
+    for (key, status, resolved_at) in [
+        (
+            "alert-resolved-old",
+            "resolved",
+            Some(now - Duration::days(40)),
+        ),
+        (
+            "alert-resolved-recent",
+            "resolved",
+            Some(now - Duration::days(10)),
+        ),
+        ("alert-firing-old", "firing", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO system_alerts \
+             (severity, alert_type, dedupe_key, status, title, body, first_seen_at, last_seen_at, \
+              resolved_at, created_at, updated_at) \
+             VALUES ('P1', 'retention_test', ?, ?, '保留测试', 'body', ?, ?, ?, ?, ?)",
+        )
+        .bind(format!("{key}-{suffix}"))
+        .bind(status)
+        .bind(now - Duration::days(50))
+        .bind(now - Duration::days(40))
+        .bind(resolved_at)
+        .bind(now - Duration::days(50))
+        .bind(now - Duration::days(40))
+        .execute(&pool)
+        .await
+        .expect("插入 system alert 失败");
+    }
+
+    for (label, status, target_status, completed_at) in [
+        (
+            "pending-completed-old",
+            "replayed",
+            "delivered",
+            now - Duration::days(10),
+        ),
+        (
+            "pending-completed-recent",
+            "expired",
+            "expired",
+            now - Duration::days(1),
+        ),
+        (
+            "pending-active-old",
+            "active",
+            "pending",
+            now - Duration::days(20),
+        ),
+    ] {
+        let target_id = sqlx::query(
+            "INSERT INTO delivery_leg_targets \
+             (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+              created_at, updated_at) \
+             VALUES (?, ?, 'recipient', ?, ?, ?, ?, ?)",
+        )
+        .bind(old_delivery_id)
+        .bind(old_leg_id)
+        .bind(format!("{label}-{suffix}"))
+        .bind(label)
+        .bind(target_status)
+        .bind(now - Duration::days(20))
+        .bind(completed_at)
+        .execute(&pool)
+        .await
+        .expect("插入 delivery target 失败")
+        .last_insert_id();
+        sqlx::query(
+            "INSERT INTO wechat_pending_outbox \
+             (delivery_id, delivery_leg_id, delivery_leg_target_id, content, original_created_at, \
+              expires_at, status, completed_at, created_at, updated_at) \
+             VALUES (?, ?, ?, 'enc1:placeholder', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(old_delivery_id)
+        .bind(old_leg_id)
+        .bind(target_id)
+        .bind(now - Duration::days(20))
+        .bind(now + Duration::days(1))
+        .bind(status)
+        .bind(completed_at)
+        .bind(now - Duration::days(20))
+        .bind(completed_at)
+        .execute(&pool)
+        .await
+        .expect("插入待补发记录失败");
+    }
+
+    for (label, status, expires_at, updated_at) in [
+        (
+            "login-expired",
+            "pending",
+            now - Duration::days(2),
+            now - Duration::days(2),
+        ),
+        (
+            "login-cancelled",
+            "cancelled",
+            now + Duration::days(1),
+            now - Duration::days(2),
+        ),
+        ("login-active", "pending", now + Duration::days(1), now),
+    ] {
+        sqlx::query(
+            "INSERT INTO wechat_login_sessions \
+             (owner_user_id, qrcode, status, refresh_count, created_at, updated_at, expires_at) \
+             VALUES (?, ?, ?, 0, ?, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(format!("{label}-{suffix}"))
+        .bind(status)
+        .bind(now - Duration::days(2))
+        .bind(updated_at)
+        .bind(expires_at)
+        .execute(&pool)
+        .await
+        .expect("插入微信登录会话失败");
+    }
+
+    for (label, status, expires_at, updated_at) in [
+        (
+            "bind-expired",
+            "pending",
+            now - Duration::days(2),
+            now - Duration::days(2),
+        ),
+        (
+            "bind-cancelled",
+            "cancelled",
+            now + Duration::days(1),
+            now - Duration::days(2),
+        ),
+        ("bind-active", "pending", now + Duration::days(1), now),
+    ] {
+        sqlx::query(
+            "INSERT INTO recipient_bind_sessions \
+             (code_hash, created_by, recipient_id, delivery_account_id, provider, status, \
+              attempts, created_at, updated_at, expires_at) \
+             VALUES (?, ?, ?, ?, 'wechat_ilink', ?, 0, ?, ?, ?)",
+        )
+        .bind(format!("{label}-{suffix}"))
+        .bind(user_id)
+        .bind(recipient_id)
+        .bind(account_id)
+        .bind(status)
+        .bind(now - Duration::days(2))
+        .bind(updated_at)
+        .bind(expires_at)
+        .execute(&pool)
+        .await
+        .expect("插入绑定会话失败");
+    }
+
+    for (label, binding_recipient_id, captured_at) in [
+        ("stale", recipient_id, now - Duration::days(40)),
+        ("fresh", fresh_recipient_id, now - Duration::days(1)),
+    ] {
+        sqlx::query(
+            "INSERT INTO recipient_bindings \
+             (recipient_id, delivery_account_id, provider, platform_user_id, platform_user_hash, \
+              context_token, context_token_hash, context_token_captured_at, created_at, updated_at) \
+             VALUES (?, ?, 'wechat_ilink', 'enc1:user', ?, 'enc1:context', ?, ?, ?, ?)",
+        )
+        .bind(binding_recipient_id)
+        .bind(account_id)
+        .bind(format!("hash-{label}-{suffix}"))
+        .bind(format!("context-hash-{label}-{suffix}"))
+        .bind(captured_at)
+        .bind(captured_at)
+        .bind(captured_at)
+        .execute(&pool)
+        .await
+        .expect("插入接收人绑定失败");
+    }
+
+    let report = retention::cleanup_once(&pool, &RetentionPolicy::default(), now)
+        .await
+        .expect("执行扩展保留清理失败");
+
+    assert!(report.deliveries >= 1, "{report:?}");
+    assert!(report.delivery_payloads_cleared >= 1, "{report:?}");
+    assert!(report.delivery_notices >= 1, "{report:?}");
+    assert!(report.system_alerts >= 1, "{report:?}");
+    assert!(report.wechat_pending >= 1, "{report:?}");
+    assert_eq!(report.wechat_login_sessions, 2, "{report:?}");
+    assert_eq!(report.recipient_bind_sessions, 2, "{report:?}");
+    assert_eq!(report.stale_context_tokens, 1, "{report:?}");
+
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM deliveries WHERE request_id = ?",
+            &format!("retention-old-{suffix}")
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM deliveries \
+             WHERE request_id = ? AND payload IS NULL AND content_text IS NULL",
+            &format!("retention-recent-{suffix}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM deliveries \
+             WHERE request_id = ? AND payload IS NOT NULL AND content_text IS NOT NULL",
+            &format!("retention-fresh-{suffix}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM delivery_notices WHERE dedupe_key = ?",
+            &format!("notice-old-{suffix}")
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM delivery_notices WHERE dedupe_key = ?",
+            &format!("notice-recent-{suffix}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM system_alerts WHERE dedupe_key = ?",
+            &format!("alert-resolved-old-{suffix}")
+        )
+        .await,
+        0
+    );
+    for key in ["alert-resolved-recent", "alert-firing-old"] {
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM system_alerts WHERE dedupe_key = ?",
+                &format!("{key}-{suffix}")
+            )
+            .await,
+            1
+        );
+    }
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM wechat_login_sessions WHERE qrcode = ?",
+            &format!("login-active-{suffix}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipient_bind_sessions WHERE code_hash = ?",
+            &format!("bind-active-{suffix}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipient_bindings \
+             WHERE platform_user_hash = ? AND context_token IS NULL AND context_token_hash IS NULL \
+             AND context_token_stale_at IS NOT NULL",
+            &format!("hash-stale-{suffix}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipient_bindings \
+             WHERE platform_user_hash = ? AND context_token IS NOT NULL AND context_token_hash IS NOT NULL",
+            &format!("hash-fresh-{suffix}")
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn zero_days_disable_configurable_cleanup_but_keep_fixed_windows() {
+    let _guard = CLEANUP_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let user_id = sqlx::query(
+        "INSERT INTO users (email, name, password_hash, role, status, created_at) \
+         VALUES (?, ?, NULL, 'user', 'active', ?)",
+    )
+    .bind(format!("retention-zero-{suffix}@example.com"))
+    .bind(format!("retention-zero-{suffix}"))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入测试用户失败")
+    .last_insert_id() as i64;
+    let account_id = sqlx::query(
+        "INSERT INTO delivery_accounts \
+         (owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'wechat_ilink', TRUE, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(format!("retention-zero-account-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入投递账号失败")
+    .last_insert_id() as i64;
+    let recipient_id = sqlx::query(
+        "INSERT INTO recipients (owner_user_id, name, enabled, created_at, updated_at) \
+         VALUES (?, ?, TRUE, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(format!("retention-zero-recipient-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入接收人失败")
+    .last_insert_id() as i64;
+
+    sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          payload, content_text, content_len, status, total_targets, created_at, updated_at) \
+         VALUES (?, ?, 'single', 'github', 'retention', 'push', '{}', 'old', 3, 'failed', 0, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(format!("retention-zero-old-delivery-{suffix}"))
+    .bind(now - Duration::days(100))
+    .bind(now - Duration::days(100))
+    .execute(&pool)
+    .await
+    .expect("插入 delivery 失败");
+    sqlx::query(
+        "INSERT INTO system_alerts \
+         (severity, alert_type, dedupe_key, status, title, body, first_seen_at, last_seen_at, \
+          resolved_at, created_at, updated_at) \
+         VALUES ('P1', 'retention_zero', ?, 'resolved', '保留', 'body', ?, ?, ?, ?, ?)",
+    )
+    .bind(format!("alert-zero-{suffix}"))
+    .bind(now - Duration::days(50))
+    .bind(now - Duration::days(40))
+    .bind(now - Duration::days(40))
+    .bind(now - Duration::days(50))
+    .bind(now - Duration::days(40))
+    .execute(&pool)
+    .await
+    .expect("插入 system alert 失败");
+    sqlx::query(
+        "INSERT INTO wechat_login_sessions \
+         (owner_user_id, qrcode, status, refresh_count, created_at, updated_at, expires_at) \
+         VALUES (?, ?, 'pending', 0, ?, ?, ?)",
+    )
+    .bind(user_id)
+    .bind(format!("login-zero-{suffix}"))
+    .bind(now - Duration::days(2))
+    .bind(now - Duration::days(2))
+    .bind(now - Duration::days(2))
+    .execute(&pool)
+    .await
+    .expect("插入过期登录会话失败");
+    sqlx::query(
+        "INSERT INTO recipient_bindings \
+         (recipient_id, delivery_account_id, provider, platform_user_id, platform_user_hash, \
+          context_token, context_token_hash, context_token_captured_at, created_at, updated_at) \
+         VALUES (?, ?, 'wechat_ilink', 'enc1:user', ?, 'enc1:context', ?, ?, ?, ?)",
+    )
+    .bind(recipient_id)
+    .bind(account_id)
+    .bind(format!("hash-zero-{suffix}"))
+    .bind(format!("context-hash-zero-{suffix}"))
+    .bind(now - Duration::days(40))
+    .bind(now - Duration::days(40))
+    .bind(now - Duration::days(40))
+    .execute(&pool)
+    .await
+    .expect("插入 stale 绑定失败");
+
+    let policy = RetentionPolicy {
+        sessions_days: 0,
+        email_codes_days: 0,
+        email_guards_days: 0,
+        audit_days: 0,
+        push_logs_days: 0,
+        push_preview_days: 0,
+        delivery_notice_days: 0,
+        system_alert_days: 0,
+        wechat_pending_days: 0,
+        interval_hours: 24,
+    };
+    let report = retention::cleanup_once(&pool, &policy, now)
+        .await
+        .expect("执行全关清理失败");
+
+    assert_eq!(report.deliveries, 0, "{report:?}");
+    assert_eq!(report.delivery_payloads_cleared, 0, "{report:?}");
+    assert_eq!(report.delivery_notices, 0, "{report:?}");
+    assert_eq!(report.system_alerts, 0, "{report:?}");
+    assert_eq!(report.wechat_pending, 0, "{report:?}");
+    assert_eq!(report.wechat_login_sessions, 1, "{report:?}");
+    assert_eq!(report.stale_context_tokens, 1, "{report:?}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM deliveries WHERE request_id = ?",
+            &format!("retention-zero-old-delivery-{suffix}")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM system_alerts WHERE dedupe_key = ?",
+            &format!("alert-zero-{suffix}")
+        )
+        .await,
+        1
+    );
+}
+
 /// 队列表由 apalis 管理，集成测试需要先建表再验证 worker 租约回收。
 ///
 /// `cargo test` 默认并行执行用例；apalis 迁移不能并发跑，否则会在
@@ -292,7 +847,90 @@ async fn queue_pool() -> MySqlPool {
                 .expect("初始化 apalis 队列表失败");
         })
         .await;
+    seed_queue_account(&pool).await;
     pool
+}
+
+/// 队列按投递账号查分片身份，为拓扑测试准备一个固定 QQ 账号。
+async fn seed_queue_account(pool: &MySqlPool) {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO users (id, email, name, password_hash, role, status, created_at) \
+         VALUES (1, 'queue-owner@example.com', 'queue-owner', NULL, 'user', 'active', ?) \
+         ON DUPLICATE KEY UPDATE id = id",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入队列测试用户失败");
+    sqlx::query(
+        "INSERT INTO delivery_accounts (id, owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (1, 1, 'queue-test', 'qq', TRUE, ?, ?) \
+         ON DUPLICATE KEY UPDATE id = id",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入队列测试投递账号失败");
+    sqlx::query(
+        "INSERT INTO qq_accounts (delivery_account_id, qq_appid, qq_app_secret, qq_host, created_at, updated_at) \
+         VALUES (1, 'queue-app', 'cipher', 'https://api.bot.qq.com', ?, ?) \
+         ON DUPLICATE KEY UPDATE delivery_account_id = delivery_account_id",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入队列测试 QQ 配置失败");
+}
+
+async fn recovery_state(pool: &MySqlPool) -> Arc<AppState> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = Config {
+        mysql_url: database_url(),
+        app_secret_key: None,
+        app_name: "QBotMessager".to_string(),
+        cookie_name: "sid".to_string(),
+        bootstrap_admin_email: String::new(),
+        bootstrap_admin_password: String::new(),
+        qq_appid: String::new(),
+        qq_app_secret: String::new(),
+        openids: Vec::new(),
+        qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
+        db_pool_size: 5,
+        db_max_overflow: 5,
+        db_pool_timeout: 10,
+        push_queue_max: 20,
+        push_queue_max_per_user: 20,
+        app_mode: Default::default(),
+        maintenance_mode: false,
+        worker_shards: 1,
+        worker_shard_indices: vec![0],
+        retention: RetentionPolicy::default(),
+        trust_proxy: false,
+        trusted_proxies: Vec::new(),
+        static_dir: PathBuf::from("./web/out"),
+        http_port: 3000,
+        worker_health_addr: None,
+        actix_workers: 1,
+    };
+    let http = reqwest::Client::builder()
+        .timeout(StdDuration::from_secs(10))
+        .build()
+        .expect("构造 HTTP 客户端失败");
+    let queue = Arc::new(
+        PushQueue::connect(pool.clone(), 20, 20, 1)
+            .await
+            .expect("连接补派测试队列失败"),
+    );
+    Arc::new(AppState::new(
+        pool.clone(),
+        Arc::new(config),
+        RuntimeSettings::new(None),
+        http,
+        Some(queue),
+    ))
 }
 
 /// 插入一个心跳与启动标记都已过期的 worker 注册行。
@@ -366,24 +1004,221 @@ async fn count_push_job(pool: &MySqlPool, id: &str) -> i64 {
         .expect("统计推送任务失败")
 }
 
-fn topology_push_job(id: &str) -> PushJob {
-    PushJob {
-        request_id: id.to_string(),
-        hook_type: "dingtalk".to_string(),
-        push_source: "拓扑测试".to_string(),
-        channel_id: None,
-        bot_id: 1,
-        owner_user_id: 1,
-        bot_host: "https://api.bot.qq.com".to_string(),
-        bot_appid: "topology-test".to_string(),
-        app_secret_cipher: "cipher".to_string(),
-        source_msgtype: "text".to_string(),
-        msg_type: 0,
-        content: "拓扑 fencing".to_string(),
-        markdown: None,
-        targets: vec![QqTarget::user("u")],
-        enqueued_at: Utc::now().timestamp(),
+fn topology_push_job(_id: &str) -> DeliveryLegJob {
+    DeliveryLegJob::new(
+        1,
+        1,
+        Provider::Qq,
+        1,
+        1,
+        vec![1],
+        RenderedLegContent {
+            msg_type: 0,
+            content: "拓扑 fencing".to_string(),
+            markdown: None,
+        },
+        Utc::now().timestamp(),
+    )
+    .expect("拓扑任务必须有效")
+}
+
+#[tokio::test]
+async fn worker_maintenance_cleans_guards_expired_and_terminal_rows() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let now = Utc::now().naive_utc();
+
+    let expired_guard = format!("msg-expired-guard-{}", &suffix[..16]);
+    let live_guard = format!("msg-live-guard-{}", &suffix[..16]);
+    sqlx::query(
+        "INSERT INTO sent_guards (guard_key, expires_at, created_at) VALUES \
+         (?, ?, ?), (?, ?, ?)",
+    )
+    .bind(&expired_guard)
+    .bind(now - Duration::minutes(1))
+    .bind(now - Duration::minutes(10))
+    .bind(&live_guard)
+    .bind(now + Duration::minutes(10))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入发送 guard 失败");
+    let removed = SentGuard::new(pool.clone())
+        .cleanup_expired()
+        .await
+        .expect("清理过期发送 guard 失败");
+    assert!(removed >= 1);
+    let expired_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sent_guards WHERE guard_key = ?")
+            .bind(&expired_guard)
+            .fetch_one(&pool)
+            .await
+            .expect("统计过期 guard 失败");
+    let live_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sent_guards WHERE guard_key = ?")
+            .bind(&live_guard)
+            .fetch_one(&pool)
+            .await
+            .expect("统计有效 guard 失败");
+    assert_eq!(expired_count, 0);
+    assert_eq!(live_count, 1);
+
+    let expired_id = format!("msg-expired-{}", &suffix[..18]);
+    let active_id = format!("msg-active-{}", &suffix[..19]);
+    let done_id = format!("msg-done-{}", &suffix[..20]);
+    let killed_id = format!("msg-killed-{}", &suffix[..18]);
+    let failed_id = format!("msg-failed-{}", &suffix[..18]);
+    for (id, status, attempts, stale) in [
+        (expired_id.as_str(), "Pending", 0, true),
+        (active_id.as_str(), "Pending", 0, false),
+        (done_id.as_str(), "Done", 1, false),
+        (killed_id.as_str(), "Killed", 1, false),
+        (failed_id.as_str(), "Failed", 1, false),
+    ] {
+        let run_at = if stale { now - Duration::hours(1) } else { now };
+        sqlx::query(
+            "INSERT INTO jobs \
+             (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+             VALUES (X'7B7D', ?, 'push', ?, ?, 1, ?, ?)",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(attempts)
+        .bind(run_at)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("插入维护测试任务失败");
     }
+
+    let purged = queue::purge_expired_pending(&pool, 1)
+        .await
+        .expect("清理过期排队任务失败");
+    assert!(purged >= 1);
+    assert_eq!(count_push_job(&pool, &expired_id).await, 0);
+    assert_eq!(count_push_job(&pool, &active_id).await, 1);
+
+    let vacuumed = queue::vacuum_finished(&pool, 1)
+        .await
+        .expect("清理终态任务失败");
+    assert!(vacuumed >= 3);
+    assert_eq!(count_push_job(&pool, &done_id).await, 0);
+    assert_eq!(count_push_job(&pool, &killed_id).await, 0);
+    assert_eq!(count_push_job(&pool, &failed_id).await, 0);
+    assert_eq!(count_push_job(&pool, &active_id).await, 1);
+
+    sqlx::query("DELETE FROM sent_guards WHERE guard_key = ?")
+        .bind(&live_guard)
+        .execute(&pool)
+        .await
+        .expect("清理测试 guard 失败");
+    remove_push_job(&pool, &active_id).await;
+}
+
+#[tokio::test]
+async fn worker_redispatch_recovers_ready_leg_once() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    set_push_topology(&pool, 1).await;
+    let state = recovery_state(&pool).await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let now = Utc::now().naive_utc();
+    let request_id = format!("msg-recovery-{}", &suffix[..18]);
+
+    let delivery_id = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, channel_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_text, content_len, status, total_targets, created_at, updated_at) \
+         VALUES (1, NULL, ?, 'single', 'github', '消息恢复', 'ping', '补派消息', 4, \
+                 'pending', 1, ?, ?)",
+    )
+    .bind(&request_id)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入补派 delivery 失败")
+    .last_insert_id() as i64;
+    let leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          dispatch_state, target_count, created_at, updated_at) \
+         VALUES (?, 1, 'qq', 1, 'primary', 'failed', 'ready', 1, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入补派 leg 失败")
+    .last_insert_id() as i64;
+    sqlx::query(
+        "INSERT INTO delivery_leg_targets \
+         (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+          created_at, updated_at) \
+         VALUES (?, ?, 'recipient', ?, '补派接收人', 'pending', ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(format!("msg-target-{}", &suffix[..16]))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入补派 target 失败");
+
+    let key = leg_dedupe_key(delivery_id, leg_id);
+    let first = queue_ops::redispatch_ready_legs(&state, 200)
+        .await
+        .expect("首次补派失败");
+    assert!(first.dispatched >= 1);
+    let job_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
+         WHERE job_type = 'push' AND idempotency_key = ?",
+    )
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("统计补派任务失败");
+    assert_eq!(job_count, 1);
+    let dispatch_state: String =
+        sqlx::query_scalar("SELECT dispatch_state FROM delivery_legs WHERE id = ?")
+            .bind(leg_id)
+            .fetch_one(&pool)
+            .await
+            .expect("查询补派状态失败");
+    assert_eq!(dispatch_state, "queued");
+
+    sqlx::query("UPDATE delivery_legs SET dispatch_state = 'ready' WHERE id = ?")
+        .bind(leg_id)
+        .execute(&pool)
+        .await
+        .expect("重置补派状态失败");
+    let again = queue_ops::redispatch_ready_legs(&state, 200)
+        .await
+        .expect("重复补派失败");
+    assert!(again.dispatched >= 1);
+    let job_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs \
+         WHERE job_type = 'push' AND idempotency_key = ?",
+    )
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .expect("统计重复补派任务失败");
+    assert_eq!(job_count, 1, "稳定幂等键必须阻止第二次入队");
+
+    sqlx::query("DELETE FROM jobs WHERE job_type = 'push' AND idempotency_key = ?")
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .expect("清理补派任务失败");
+    sqlx::query("DELETE FROM deliveries WHERE id = ?")
+        .bind(delivery_id)
+        .execute(&pool)
+        .await
+        .expect("清理补派 delivery 失败");
 }
 
 /// 分片拓扑是单行状态，相关用例串行执行并自行复位。

@@ -58,6 +58,7 @@ const MODE_DESCRIPTIONS: Record<ChannelMode, string> = {
 };
 
 const GROUP_OPENID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_PENDING_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 function sortAccounts(accounts: DeliveryAccount[]): DeliveryAccount[] {
   return [...accounts].sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
@@ -286,6 +287,18 @@ export function ChannelDialog({
       : singleAccount?.provider === "qq"
         ? "qq"
         : null;
+  const includesWechat =
+    mode !== "single" || singleAccount?.provider === "wechat_ilink";
+  const singleTargetProvider: ChannelTarget["provider"] =
+    singleSide === "wechat" ? "wechat" : "qq";
+  const parsedPendingTtl = Number(pendingTtl);
+  const pendingTtlValue =
+    includesWechat &&
+    Number.isInteger(parsedPendingTtl) &&
+    parsedPendingTtl >= 0 &&
+    parsedPendingTtl <= MAX_PENDING_TTL_SECONDS
+      ? parsedPendingTtl
+      : (channel?.wechat_pending_ttl_seconds ?? 3600);
 
   const singleEligible = recipients.filter(
     (recipient) =>
@@ -445,9 +458,13 @@ export function ChannelDialog({
 
   function validate(): string | null {
     if (!hookType) return "请选择钩子类型";
-    const ttl = Number(pendingTtl);
-    if (!Number.isInteger(ttl) || ttl <= 0) {
-      return "微信待补发窗口必须是正整数秒";
+    if (
+      includesWechat &&
+      (!Number.isInteger(parsedPendingTtl) ||
+        parsedPendingTtl < 0 ||
+        parsedPendingTtl > MAX_PENDING_TTL_SECONDS)
+    ) {
+      return `微信待补发窗口需在 0 到 ${MAX_PENDING_TTL_SECONDS} 秒之间`;
     }
     if (mode === "single") {
       if (!singleAccount) return "请选择投递账号";
@@ -518,7 +535,7 @@ export function ChannelDialog({
       enabled,
       mode,
       primary_provider: mode === "failover" ? primaryProvider : null,
-      wechat_pending_ttl_seconds: Number(pendingTtl),
+      wechat_pending_ttl_seconds: pendingTtlValue,
       destinations,
       targets,
     };
@@ -565,11 +582,6 @@ export function ChannelDialog({
       setSaving(false);
     }
   }
-
-  const includesWechat =
-    mode !== "single" || singleAccount?.provider === "wechat_ilink";
-  const singleTargetProvider: ChannelTarget["provider"] =
-    singleSide === "wechat" ? "wechat" : "qq";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -691,13 +703,15 @@ export function ChannelDialog({
                   <FieldLabel htmlFor="channel-wechat-ttl">微信待补发窗口（秒）</FieldLabel>
                   <Input
                     id="channel-wechat-ttl"
-                    min={1}
+                    max={MAX_PENDING_TTL_SECONDS}
+                    min={0}
                     type="number"
                     value={pendingTtl}
                     onChange={(event) => setPendingTtl(event.target.value)}
                   />
                   <FieldDescription>
-                    微信上下文过期后，在窗口内等待用户私聊恢复；默认 3600 秒。
+                    微信上下文过期后，在窗口内等待用户私聊恢复；默认 3600 秒，填
+                    0 表示不保留待补发窗口。
                   </FieldDescription>
                 </Field>
               ) : null}

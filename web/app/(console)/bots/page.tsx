@@ -236,7 +236,7 @@ export default function DeliveryCenterPage() {
               setGuideOpen(true);
             }}
           >
-            微信验证指引
+            微信测试与验证（实验性）
           </Button>
         }
         description="统一管理 QQ / 微信 iLink 投递账号、逻辑接收人与 Webhook 通道"

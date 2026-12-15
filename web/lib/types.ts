@@ -285,6 +285,10 @@ export interface PushLog {
   id: number;
   owner_user_id: number | null;
   owner_email: string | null;
+  delivery_id?: number | null;
+  delivery_leg_id?: number | null;
+  delivery_leg_target_id?: number | null;
+  delivery_account_id?: number | null;
   hook_type: HookType;
   push_source: string;
   source_msgtype: string | null;

@@ -1,0 +1,469 @@
+//! Webhook 创建 delivery、快照目标并派发 leg。
+//!
+//! 这是 API 层唯一需要调用的投递入口：调用方只提供通道、请求标识与渲染结果，
+//! 目标、账号与绑定由本模块从数据库快照解析，避免请求体目标绕过通道配置。
+
+use std::collections::HashSet;
+
+use chrono::Utc;
+use serde_json::Value;
+
+use crate::crypto::{hash_token, mask_secret, try_encrypt_secret};
+use crate::db::queries;
+use crate::services::delivery::domain::{
+    DeliveryPlan, LegPlan, PlannedTarget, Provider, TargetKind, plan_delivery,
+};
+use crate::services::delivery::job::RenderedLegContent;
+use crate::services::delivery::queue_ops::{self, DispatchError, LegDispatch};
+use crate::services::delivery::snapshot::{LoadedChannel, SnapshotError, load_channel};
+use crate::services::queue::sync_fallback_allowed;
+use crate::state::AppState;
+
+/// API 层提交的一次 Webhook 投递。
+#[derive(Debug, Clone)]
+pub struct DeliverySubmission {
+    /// 通道主键。
+    pub channel_id: i64,
+    /// 请求幂等标识。
+    pub request_id: String,
+    /// 插件返回的平台投递 ID。
+    pub provider_delivery_id: Option<String>,
+    /// 钩子类型。
+    pub hook_type: String,
+    /// 推送来源。
+    pub push_source: String,
+    /// 来源消息类型。
+    pub source_msgtype: String,
+    /// 原始消息快照。
+    pub payload: Option<Value>,
+    /// 渲染结果。
+    pub content: RenderedLegContent,
+    /// 插件是否允许队列不可用时同步回退。
+    pub sync_fallback: bool,
+}
+
+/// 提交结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// 至少一个 leg 已入队或命中队列幂等键。
+    Queued {
+        /// delivery 主键。
+        delivery_id: i64,
+    },
+    /// 同一平台投递 ID 已处理，未创建新 delivery。
+    Duplicate {
+        /// 已有 delivery。
+        delivery_id: Option<i64>,
+    },
+    /// 同步回退执行完成。
+    SyncFinished {
+        /// delivery 主键。
+        delivery_id: i64,
+        /// 已送达逻辑目标数。
+        delivered: i32,
+        /// 终态失败逻辑目标数。
+        failed: i32,
+        /// 仍在等待的目标数。
+        pending: i32,
+    },
+    /// 所有 leg 入队失败且不允许同步回退。
+    QueueUnavailable {
+        /// delivery 主键；保留行供人工排查。
+        delivery_id: i64,
+    },
+}
+
+/// 提交错误。
+#[derive(Debug, thiserror::Error)]
+pub enum SubmitError {
+    /// 请求或通道配置不合法，映射 400。
+    #[error("{0}")]
+    Invalid(String),
+    /// 通道或账号配置不可用，映射 502。
+    #[error("{0}")]
+    Unavailable(String),
+    /// 数据库不可用，映射 503。
+    #[error("投递服务暂不可用，请稍后重试")]
+    Database,
+}
+
+impl From<SnapshotError> for SubmitError {
+    fn from(error: SnapshotError) -> Self {
+        match error {
+            SnapshotError::Unavailable => Self::Unavailable("投递配置不可用".to_string()),
+            SnapshotError::NoAccounts => Self::Invalid("通道没有可用的投递目标".to_string()),
+            SnapshotError::Invalid(message) => Self::Unavailable(message),
+            SnapshotError::Database(err) => {
+                tracing::error!(error = %err, "加载投递通道快照失败");
+                Self::Database
+            }
+        }
+    }
+}
+
+impl From<sqlx::Error> for SubmitError {
+    fn from(error: sqlx::Error) -> Self {
+        tracing::error!(error = %error, "投递写入数据库失败");
+        Self::Database
+    }
+}
+
+/// 提交 Webhook 投递。
+pub async fn submit_delivery(
+    state: &AppState,
+    submission: DeliverySubmission,
+) -> Result<SubmitOutcome, SubmitError> {
+    if submission.request_id.trim().is_empty() {
+        return Err(SubmitError::Invalid("请求标识不能为空".to_string()));
+    }
+    let provider_delivery_id = submission
+        .provider_delivery_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let provider_delivery_hash = provider_delivery_id.map(hash_token);
+
+    if let Some(hash) = provider_delivery_hash.as_deref()
+        && let Some(existing) = queries::deliveries::find_by_provider_delivery_hash(
+            &state.pool,
+            submission.channel_id,
+            hash,
+        )
+        .await?
+    {
+        return Ok(SubmitOutcome::Duplicate {
+            delivery_id: Some(existing.id),
+        });
+    }
+
+    let loaded = load_channel(&state.pool, submission.channel_id).await?;
+    let plan = plan_delivery(&loaded.snapshot).map_err(|error| {
+        if matches!(
+            error,
+            crate::services::delivery::domain::PlanError::NoUsableTargets { .. }
+                | crate::services::delivery::domain::PlanError::NoTargets
+        ) {
+            SubmitError::Invalid("通道没有可用的投递目标".to_string())
+        } else {
+            SubmitError::Unavailable(format!("投递配置不可用：{error}"))
+        }
+    })?;
+    let content_text = submission.content.text().to_string();
+    let created_at = Utc::now().naive_utc();
+    let mut transaction = state.pool.begin().await?;
+    let delivery_id = match queries::deliveries::insert(
+        &mut *transaction,
+        &queries::deliveries::NewDelivery {
+            owner_user_id: loaded.snapshot.owner_user_id,
+            channel_id: Some(submission.channel_id),
+            request_id: &submission.request_id,
+            provider_delivery_id,
+            provider_delivery_hash: provider_delivery_hash.as_deref(),
+            retry_of_delivery_id: None,
+            mode: plan.mode.as_str(),
+            primary_provider: plan.primary_provider.map(Provider::as_str),
+            hook_type: &submission.hook_type,
+            push_source: &submission.push_source,
+            source_msgtype: &submission.source_msgtype,
+            payload: submission.payload.as_ref(),
+            content_text: &content_text,
+            content_msg_type: submission.content.msg_type,
+            content_markdown: submission.content.markdown.as_deref(),
+            content_len: submission.content.content_len() as i32,
+            total_targets: logical_target_count(&plan),
+            created_at,
+            updated_at: created_at,
+        },
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(error)
+            if error
+                .as_database_error()
+                .is_some_and(|err| err.is_unique_violation()) =>
+        {
+            transaction.rollback().await.ok();
+            let existing =
+                queries::deliveries::find_by_request_id(&state.pool, &submission.request_id)
+                    .await?;
+            return Ok(SubmitOutcome::Duplicate {
+                delivery_id: existing.map(|delivery| delivery.id),
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut legs = Vec::with_capacity(plan.legs.len());
+    for leg in &plan.legs {
+        let leg_id = queries::delivery_legs::insert(
+            &mut *transaction,
+            &queries::delivery_legs::NewDeliveryLeg {
+                delivery_id,
+                owner_user_id: loaded.snapshot.owner_user_id,
+                provider: leg.provider.as_str(),
+                delivery_account_id: Some(leg.delivery_account_id),
+                leg_role: leg.role.as_str(),
+                target_count: leg.targets.len() as i32,
+                status: "pending",
+                created_at,
+            },
+        )
+        .await?;
+        for target in &leg.targets {
+            let snapshot =
+                target_snapshot(&loaded, leg, target, state.config.app_secret_key.as_deref())?;
+            queries::delivery_leg_targets::insert(
+                &mut *transaction,
+                &queries::delivery_leg_targets::NewDeliveryLegTarget {
+                    delivery_id,
+                    delivery_leg_id: leg_id,
+                    channel_target_id: Some(target.logical_target_id),
+                    recipient_id: target.recipient_id,
+                    recipient_binding_id: snapshot.binding_id,
+                    target_kind: target.kind.as_str(),
+                    platform_target: snapshot.platform_target.as_deref(),
+                    target_hash: &snapshot.target_hash,
+                    target_label: &snapshot.target_label,
+                    created_at,
+                },
+            )
+            .await?;
+        }
+        legs.push((leg_id, leg));
+    }
+    transaction.commit().await?;
+
+    let mut dispatched = 0usize;
+    for (leg_id, _) in &legs {
+        match queue_ops::dispatch_leg(state, delivery_id, *leg_id, submission.content.clone()).await
+        {
+            Ok(LegDispatch::Queued | LegDispatch::Duplicate) => dispatched += 1,
+            Ok(LegDispatch::Skipped) => {}
+            Err(DispatchError::Database(error)) => return Err(error.into()),
+            Err(DispatchError::Job(error)) => {
+                tracing::error!(error = %error, delivery_id, leg_id, "投递任务字段非法");
+            }
+            Err(DispatchError::Queue(error)) => {
+                tracing::warn!(error = %error, delivery_id, leg_id, "投递 leg 入队失败，等待补派");
+            }
+        }
+    }
+
+    if dispatched > 0 {
+        return Ok(SubmitOutcome::Queued { delivery_id });
+    }
+
+    if submission.sync_fallback
+        && plan.legs.len() == 1
+        && sync_fallback_allowed(state.config.app_mode, plan.mode)
+    {
+        let claim = match provider_delivery_id {
+            Some(provider_delivery_id) => {
+                match state
+                    .sent_guard
+                    .claim_delivery(submission.channel_id, provider_delivery_id)
+                    .await
+                {
+                    Ok(Some(claim)) => Some(claim),
+                    Ok(None) => {
+                        return Ok(SubmitOutcome::Duplicate {
+                            delivery_id: Some(delivery_id),
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "同步回退投递幂等占位失败，继续发送");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let content = submission.content.clone();
+        let Some((leg_id, _)) = legs.first() else {
+            return Ok(SubmitOutcome::QueueUnavailable { delivery_id });
+        };
+        let job = build_job_from_leg(
+            state,
+            delivery_id,
+            *leg_id,
+            loaded.snapshot.owner_user_id,
+            plan.legs[0].provider,
+            plan.legs[0].delivery_account_id,
+            &plan.legs[0].targets,
+            content,
+        )
+        .await?;
+        let outcome = crate::services::delivery::runner::execute_leg(state, &job, true).await;
+        return match outcome {
+            Ok(outcome) if outcome.failed == 0 && outcome.pending == 0 => {
+                Ok(SubmitOutcome::SyncFinished {
+                    delivery_id,
+                    delivered: outcome.delivered,
+                    failed: 0,
+                    pending: 0,
+                })
+            }
+            Ok(outcome) => {
+                release_sync_failure(
+                    state,
+                    delivery_id,
+                    claim.as_ref(),
+                    provider_delivery_hash.as_deref(),
+                )
+                .await;
+                Ok(SubmitOutcome::SyncFinished {
+                    delivery_id,
+                    delivered: outcome.delivered,
+                    failed: outcome.failed,
+                    pending: outcome.pending,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, delivery_id, "同步回退执行失败");
+                release_sync_failure(
+                    state,
+                    delivery_id,
+                    claim.as_ref(),
+                    provider_delivery_hash.as_deref(),
+                )
+                .await;
+                Err(SubmitError::Database)
+            }
+        };
+    }
+
+    Ok(SubmitOutcome::QueueUnavailable { delivery_id })
+}
+
+/// 同步回退失败后释放投递占位并清除平台投递哈希，允许上游用同一投递 ID 重投。
+async fn release_sync_failure(
+    state: &AppState,
+    delivery_id: i64,
+    claim: Option<&crate::services::queue::DeliveryClaim>,
+    provider_delivery_hash: Option<&str>,
+) {
+    if let Some(claim) = claim
+        && let Err(error) = state.sent_guard.release_delivery(claim).await
+    {
+        tracing::warn!(error = %error, delivery_id, "释放同步回退投递占位失败");
+    }
+    if provider_delivery_hash.is_some()
+        && let Err(error) =
+            queries::deliveries::clear_provider_delivery_hash(&state.pool, delivery_id).await
+    {
+        tracing::warn!(error = %error, delivery_id, "清除失败投递的平台投递哈希失败");
+    }
+}
+
+struct TargetSnapshot {
+    binding_id: Option<i64>,
+    platform_target: Option<String>,
+    target_hash: String,
+    target_label: String,
+}
+
+fn target_snapshot(
+    loaded: &LoadedChannel,
+    leg: &LegPlan,
+    target: &PlannedTarget,
+    secret_key: Option<&str>,
+) -> Result<TargetSnapshot, SubmitError> {
+    match target.kind {
+        TargetKind::Recipient => {
+            let label = target
+                .recipient_id
+                .and_then(|id| loaded.recipients.get(&id))
+                .map(|recipient| recipient.name.clone())
+                .unwrap_or_else(|| "接收人".to_string());
+            let Some(binding) = target
+                .binding_id
+                .and_then(|id| loaded.bindings.get(&id))
+                .filter(|binding| {
+                    binding.recipient_id == target.recipient_id.unwrap_or_default()
+                        && binding.delivery_account_id == leg.delivery_account_id
+                })
+            else {
+                return Ok(TargetSnapshot {
+                    binding_id: None,
+                    platform_target: None,
+                    target_hash: hash_token(&format!(
+                        "unbound:{}:{}",
+                        leg.provider.as_str(),
+                        target.logical_target_id
+                    )),
+                    target_label: label,
+                });
+            };
+            Ok(TargetSnapshot {
+                binding_id: Some(binding.id),
+                platform_target: Some(binding.platform_user_id.clone()),
+                target_hash: binding.platform_user_hash.clone(),
+                target_label: label,
+            })
+        }
+        TargetKind::QqGroup => {
+            let group_id = target
+                .qq_group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| SubmitError::Invalid("QQ 群目标为空".to_string()))?;
+            Ok(TargetSnapshot {
+                binding_id: None,
+                platform_target: Some(
+                    try_encrypt_secret(group_id, secret_key)
+                        .map_err(|_| SubmitError::Unavailable("QQ 群目标加密失败".to_string()))?,
+                ),
+                target_hash: hash_token(group_id),
+                target_label: format!("QQ 群 {}", mask_secret(group_id)),
+            })
+        }
+    }
+}
+
+fn logical_target_count(plan: &DeliveryPlan) -> i32 {
+    let mut ids = HashSet::new();
+    for leg in &plan.legs {
+        for target in &leg.targets {
+            ids.insert(target.logical_target_id);
+        }
+    }
+    ids.len() as i32
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_job_from_leg(
+    state: &AppState,
+    delivery_id: i64,
+    leg_id: i64,
+    owner_user_id: i64,
+    provider: Provider,
+    delivery_account_id: i64,
+    targets: &[PlannedTarget],
+    content: RenderedLegContent,
+) -> Result<crate::services::delivery::job::DeliveryLegJob, SubmitError> {
+    let target_ids =
+        queries::delivery_leg_targets::list_retryable_ids_for_leg(&state.pool, leg_id).await?;
+    let target_ids = if target_ids.is_empty() {
+        // 同步回退的 target 刚插入，按逻辑目标数量重新读取。
+        queries::delivery_leg_targets::list_ids_for_leg(&state.pool, leg_id).await?
+    } else {
+        target_ids
+    };
+    if target_ids.is_empty() && !targets.is_empty() {
+        return Err(SubmitError::Unavailable("投递目标写入后不可用".to_string()));
+    }
+    crate::services::delivery::job::DeliveryLegJob::new(
+        delivery_id,
+        leg_id,
+        provider,
+        delivery_account_id,
+        owner_user_id,
+        target_ids,
+        content,
+        Utc::now().timestamp(),
+    )
+    .map_err(|error| SubmitError::Unavailable(error.to_string()))
+}

@@ -68,6 +68,22 @@ function bindingStatusText(session: RecipientBindingSession): string {
   }
 }
 
+function mergeBindingSession(
+  initial: RecipientBindingSession | null,
+  latest: RecipientBindingSession | null,
+): RecipientBindingSession | null {
+  if (!initial) return latest;
+  if (!latest) return initial;
+  return {
+    ...initial,
+    ...latest,
+    // 查询接口按安全契约不返回一次性凭据；轮询时继续展示创建响应中的码和链接。
+    code: latest.code ?? initial.code ?? null,
+    url: latest.url ?? initial.url ?? null,
+    message: latest.message ?? initial.message ?? null,
+  };
+}
+
 export function RecipientBindDialog({
   open,
   recipient,
@@ -123,7 +139,7 @@ export function RecipientBindDialog({
     keepPreviousData: false,
   });
   const latest = useMemo(
-    () => (session && live.data ? { ...session, ...live.data } : (live.data ?? session)),
+    () => mergeBindingSession(session, live.data),
     [session, live.data],
   );
 

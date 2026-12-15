@@ -1,4 +1,4 @@
-//! 数据保留：按天数清理过期会话、验证码、审计与推送日志。
+//! 数据保留：按天数清理过期会话、验证码、审计、推送与投递数据。
 //!
 //! 由 worker 内的定时任务执行，避免 Web 线程承担批量删除；
 //! 每张表按小批次删除并让出执行权，长时间运行的实例也能持续收敛。
@@ -12,6 +12,10 @@ use crate::error::AppError;
 
 /// 单批删除行数；批次越小，持有锁的时间越短。
 pub const BATCH_SIZE: u64 = 1000;
+/// 登录/绑定会话过期后固定保留的小时数。
+pub const SHORT_SESSION_RETENTION_HOURS: i64 = 24;
+/// 微信 context token 未刷新时固定保留的天数。
+pub const STALE_CONTEXT_TOKEN_RETENTION_DAYS: i64 = 30;
 
 /// 一次清理的结果。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,22 @@ pub struct RetentionReport {
     pub push_logs: u64,
     /// 被清空内容预览的推送日志数。
     pub push_previews_cleared: u64,
+    /// 删除的 delivery 数（leg/target 由外键级联）。
+    pub deliveries: u64,
+    /// 被清空 payload 与正文的 delivery 数。
+    pub delivery_payloads_cleared: u64,
+    /// 删除的 delivery notice 数。
+    pub delivery_notices: u64,
+    /// 删除的已恢复 system alert 数。
+    pub system_alerts: u64,
+    /// 删除的终态微信待补发记录数。
+    pub wechat_pending: u64,
+    /// 删除的微信登录会话数。
+    pub wechat_login_sessions: u64,
+    /// 删除的接收人绑定会话数。
+    pub recipient_bind_sessions: u64,
+    /// 清空的 stale context token 数。
+    pub stale_context_tokens: u64,
 }
 
 impl RetentionReport {
@@ -44,6 +64,14 @@ impl RetentionReport {
             + self.audit_logs
             + self.push_logs
             + self.push_previews_cleared
+            + self.deliveries
+            + self.delivery_payloads_cleared
+            + self.delivery_notices
+            + self.system_alerts
+            + self.wechat_pending
+            + self.wechat_login_sessions
+            + self.recipient_bind_sessions
+            + self.stale_context_tokens
     }
 }
 
@@ -92,6 +120,46 @@ pub async fn cleanup_once(
         .await?;
     }
 
+    // 日志本身仍在保留期内时，单独清空消息片段，兼顾排查与隐私。
+    if policy.push_preview_days > 0 {
+        let cutoff = now - Duration::days(i64::from(policy.push_preview_days));
+        report.push_previews_cleared = clear_previews(pool, cutoff).await?;
+        report.delivery_payloads_cleared = clear_delivery_payloads(pool, cutoff).await?;
+    }
+
+    if policy.delivery_notice_days > 0 {
+        let cutoff = now - Duration::days(i64::from(policy.delivery_notice_days));
+        report.delivery_notices = delete_batches(
+            pool,
+            "DELETE FROM delivery_notices WHERE created_at < ? LIMIT ?",
+            cutoff,
+        )
+        .await?;
+    }
+
+    if policy.system_alert_days > 0 {
+        let cutoff = now - Duration::days(i64::from(policy.system_alert_days));
+        report.system_alerts = delete_batches(
+            pool,
+            "DELETE FROM system_alerts \
+             WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ? LIMIT ?",
+            cutoff,
+        )
+        .await?;
+    }
+
+    if policy.wechat_pending_days > 0 {
+        let cutoff = now - Duration::days(i64::from(policy.wechat_pending_days));
+        report.wechat_pending = delete_batches(
+            pool,
+            "DELETE FROM wechat_pending_outbox \
+             WHERE status IN ('replayed', 'delivered', 'expired', 'cancelled') \
+             AND COALESCE(completed_at, updated_at) < ? LIMIT ?",
+            cutoff,
+        )
+        .await?;
+    }
+
     if policy.push_logs_days > 0 {
         let cutoff = now - Duration::days(i64::from(policy.push_logs_days));
         report.push_logs = delete_batches(
@@ -100,13 +168,37 @@ pub async fn cleanup_once(
             cutoff,
         )
         .await?;
+        report.deliveries = delete_batches(
+            pool,
+            "DELETE FROM deliveries WHERE created_at < ? LIMIT ?",
+            cutoff,
+        )
+        .await?;
     }
 
-    // 日志本身仍在保留期内时，单独清空消息片段，兼顾排查与隐私。
-    if policy.push_preview_days > 0 {
-        let cutoff = now - Duration::days(i64::from(policy.push_preview_days));
-        report.push_previews_cleared = clear_previews(pool, cutoff).await?;
-    }
+    // 短时会话与 stale token 使用固定窗口，即使所有可配置天数都为 0 也要执行。
+    let short_session_cutoff = now - Duration::hours(SHORT_SESSION_RETENTION_HOURS);
+    report.wechat_login_sessions = delete_short_sessions(
+        pool,
+        "DELETE FROM wechat_login_sessions \
+         WHERE expires_at < ? \
+            OR (status IN ('cancelled', 'expired', 'failed', 'invalidated') AND updated_at < ?) \
+         LIMIT ?",
+        short_session_cutoff,
+    )
+    .await?;
+    report.recipient_bind_sessions = delete_short_sessions(
+        pool,
+        "DELETE FROM recipient_bind_sessions \
+         WHERE expires_at < ? \
+            OR (status IN ('cancelled', 'expired', 'failed', 'invalidated') AND updated_at < ?) \
+         LIMIT ?",
+        short_session_cutoff,
+    )
+    .await?;
+
+    let stale_token_cutoff = now - Duration::days(STALE_CONTEXT_TOKEN_RETENTION_DAYS);
+    report.stale_context_tokens = clear_stale_context_tokens(pool, stale_token_cutoff, now).await?;
 
     Ok(report)
 }
@@ -175,11 +267,85 @@ async fn clear_previews(pool: &MySqlPool, cutoff: NaiveDateTime) -> Result<u64, 
     }
 }
 
+/// 分批清空仍在保留期内的 delivery 原始 payload 与渲染正文。
+async fn clear_delivery_payloads(pool: &MySqlPool, cutoff: NaiveDateTime) -> Result<u64, AppError> {
+    let mut cleared = 0_u64;
+    loop {
+        let result = sqlx::query(
+            "UPDATE deliveries SET payload = NULL, content_text = NULL \
+             WHERE created_at < ? AND (payload IS NOT NULL OR content_text IS NOT NULL) LIMIT ?",
+        )
+        .bind(cutoff)
+        .bind(BATCH_SIZE as i64)
+        .execute(pool)
+        .await?;
+        let affected = result.rows_affected();
+        cleared += affected;
+        if affected < BATCH_SIZE {
+            return Ok(cleared);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// 分批删除过期或已终止的短时登录/绑定会话。
+async fn delete_short_sessions(
+    pool: &MySqlPool,
+    sql: &'static str,
+    cutoff: NaiveDateTime,
+) -> Result<u64, AppError> {
+    let mut removed = 0_u64;
+    loop {
+        let result = sqlx::query(sql)
+            .bind(cutoff)
+            .bind(cutoff)
+            .bind(BATCH_SIZE as i64)
+            .execute(pool)
+            .await?;
+        let affected = result.rows_affected();
+        removed += affected;
+        if affected < BATCH_SIZE {
+            return Ok(removed);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// 分批清空超过 30 天未刷新的微信 context token，保留绑定与 stale 标记。
+async fn clear_stale_context_tokens(
+    pool: &MySqlPool,
+    cutoff: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<u64, AppError> {
+    let mut cleared = 0_u64;
+    loop {
+        let result = sqlx::query(
+            "UPDATE recipient_bindings \
+             SET context_token = NULL, context_token_hash = NULL, \
+                 context_token_captured_at = NULL, \
+                 context_token_stale_at = COALESCE(context_token_stale_at, ?) \
+             WHERE (context_token IS NOT NULL OR context_token_hash IS NOT NULL) \
+               AND COALESCE(context_token_stale_at, context_token_captured_at, updated_at) < ? \
+             LIMIT ?",
+        )
+        .bind(now)
+        .bind(cutoff)
+        .bind(BATCH_SIZE as i64)
+        .execute(pool)
+        .await?;
+        let affected = result.rows_affected();
+        cleared += affected;
+        if affected < BATCH_SIZE {
+            return Ok(cleared);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// 启动保留清理循环；策略全部关闭时立即返回。
 pub async fn run(pool: MySqlPool, policy: RetentionPolicy) {
     if !policy.enabled() {
-        tracing::debug!("数据保留策略全部关闭，跳过清理任务");
-        return;
+        tracing::debug!("数据保留可配置项全部关闭，仅执行固定短时清理");
     }
 
     let interval_hours = policy.interval_hours.max(1);
@@ -219,8 +385,16 @@ mod tests {
             audit_logs: 4,
             push_logs: 5,
             push_previews_cleared: 6,
+            deliveries: 7,
+            delivery_payloads_cleared: 8,
+            delivery_notices: 9,
+            system_alerts: 10,
+            wechat_pending: 11,
+            wechat_login_sessions: 12,
+            recipient_bind_sessions: 13,
+            stale_context_tokens: 14,
         };
-        assert_eq!(report.total(), 21);
+        assert_eq!(report.total(), 105);
         assert!(!report.is_empty());
     }
 

@@ -155,6 +155,12 @@ pub struct RetentionPolicy {
     pub push_logs_days: u32,
     /// 推送日志内容预览保留天数。
     pub push_preview_days: u32,
+    /// delivery notice 保留天数。
+    pub delivery_notice_days: u32,
+    /// system alert 保留天数。
+    pub system_alert_days: u32,
+    /// 终态微信待补发记录保留天数。
+    pub wechat_pending_days: u32,
     /// 清理任务执行间隔（小时）。
     pub interval_hours: u32,
 }
@@ -168,6 +174,9 @@ impl Default for RetentionPolicy {
             audit_days: 180,
             push_logs_days: 90,
             push_preview_days: 7,
+            delivery_notice_days: 30,
+            system_alert_days: 30,
+            wechat_pending_days: 7,
             interval_hours: 24,
         }
     }
@@ -196,6 +205,18 @@ impl RetentionPolicy {
                 "RETENTION_PUSH_PREVIEW_DAYS",
                 defaults.push_preview_days,
             )?,
+            delivery_notice_days: parse_retention_days(
+                "RETENTION_DELIVERY_NOTICE_DAYS",
+                defaults.delivery_notice_days,
+            )?,
+            system_alert_days: parse_retention_days(
+                "RETENTION_SYSTEM_ALERT_DAYS",
+                defaults.system_alert_days,
+            )?,
+            wechat_pending_days: parse_retention_days(
+                "RETENTION_WECHAT_PENDING_DAYS",
+                defaults.wechat_pending_days,
+            )?,
             interval_hours: parse_retention_hours(
                 "RETENTION_INTERVAL_HOURS",
                 defaults.interval_hours,
@@ -211,6 +232,9 @@ impl RetentionPolicy {
             || self.audit_days > 0
             || self.push_logs_days > 0
             || self.push_preview_days > 0
+            || self.delivery_notice_days > 0
+            || self.system_alert_days > 0
+            || self.wechat_pending_days > 0
     }
 }
 
@@ -249,6 +273,8 @@ pub struct Config {
     pub push_queue_max_per_user: usize,
     /// 进程运行模式。
     pub app_mode: AppMode,
+    /// 维护模式：只提供健康检查与只读诊断，不启动微信长轮询。
+    pub maintenance_mode: bool,
     /// 推送 worker 分片总数（1..=64）。
     pub worker_shards: u32,
     /// 本进程负责的分片序号；每项必须小于 [`Config::worker_shards`]。
@@ -289,6 +315,7 @@ impl Config {
             resolve_app_secret_key(env::var("APP_SECRET_KEY").ok().as_deref(), allow_plaintext)?;
 
         let app_mode = parse_app_mode("APP_MODE", AppMode::All)?;
+        let maintenance_mode = parse_bool_env("MAINTENANCE_MODE", false)?;
         let trust_proxy = parse_bool_env("TRUST_PROXY", false)?;
         let trusted_proxies = parse_trusted_proxies(trust_proxy)?;
         let worker_shards = parse_worker_shards("WORKER_SHARDS")?;
@@ -329,6 +356,7 @@ impl Config {
                 crate::services::queue::DEFAULT_MAX_PENDING_PER_USER,
             )?,
             app_mode,
+            maintenance_mode,
             worker_shards,
             worker_shard_indices,
             retention: RetentionPolicy::from_env()?,

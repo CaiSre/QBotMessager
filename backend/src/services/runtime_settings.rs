@@ -1,7 +1,7 @@
 //! 系统设置：非敏感运行配置持久化到数据库，并通过内存缓存即时生效。
 //!
 //! 运行期系统设置（库表持久化 + 环境变量首启导入）：
-//! - 31 项设置以 `system_settings` 表为准；
+//! - 32 项设置以 `system_settings` 表为准；
 //! - 启动时若库中缺少某项，而同名环境变量的值与默认值不同，则**一次性**写入库
 //!   （来源标记 `environment`），此后运行期只读数据库；
 //! - 敏感项（`smtp_password`）用 Fernet 密文入库，缓存里保留明文供服务使用；
@@ -22,6 +22,7 @@ use crate::crypto::{decrypt_secret, encrypt_secret};
 use crate::error::AppError;
 use crate::services::qq;
 use crate::services::throttle::{AttemptLimiter, IssueLimiter, LimiterRegistry};
+use crate::services::wechat::client::{ChannelVersion, DEFAULT_CHANNEL_VERSION};
 
 /// 站点与访问。
 pub const GROUP_SITE: &str = "站点与访问";
@@ -33,6 +34,8 @@ pub const GROUP_LOGIN: &str = "登录保护";
 pub const GROUP_MAIL: &str = "邮件服务";
 /// QQ 推送。
 pub const GROUP_QQ: &str = "QQ 推送";
+/// 微信 iLink。
+pub const GROUP_WECHAT: &str = "微信 iLink";
 /// 单来源发码限流的窗口长度（秒）。
 pub const EMAIL_CODE_IP_WINDOW_SECONDS: u64 = 3600;
 
@@ -199,7 +202,7 @@ pub struct SettingSpec {
 }
 
 /// 全部设置项，顺序即管理页展示顺序。
-pub static CATALOG: [SettingSpec; 31] = [
+pub static CATALOG: [SettingSpec; 32] = [
     SettingSpec {
         key: "public_base_url",
         label: "对外访问地址",
@@ -601,6 +604,19 @@ pub static CATALOG: [SettingSpec; 31] = [
         maximum: Some(100_000.0),
         options: &[],
         max_length: 512,
+        secret: false,
+    },
+    SettingSpec {
+        key: "wechat_ilink_channel_version",
+        label: "微信渠道版本",
+        group: GROUP_WECHAT,
+        kind: SettingKind::Str,
+        default: SettingDefault::Str(DEFAULT_CHANNEL_VERSION),
+        description: "iLink 请求 base_info.channel_version；必须为三段数字，可用 v 前缀，修改后新请求立即生效",
+        minimum: None,
+        maximum: None,
+        options: &[],
+        max_length: 32,
         secret: false,
     },
 ];
@@ -1120,6 +1136,11 @@ impl RuntimeSettings {
         self.int_value("text_max_len").max(1) as usize
     }
 
+    /// 微信 iLink 渠道版本。
+    pub fn wechat_ilink_channel_version(&self) -> &str {
+        self.str_value("wechat_ilink_channel_version")
+    }
+
     /// 重置为默认值（`load` 的第一步）。
     fn reset_to_defaults(&mut self) {
         for item in CATALOG.iter() {
@@ -1277,6 +1298,9 @@ fn validate_semantics(item: &SettingSpec, value: &SettingValue) -> Result<(), St
     }
     match item.key {
         "public_base_url" => validate_public_base_url(raw),
+        "wechat_ilink_channel_version" if ChannelVersion::parse(raw).is_none() => {
+            Err(format!("「{}」必须是三段数字版本，例如 2.4.10", item.label))
+        }
         "timezone" if !is_known_timezone(raw) => Err(format!(
             "「{}」不是可识别的时区，例如 Asia/Shanghai",
             item.label
@@ -1432,6 +1456,8 @@ mod tests {
             .is_err()
         );
         assert!(validate_json(&settings, r#"{"timezone": "Mars/Olympus"}"#).is_err());
+        assert!(validate_json(&settings, r#"{"wechat_ilink_channel_version": "2.4"}"#).is_err());
+        assert!(validate_json(&settings, r#"{"wechat_ilink_channel_version": "v2.4.10"}"#).is_ok());
         assert!(
             validate_json(
                 &settings,
@@ -1441,6 +1467,17 @@ mod tests {
         );
         // 清空是合法操作：留空表示按请求头推导 / 跟随容器时区。
         assert!(validate_json(&settings, r#"{"public_base_url": "", "timezone": ""}"#).is_ok());
+    }
+
+    #[test]
+    fn wechat_channel_version_updates_immediately_after_apply() {
+        let mut settings = RuntimeSettings::new(None);
+        assert_eq!(settings.wechat_ilink_channel_version(), "2.4.10");
+
+        let values = validate_json(&settings, r#"{"wechat_ilink_channel_version": "2.5.1"}"#)
+            .expect("合法渠道版本");
+        settings.apply(&values);
+        assert_eq!(settings.wechat_ilink_channel_version(), "2.5.1");
     }
 
     #[test]

@@ -25,7 +25,7 @@ QBotMessager 是插件化的 Webhook → QQ 推送服务。外部平台（钉钉
 | `backend/src/services/` | 队列、推送执行、QQ API、频控、运行期设置、邮件等 |
 | `backend/src/db/` | 行结构、参数化查询、迁移执行 |
 | `backend/migrations/` | 编译期内嵌的 SQL 迁移 |
-| `backend/tests/` | 六组集成测试与公共夹具 |
+| `backend/tests/` | 七组集成测试与公共夹具 |
 | `web/app/` | App Router 页面；控制台在 `(console)/` |
 | `web/lib/` | `api()`、SWR hooks、类型、step-up、缓存清理 |
 | `.github/workflows/` | PR/main 质量门禁与 tag 发布 |
@@ -42,7 +42,7 @@ cargo test --all-features --no-run       # 编译全部测试
 cargo test --all-features                # 单元 + 集成测试，需要 MySQL/MariaDB
 ```
 
-集成测试按套件独立建库：`admin_it`、`auth_it`、`bootstrap_it`、`qqbot_it`、`retention_it`、`webhook_it`，对应 `qbot_test_<suite>`。`MYSQL_URL` 只提供服务器与凭据，库名由测试代码替换；连接本地容器时优先使用容器 IP。
+集成测试按套件独立建库：`admin_it`、`auth_it`、`bootstrap_it`、`delivery_it`、`qqbot_it`、`retention_it`、`webhook_it`，对应 `qbot_test_<suite>`。`MYSQL_URL` 只提供服务器与凭据，库名由测试代码替换；连接本地容器时优先使用容器 IP。
 
 ```bash
 MYSQL_URL='mysql://user:password@<容器IP>:3306/qbot_test_auth' \
@@ -53,7 +53,7 @@ cargo test --test webhook_it <name> -- --nocapture
 
 #### 本地集成测试数据库
 
-集成测试不会自动建库，需先准备六个空库：`qbot_test_admin`、`qbot_test_auth`、`qbot_test_bootstrap`、`qbot_test_qqbot`、`qbot_test_retention`、`qbot_test_webhook`。本地可用 podman 或 docker 拉起临时容器，镜像分别使用 `mysql:latest`、`mariadb:latest`。
+集成测试不会自动建库，需先准备七个空库：`qbot_test_admin`、`qbot_test_auth`、`qbot_test_bootstrap`、`qbot_test_delivery`、`qbot_test_qqbot`、`qbot_test_retention`、`qbot_test_webhook`。本地可用 podman 或 docker 拉起临时容器，镜像分别使用 `mysql:latest`、`mariadb:latest`。
 
 ```bash
 # 任选一种引擎，容器名与密码按需替换
@@ -73,6 +73,7 @@ podman exec qbot-test-mariadb mariadb -uroot -p'<password>' -e "
 CREATE DATABASE IF NOT EXISTS qbot_test_admin;
 CREATE DATABASE IF NOT EXISTS qbot_test_auth;
 CREATE DATABASE IF NOT EXISTS qbot_test_bootstrap;
+CREATE DATABASE IF NOT EXISTS qbot_test_delivery;
 CREATE DATABASE IF NOT EXISTS qbot_test_qqbot;
 CREATE DATABASE IF NOT EXISTS qbot_test_retention;
 CREATE DATABASE IF NOT EXISTS qbot_test_webhook;"
@@ -198,7 +199,7 @@ docker compose up -d --build
 
 ## CI 与发布
 
-- `.github/workflows/ci.yml`：`changes` 按 diff 判定范围；`backend-audit`、`backend-check`（fmt/clippy/单测）、`backend-it`（MySQL 8.4 + MariaDB 11.8，六套件）、`frontend` 并行；`quality-gate` 聚合，`ci-gate` 是 required check。
+- `.github/workflows/ci.yml`：`changes` 按 diff 判定范围；`backend-audit`、`backend-check`（fmt/clippy/单测）、`backend-it`（MySQL 8.4 + MariaDB 11.8，七套件）、`frontend` 并行；`quality-gate` 聚合，`ci-gate` 是 required check。
 - main / dispatch 上 `image-build` 与测试并行，只推 `sha-*`；门禁通过后 `image-promote` 晋升 `main`/`latest`。PR 只在 Dockerfile、compose、依赖锁文件或前端构建配置变化时跑 `image-pr`。
 - `.github/workflows/release.yml` 处理 `v*` tag：先确认 tag commit 在 main 且其 main CI 成功，再把已有 `sha-*` 晋升为版本标签，不重新构建。
 - `backend/.cargo/audit.toml` 的两条 advisory 是有说明的显式豁免，不要无故删除。

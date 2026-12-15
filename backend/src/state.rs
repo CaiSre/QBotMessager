@@ -35,6 +35,8 @@ pub struct AppState {
     pub runtime: Arc<RwLock<RuntimeSettings>>,
     /// 共享的 HTTP 客户端（OAuth / GitHub / 通用出站请求）。
     pub http: reqwest::Client,
+    /// 微信长轮询客户端；使用 45 秒独立超时。
+    pub wechat_http: reqwest::Client,
     /// QQ 机器人客户端（token 缓存 + 发送）。
     pub qq: QqClient,
     /// 按机器人分配的 QQ 发送限流器。
@@ -77,7 +79,14 @@ impl AppState {
             EMAIL_CODE_IP_WINDOW_SECONDS,
         );
         runtime.apply_side_effects(&limiters, &login_limiter, &issue_limiter);
-        let wechat = Arc::new(WechatRuntime::new(config.app_mode));
+        let wechat_http = crate::services::http::wechat_long_poll_client().unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "构建微信长轮询客户端失败，回退普通出站客户端");
+            http.clone()
+        });
+        let wechat = Arc::new(WechatRuntime::with_maintenance(
+            config.app_mode,
+            config.maintenance_mode,
+        ));
 
         Self {
             qq: QqClient::new(http.clone()),
@@ -86,6 +95,7 @@ impl AppState {
             config,
             runtime: Arc::new(RwLock::new(runtime)),
             http,
+            wechat_http,
             limiters,
             login_limiter,
             issue_limiter,

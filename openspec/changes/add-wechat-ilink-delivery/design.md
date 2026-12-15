@@ -37,7 +37,7 @@
 - `delivery_accounts` 作为统一账号主体，`provider` 为 `qq` 或 `wechat_ilink`。
 - `qq_accounts` 和 `wechat_ilink_accounts` 保存 provider 私有字段。
 - `recipients` 保存逻辑接收人，`recipient_bindings` 保存平台绑定和微信上下文。
-- `channels` 保留 Webhook 凭据与启用状态，新增 `mode`、`primary_provider`、`wechat_pending_ttl_seconds`。
+- `channels` 保留 Webhook 凭据与启用状态，新增 `owner_user_id`、`mode`、`primary_provider`、`wechat_pending_ttl_seconds`；`owner_user_id` 由 legacy 机器人归属回填，后续通道归属与账号/目标归属一致。
 - `channel_destinations` 记录通道使用的投递账号，`channel_targets` 记录逻辑接收人或 QQ 群。
 
 替代方案是继续扩展 `bot_profiles` 并在其中存放微信字段，但会产生大量 nullable 列、两套目标语义和难以约束的 provider 组合；因此不采用。
@@ -119,6 +119,7 @@ leg 的投递状态与“是否已派发到队列”分离，增加 `dispatch_st
 每次 target 完成后在事务中更新 target，并对 delivery 行加锁重算汇总状态。`delivered_unconfirmed` 计入送达，但保留独立计数。
 
 手动重试创建新 delivery，只复制失败/过期 target；新 delivery 使用新 `request_id` 和新 target ID，因此不会命中旧 `sent_guards`。只允许 `partial`、`failed`、`expired`。
+重试请求 SHALL 携带 owner 内唯一的 `retry_idempotency_key`；重复提交返回同一重试 delivery，`deliveries.retry_idempotency_key` 与 `(owner_user_id, retry_idempotency_key)` 唯一索引保证幂等。
 
 ### 4. 队列按 provider 账号分片
 
@@ -127,10 +128,13 @@ leg 的投递状态与“是否已派发到队列”分离，增加 `dispatch_st
 - QQ 分片键：`qq:{host}:{appid}`。
 - 微信分片键：`wechat_ilink:{ilink_bot_id}`。
 - 单分片继续使用 `push` / `push-worker`，多分片命名不变。
+- 升级窗口必须先排空旧 `PushJob` 队列；新 worker 启动时校验活跃队列任务均为 `DeliveryLegJob` 且 `job_version = 1`，发现旧格式任务即拒绝启动。
 - 每个 leg 是一条队列任务，任务包含 delivery ID、leg ID、provider、account ID、target ID 和渲染内容，不携带任何凭据。
 - worker 执行前从数据库加载并解密账号凭据；账号、通道、recipient binding 任一失效则按 target 记录阻断。
 
 `PushJob` 改为 `DeliveryLegJob`。同步回退仅保留给 `all` 模式下的 `single` 通道；`failover` / `parallel` 在队列不可用时返回 503。
+
+Webhook 创建 delivery 后，只要任一必需 leg 已成功入队或幂等命中队列，即按插件成功语义返回；其余入队失败的 leg 保持可补派状态，由 worker 维护任务恢复。不得因部分 leg 入队失败返回 503 并触发上游重投，避免创建重复 delivery。
 
 sent guard key 改为 `{delivery_id}:{leg_id}:{target_id}`，TTL 仍为 900 秒。队列幂等键由 delivery/leg ID 稳定生成，保留 36 位十六进制上限。
 
@@ -213,11 +217,11 @@ sent guard key 改为 `{delivery_id}:{leg_id}:{target_id}`，TTL 仍为 900 秒�
 提醒：
 
 - 默认估算 token TTL 24 小时，提前 4 小时进入提醒窗口；两者按微信账号配置。
-- 临近失效提醒优先附加在真实告警正文；单微信无业务消息时不单独发提醒。
-- 主备/并行且 QQ 可用时，把提醒附加在该接收人的 QQ 告警正文。
+- 临近失效提醒优先附加在真实消息正文；单微信无业务消息时不单独发提醒。
+- 主备/并行且 QQ 可用时，把提醒附加在该接收人的 QQ 消息正文。
 - 每个 `recipient_id + notice_type + token_hash` 只提醒一次。
 - 接收人可开启定时保活提醒；该提醒只通过可用通道提醒用户回复，不会伪造用户消息，也不刷新 token。
-- 用户恢复后，如果存在仍活跃且未被其他 provider 送达取消的 pending，则先补发；否则发送一次恢复确认。已经由 QQ 送达的旧告警不补发到微信。
+- 用户恢复后，如果存在仍活跃且未被其他 provider 送达取消的 pending，则先补发；否则发送一次恢复确认。已经由 QQ 送达的旧消息不补发到微信。
 
 `delivery_notices` 不写 `push_logs`。
 
@@ -264,10 +268,12 @@ poller 健康不参与 `/readyz`，只写入账号状态和管理台指标。连
 新增 `system_alerts`，用于站内展示、状态去重和邮件冷却：
 
 - P0 立即邮件：微信 `login_expired`、poller 5 分钟无成功、运行中检测到 `/readyz` 失败、worker 心跳长时间缺失。
-- P1 持续 15 分钟后邮件：最老 pending 超过 30 分钟、15 分钟 delivery 失败率超过 20%、fallback 使用率超过 50%、unconfirmed 比例异常升高。
+- P1 持续 15 分钟后邮件：最老 pending 超过 30 分钟、15 分钟 delivery 失败率超过 20%、fallback 使用率超过 50%、15 分钟窗口内至少 20 个微信终态 target 且 unconfirmed 比例超过 10%。
 - P2 只进管理台和日报视图。
 
 收件人为 active `super_admin` 且有邮箱；无邮箱只写站内。邮件发送在独立任务中执行，失败只记日志，不影响投递。P0 状态变化和恢复各一次；P1 冷却 30 分钟。
+
+测试夹具按真实实体命名：业务消息用 `msg-`，提醒/通知用 `notice-`，仅 `system_alerts` 使用 `alert-`。
 
 业务统计按 delivery 计算完全成功率；运维统计按 leg/target 计算 provider 成功率、fallback、skipped、unconfirmed。`waiting_token` 和 `cancelled` 不进入业务成功率分母。
 

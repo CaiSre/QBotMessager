@@ -23,6 +23,7 @@ use crate::state::AppState;
 
 pub mod admin;
 pub mod auth;
+pub mod delivery;
 pub mod health;
 pub mod qqbot;
 pub mod webhook;
@@ -31,9 +32,32 @@ pub mod webhook;
 pub fn configure(cfg: &mut actix_web::web::ServiceConfig) {
     health::configure(cfg);
     auth::configure(cfg);
+    delivery::configure(cfg);
     admin::configure(cfg);
     webhook::configure(cfg);
     qqbot::configure(cfg);
+}
+
+/// 升级窗口的维护模式闸门。
+///
+/// 仅保留健康检查与只读诊断；Webhook 与 `/api` 写请求一律返回 503，避免迁移、
+/// 回滚或队列排空期间产生新版数据。
+pub async fn maintenance_mw(
+    state: web::Data<AppState>,
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    if state.config.maintenance_mode {
+        let path = req.path();
+        let method = req.method().as_str();
+        let blocked = path.starts_with("/webhook/")
+            || (path.starts_with("/api/") && !matches!(method, "GET" | "HEAD"));
+        if blocked {
+            let err = AppError::database_busy("系统维护中，请稍后重试");
+            return Ok(req.into_response(err.error_response().map_into_boxed_body()));
+        }
+    }
+    Ok(next.call(req).await?.map_into_boxed_body())
 }
 
 /// 路由层已验证的会话用户；由鉴权中间件写入请求扩展。

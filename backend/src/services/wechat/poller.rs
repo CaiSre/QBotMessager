@@ -206,6 +206,19 @@ pub enum PollerStatus {
     Stopped,
 }
 
+impl PollerStatus {
+    /// 写入账号状态时使用的稳定字符串。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Healthy => "running",
+            Self::Stalled => "stalled",
+            Self::LoginExpired => "login_expired",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 /// poller 健康快照。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollerHealthSnapshot {
@@ -540,6 +553,7 @@ mod tests {
 
     use super::*;
     use crate::services::wechat::client::{InboundMessage, UserId};
+    use crate::services::wechat::test_support::capture_logs;
 
     fn at(seconds: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(seconds, 0).single().unwrap()
@@ -712,6 +726,7 @@ mod tests {
 
     #[tokio::test]
     async fn group_and_empty_messages_do_not_reach_handler() {
+        let (logs, _guard) = capture_logs();
         let backend = MemoryBackend::default();
         let mut group = message("g1", "ignored");
         group.group_id = Some("group".to_string());
@@ -732,6 +747,10 @@ mod tests {
         poller.run(&backend, CancellationToken::new()).await;
         assert!(backend.state().handled.is_empty());
         assert_eq!(backend.state().persisted, vec!["cursor-1"]);
+        let captured = logs.text();
+        assert!(captured.contains("unsupported_group"), "{captured}");
+        assert!(!captured.contains("user-secret"), "{captured}");
+        assert!(!captured.contains("context-secret"), "{captured}");
     }
 
     #[test]

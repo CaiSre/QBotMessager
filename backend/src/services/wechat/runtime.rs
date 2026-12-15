@@ -188,7 +188,7 @@ impl WechatRuntime {
 
         let mut to_stop = Vec::new();
         for (id, running) in pollers.iter() {
-            if desired.get(id) != Some(&running.revision) {
+            if running.handle.is_finished() || desired.get(id) != Some(&running.revision) {
                 to_stop.push(*id);
             }
         }
@@ -200,9 +200,9 @@ impl WechatRuntime {
         }
 
         for account in accounts_from_desired(desired) {
-            let already_running = pollers
-                .get(&account.id)
-                .is_some_and(|running| running.revision == account.revision);
+            let already_running = pollers.get(&account.id).is_some_and(|running| {
+                !running.handle.is_finished() && running.revision == account.revision
+            });
             if already_running {
                 report.unchanged += 1;
                 continue;

@@ -1,0 +1,1169 @@
+//! worker 侧 delivery leg 执行。
+//!
+//! 执行前重新加载账号、通道、绑定与 target 快照；执行中只用 target 级幂等
+//! 守卫跳过已成功目标；每个 target 完成后在事务内重算 delivery/leg 汇总。
+
+use std::collections::HashMap;
+
+use chrono::Utc;
+use sqlx::MySqlPool;
+
+use crate::crypto::decrypt_secret;
+use crate::db::models::{
+    Delivery, DeliveryAccount, DeliveryLeg, DeliveryLegTarget, Recipient, RecipientBinding,
+};
+use crate::db::queries;
+use crate::db::queries::push_logs::{self, NewPushLog};
+use crate::services::delivery::domain::{
+    DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetResultSnapshot,
+    TargetStatus, select_fallback_targets, summarize_delivery,
+};
+use crate::services::delivery::execution::{LegTargetResult, execute_leg_targets};
+use crate::services::delivery::job::DeliveryLegJob;
+use crate::services::delivery::provider::ProviderSendOutcome;
+use crate::services::delivery::snapshot::load_channel;
+use crate::services::push::{ContentPreview, send_qq_target, send_wechat_target};
+use crate::services::qq::QqTarget;
+use crate::services::queue::{JOB_EXPIRES_SECONDS, JOB_RETRIES};
+use crate::services::wechat::{
+    ApiBase, BotCredentials, BotToken, ClientSettings, UserId, WechatClient,
+};
+use crate::state::AppState;
+
+/// leg 执行错误；数据库错误按可重试处理。
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// 数据库操作失败。
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    /// 本地不变量不成立。
+    #[error("{0}")]
+    Internal(String),
+}
+
+/// 一次 leg 执行的汇总。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegRunOutcome {
+    /// 逻辑 target 总数。
+    pub total: i32,
+    /// 已送达逻辑 target 数。
+    pub delivered: i32,
+    /// 终态失败逻辑 target 数。
+    pub failed: i32,
+    /// 未完成逻辑 target 数。
+    pub pending: i32,
+    /// 是否存在可重试失败。
+    pub any_retryable: bool,
+    /// 是否遇到微信登录失效。
+    pub login_expired: bool,
+}
+
+impl LegRunOutcome {
+    /// 是否至少一个 target 送达。
+    pub fn any_success(&self) -> bool {
+        self.delivered > 0
+    }
+
+    /// 是否全部 target 送达。
+    pub fn all_success(&self) -> bool {
+        self.total > 0 && self.delivered == self.total && self.failed == 0 && self.pending == 0
+    }
+}
+
+/// 执行一条 leg 的一次尝试。
+///
+/// `final_attempt` 为 true 时不再返回可重试标记，供同步回退与重试耗尽路径使用。
+pub async fn execute_leg(
+    state: &AppState,
+    job: &DeliveryLegJob,
+    final_attempt: bool,
+) -> Result<LegRunOutcome, RunError> {
+    let now = Utc::now().naive_utc();
+    let now_ts = Utc::now().timestamp();
+    let Some(leg) = queries::delivery_legs::find_by_id(&state.pool, job.leg_id).await? else {
+        return Ok(LegRunOutcome::default());
+    };
+    if leg.delivery_id != job.delivery_id
+        || leg.delivery_account_id != Some(job.delivery_account_id)
+        || !matches!(leg.status.as_str(), "pending" | "running")
+    {
+        return Ok(LegRunOutcome::default());
+    }
+    let Some(delivery) = queries::deliveries::find_by_id(&state.pool, job.delivery_id).await?
+    else {
+        return Ok(LegRunOutcome::default());
+    };
+
+    if job.is_expired(now_ts, JOB_EXPIRES_SECONDS) {
+        queries::delivery_leg_targets::expire_pending(&state.pool, leg.id, now).await?;
+        finalize_primary_fallback(state, &delivery, &leg, &job.content).await?;
+        let summary = aggregate_delivery(&state.pool, delivery.id).await?;
+        return Ok(outcome_from_summary(summary, false, false));
+    }
+
+    if let Some((code, message)) = blocking_context(&state.pool, &delivery).await? {
+        return block_leg(state, job, &delivery, &leg, code, message, now).await;
+    }
+    let account = match load_account(&state.pool, &leg, &delivery).await? {
+        AccountLoad::Ready(account) => account,
+        AccountLoad::Blocked(code, message) => {
+            return block_leg(state, job, &delivery, &leg, code, message, now).await;
+        }
+    };
+    let attempt = leg.attempt_count.saturating_add(1);
+    let last_attempt = final_attempt || attempt >= (JOB_RETRIES + 1) as i32;
+    queries::delivery_legs::mark_running(&state.pool, leg.id, now).await?;
+
+    let target_ids =
+        queries::delivery_leg_targets::list_retryable_ids_for_leg(&state.pool, leg.id).await?;
+    if target_ids.is_empty() {
+        finalize_primary_fallback(state, &delivery, &leg, &job.content).await?;
+        let summary = aggregate_delivery(&state.pool, delivery.id).await?;
+        return Ok(outcome_from_summary(summary, false, false));
+    }
+
+    let all_targets = queries::delivery_leg_targets::list_for_leg(&state.pool, leg.id).await?;
+    let targets: Vec<DeliveryLegTarget> = all_targets
+        .into_iter()
+        .filter(|target| target_ids.contains(&target.id))
+        .collect();
+    let prepared = prepare_targets(state, &leg, &account, targets).await?;
+    let content = job.content.clone();
+    let preview = ContentPreview::new(&content);
+    let settings = state.settings().clone();
+
+    let sender = match prepare_sender(state, &account, &settings, &content).await {
+        Ok(sender) => sender,
+        Err(block) => {
+            return block_leg(state, job, &delivery, &leg, block.0, block.1, now).await;
+        }
+    };
+
+    let mut prepared = prepared;
+    let report = execute_leg_targets(
+        delivery.id,
+        leg.id,
+        job.provider,
+        &target_ids,
+        Some(&state.sent_guard),
+        |target_id| {
+            let target = prepared
+                .remove(&target_id)
+                .unwrap_or(PreparedTarget::Blocked(ProviderSendOutcome::terminal(
+                    "target_missing",
+                    "投递目标已不存在",
+                )));
+            let sender = &sender;
+            let content = &content;
+            async move {
+                match target {
+                    PreparedTarget::Blocked(outcome) => outcome,
+                    PreparedTarget::Ready(SendTarget::Qq(target)) => match sender {
+                        Sender::Qq {
+                            limiter,
+                            host,
+                            app_id,
+                            app_secret,
+                            payload,
+                        } => {
+                            send_qq_target(
+                                &state.qq, limiter, host, app_id, app_secret, &target, payload,
+                            )
+                            .await
+                        }
+                        Sender::Wechat { .. } => ProviderSendOutcome::terminal(
+                            "provider_mismatch",
+                            "leg provider 与发送器不一致",
+                        ),
+                    },
+                    PreparedTarget::Ready(SendTarget::Wechat {
+                        user_id,
+                        context_token,
+                    }) => match sender {
+                        Sender::Wechat {
+                            client,
+                            credentials,
+                        } => {
+                            send_wechat_target(
+                                client,
+                                credentials,
+                                &user_id,
+                                context_token.as_deref(),
+                                delivery.id,
+                                target_id,
+                                content.text(),
+                            )
+                            .await
+                        }
+                        Sender::Qq { .. } => ProviderSendOutcome::terminal(
+                            "provider_mismatch",
+                            "leg provider 与发送器不一致",
+                        ),
+                    },
+                }
+            }
+        },
+    )
+    .await;
+
+    let target_by_id: HashMap<i64, DeliveryLegTarget> =
+        queries::delivery_leg_targets::list_for_leg(&state.pool, leg.id)
+            .await?
+            .into_iter()
+            .map(|target| (target.id, target))
+            .collect();
+    let login_expired = report.login_expired();
+    for result in &report.targets {
+        persist_target_result(
+            state,
+            &delivery,
+            &account,
+            result,
+            target_by_id.get(&result.target_id),
+            &preview,
+            content.msg_type,
+            last_attempt,
+            now,
+        )
+        .await?;
+    }
+
+    if login_expired {
+        queries::wechat_ilink_accounts::mark_login_expired(&state.pool, account.id, now).await?;
+        state.wechat.stop_account(account.id).await;
+    }
+
+    let retryable = report.any_retryable() && !last_attempt;
+    if !retryable {
+        finalize_primary_fallback(state, &delivery, &leg, &content).await?;
+    }
+
+    let summary = aggregate_delivery(&state.pool, delivery.id).await?;
+    Ok(outcome_from_summary(summary, retryable, login_expired))
+}
+
+/// 执行取消或登录失效时阻断整条 leg。
+#[allow(clippy::too_many_arguments)]
+async fn block_leg(
+    state: &AppState,
+    job: &DeliveryLegJob,
+    delivery: &Delivery,
+    leg: &DeliveryLeg,
+    code: &str,
+    message: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<LegRunOutcome, RunError> {
+    let target_ids =
+        queries::delivery_leg_targets::list_retryable_ids_for_leg(&state.pool, leg.id).await?;
+    let preview = ContentPreview::new(&job.content);
+    let account =
+        queries::delivery_accounts::find_by_id(&state.pool, job.delivery_account_id).await?;
+    let targets = queries::delivery_leg_targets::list_for_leg(&state.pool, leg.id).await?;
+    for target in targets
+        .iter()
+        .filter(|target| target_ids.contains(&target.id))
+    {
+        queries::delivery_leg_targets::update_result(
+            &state.pool,
+            target.id,
+            "failed",
+            Some(code),
+            Some(message),
+            0.0,
+            None,
+            None,
+            Some(now),
+            now,
+        )
+        .await?;
+        write_push_log(
+            state,
+            delivery,
+            account.as_ref(),
+            target,
+            &preview,
+            job.content.msg_type,
+            "failed",
+            Some(code),
+            Some(message),
+            0.0,
+        )
+        .await;
+    }
+    finalize_primary_fallback(state, delivery, leg, &job.content).await?;
+    let summary = aggregate_delivery(&state.pool, delivery.id).await?;
+    Ok(outcome_from_summary(summary, false, false))
+}
+
+/// 主 leg 结束后创建备用 leg；首次入队失败时保留 ready/failed 状态供维护补派。
+async fn finalize_primary_fallback(
+    state: &AppState,
+    delivery: &Delivery,
+    leg: &DeliveryLeg,
+    content: &crate::services::delivery::job::RenderedLegContent,
+) -> Result<(), RunError> {
+    let Some(fallback_id) = create_or_keep_fallback_leg(state, delivery, leg).await? else {
+        return Ok(());
+    };
+    if let Err(error) = crate::services::delivery::queue_ops::dispatch_leg(
+        state,
+        delivery.id,
+        fallback_id,
+        content.clone(),
+    )
+    .await
+    {
+        tracing::warn!(
+            error = %error,
+            delivery_id = delivery.id,
+            leg_id = fallback_id,
+            "备用 leg 首次入队失败，等待维护补派"
+        );
+    }
+    Ok(())
+}
+
+/// 根据主 leg 的最终 target 状态创建备用 leg。
+///
+/// 全部成功时创建 `not_needed` 行；存在失败且具备备用绑定时只复制这些接收人。
+/// 查询使用已提交的 target 状态，函数本身幂等：唯一索引冲突视为其他执行者
+/// 已经完成创建。
+async fn create_or_keep_fallback_leg(
+    state: &AppState,
+    delivery: &Delivery,
+    leg: &DeliveryLeg,
+) -> Result<Option<i64>, RunError> {
+    if delivery.mode != "failover" || leg.leg_role != "primary" {
+        return Ok(None);
+    }
+    let primary_provider = leg
+        .provider
+        .parse::<Provider>()
+        .map_err(RunError::Internal)?;
+    let Some(channel_id) = delivery.channel_id else {
+        return Ok(None);
+    };
+    let loaded = match load_channel(&state.pool, channel_id).await {
+        Ok(loaded) => loaded,
+        Err(crate::services::delivery::snapshot::SnapshotError::Database(error)) => {
+            return Err(RunError::Database(error));
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                delivery_id = delivery.id,
+                "主备切换时无法加载通道快照，不创建备用 leg"
+            );
+            return Ok(None);
+        }
+    };
+    let Some(fallback_account) = loaded
+        .snapshot
+        .accounts
+        .iter()
+        .find(|account| account.provider != primary_provider)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    if queries::delivery_legs::find_by_delivery_provider_role(
+        &state.pool,
+        delivery.id,
+        fallback_account.provider.as_str(),
+        "fallback",
+    )
+    .await?
+    .is_some()
+    {
+        return Ok(None);
+    }
+
+    let legs = queries::delivery_legs::list_for_delivery(&state.pool, delivery.id).await?;
+    let leg_by_id: HashMap<i64, &DeliveryLeg> = legs.iter().map(|leg| (leg.id, leg)).collect();
+    let targets =
+        queries::delivery_leg_targets::list_for_delivery(&state.pool, delivery.id).await?;
+    let results: Vec<TargetResultSnapshot> = targets
+        .iter()
+        .filter_map(|target| {
+            let row = leg_by_id.get(&target.delivery_leg_id)?;
+            Some(TargetResultSnapshot {
+                target_id: target.id,
+                logical_target_id: target.channel_target_id.unwrap_or(target.id),
+                provider: row.provider.parse().ok()?,
+                leg_role: parse_leg_role(&row.leg_role),
+                status: parse_target_status(&target.status),
+                context_expired: target.status == "pending"
+                    && target.error_code.as_deref() == Some("-2"),
+            })
+        })
+        .collect();
+    let candidates = select_fallback_targets(
+        &loaded.snapshot,
+        primary_provider,
+        fallback_account.provider,
+        &results,
+    );
+    let now = Utc::now().naive_utc();
+    let mut transaction = state.pool.begin().await?;
+    if candidates.is_empty() {
+        let status = "not_needed";
+        let inserted = queries::delivery_legs::insert(
+            &mut *transaction,
+            &queries::delivery_legs::NewDeliveryLeg {
+                delivery_id: delivery.id,
+                owner_user_id: delivery.owner_user_id,
+                provider: fallback_account.provider.as_str(),
+                delivery_account_id: Some(fallback_account.id),
+                leg_role: "fallback",
+                target_count: 0,
+                status,
+                created_at: now,
+            },
+        )
+        .await;
+        match inserted {
+            Ok(_) => {
+                transaction.commit().await?;
+                return Ok(None);
+            }
+            Err(error)
+                if error
+                    .as_database_error()
+                    .is_some_and(|error| error.is_unique_violation()) =>
+            {
+                transaction.rollback().await?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let fallback_id = match queries::delivery_legs::insert(
+        &mut *transaction,
+        &queries::delivery_legs::NewDeliveryLeg {
+            delivery_id: delivery.id,
+            owner_user_id: delivery.owner_user_id,
+            provider: fallback_account.provider.as_str(),
+            delivery_account_id: Some(fallback_account.id),
+            leg_role: "fallback",
+            target_count: candidates.len() as i32,
+            status: "pending",
+            created_at: now,
+        },
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(error)
+            if error
+                .as_database_error()
+                .is_some_and(|error| error.is_unique_violation()) =>
+        {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let target_by_id: HashMap<i64, &DeliveryLegTarget> =
+        targets.iter().map(|target| (target.id, target)).collect();
+    for candidate in &candidates {
+        let Some(source) = target_by_id.get(&candidate.source_target_id) else {
+            return Err(RunError::Internal(
+                "主 leg 失败 target 在快照中不存在".to_string(),
+            ));
+        };
+        let Some(binding) = loaded.bindings.get(&candidate.binding_id) else {
+            return Err(RunError::Internal("备用绑定在通道快照中不存在".to_string()));
+        };
+        let label = loaded.recipients.get(&candidate.recipient_id).map_or_else(
+            || source.target_label.clone(),
+            |recipient| recipient.name.clone(),
+        );
+        queries::delivery_leg_targets::insert(
+            &mut *transaction,
+            &queries::delivery_leg_targets::NewDeliveryLegTarget {
+                delivery_id: delivery.id,
+                delivery_leg_id: fallback_id,
+                channel_target_id: Some(candidate.logical_target_id),
+                recipient_id: Some(candidate.recipient_id),
+                recipient_binding_id: Some(binding.id),
+                target_kind: TargetKind::Recipient.as_str(),
+                platform_target: Some(binding.platform_user_id.as_str()),
+                target_hash: &binding.platform_user_hash,
+                target_label: &label,
+                created_at: now,
+            },
+        )
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(Some(fallback_id))
+}
+
+fn outcome_from_summary(
+    summary: DeliverySummary,
+    any_retryable: bool,
+    login_expired: bool,
+) -> LegRunOutcome {
+    LegRunOutcome {
+        total: summary.total_targets,
+        delivered: summary.delivered_targets,
+        failed: summary.failed_targets + summary.expired_targets,
+        pending: summary.pending_targets,
+        any_retryable,
+        login_expired,
+    }
+}
+
+async fn blocking_context(
+    pool: &MySqlPool,
+    delivery: &Delivery,
+) -> Result<Option<(&'static str, &'static str)>, sqlx::Error> {
+    let Some(channel_id) = delivery.channel_id else {
+        return Ok(Some(("channel_missing", "推送通道已删除")));
+    };
+    let Some(channel) = queries::channels::find_runtime_state(pool, channel_id).await? else {
+        return Ok(Some(("channel_missing", "推送通道已删除")));
+    };
+    if !channel.enabled {
+        return Ok(Some(("channel_disabled", "推送通道已停用")));
+    }
+    if let Some(bot_id) = channel.bot_profile_id {
+        let Some(bot) = queries::bots::find_by_id(pool, bot_id).await? else {
+            return Ok(Some(("channel_missing", "推送通道所属机器人已删除")));
+        };
+        if bot.owner_user_id != delivery.owner_user_id {
+            return Ok(Some(("owner_mismatch", "推送通道归属已变更")));
+        }
+    }
+    Ok(None)
+}
+
+enum AccountLoad {
+    Ready(DeliveryAccount),
+    Blocked(&'static str, &'static str),
+}
+
+async fn load_account(
+    pool: &MySqlPool,
+    leg: &DeliveryLeg,
+    delivery: &Delivery,
+) -> Result<AccountLoad, sqlx::Error> {
+    let Some(account_id) = leg.delivery_account_id else {
+        return Ok(AccountLoad::Blocked("account_missing", "投递 leg 缺少账号"));
+    };
+    let Some(account) = queries::delivery_accounts::find_by_id(pool, account_id).await? else {
+        return Ok(AccountLoad::Blocked("account_missing", "投递账号已删除"));
+    };
+    if account.provider != leg.provider {
+        return Ok(AccountLoad::Blocked(
+            "account_provider_mismatch",
+            "投递账号 provider 与 leg 不一致",
+        ));
+    }
+    if account.owner_user_id != delivery.owner_user_id {
+        return Ok(AccountLoad::Blocked("owner_mismatch", "投递账号归属已变更"));
+    }
+    if !account.enabled {
+        return Ok(AccountLoad::Blocked("account_disabled", "投递账号已停用"));
+    }
+    Ok(AccountLoad::Ready(account))
+}
+
+enum Sender {
+    Qq {
+        limiter: std::sync::Arc<crate::services::throttle::RateLimiter>,
+        host: String,
+        app_id: String,
+        app_secret: String,
+        payload: crate::renderer::QqPayload,
+    },
+    Wechat {
+        client: WechatClient,
+        credentials: BotCredentials,
+    },
+}
+
+enum SendTarget {
+    Qq(QqTarget),
+    Wechat {
+        user_id: UserId,
+        context_token: Option<String>,
+    },
+}
+
+enum PreparedTarget {
+    Ready(SendTarget),
+    Blocked(ProviderSendOutcome),
+}
+
+async fn prepare_targets(
+    state: &AppState,
+    leg: &DeliveryLeg,
+    account: &DeliveryAccount,
+    targets: Vec<DeliveryLegTarget>,
+) -> Result<HashMap<i64, PreparedTarget>, RunError> {
+    let provider = leg
+        .provider
+        .parse::<Provider>()
+        .map_err(RunError::Internal)?;
+    let secret_key = state.config.app_secret_key.as_deref();
+    let mut prepared = HashMap::with_capacity(targets.len());
+    for target in targets {
+        let kind = match target.target_kind.as_str() {
+            "recipient" => TargetKind::Recipient,
+            "qq_group" => TargetKind::QqGroup,
+            other => {
+                prepared.insert(
+                    target.id,
+                    PreparedTarget::Blocked(ProviderSendOutcome::terminal(
+                        "invalid_target_kind",
+                        format!("未知目标类型 {other}"),
+                    )),
+                );
+                continue;
+            }
+        };
+        let platform_target = match target
+            .platform_target
+            .as_deref()
+            .map(|value| decrypt_secret(value, secret_key))
+        {
+            Some(Ok(value)) if !value.trim().is_empty() => value,
+            Some(Err(_)) => {
+                prepared.insert(
+                    target.id,
+                    PreparedTarget::Blocked(ProviderSendOutcome::terminal(
+                        "platform_target_invalid",
+                        "平台目标快照无法解密",
+                    )),
+                );
+                continue;
+            }
+            _ => {
+                prepared.insert(
+                    target.id,
+                    PreparedTarget::Blocked(ProviderSendOutcome::binding_missing(
+                        "目标快照缺少平台身份",
+                    )),
+                );
+                continue;
+            }
+        };
+
+        if kind == TargetKind::Recipient {
+            let Some(binding_id) = target.recipient_binding_id else {
+                prepared.insert(
+                    target.id,
+                    PreparedTarget::Blocked(ProviderSendOutcome::binding_missing(
+                        "接收人缺少账号绑定",
+                    )),
+                );
+                continue;
+            };
+            let Some(binding) =
+                queries::recipient_bindings::find_by_id(&state.pool, binding_id).await?
+            else {
+                prepared.insert(
+                    target.id,
+                    PreparedTarget::Blocked(ProviderSendOutcome::binding_missing(
+                        "接收人绑定已删除",
+                    )),
+                );
+                continue;
+            };
+            let recipient = match target.recipient_id {
+                Some(recipient_id) => {
+                    queries::recipients::find_by_id(&state.pool, recipient_id).await?
+                }
+                None => None,
+            };
+            if let Err(failure) =
+                validate_binding(&binding, &target, account, provider, recipient.as_ref())
+            {
+                prepared.insert(target.id, PreparedTarget::Blocked(failure));
+                continue;
+            }
+            if binding.platform_user_hash != target.target_hash {
+                prepared.insert(
+                    target.id,
+                    PreparedTarget::Blocked(ProviderSendOutcome::binding_changed(
+                        "接收人平台身份已变化",
+                    )),
+                );
+                continue;
+            }
+            match provider {
+                Provider::Qq => {
+                    prepared.insert(
+                        target.id,
+                        PreparedTarget::Ready(SendTarget::Qq(QqTarget::user(platform_target))),
+                    );
+                }
+                Provider::WechatIlink => {
+                    let context_token = match wechat_context(&binding, secret_key) {
+                        Ok(token) => token,
+                        Err(outcome) => {
+                            prepared.insert(target.id, PreparedTarget::Blocked(outcome));
+                            continue;
+                        }
+                    };
+                    let user_id = match UserId::new(platform_target) {
+                        Ok(user_id) => user_id,
+                        Err(_) => {
+                            prepared.insert(
+                                target.id,
+                                PreparedTarget::Blocked(ProviderSendOutcome::terminal(
+                                    "platform_target_invalid",
+                                    "微信平台用户 ID 非法",
+                                )),
+                            );
+                            continue;
+                        }
+                    };
+                    prepared.insert(
+                        target.id,
+                        PreparedTarget::Ready(SendTarget::Wechat {
+                            user_id,
+                            context_token,
+                        }),
+                    );
+                }
+            }
+        } else {
+            prepared.insert(
+                target.id,
+                PreparedTarget::Ready(SendTarget::Qq(QqTarget::group(platform_target))),
+            );
+        }
+    }
+    Ok(prepared)
+}
+
+fn validate_binding(
+    binding: &RecipientBinding,
+    target: &DeliveryLegTarget,
+    account: &DeliveryAccount,
+    provider: Provider,
+    recipient: Option<&Recipient>,
+) -> Result<(), ProviderSendOutcome> {
+    if binding.recipient_id != target.recipient_id.unwrap_or_default()
+        || binding.delivery_account_id != account.id
+        || binding.provider != provider.as_str()
+    {
+        return Err(ProviderSendOutcome::binding_changed("接收人绑定已失效"));
+    }
+    let Some(recipient) = recipient else {
+        return Err(ProviderSendOutcome::binding_changed("接收人已删除"));
+    };
+    if !recipient.enabled || recipient.owner_user_id != account.owner_user_id {
+        return Err(ProviderSendOutcome::binding_changed("接收人已停用"));
+    }
+    Ok(())
+}
+
+fn wechat_context(
+    binding: &RecipientBinding,
+    secret_key: Option<&str>,
+) -> Result<Option<String>, ProviderSendOutcome> {
+    if binding.context_token_stale_at.is_some()
+        || binding
+            .context_token
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+        || binding
+            .context_token_hash
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return Err(ProviderSendOutcome::context_missing(
+            "context_missing",
+            "微信绑定没有可用的 context_token",
+        ));
+    }
+    decrypt_secret(
+        binding.context_token.as_deref().unwrap_or_default(),
+        secret_key,
+    )
+    .map(Some)
+    .map_err(|_| {
+        ProviderSendOutcome::context_missing("context_missing", "微信上下文 token 无法解密")
+    })
+}
+
+async fn prepare_sender(
+    state: &AppState,
+    account: &DeliveryAccount,
+    settings: &crate::services::runtime_settings::RuntimeSettings,
+    content: &crate::services::delivery::job::RenderedLegContent,
+) -> Result<Sender, (&'static str, &'static str)> {
+    match account.provider.as_str() {
+        "qq" => {
+            let Some(qq) =
+                queries::qq_accounts::find_by_delivery_account_id(&state.pool, account.id)
+                    .await
+                    .map_err(|_| ("context_unavailable", "读取 QQ 账号配置失败"))?
+            else {
+                return Err(("account_missing", "QQ 投递账号配置已删除"));
+            };
+            let app_secret = decrypt_secret(&qq.qq_app_secret, settings.secret_key())
+                .map_err(|_| ("credentials_invalid", "QQ 账号密钥无法解密"))?;
+            let host = if qq.qq_host.trim().is_empty() {
+                settings.qq_host().to_string()
+            } else {
+                qq.qq_host.trim().to_string()
+            };
+            let limiter = state
+                .limiters
+                .get(&crate::services::qq::account_key(&host, &qq.qq_appid));
+            Ok(Sender::Qq {
+                limiter,
+                host,
+                app_id: qq.qq_appid,
+                app_secret,
+                payload: ContentPreview::new(content).qq_payload(content),
+            })
+        }
+        "wechat_ilink" => {
+            let Some(wechat) = queries::wechat_ilink_accounts::find_by_delivery_account_id(
+                &state.pool,
+                account.id,
+            )
+            .await
+            .map_err(|_| ("context_unavailable", "读取微信账号配置失败"))?
+            else {
+                return Err(("account_missing", "微信投递账号配置已删除"));
+            };
+            if wechat.login_state != "active" {
+                return Err(("login_expired", "微信机器人登录已失效"));
+            }
+            let token = decrypt_secret(&wechat.bot_token, settings.secret_key())
+                .map_err(|_| ("credentials_invalid", "微信机器人 token 无法解密"))?;
+            let token = BotToken::new(token)
+                .map_err(|_| ("credentials_invalid", "微信机器人 token 非法"))?;
+            let api_base = ApiBase::parse(&wechat.base_url)
+                .map_err(|_| ("credentials_invalid", "微信 API 地址不合法"))?;
+            Ok(Sender::Wechat {
+                client: WechatClient::new(
+                    state.http.clone(),
+                    state.http.clone(),
+                    ClientSettings::default(),
+                ),
+                credentials: BotCredentials { token, api_base },
+            })
+        }
+        _ => Err(("provider_mismatch", "投递账号 provider 与 leg 不一致")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_target_result(
+    state: &AppState,
+    delivery: &Delivery,
+    account: &DeliveryAccount,
+    result: &crate::services::delivery::execution::LegExecutionTarget,
+    target: Option<&DeliveryLegTarget>,
+    preview: &ContentPreview,
+    msg_type: i32,
+    last_attempt: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), RunError> {
+    let (status, error_code, error_message, sent_at, completed_at) =
+        classify_result(&result.result, last_attempt, now);
+    queries::delivery_leg_targets::update_result(
+        &state.pool,
+        result.target_id,
+        status,
+        error_code,
+        error_message,
+        result.duration_ms,
+        None,
+        sent_at,
+        completed_at,
+        now,
+    )
+    .await?;
+    if let Some(target) = target {
+        let log_status = if matches!(status, "delivered" | "delivered_unconfirmed") {
+            "success"
+        } else {
+            "failed"
+        };
+        write_push_log(
+            state,
+            delivery,
+            Some(account),
+            target,
+            preview,
+            msg_type,
+            log_status,
+            error_code,
+            error_message,
+            result.duration_ms,
+        )
+        .await;
+    }
+    Ok(())
+}
+
+fn classify_result(
+    result: &LegTargetResult,
+    last_attempt: bool,
+    now: chrono::NaiveDateTime,
+) -> (
+    &'static str,
+    Option<&str>,
+    Option<&str>,
+    Option<chrono::NaiveDateTime>,
+    Option<chrono::NaiveDateTime>,
+) {
+    match result {
+        LegTargetResult::Delivered | LegTargetResult::SkippedByGuard => {
+            ("delivered", None, None, Some(now), Some(now))
+        }
+        LegTargetResult::DeliveredUnconfirmed => {
+            ("delivered_unconfirmed", None, None, Some(now), Some(now))
+        }
+        LegTargetResult::WaitingToken(failure) => (
+            "pending",
+            Some("-2"),
+            Some(failure.message.as_str()),
+            None,
+            None,
+        ),
+        LegTargetResult::ContextMissing(failure) => (
+            "failed",
+            Some("context_missing"),
+            Some(failure.message.as_str()),
+            None,
+            Some(now),
+        ),
+        LegTargetResult::LoginExpired(failure) => (
+            "failed",
+            Some("-14"),
+            Some(failure.message.as_str()),
+            None,
+            Some(now),
+        ),
+        LegTargetResult::SkippedAfterLoginExpired => (
+            "cancelled",
+            Some("-14"),
+            Some("账号登录失效后跳过"),
+            None,
+            Some(now),
+        ),
+        LegTargetResult::Failed(failure) => {
+            if failure.retryable() && !last_attempt {
+                (
+                    "pending",
+                    Some(failure.code.as_str()),
+                    Some(failure.message.as_str()),
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    "failed",
+                    Some(failure.code.as_str()),
+                    Some(failure.message.as_str()),
+                    None,
+                    Some(now),
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_push_log(
+    state: &AppState,
+    delivery: &Delivery,
+    account: Option<&DeliveryAccount>,
+    target: &DeliveryLegTarget,
+    preview: &ContentPreview,
+    msg_type: i32,
+    status: &str,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+    duration_ms: f64,
+) {
+    let log = NewPushLog {
+        owner_user_id: delivery.owner_user_id,
+        channel_id: delivery.channel_id,
+        bot_profile_id: account.and_then(|account| account.legacy_bot_profile_id),
+        hook_type: &delivery.hook_type,
+        push_source: &delivery.push_source,
+        source_msgtype: &delivery.source_msgtype,
+        target: &target.target_label,
+        qq_msg_type: Some(msg_type),
+        content_preview: &preview.preview,
+        content_len: preview.len,
+        status,
+        error_code,
+        error_message,
+        duration_ms,
+        request_id: &delivery.request_id,
+        created_at: Utc::now().naive_utc(),
+    };
+    let links = crate::db::models::PushLogDeliveryLinksUpdate {
+        delivery_id: Some(delivery.id),
+        delivery_leg_id: Some(target.delivery_leg_id),
+        delivery_leg_target_id: Some(target.id),
+        delivery_account_id: account.map(|account| account.id),
+    };
+    if let Err(error) = push_logs::insert_with_delivery_links(&state.pool, &log, &links).await {
+        tracing::error!(
+            error = %error,
+            delivery_id = delivery.id,
+            target_id = target.id,
+            "写入投递兼容日志失败"
+        );
+    }
+}
+
+async fn aggregate_delivery(
+    pool: &MySqlPool,
+    delivery_id: i64,
+) -> Result<DeliverySummary, sqlx::Error> {
+    let now = Utc::now().naive_utc();
+    let mut tx = pool.begin().await?;
+    let Some(delivery) = queries::deliveries::lock_by_id(&mut *tx, delivery_id).await? else {
+        tx.rollback().await?;
+        return Ok(DeliverySummary {
+            status: crate::services::delivery::domain::DeliveryStatus::Failed,
+            total_targets: 0,
+            delivered_targets: 0,
+            unconfirmed_targets: 0,
+            failed_targets: 0,
+            pending_targets: 0,
+            cancelled_targets: 0,
+            expired_targets: 0,
+        });
+    };
+    let legs = queries::delivery_legs::list_for_delivery(&mut *tx, delivery_id).await?;
+    let leg_by_id: HashMap<i64, &DeliveryLeg> = legs.iter().map(|leg| (leg.id, leg)).collect();
+    let targets = queries::delivery_leg_targets::list_for_delivery(&mut *tx, delivery_id).await?;
+    let snapshots: Vec<TargetResultSnapshot> = targets
+        .iter()
+        .filter_map(|target| {
+            let leg = leg_by_id.get(&target.delivery_leg_id)?;
+            Some(TargetResultSnapshot {
+                target_id: target.id,
+                logical_target_id: target.channel_target_id.unwrap_or(target.id),
+                provider: leg.provider.parse().ok()?,
+                leg_role: parse_leg_role(&leg.leg_role),
+                status: parse_target_status(&target.status),
+                context_expired: target.status == "pending"
+                    && target.error_code.as_deref() == Some("-2"),
+            })
+        })
+        .collect();
+    let state = DeliveryState {
+        targets: snapshots,
+        dispatch_started: true,
+        cancelled: delivery.status == "cancelled",
+    };
+    let summary = summarize_delivery(&state);
+    let completed_at = summary.status.is_terminal().then_some(now);
+    queries::deliveries::update_summary(
+        &mut *tx,
+        delivery_id,
+        summary.status.as_str(),
+        &summary,
+        completed_at,
+        now,
+    )
+    .await?;
+
+    for leg in &legs {
+        if leg.status == "not_needed" {
+            continue;
+        }
+        let leg_targets: Vec<&DeliveryLegTarget> = targets
+            .iter()
+            .filter(|target| target.delivery_leg_id == leg.id)
+            .collect();
+        let delivered = leg_targets
+            .iter()
+            .filter(|target| target.status == "delivered")
+            .count() as i32;
+        let unconfirmed = leg_targets
+            .iter()
+            .filter(|target| target.status == "delivered_unconfirmed")
+            .count() as i32;
+        let failed = leg_targets
+            .iter()
+            .filter(|target| target.status == "failed")
+            .count() as i32;
+        let expired = leg_targets
+            .iter()
+            .filter(|target| target.status == "expired")
+            .count() as i32;
+        let pending = leg_targets
+            .iter()
+            .filter(|target| matches!(target.status.as_str(), "pending" | "running"))
+            .count() as i32;
+        let cancelled = leg_targets
+            .iter()
+            .filter(|target| target.status == "cancelled")
+            .count() as i32;
+        let status = if pending > 0 {
+            if leg.started_at.is_some() {
+                "running"
+            } else {
+                "pending"
+            }
+        } else if failed > 0 || expired > 0 {
+            "failed"
+        } else if delivered > 0 || unconfirmed > 0 {
+            "succeeded"
+        } else if cancelled > 0 {
+            "cancelled"
+        } else {
+            "skipped"
+        };
+        let first_error = leg_targets
+            .iter()
+            .find(|target| target.error_code.is_some());
+        queries::delivery_legs::update_summary(
+            &mut *tx,
+            leg.id,
+            status,
+            leg_targets.len() as i32,
+            delivered,
+            unconfirmed,
+            failed + expired,
+            pending,
+            first_error.and_then(|target| target.error_code.as_deref()),
+            first_error.and_then(|target| target.error_message.as_deref()),
+            status.ne("running").then_some(now),
+            now,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(summary)
+}
+
+fn parse_target_status(raw: &str) -> TargetStatus {
+    match raw {
+        "pending" => TargetStatus::Pending,
+        "running" => TargetStatus::Running,
+        "delivered" => TargetStatus::Delivered,
+        "delivered_unconfirmed" => TargetStatus::DeliveredUnconfirmed,
+        "cancelled" => TargetStatus::Cancelled,
+        "expired" => TargetStatus::Expired,
+        _ => TargetStatus::Failed,
+    }
+}
+
+fn parse_leg_role(raw: &str) -> LegRole {
+    match raw {
+        "fallback" => LegRole::Fallback,
+        _ => LegRole::Primary,
+    }
+}
