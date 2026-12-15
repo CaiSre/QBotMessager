@@ -1715,6 +1715,76 @@ async fn queued_push_rechecks_account_and_channel_state() {
     clear_push_jobs(&fixture.pool).await;
 }
 
+#[actix_web::test]
+async fn leg_retry_skips_target_already_guarded_as_sent() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-guard"], None).await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let msgid = format!("msg-{}-guard", fixture.prefix);
+
+    let reply = send!(
+        app,
+        webhook_request(
+            "/webhook/dingtalk",
+            &json!({
+                "msgtype": "text",
+                "text": {"content": "只发送一次"},
+                "msgid": msgid,
+            }),
+            &token,
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+
+    let (job,): (Vec<u8>,) = sqlx::query_as(
+        "SELECT job FROM jobs WHERE job_type = 'push' AND status = 'Pending' LIMIT 1",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询队列任务失败");
+    let job: DeliveryLegJob = serde_json::from_slice(&job).expect("队列任务必须是 DeliveryLegJob");
+
+    let first = execute_leg(&fixture.state, &job, true)
+        .await
+        .expect("首次执行 leg 失败");
+    assert!(first.all_success());
+    assert_eq!(fixture.mock.calls().len(), 1);
+
+    reset_delivery_target(&fixture.pool, job.delivery_id, job.leg_id).await;
+    let guard_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM sent_guards \
+         WHERE guard_key LIKE CONCAT(?, ':%')",
+    )
+    .bind(format!("{}:{}", job.delivery_id, job.leg_id))
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计 target guard 失败");
+    assert_eq!(guard_count, 1, "成功 target 必须留下发送 guard");
+
+    let retried = execute_leg(&fixture.state, &job, true)
+        .await
+        .expect("guard 重试执行 leg 失败");
+    assert!(retried.all_success());
+    assert_eq!(
+        fixture.mock.calls().len(),
+        1,
+        "数据库成功 target 重置后重试仍必须被 guard 跳过"
+    );
+    let target_status: String =
+        sqlx::query_scalar("SELECT status FROM delivery_leg_targets WHERE delivery_leg_id = ?")
+            .bind(job.leg_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 target 状态失败");
+    assert_eq!(target_status, "delivered");
+
+    clear_push_jobs(&fixture.pool).await;
+}
+
 async fn reset_delivery_target(pool: &MySqlPool, delivery_id: i64, leg_id: i64) {
     sqlx::query(
         "UPDATE delivery_leg_targets SET status = 'pending', error_code = NULL, \
