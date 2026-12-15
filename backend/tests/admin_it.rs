@@ -3538,11 +3538,7 @@ async fn create_delivery_row(
     )
     .bind(owner_user_id)
     .bind(channel_id)
-    .bind(format!(
-        "{}-{}",
-        fixture.prefix,
-        uuid::Uuid::new_v4().simple()
-    ))
+    .bind(format!("msg-{}", uuid::Uuid::new_v4().simple()))
     .bind(status)
     .bind(total_targets)
     .bind(now)
@@ -4558,4 +4554,207 @@ async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
         )
     );
     assert_status!(foreign_patch_as_other, StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn delivery_list_detail_retry_and_stats_use_message_semantics() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user, token) = make_user(&fixture, "delivery-stats").await;
+    let (other, other_token) = make_user(&fixture, "delivery-stats-other").await;
+    let auth = cookies(&token);
+    let other_auth = cookies(&other_token);
+    let account = create_qq_account_row(
+        &fixture,
+        user.id,
+        "统计账号",
+        &format!("stats-{}", fixture.prefix),
+        "stats-secret",
+    )
+    .await;
+
+    let delivered = create_delivery_row(&fixture, user.id, None, "delivered", 1).await;
+    let partial = create_delivery_row(&fixture, user.id, None, "partial", 3).await;
+    let failed = create_delivery_row(&fixture, user.id, None, "failed", 1).await;
+    let waiting = create_delivery_row(&fixture, user.id, None, "waiting_token", 1).await;
+    let expired = create_delivery_row(&fixture, user.id, None, "expired", 1).await;
+    let cancelled = create_delivery_row(&fixture, user.id, None, "cancelled", 1).await;
+    let other_delivery = create_delivery_row(&fixture, other.id, None, "failed", 1).await;
+
+    let primary_leg = create_leg_row(
+        &fixture,
+        partial,
+        user.id,
+        account,
+        "primary",
+        "succeeded",
+        3,
+    )
+    .await;
+    create_leg_row(
+        &fixture, partial, user.id, account, "fallback", "skipped", 0,
+    )
+    .await;
+    create_target_row(
+        &fixture,
+        partial,
+        primary_leg,
+        "delivered_unconfirmed",
+        "target-a",
+    )
+    .await;
+    create_target_row(&fixture, partial, primary_leg, "failed", "target-b").await;
+    create_target_row(&fixture, partial, primary_leg, "expired", "target-c").await;
+    sqlx::query(
+        "UPDATE deliveries SET delivered_targets = 0, unconfirmed_targets = 1, \
+         failed_targets = 1, expired_targets = 1 WHERE id = ?",
+    )
+    .bind(partial)
+    .execute(&fixture.pool)
+    .await
+    .expect("更新 delivery 汇总失败");
+
+    let list = send!(
+        app,
+        get_with("/api/deliveries?status=partial&page=1&page_size=20", &auth)
+    );
+    let list = assert_status!(list, StatusCode::OK).json();
+    assert_eq!(list["total"], json!(1));
+    assert_eq!(list["page"], json!(1));
+    assert_eq!(list["page_size"], json!(20));
+    assert_eq!(list["items"][0]["id"], json!(partial));
+    assert_eq!(list["items"][0]["status"], json!("partial"));
+    assert_eq!(list["items"][0]["mode"], json!("single"));
+    assert_eq!(list["items"][0]["targets_total"], json!(3));
+    assert_eq!(list["items"][0]["delivered_count"], json!(0));
+    assert_eq!(list["items"][0]["unconfirmed_count"], json!(1));
+    assert_eq!(list["items"][0]["failed_count"], json!(1));
+    assert_eq!(list["items"][0]["content_preview"], json!("测试正文"));
+
+    let detail = send!(app, get_with(&format!("/api/deliveries/{partial}"), &auth));
+    let detail = assert_status!(detail, StatusCode::OK).json();
+    assert_eq!(detail["id"], json!(partial));
+    assert_eq!(detail["legs"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["targets"].as_array().unwrap().len(), 3);
+    assert!(detail["created_at"].is_string());
+    assert!(detail["content"].is_string());
+    assert!(detail["targets"][0].get("pending_expires_at").is_some());
+    let foreign_detail = send!(
+        app,
+        get_with(&format!("/api/deliveries/{partial}"), &other_auth)
+    );
+    assert_status!(foreign_detail, StatusCode::NOT_FOUND);
+    let foreign_list = send!(app, get_with("/api/deliveries", &other_auth));
+    let foreign_list = assert_status!(foreign_list, StatusCode::OK).json();
+    assert_eq!(foreign_list["total"], json!(1));
+    assert_eq!(foreign_list["items"][0]["id"], json!(other_delivery));
+
+    let retry_body = json!({"retry_idempotency_key": "retry-once"});
+    let retry = send!(
+        app,
+        post_json_with(
+            &format!("/api/deliveries/{partial}/retry"),
+            &retry_body,
+            &auth
+        )
+    );
+    let retry = assert_status!(retry, StatusCode::CREATED).json();
+    let retry_id = retry["id"].as_i64().expect("重试响应缺少 id");
+    assert_eq!(retry["retry_of_delivery_id"], json!(partial));
+    assert_eq!(retry["idempotent"], json!(false));
+    let retry_delivery: (i64, i32, i32) = sqlx::query_as(
+        "SELECT total_targets, (SELECT COUNT(*) FROM delivery_leg_targets WHERE delivery_id = ?), \
+         (SELECT COUNT(*) FROM delivery_legs WHERE delivery_id = ?) FROM deliveries WHERE id = ?",
+    )
+    .bind(retry_id)
+    .bind(retry_id)
+    .bind(retry_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询重试 delivery 失败");
+    assert_eq!(retry_delivery, (2, 2, 1));
+    let (leg_target_count, leg_pending_count): (i32, i32) = sqlx::query_as(
+        "SELECT target_count, pending_targets FROM delivery_legs WHERE delivery_id = ?",
+    )
+    .bind(retry_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询重试 leg 失败");
+    assert_eq!((leg_target_count, leg_pending_count), (2, 2));
+    let retry_statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM delivery_leg_targets WHERE delivery_id = ? ORDER BY id",
+    )
+    .bind(retry_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .expect("查询重试 target 状态失败");
+    assert_eq!(retry_statuses, vec!["pending", "pending"]);
+    let repeated = send!(
+        app,
+        post_json_with(
+            &format!("/api/deliveries/{partial}/retry"),
+            &retry_body,
+            &auth
+        )
+    );
+    let repeated = assert_status!(repeated, StatusCode::OK).json();
+    assert_eq!(repeated["id"], json!(retry_id));
+    assert_eq!(repeated["idempotent"], json!(true));
+    let retry_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE retry_of_delivery_id = ?",
+    )
+    .bind(partial)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询重试幂等结果失败");
+    assert_eq!(retry_count, 1);
+
+    let delivered_retry = send!(
+        app,
+        post_json_with(
+            &format!("/api/deliveries/{delivered}/retry"),
+            &json!({"retry_idempotency_key": "delivered-retry"}),
+            &auth
+        )
+    );
+    assert_status!(delivered_retry, StatusCode::CONFLICT);
+    let foreign_retry = send!(
+        app,
+        post_json_with(
+            &format!("/api/deliveries/{partial}/retry"),
+            &json!({"retry_idempotency_key": "foreign"}),
+            &other_auth
+        )
+    );
+    assert_status!(foreign_retry, StatusCode::NOT_FOUND);
+
+    let stats = send!(app, get_with("/api/stats", &auth));
+    let stats = assert_status!(stats, StatusCode::OK).json();
+    assert_eq!(stats["business"]["total"], json!(7));
+    assert_eq!(stats["business"]["delivered"], json!(1));
+    assert_eq!(stats["business"]["partial"], json!(1));
+    assert_eq!(stats["business"]["failed"], json!(1));
+    assert_eq!(stats["business"]["waiting_token"], json!(1));
+    assert_eq!(stats["business"]["expired"], json!(1));
+    assert_eq!(stats["business"]["cancelled"], json!(1));
+    assert_eq!(stats["business"]["success_rate"], json!(0.25));
+    assert_eq!(stats["operations"]["legs_total"], json!(3));
+    assert_eq!(stats["operations"]["legs_succeeded"], json!(1));
+    assert_eq!(stats["operations"]["legs_failed"], json!(0));
+    assert_eq!(stats["operations"]["legs_skipped"], json!(1));
+    assert_eq!(stats["operations"]["targets_total"], json!(5));
+    assert_eq!(stats["operations"]["targets_delivered"], json!(0));
+    assert_eq!(
+        stats["operations"]["targets_delivered_unconfirmed"],
+        json!(1)
+    );
+    assert_eq!(stats["operations"]["targets_failed"], json!(1));
+    assert_eq!(stats["operations"]["targets_expired"], json!(1));
+    assert_eq!(stats["operations"]["fallback_count"], json!(1));
+    assert_eq!(stats["operations"]["fallback_rate"], json!(0.3333));
+    assert_eq!(stats["operations"]["unconfirmed_count"], json!(1));
+    assert_eq!(stats["operations"]["unconfirmed_rate"], json!(1.0));
+
+    let _ = (delivered, failed, waiting, expired, cancelled);
 }
