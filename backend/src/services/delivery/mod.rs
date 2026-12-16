@@ -1,13 +1,14 @@
-//! 投递编排领域逻辑。
+//! 投递编排与身份领域逻辑。
 //!
-//! 这里只处理 provider、通道模式、目标快照和 delivery/leg/target 状态，
-//! 不读写数据库，便于 API、worker 与单元测试共用同一套约束。
+//! provider、通道模式、目标快照、delivery/leg/target 状态与账号/接收人/绑定
+//! 生命周期在这里统一收敛，便于 API、worker 与单元测试共用同一套约束。
 
 pub mod binding;
 pub mod deidentify;
 pub mod dispatch;
 pub mod domain;
 pub mod execution;
+pub mod identity;
 pub mod ingest;
 pub mod job;
 pub mod provider;
@@ -31,6 +32,15 @@ pub use domain::{
     retry_request_id, select_fallback_targets, summarize_delivery, validate_channel_configuration,
 };
 pub use execution::{LegExecutionReport, LegExecutionTarget, LegTargetResult, execute_leg_targets};
+pub use identity::{
+    AccountDetails, AccountPatch, BindingDetails, BindingSessionDetails, IdentityActor,
+    IssuedBindingSession, NewAccount, RecipientBindOutcome, RecipientDetails, WechatLoginDetails,
+    account_details, consume_recipient_bind_code, create_account, create_binding_session,
+    create_recipient, delete_account, delete_binding, delete_recipient,
+    enabled_qq_accounts_by_app_id, get_binding_session, get_wechat_login, list_accounts,
+    list_recipients, owned_account, owned_recipient, start_wechat_login, submit_wechat_verify_code,
+    update_account, update_binding_keepalive, update_recipient, wechat_account_by_bot_id,
+};
 pub use ingest::{
     IngestDelivery, IngestError, IngestOutcome, ingest_delivery, load_channel_snapshot,
 };
