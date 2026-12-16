@@ -2127,7 +2127,8 @@ pub mod recipient_bindings {
         sqlx::query_as::<_, RecipientBinding>(
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
-             context_token_captured_at, context_token_stale_at, created_at, updated_at \
+             context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             created_at, updated_at \
              FROM recipient_bindings WHERE id = ?",
         )
         .bind(id)
@@ -2148,7 +2149,8 @@ pub mod recipient_bindings {
         sqlx::query_as::<_, RecipientBinding>(
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
-             context_token_captured_at, context_token_stale_at, created_at, updated_at \
+             context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             created_at, updated_at \
              FROM recipient_bindings \
              WHERE delivery_account_id = ? AND provider = ? AND platform_user_hash = ?",
         )
@@ -2170,7 +2172,8 @@ pub mod recipient_bindings {
         sqlx::query_as::<_, RecipientBinding>(
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
-             context_token_captured_at, context_token_stale_at, created_at, updated_at \
+             context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             created_at, updated_at \
              FROM recipient_bindings WHERE recipient_id = ? ORDER BY delivery_account_id, id",
         )
         .bind(recipient_id)
@@ -2191,7 +2194,8 @@ pub mod recipient_bindings {
         sqlx::query_as::<_, RecipientBinding>(
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
-             context_token_captured_at, context_token_stale_at, created_at, updated_at \
+             context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             created_at, updated_at \
              FROM recipient_bindings \
              WHERE recipient_id = ? AND delivery_account_id = ? AND provider = ?",
         )
@@ -2323,12 +2327,33 @@ pub mod recipient_bindings {
     {
         let result = sqlx::query(
             "UPDATE recipient_bindings SET context_token = ?, context_token_hash = ?, \
-             context_token_captured_at = ?, context_token_stale_at = NULL, updated_at = ? \
+             context_token_captured_at = ?, context_token_stale_at = NULL, \
+             context_token_send_count = 0, updated_at = ? \
              WHERE id = ?",
         )
         .bind(cipher)
         .bind(hash)
         .bind(captured_at)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 微信出站成功后递增当前 token 的出站计数。
+    pub async fn increment_context_token_send_count<'e, E>(
+        executor: E,
+        id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE recipient_bindings SET context_token_send_count = context_token_send_count + 1, \
+             updated_at = ? WHERE id = ? AND provider = 'wechat_ilink'",
+        )
         .bind(now)
         .bind(id)
         .execute(executor)

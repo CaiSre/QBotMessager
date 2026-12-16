@@ -307,6 +307,8 @@ pub struct RecipientBinding {
     pub context_token_captured_at: Option<NaiveDateTime>,
     /// token 被重新登录标记 stale 的时间。
     pub context_token_stale_at: Option<NaiveDateTime>,
+    /// 当前 token 已成功出站次数。
+    pub context_token_send_count: i32,
     /// 创建时间。
     pub created_at: NaiveDateTime,
     /// 最近更新时间。

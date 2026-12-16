@@ -317,6 +317,29 @@ impl WechatPendingStore {
         recipient_binding_id: i64,
         now: DateTime<Utc>,
         timezone: FixedOffset,
+        send: F,
+    ) -> Result<PendingReplayReport, PendingStoreError>
+    where
+        F: FnMut(PendingReplayRequest) -> Fut,
+        Fut: Future<Output = PendingReplayOutcome>,
+    {
+        self.replay_for_binding_with_policy(
+            recipient_binding_id,
+            now,
+            timezone,
+            crate::services::wechat::WechatQuotaPolicy::default(),
+            send,
+        )
+        .await
+    }
+
+    /// 按原始时间顺序补发，并使用指定额度策略。
+    pub async fn replay_for_binding_with_policy<F, Fut>(
+        &self,
+        recipient_binding_id: i64,
+        now: DateTime<Utc>,
+        timezone: FixedOffset,
+        quota_policy: crate::services::wechat::WechatQuotaPolicy,
         mut send: F,
     ) -> Result<PendingReplayReport, PendingStoreError>
     where
@@ -329,11 +352,21 @@ impl WechatPendingStore {
             .await?
         {
             let body = delayed_body(pending.original_created_at, timezone, pending.body());
+            let quota = crate::services::wechat::prepare_with_policy(
+                &self.pool,
+                recipient_binding_id,
+                quota_policy,
+            )
+            .await?;
+            let body = quota
+                .as_ref()
+                .map(|context| crate::services::wechat::append_reminder_if_due(&body, context))
+                .unwrap_or(body);
             let outcome = send(PendingReplayRequest {
                 pending_id: pending.id,
                 delivery_id: pending.delivery_id,
                 delivery_leg_target_id: pending.delivery_leg_target_id,
-                body,
+                body: body.clone(),
             })
             .await;
             match outcome {
@@ -344,6 +377,9 @@ impl WechatPendingStore {
                         now.naive_utc(),
                     )
                     .await?;
+                    if let Some(quota) = quota.as_ref() {
+                        crate::services::wechat::record_success(&self.pool, quota, now).await?;
+                    }
                     report.delivered += 1;
                 }
                 PendingReplayOutcome::DeliveredUnconfirmed => {
@@ -353,6 +389,9 @@ impl WechatPendingStore {
                         now.naive_utc(),
                     )
                     .await?;
+                    if let Some(quota) = quota.as_ref() {
+                        crate::services::wechat::record_success(&self.pool, quota, now).await?;
+                    }
                     report.unconfirmed += 1;
                 }
                 PendingReplayOutcome::Failed => {

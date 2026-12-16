@@ -175,7 +175,28 @@ impl WechatNoticeService {
         send: F,
     ) -> Result<RecoveryNoticeOutcome, NoticeError>
     where
-        F: FnOnce(&'static str) -> Fut,
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), ()>>,
+    {
+        self.confirm_recovery_with_policy(
+            recipient_binding_id,
+            now,
+            crate::services::wechat::WechatQuotaPolicy::default(),
+            send,
+        )
+        .await
+    }
+
+    /// 上下文恢复后发送一次确认，并使用指定额度策略。
+    pub async fn confirm_recovery_with_policy<F, Fut>(
+        &self,
+        recipient_binding_id: i64,
+        now: DateTime<Utc>,
+        quota_policy: crate::services::wechat::WechatQuotaPolicy,
+        send: F,
+    ) -> Result<RecoveryNoticeOutcome, NoticeError>
+    where
+        F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), ()>>,
     {
         if queries::wechat_pending::has_active_for_binding(
@@ -206,6 +227,18 @@ impl WechatNoticeService {
         else {
             return Err(NoticeError::Unavailable);
         };
+        let quota = crate::services::wechat::prepare_with_policy(
+            &self.pool,
+            recipient_binding_id,
+            quota_policy,
+        )
+        .await?;
+        let body = quota
+            .as_ref()
+            .map(|context| {
+                crate::services::wechat::append_reminder_if_due(RECOVERY_CONFIRMATION, context)
+            })
+            .unwrap_or_else(|| RECOVERY_CONFIRMATION.to_string());
         let Some(notice_id) = queries::delivery_notices::claim(
             &self.pool,
             &queries::delivery_notices::NewNotice {
@@ -219,7 +252,7 @@ impl WechatNoticeService {
                 token_hash: Some(hash),
                 status: NOTICE_STATUS_PENDING,
                 title: "微信上下文已恢复",
-                body: RECOVERY_CONFIRMATION,
+                body: &body,
                 now: now.naive_utc(),
             },
         )
@@ -227,8 +260,11 @@ impl WechatNoticeService {
         else {
             return Ok(RecoveryNoticeOutcome::AlreadyConfirmed);
         };
-        match send(RECOVERY_CONFIRMATION).await {
+        match send(body).await {
             Ok(()) => {
+                if let Some(quota) = quota.as_ref() {
+                    crate::services::wechat::record_success(&self.pool, quota, now).await?;
+                }
                 queries::delivery_notices::mark_sent(&self.pool, notice_id, now.naive_utc())
                     .await?;
                 Ok(RecoveryNoticeOutcome::Sent)

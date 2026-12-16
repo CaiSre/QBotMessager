@@ -1,7 +1,7 @@
 //! 系统设置：非敏感运行配置持久化到数据库，并通过内存缓存即时生效。
 //!
 //! 运行期系统设置（库表持久化 + 环境变量首启导入）：
-//! - 32 项设置以 `system_settings` 表为准；
+//! - 34 项设置以 `system_settings` 表为准；
 //! - 启动时若库中缺少某项，而同名环境变量的值与默认值不同，则**一次性**写入库
 //!   （来源标记 `environment`），此后运行期只读数据库；
 //! - 敏感项（`smtp_password`）用 Fernet 密文入库，缓存里保留明文供服务使用；
@@ -202,7 +202,7 @@ pub struct SettingSpec {
 }
 
 /// 全部设置项，顺序即管理页展示顺序。
-pub static CATALOG: [SettingSpec; 32] = [
+pub static CATALOG: [SettingSpec; 34] = [
     SettingSpec {
         key: "public_base_url",
         label: "对外访问地址",
@@ -619,6 +619,32 @@ pub static CATALOG: [SettingSpec; 32] = [
         max_length: 32,
         secret: false,
     },
+    SettingSpec {
+        key: "wechat_context_token_send_limit",
+        label: "context_token 推送额度",
+        group: GROUP_WECHAT,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(10),
+        description: "单个 context_token 估算可成功出站的消息数；来自公开生态与生产观测，非官方承诺，实际仍以 ret=-2 为准",
+        minimum: Some(1.0),
+        maximum: Some(100.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+    },
+    SettingSpec {
+        key: "wechat_context_token_reminder_at",
+        label: "额度提醒时机",
+        group: GROUP_WECHAT,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(9),
+        description: "在第几条成功出站消息末尾追加 Markdown 提醒；必须小于推送额度，默认第 9 条",
+        minimum: Some(1.0),
+        maximum: Some(100.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+    },
 ];
 
 /// 按 key 查找设置声明。
@@ -826,6 +852,25 @@ impl RuntimeSettings {
             }
             validate_semantics(item, &value).map_err(AppError::bad_request)?;
             values.insert(key.clone(), value);
+        }
+        if values.contains_key("wechat_context_token_reminder_at")
+            || values.contains_key("wechat_context_token_send_limit")
+        {
+            let limit = values
+                .get("wechat_context_token_send_limit")
+                .or_else(|| self.values.get("wechat_context_token_send_limit"))
+                .map(SettingValue::as_i64)
+                .unwrap_or(10);
+            let reminder_at = values
+                .get("wechat_context_token_reminder_at")
+                .or_else(|| self.values.get("wechat_context_token_reminder_at"))
+                .map(SettingValue::as_i64)
+                .unwrap_or(9);
+            if reminder_at >= limit {
+                return Err(AppError::bad_request(
+                    "「额度提醒时机」必须小于「context_token 推送额度」",
+                ));
+            }
         }
         Ok(values)
     }
@@ -1139,6 +1184,21 @@ impl RuntimeSettings {
     /// 微信 iLink 渠道版本。
     pub fn wechat_ilink_channel_version(&self) -> &str {
         self.str_value("wechat_ilink_channel_version")
+    }
+
+    /// 单个 `context_token` 的估算出站额度。
+    pub fn wechat_context_token_send_limit(&self) -> i32 {
+        self.int_value("wechat_context_token_send_limit")
+            .clamp(1, 100) as i32
+    }
+
+    /// 额度提醒所在的成功出站序号。
+    pub fn wechat_context_token_reminder_at(&self) -> i32 {
+        let limit = i64::from(self.wechat_context_token_send_limit());
+        (self
+            .int_value("wechat_context_token_reminder_at")
+            .max(1)
+            .min(limit - 1)) as i32
     }
 
     /// 重置为默认值（`load` 的第一步）。
@@ -1478,6 +1538,30 @@ mod tests {
             .expect("合法渠道版本");
         settings.apply(&values);
         assert_eq!(settings.wechat_ilink_channel_version(), "2.5.1");
+    }
+
+    #[test]
+    fn wechat_context_quota_settings_default_validate_and_apply() {
+        let mut settings = RuntimeSettings::new(None);
+        assert_eq!(settings.wechat_context_token_send_limit(), 10);
+        assert_eq!(settings.wechat_context_token_reminder_at(), 9);
+
+        let values = validate_json(
+            &settings,
+            r#"{"wechat_context_token_send_limit": 12, "wechat_context_token_reminder_at": 11}"#,
+        )
+        .unwrap();
+        settings.apply(&values);
+        assert_eq!(settings.wechat_context_token_send_limit(), 12);
+        assert_eq!(settings.wechat_context_token_reminder_at(), 11);
+
+        assert!(
+            validate_json(
+                &settings,
+                r#"{"wechat_context_token_send_limit": 10, "wechat_context_token_reminder_at": 10}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
