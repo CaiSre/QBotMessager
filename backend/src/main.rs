@@ -260,8 +260,14 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
     // 留 5s 余量。HTTP 已停止收尾后，在这里等监督任务发出 worker 结束通知。
     let mut worker_done_rx = worker_done_rx;
     match tokio::time::timeout(Duration::from_secs(20), &mut worker_done_rx).await {
-        Ok(Ok(())) => tracing::info!("推送 worker 已停止"),
-        Ok(Err(_lost)) => tracing::warn!("worker 结束通知通道已关闭"),
+        Ok(Ok(())) => {
+            tracing::info!("推送 worker 已停止");
+            qbotmessager::worker::release_worker_leases(&release_state).await;
+        }
+        Ok(Err(_lost)) => {
+            tracing::warn!("worker 结束通知通道已关闭，仍执行租约兜底释放");
+            qbotmessager::worker::release_worker_leases(&release_state).await;
+        }
         Err(_) => {
             // 在跑任务未在预算内结束：中止 worker 并兜底释放租约，避免下次
             // 启动被 90s 租约挡住。中止后等监督任务确认，防止释放后仍有心跳。
@@ -310,7 +316,10 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
     };
 
     match outcome {
-        Ok(Ok(())) => tracing::info!("推送 worker 已停止"),
+        Ok(Ok(())) => {
+            tracing::info!("推送 worker 已停止");
+            qbotmessager::worker::release_worker_leases(&state).await;
+        }
         Ok(Err(err)) => {
             tracing::error!(error = %err, "推送 worker 已退出，进程跟随退出");
             std::process::exit(1);

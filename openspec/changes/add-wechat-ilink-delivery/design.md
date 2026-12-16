@@ -130,6 +130,7 @@ leg 的投递状态与“是否已派发到队列”分离，增加 `dispatch_st
 - 单分片继续使用 `push` / `push-worker`，多分片命名不变。
 - 升级窗口必须先排空旧 `PushJob` 队列；新 worker 启动时校验活跃队列任务均为 `DeliveryLegJob` 且 `job_version = 1`，发现旧格式任务即拒绝启动。
 - 每个 leg 是一条队列任务，任务包含 delivery ID、leg ID、provider、account ID、target ID 和渲染内容，不携带任何凭据。
+- `all` 与 `worker` 进程在确认 worker 正常结束或关停预算中止后，执行一次幂等的租约兜底释放；worker 异常退出保留租约保护。
 - worker 执行前从数据库加载并解密账号凭据；账号、通道、recipient binding 任一失效则按 target 记录阻断。
 
 `PushJob` 改为 `DeliveryLegJob`。同步回退仅保留给 `all` 模式下的 `single` 通道；`failover` / `parallel` 在队列不可用时返回 503。

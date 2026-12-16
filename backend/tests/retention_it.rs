@@ -21,6 +21,7 @@ use qbotmessager::services::queue::{
 use qbotmessager::services::retention;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
+use qbotmessager::worker;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -1511,4 +1512,26 @@ async fn released_worker_can_restart_immediately() {
         .expect("优雅释放后应立即允许新实例接管");
 
     remove_worker(&pool, &worker).await;
+}
+
+/// 进程关停边界的重复释放必须幂等，不能让第二次调用阻塞新实例接管。
+#[tokio::test]
+async fn release_worker_leases_is_idempotent_and_enables_restart() {
+    let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
+    let pool = queue_pool().await;
+    let worker_name = "push-worker";
+
+    insert_expired_worker(&pool, worker_name).await;
+    queue::recover_worker_registration(&pool, worker_name, 10)
+        .await
+        .expect("首次回收应成功并写入启动认领");
+
+    let state = recovery_state(&pool).await;
+    worker::release_worker_leases(&state).await;
+    worker::release_worker_leases(&state).await;
+
+    queue::recover_worker_registration(&pool, worker_name, 10)
+        .await
+        .expect("重复兜底释放后应立即允许新实例接管");
+    remove_worker(&pool, worker_name).await;
 }
