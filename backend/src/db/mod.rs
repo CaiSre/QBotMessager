@@ -140,6 +140,26 @@ mod tests {
         assert_ne!(checksum(false), checksum(true));
     }
 
+    #[test]
+    fn wechat_delivery_contract_migration_is_embedded() {
+        let migrator = migrator(false);
+        let migration = migrator
+            .migrations
+            .iter()
+            .find(|migration| migration.version == 20261218000000)
+            .expect("微信投递契约迁移应存在");
+        let sql = migration.sql.as_str();
+        for field in [
+            "keepalive_enabled",
+            "context_recovery_pending",
+            "cancel_reason",
+            "lease_until",
+            "attempts",
+        ] {
+            assert!(sql.contains(field), "微信投递契约迁移缺少字段 {field}");
+        }
+    }
+
     /// 迁移集合里没有目标初始迁移时，MariaDB 改写必须显式中止；否则改写被静默
     /// 跳过，只会在执行迁移时暴露为 1064。
     #[test]

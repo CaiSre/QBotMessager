@@ -21,17 +21,21 @@ use apalis::prelude::{
 };
 use apalis_mysql::MySqlStorage;
 use chrono::Utc;
+use sqlx::MySqlPool;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt as _;
 use tower::retry::Policy;
 
 use crate::config::AppMode;
+use crate::crypto::decrypt_secret;
+use crate::db::queries;
 use crate::error::AppError;
 use crate::services::alerts::{self, criteria};
 use crate::services::delivery::job::DeliveryLegJob;
 use crate::services::delivery::queue_ops;
-use crate::services::delivery::runner::execute_leg;
+use crate::services::delivery::runner::{aggregate_delivery, execute_leg};
 use crate::services::mail;
+use crate::services::push::wechat_notice_outcome;
 use crate::services::queue::{
     JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, all_worker_names,
     ensure_no_legacy_active_jobs, job_retry_delay, job_timeout, purge_expired_pending,
@@ -39,6 +43,10 @@ use crate::services::queue::{
     vacuum_finished, worker_name,
 };
 use crate::services::retention;
+use crate::services::wechat::{
+    ApiBase, BotCredentials, BotToken, ClientSettings, KeepaliveClaim, NoticeSendOutcome, UserId,
+    WechatClient, WechatNoticeService, WechatPendingStore, WechatQuotaPolicy, stable_client_id,
+};
 use crate::state::AppState;
 
 /// worker 并发数：频控由进程内限流器串行化，并发只用于让不同机器人互不阻塞。
@@ -55,6 +63,10 @@ pub const VACUUM_INTERVAL_SECONDS: u64 = 3600;
 pub const LEG_DISPATCH_RECOVERY_SECONDS: u64 = 60;
 /// 运维告警评估间隔（秒）。
 pub const ALERT_EVALUATION_SECONDS: u64 = 60;
+/// 微信待补发到期与后续保活调度的维护间隔（秒）。
+pub const WECHAT_CONTEXT_MAINTENANCE_SECONDS: u64 = 60;
+/// 单轮保活调度的最大绑定数。
+const WECHAT_KEEPALIVE_BATCH_SIZE: i64 = 50;
 /// 空闲时轮询队列的间隔（毫秒）。
 ///
 /// MySQL 没有类似 PG LISTEN/NOTIFY 的入队通知，默认只有 30 秒心跳会顺带查库，
@@ -212,6 +224,7 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     let vacuum_task = spawn_jobs_vacuum(state.clone());
     let retention_task = spawn_retention(state.clone());
     let alert_task = spawn_alert_evaluation(state.clone());
+    let wechat_task = spawn_wechat_context_maintenance(state.clone());
 
     // 每个分片一个 apalis worker；任一异常退出即 fail-closed。
     let mut workers = tokio::task::JoinSet::new();
@@ -252,6 +265,7 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     vacuum_task.abort();
     retention_task.abort();
     alert_task.abort();
+    wechat_task.abort();
 
     match failure {
         Some(err) => Err(err),
@@ -565,6 +579,146 @@ fn spawn_jobs_vacuum(state: Arc<AppState>) -> JoinHandle<()> {
 fn spawn_retention(state: Arc<AppState>) -> JoinHandle<()> {
     let policy = state.config.retention;
     tokio::spawn(retention::run(state.pool.clone(), policy))
+}
+
+/// 定期收敛待补发到期状态，并重新汇总受影响的 delivery。
+fn spawn_wechat_context_maintenance(state: Arc<AppState>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(Duration::from_secs(WECHAT_CONTEXT_MAINTENANCE_SECONDS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let now = Utc::now();
+            let pending =
+                WechatPendingStore::new(state.pool.clone(), state.config.app_secret_key.clone());
+            match pending.expire_due(now).await {
+                Ok(delivery_ids) => {
+                    for delivery_id in delivery_ids {
+                        if let Err(error) = aggregate_delivery(&state.pool, delivery_id).await {
+                            tracing::warn!(
+                                error = %error,
+                                delivery_id,
+                                "待补发到期后汇总 delivery 失败"
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "处理微信待补发到期失败");
+                }
+            }
+            process_due_wechat_keepalive(&state, now).await;
+        }
+    })
+}
+
+async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Utc>) {
+    let settings = state.settings().clone();
+    let quota_policy = WechatQuotaPolicy {
+        send_limit: settings.wechat_context_token_send_limit(),
+        reminder_at: settings.wechat_context_token_reminder_at(),
+    };
+    let notices = WechatNoticeService::new(state.pool.clone());
+    let pool = state.pool.clone();
+    let secret_key = state.config.app_secret_key.clone();
+    let http = state.http.clone();
+    let result = notices
+        .send_due_keepalive(
+            now,
+            WECHAT_KEEPALIVE_BATCH_SIZE,
+            quota_policy,
+            move |claim| {
+                let pool = pool.clone();
+                let secret_key = secret_key.clone();
+                let http = http.clone();
+                async move { send_keepalive_message(pool, secret_key, http, claim).await }
+            },
+        )
+        .await;
+    match result {
+        Ok(report) if report.sent > 0 || report.retryable > 0 || report.failed > 0 => {
+            tracing::info!(
+                sent = report.sent,
+                retryable = report.retryable,
+                failed = report.failed,
+                "微信上下文保活提醒已处理"
+            )
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "处理微信上下文保活提醒失败"),
+    }
+}
+
+async fn send_keepalive_message(
+    pool: MySqlPool,
+    secret_key: Option<String>,
+    http: reqwest::Client,
+    claim: KeepaliveClaim,
+) -> NoticeSendOutcome {
+    let Some(binding) = queries::recipient_bindings::find_by_id(&pool, claim.recipient_binding_id)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return NoticeSendOutcome::Failed;
+    };
+    if binding.provider != "wechat_ilink"
+        || binding.context_token_stale_at.is_some()
+        || binding.context_token_hash.as_deref() != Some(claim.token_hash.as_str())
+    {
+        return NoticeSendOutcome::Failed;
+    }
+    let Some(context_token) = binding.context_token.as_deref() else {
+        return NoticeSendOutcome::Failed;
+    };
+    let context_token = match decrypt_secret(context_token, secret_key.as_deref()) {
+        Ok(token) if !token.trim().is_empty() => token,
+        _ => return NoticeSendOutcome::Failed,
+    };
+    let to_user = match decrypt_secret(&binding.platform_user_id, secret_key.as_deref())
+        .ok()
+        .and_then(|value| UserId::new(value).ok())
+    {
+        Some(user) => user,
+        None => return NoticeSendOutcome::Failed,
+    };
+    let account = match queries::wechat_ilink_accounts::find_by_delivery_account_id(
+        &pool,
+        binding.delivery_account_id,
+    )
+    .await
+    {
+        Ok(Some(account)) if account.login_state == "active" => account,
+        _ => return NoticeSendOutcome::Failed,
+    };
+    let token = match decrypt_secret(&account.bot_token, secret_key.as_deref())
+        .ok()
+        .and_then(|value| BotToken::new(value).ok())
+    {
+        Some(token) => token,
+        None => return NoticeSendOutcome::Failed,
+    };
+    let api_base = match ApiBase::parse(&account.base_url) {
+        Ok(base) => base,
+        Err(_) => return NoticeSendOutcome::Failed,
+    };
+    let client = WechatClient::new(http.clone(), http, ClientSettings::default());
+    let client_id = stable_client_id(
+        &format!("keepalive-{}", claim.recipient_binding_id),
+        &claim.notice_id.to_string(),
+    );
+    wechat_notice_outcome(
+        client
+            .send_text(
+                &BotCredentials { token, api_base },
+                &to_user,
+                Some(&context_token),
+                &client_id,
+                claim.body,
+            )
+            .await,
+    )
 }
 
 /// 启动固定窗口告警评估。

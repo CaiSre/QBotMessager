@@ -15,12 +15,14 @@ use crate::db::models::WechatIlinkAccount;
 use crate::db::queries;
 use crate::services::runtime_settings::RuntimeSettings;
 use crate::services::wechat::client::{
-    ApiBase, BotCredentials, BotToken, ClientSettings, SendReceipt, UpdatesBatch, UserId,
-    WechatClient, WechatError, WechatErrorKind, stable_client_id,
+    ApiBase, BotCredentials, BotToken, ClientSettings, UpdatesBatch, UserId, WechatClient,
+    WechatError, WechatErrorKind, stable_client_id,
 };
 use crate::services::wechat::health_store::WechatHealthStore;
 use crate::services::wechat::inbound::WechatInboundService;
-use crate::services::wechat::notice_store::{RecoveryNoticeOutcome, WechatNoticeService};
+use crate::services::wechat::notice_store::{
+    NoticeSendOutcome, RecoveryNoticeOutcome, WechatNoticeService,
+};
 use crate::services::wechat::pending_store::{
     PendingReplayOutcome, PendingReplayRequest, WechatPendingStore,
 };
@@ -278,6 +280,7 @@ impl ProductionBackend {
         {
             return;
         }
+        let token_hash = binding.context_token_hash.clone().unwrap_or_default();
         let to_user = match decrypt_secret(&binding.platform_user_id, self.secret_key.as_deref())
             .and_then(|value| {
                 UserId::new(value).map_err(|_| crate::crypto::CryptoError::DecryptFailed)
@@ -312,33 +315,55 @@ impl ProductionBackend {
                 }
             })
             .await;
-        let needs_confirmation = matches!(
-            &result,
-            Ok(report) if report.delivered == 0 && report.unconfirmed == 0 && report.failed == 0
-        );
         match result {
-            Ok(report) if report.delivered > 0 || report.unconfirmed > 0 || report.failed > 0 => {
+            Ok(report)
+                if report.delivered > 0
+                    || report.unconfirmed > 0
+                    || report.failed > 0
+                    || report.context_expired > 0 =>
+            {
                 tracing::info!(
                     binding_id,
                     delivered = report.delivered,
                     unconfirmed = report.unconfirmed,
                     failed = report.failed,
+                    context_expired = report.context_expired,
                     "微信待补发恢复完成"
                 );
+                if report.delivered > 0 || report.unconfirmed > 0 {
+                    if report.failed == 0
+                        && report.context_expired == 0
+                        && let Err(error) = self
+                            .notices
+                            .clear_recovery_pending(binding_id, &token_hash, now)
+                            .await
+                    {
+                        tracing::warn!(
+                            error = %error,
+                            binding_id,
+                            "待补发完成后清除微信恢复标记失败"
+                        );
+                    }
+                    return;
+                }
+                if report.failed > 0 || report.context_expired > 0 {
+                    return;
+                }
             }
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(error = %error, binding_id, "微信待补发恢复失败");
+                return;
             }
         }
-        if needs_confirmation {
-            let client_id = stable_client_id(
-                &format!("recovery-{binding_id}"),
-                binding.context_token_hash.as_deref().unwrap_or("unknown"),
-            );
-            let confirmation = self
-                .notices
-                .confirm_recovery_with_policy(binding_id, now, quota_policy, |text| async move {
+        let client_id = stable_client_id(
+            &format!("recovery-{binding_id}"),
+            binding.context_token_hash.as_deref().unwrap_or("unknown"),
+        );
+        let confirmation = self
+            .notices
+            .confirm_recovery_with_policy(binding_id, now, quota_policy, |text| async move {
+                crate::services::push::wechat_notice_outcome(
                     client
                         .send_text(
                             credentials,
@@ -347,22 +372,30 @@ impl ProductionBackend {
                             &client_id,
                             text.as_str(),
                         )
-                        .await
-                        .map(|_| ())
-                        .map_err(|_| ())
-                })
-                .await;
-            match confirmation {
-                Ok(RecoveryNoticeOutcome::Sent) => {
-                    tracing::info!(binding_id, "微信恢复确认已发送");
-                }
-                Ok(RecoveryNoticeOutcome::Failed) => {
-                    tracing::warn!(binding_id, "微信恢复确认发送失败");
-                }
-                Ok(RecoveryNoticeOutcome::Pending | RecoveryNoticeOutcome::AlreadyConfirmed) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, binding_id, "微信恢复确认处理失败");
-                }
+                        .await,
+                )
+            })
+            .await;
+        match confirmation {
+            Ok(RecoveryNoticeOutcome::Sent) => {
+                tracing::info!(binding_id, "微信恢复确认已发送");
+            }
+            Ok(RecoveryNoticeOutcome::Retryable) => {
+                tracing::warn!(binding_id, "微信恢复确认可重试失败，等待再次入站");
+            }
+            Ok(RecoveryNoticeOutcome::ContextExpired) => {
+                tracing::warn!(binding_id, "微信恢复确认遇到上下文过期");
+            }
+            Ok(RecoveryNoticeOutcome::Failed) => {
+                tracing::warn!(binding_id, "微信恢复确认发送失败");
+            }
+            Ok(
+                RecoveryNoticeOutcome::Pending
+                | RecoveryNoticeOutcome::NotRequired
+                | RecoveryNoticeOutcome::AlreadyConfirmed,
+            ) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, binding_id, "微信恢复确认处理失败");
             }
         }
     }
@@ -386,19 +419,26 @@ async fn send_pending_text(
         &request.delivery_id.to_string(),
         &request.delivery_leg_target_id.to_string(),
     );
-    match client
-        .send_text(
-            credentials,
-            to_user,
-            Some(context_token),
-            &client_id,
-            &request.body,
-        )
-        .await
-    {
-        Ok(SendReceipt::Delivered { .. }) => PendingReplayOutcome::Delivered,
-        Ok(SendReceipt::DeliveredUnconfirmed) => PendingReplayOutcome::DeliveredUnconfirmed,
-        Err(_) => PendingReplayOutcome::Failed,
+    pending_replay_outcome(crate::services::push::wechat_notice_outcome(
+        client
+            .send_text(
+                credentials,
+                to_user,
+                Some(context_token),
+                &client_id,
+                &request.body,
+            )
+            .await,
+    ))
+}
+
+fn pending_replay_outcome(outcome: NoticeSendOutcome) -> PendingReplayOutcome {
+    match outcome {
+        NoticeSendOutcome::Delivered => PendingReplayOutcome::Delivered,
+        NoticeSendOutcome::DeliveredUnconfirmed => PendingReplayOutcome::DeliveredUnconfirmed,
+        NoticeSendOutcome::Retryable => PendingReplayOutcome::Retryable,
+        NoticeSendOutcome::ContextExpired => PendingReplayOutcome::ContextExpired,
+        NoticeSendOutcome::Failed => PendingReplayOutcome::Failed,
     }
 }
 
@@ -457,7 +497,7 @@ mod tests {
         );
         assert_eq!(
             send_pending_text(&client, &credentials, &to_user, "context-value", &request).await,
-            PendingReplayOutcome::Failed
+            PendingReplayOutcome::ContextExpired
         );
 
         let requests = mock.requests();

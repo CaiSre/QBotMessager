@@ -62,7 +62,7 @@ export function RecipientsCard({
       <CardHeader>
         <CardTitle>逻辑接收人</CardTitle>
         <CardDescription>
-          主备与并行共用目标要求同一接收人同时具备 QQ 与微信绑定；绑定按投递账号隔离。
+          主备目标要求同一接收人同时具备 QQ 与微信绑定；绑定按投递账号隔离。
         </CardDescription>
         <CardAction>
           <Button size="sm" onClick={onCreate}>

@@ -592,9 +592,15 @@ async fn validate_channel_configuration_input(
     let mode = mode_raw
         .parse::<ChannelMode>()
         .map_err(AppError::validation)?;
+    if mode == ChannelMode::Parallel {
+        return Err(AppError::validation(
+            "并行模式已移除，请选择 single 或 failover",
+        ));
+    }
     let expected_destinations = match mode {
         ChannelMode::Single => 1,
-        ChannelMode::Failover | ChannelMode::Parallel => 2,
+        ChannelMode::Failover => 2,
+        ChannelMode::Parallel => unreachable!("并行模式已在入口拒绝"),
     };
     if destinations.len() != expected_destinations {
         return Err(AppError::validation(format!(
@@ -1457,6 +1463,7 @@ struct ChannelView {
     plugin_available: bool,
     enabled: bool,
     mode: String,
+    migration_required: bool,
     primary_provider: Option<String>,
     wechat_pending_ttl_seconds: i32,
     destinations: Vec<ChannelDestinationView>,
@@ -1568,6 +1575,7 @@ async fn list_channels(
             auth_mode,
             plugin_available,
             enabled: channel.enabled,
+            migration_required: channel.mode == "parallel",
             mode: channel.mode,
             primary_provider: channel
                 .primary_provider
@@ -3824,6 +3832,7 @@ mod tests {
             plugin_available: true,
             enabled: true,
             mode: "single".to_string(),
+            migration_required: false,
             primary_provider: None,
             wechat_pending_ttl_seconds: 3600,
             destinations: Vec::new(),
@@ -3845,6 +3854,7 @@ mod tests {
                 "plugin_available",
                 "enabled",
                 "mode",
+                "migration_required",
                 "primary_provider",
                 "wechat_pending_ttl_seconds",
                 "destinations",

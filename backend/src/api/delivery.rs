@@ -89,6 +89,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             )
             .service(
                 web::resource("/{recipient_id}/bindings/{provider}/{account_id}")
+                    .route(web::patch().to(patch_binding_keepalive))
                     .route(web::delete().to(delete_binding)),
             )
             .service(
@@ -220,8 +221,14 @@ struct RecipientBindingView {
     token_state: Option<String>,
     context_captured_at: Option<String>,
     context_expires_at: Option<String>,
+    keepalive_enabled: Option<bool>,
     bound_at: Option<String>,
     created_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BindingKeepaliveRequest {
+    keepalive_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1379,6 +1386,8 @@ async fn binding_view(
         token_state,
         context_captured_at: binding.context_token_captured_at.map(isoformat),
         context_expires_at,
+        keepalive_enabled: (binding.provider == ACCOUNT_PROVIDER_WECHAT_ILINK)
+            .then_some(binding.keepalive_enabled),
         bound_at: Some(isoformat(binding.created_at)),
         created_at: Some(isoformat(binding.created_at)),
     })
@@ -1631,6 +1640,63 @@ async fn delete_binding(
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
 }
 
+async fn patch_binding_keepalive(
+    actor: AuthUser,
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<(i64, String, i64)>,
+    body: web::Json<BindingKeepaliveRequest>,
+) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
+    let (recipient_id, provider, account_id) = path.into_inner();
+    let recipient = owned_recipient(&state, &actor, recipient_id).await?;
+    let provider = binding_provider(&provider)?;
+    if provider != ACCOUNT_PROVIDER_WECHAT_ILINK {
+        return Err(AppError::bad_request("只有微信绑定支持保活提醒设置"));
+    }
+    let account = owned_account(&state, &actor, account_id).await?;
+    if account.provider != provider {
+        return Err(AppError::bad_request("账号与绑定平台不一致"));
+    }
+    let now = Utc::now().naive_utc();
+    let mut tx = state.pool.begin().await?;
+    let updated = queries::recipient_bindings::set_keepalive_enabled(
+        &mut *tx,
+        recipient.id,
+        account.id,
+        body.keepalive_enabled,
+        now,
+    )
+    .await?;
+    if updated == 0 {
+        return Err(AppError::not_found("绑定不存在"));
+    }
+    audit_tx(
+        &mut tx,
+        &actor,
+        "recipient.binding_keepalive",
+        "recipient",
+        Some(recipient.id.to_string()),
+        Some(json!({
+            "provider": provider,
+            "delivery_account_id": account.id,
+            "keepalive_enabled": body.keepalive_enabled
+        })),
+        state.client_ip(&req).as_deref(),
+    )
+    .await?;
+    let binding = queries::recipient_bindings::find_for_recipient_account_provider(
+        &mut *tx,
+        recipient.id,
+        account.id,
+        provider,
+    )
+    .await?
+    .ok_or_else(|| AppError::not_found("绑定不存在"))?;
+    tx.commit().await?;
+    Ok(HttpResponse::Ok().json(binding_view(&state, &binding).await?))
+}
+
 // ------------------------------------------------------------------ delivery
 
 async fn list_deliveries(
@@ -1726,6 +1792,7 @@ async fn get_delivery(
                 "status": target.status,
                 "error_code": target.error_code,
                 "error_message": target.error_message,
+                "cancel_reason": target.cancel_reason,
                 "pending_expires_at": isoformat_opt(pending_expires_at),
                 "created_at": isoformat(target.created_at),
                 "finished_at": isoformat_opt(target.completed_at),

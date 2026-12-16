@@ -309,6 +309,10 @@ pub struct RecipientBinding {
     pub context_token_stale_at: Option<NaiveDateTime>,
     /// 当前 token 已成功出站次数。
     pub context_token_send_count: i32,
+    /// 是否允许临近失效时主动发送保活提醒。
+    pub keepalive_enabled: bool,
+    /// 当前 token 是否等待恢复确认结算。
+    pub context_recovery_pending: bool,
     /// 创建时间。
     pub created_at: NaiveDateTime,
     /// 最近更新时间。
@@ -505,6 +509,8 @@ pub struct DeliveryLegTarget {
     pub error_code: Option<String>,
     /// 错误信息。
     pub error_message: Option<String>,
+    /// 被其他 provider 接管时的取消原因。
+    pub cancel_reason: Option<String>,
     /// 耗时（毫秒）。
     pub duration_ms: f64,
     /// provider 请求标识。
@@ -542,6 +548,10 @@ pub struct DeliveryNotice {
     pub token_hash: Option<String>,
     /// 提醒状态。
     pub status: String,
+    /// 当前领取租约截止时间。
+    pub lease_until: Option<NaiveDateTime>,
+    /// 已尝试领取次数。
+    pub attempts: i32,
     /// 标题。
     pub title: String,
     /// 正文。
