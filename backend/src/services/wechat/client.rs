@@ -770,8 +770,12 @@ impl WechatClient {
             .json::<Value>()
             .await
             .map_err(|_| invalid_response())?;
-        business_result(&value)?;
         let message_id = response_message_id(&value);
+        if business_code_present(&value) {
+            business_result(&value)?;
+        } else if message_id.is_none() {
+            return Err(invalid_response());
+        }
         Ok(match message_id {
             Some(message_id) => SendReceipt::Delivered { message_id },
             None => SendReceipt::DeliveredUnconfirmed,
@@ -1408,6 +1412,24 @@ mod tests {
                 .unwrap(),
             SendReceipt::DeliveredUnconfirmed
         );
+
+        mock.push_send(json!({"message_id": "message-2"}));
+        assert_eq!(
+            client
+                .send_text(&credentials, &target, Some("context"), "client", "body")
+                .await
+                .unwrap(),
+            SendReceipt::Delivered {
+                message_id: "message-2".to_string()
+            }
+        );
+
+        mock.push_send(json!({"status": "ok"}));
+        let error = client
+            .send_text(&credentials, &target, Some("context"), "client", "body")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, WechatErrorKind::InvalidResponse);
         mock.shutdown().await;
     }
 

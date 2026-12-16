@@ -118,7 +118,7 @@
 
 ### Requirement: 微信主动发送
 
-系统 SHALL 使用绑定关系中最新的非过期 `context_token` 主动发送消息。请求 SHALL 使用 iLink bot token 鉴权并携带协议要求的客户端标识；服务端返回 `ret=0` SHALL 视为成功。响应没有消息 ID 时 SHALL 记录为 `delivered_unconfirmed`，计入送达且不自动重试。
+系统 SHALL 使用绑定关系中最新的非过期 `context_token` 主动发送消息。请求 SHALL 使用 iLink bot token 鉴权并携带协议要求的客户端标识；服务端返回 `ret=0` SHALL 视为成功。响应省略业务码但包含消息 ID 时 SHALL 视为成功。响应有成功业务码但没有消息 ID 时 SHALL 记录为 `delivered_unconfirmed`，计入送达且不自动重试。
 
 #### Scenario: 发送成功并确认
 
@@ -129,6 +129,16 @@
 
 - **WHEN** 微信接口返回 `ret=0` 但没有消息 ID
 - **THEN** 系统把该目标记为 `delivered_unconfirmed`，不自动重试
+
+#### Scenario: 发送成功省略业务码
+
+- **WHEN** 微信接口成功响应没有 `ret`、`code` 或 `errcode`，但包含消息 ID
+- **THEN** 系统把该目标记为 `delivered`
+
+#### Scenario: 发送响应缺少送达证据
+
+- **WHEN** 微信接口成功响应既没有业务码也没有消息 ID
+- **THEN** 系统按协议错误记录，不把该目标记为送达
 
 #### Scenario: 绑定没有上下文
 
