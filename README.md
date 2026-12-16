@@ -67,25 +67,45 @@
 
 ## 系统架构
 
-默认单容器单进程：静态链接的 Rust 二进制监听 3000 端口，同服托管控制台与 API。Actix worker 线程默认按 CPU 核数自适应（最多 2），推送 worker 优雅退出前排空队列。
+默认单容器单进程：静态链接的 Rust 二进制监听 3000 端口，同服托管控制台与 API。Actix worker 线程默认按 CPU 核数自适应（最多 2）。推送 worker 收到停止信号后不再拉取新任务，先等待在跑任务收尾；超过关停预算则中止任务并幂等释放 worker 租约。
 
 ```text
-浏览器 / 推送方
-      │
-      ▼
-Rust (Actix Web) :3000
-  ├─ /            静态产物（Next.js 静态导出，SPA 回退）
-  ├─ /api/*       认证与管理接口
-  ├─ /webhook/*   插件化入站（内置插件 + custom-{slug}）
-  └─ worker（默认进程内，可拆分）──▶ QQ 机器人 / 微信 iLink
-      │
-      ▼
-MySQL 8.4 / MariaDB 11.8+（业务表 + apalis 队列表）
+浏览器 / 外部平台
+  | /api/* + 静态控制台，或 /webhook/*
+  v
+Rust HTTP 层（APP_MODE=all/web）
+  |- /                Next.js 静态导出与 SPA 回退
+  |- /api/*           登录、投递中心、投递记录、系统设置与告警
+  +- /webhook/*       HookPlugin 凭据校验 / 验签 / 防重放
+        |
+        | Adapter: 平台原始消息 -> UnifiedMessage
+        | Renderer: 渲染正文，可附带微信上下文提醒
+        | Channel snapshot: 模式 / 投递账号 / 接收人 / 目标
+        | Delivery planner: delivery -> provider leg -> target
+        v
+MySQL 8.4 / MariaDB 11.8+
+  |- 业务表：账号、接收人、绑定、通道、投递明细
+  |- apalis 队列表：DeliveryLegJob
+  +- 守卫表：入队幂等、target 成功守卫、同步回退占位
+        |
+        | worker 读取任务与快照 / 写回执行结果
+        v
+Rust worker 层（APP_MODE=all/worker）
+  |- 按投递账号稳定分片与账号级频控
+  |- QQ sender -----> QQ 机器人 API
+  |- WeChat sender --> 微信 iLink / ClawBot
+  +- 微信待补发、恢复确认与失败重试
+
+微信 poller（APP_MODE=all/web）
+  | 长轮询入站私聊
+  | 处理绑定码 / 刷新 context_token
+  +- 写入接收人绑定、上下文与 poller 健康
 ```
 
 - 启动时执行 `sqlx::migrate!` 内嵌迁移（幂等），无需额外迁移容器或命令。
 - 入队与幂等守卫均落在 MySQL；worker 按 provider 账号频控节奏发送并写入 delivery/leg/target 与兼容日志，全链路无外部中间件。
 - 运行模式由 `APP_MODE` 决定：默认 `all`；拆分部署时 `web` 只提供 HTTP，`worker` 只消费队列，不绑定业务 HTTP 端口，仅提供回环健康探针。消费端按投递账号稳定身份分片（`WORKER_SHARDS` 1~64）：QQ 为 `qq:{host}:{appid}`，微信为 `wechat_ilink:{ilink_bot_id}`；同一账号只由一个分片消费，`all` 模式要求单副本。
+- 微信 poller 只在 `all` / `web` 模式运行，`worker` 模式不启动 poller；单个 poller 失败不阻塞 QQ 投递，也不使 `/readyz` 失败。
 - 启动时执行幂等引导：超管已存在则跳过；提供 `QQ_APPID` / `QQ_APP_SECRET` 时导入默认 QQ 机器人，随后由 legacy 回填生成投递账号、逻辑接收人与绑定，不覆盖已有配置。
 
 ### 插件模型
@@ -195,7 +215,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `TRUST_PROXY` | 是否启用上游反向代理转发头；直连部署保持 `false`，由 Nginx/Caddy 转发时**必须**设 `true`，否则所有用户共用一个来源 IP 额度 | `false` |
 | `TRUSTED_PROXIES` | 允许提供转发头的直连代理 CIDR，逗号分隔；仅命中时读取 `X-Forwarded-For` 最右一跳与 `X-Forwarded-Proto`。`TRUST_PROXY=false` 时必须留空 | 留空且 `TRUST_PROXY=true` 时信任回环与常见私网 |
 | `PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER` | 推送队列总积压上限 / 单用户积压上限；单用户超额时仅该用户的新投递返回忙 | `200` / `20` |
-| `RETENTION_*_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 推送日志 / 日志预览 / 投递提醒 / 系统告警 / 微信终态待补发的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` / `30` / `30` / `7` |
+| `RETENTION_SESSIONS_DAYS` / `RETENTION_EMAIL_CODES_DAYS` / `RETENTION_EMAIL_GUARDS_DAYS` / `RETENTION_AUDIT_DAYS` / `RETENTION_PUSH_LOGS_DAYS` / `RETENTION_PUSH_PREVIEW_DAYS` / `RETENTION_DELIVERY_NOTICE_DAYS` / `RETENTION_SYSTEM_ALERT_DAYS` / `RETENTION_WECHAT_PENDING_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 推送日志与投递明细 / 日志预览与 delivery 正文 / 投递提醒 / 系统告警 / 微信终态待补发的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` / `30` / `30` / `7` |
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
@@ -226,6 +246,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | 登录失败限速（`LOGIN_MAX_FAILURES` / `LOGIN_IP_MAX_FAILURES` / `LOGIN_WINDOW_SECONDS`） | 同一 (IP, 账号) / 同一 IP 的失败上限与统计窗口 | `5` / `30` / `900` |
 | SMTP 服务器（`SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURITY`） | 验证码邮件服务器；连接方式可选 STARTTLS / SSL / 明文 | 空 / `587` / `starttls` |
 | SMTP 账号（`SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM`） | 登录凭据与发件人；密码以 Fernet 密文入库，留空保持不变 | 空 |
+| SMTP 超时（`SMTP_TIMEOUT`） | 连接与发送邮件的超时秒数 | `15` |
 | 验证码策略（`EMAIL_CODE_TTL_MINUTES` / `EMAIL_CODE_RESEND_SECONDS` / `EMAIL_CODE_HOURLY_LIMIT`） | 有效期、重发间隔与同一邮箱每小时上限 | `10` / `60` / `5` |
 | 单来源发码上限（`EMAIL_CODE_IP_HOURLY_LIMIT`） | 同一来源地址每小时最多发起的验证码请求数，防止对大量邮箱触发邮件发送 | `30` |
 | QQ API 域名（`QQ_HOST`） | 机器人未单独配置时使用的默认地址 | `https://api.bot.qq.com` |
@@ -276,13 +297,13 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
   -d '{"msgtype":"text","text":{"content":"部署完成"}}'
 ```
 
-- **投递目标**：目标完全由通道配置决定。请求体顶层 `openid` / `group_openid` 已停用，出现时返回 400。
+- **投递目标**：目标完全由通道配置决定。请求体顶层 `openid` / `group_openid` / `wechat_user_id` 已停用，出现时返回 400。
 - **响应格式**：钉钉 / 企业微信返回 `errcode` / `errmsg`，飞书返回 `code` / `msg` / `data`。
 - **GitHub**：token 只在 URL 路径中传递，并强制校验 `X-Hub-Signature-256`；成功返回 `{"ok": true}`。所有事件类型都会处理，已知事件使用专门格式、其余使用通用格式；`workflow_run` 仅推送 completed，其余动作返回 200 以免 GitHub 判定投递失败并重试。
 - **RustFS**：token 通过 `Authorization: Bearer` 传递，成功返回 `{"ok": true}`；事件类型与对象筛选在 RustFS 桶通知侧配置，插件不做二次过滤，投递按原始请求体哈希去重。
 - **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。创建通道时 `auth_mode=signature`（默认）强制 HMAC 签名；`auth_mode=token` 只校验 Webhook Token，不校验请求体签名，兼容无法设置 `X-QBot-Timestamp` 等请求头的外部来源。token-only 模式若未配置投递头则无法防重放，建议配置来源会发送的唯一事件 ID 请求头。未轮换的旧通道仍可使用路径 token；若未配置投递头，保持旧版可重放行为，请在升级后尽快轮换。
 - 自定义插件签名模式请求头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。轮换后必须携带完整签名与 nonce。
-- **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失、请求体目标字段或消息不支持返回 400；队列满与维护模式返回 503。QQ / 微信侧的异步失败记录在投递记录中，不一定改变 Webhook 响应。
+- **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失、请求体目标字段或消息不支持返回 400；维护模式返回 503。队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件仅在 `APP_MODE=all` 且通道为 `single` 时同步发送；拆分模式与 `failover` / `parallel` 通道队列不可用或已满时返回 503。QQ / 微信侧的异步失败记录在投递记录中，不一定改变 Webhook 响应。
 
 ### 用户与权限
 
@@ -300,7 +321,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 
 | 分组 | 路径 | 说明 |
 |---|---|---|
-| 健康检查 | `GET /healthz`、`GET /readyz` | 存活与就绪探针（含数据库连通性） |
+| 健康检查 | `GET /healthz`、`GET /readyz` | 存活探针；就绪探针检查数据库连通性与推送 worker 心跳 |
 | 数据面 | `POST /webhook/{plugin_id}` | 插件化入站；内置 `dingtalk` / `wecom` / `feishu` / `rustfs` |
 | | `POST /webhook/{plugin_id}/{token}` | 路径凭据插件；内置 GitHub（校验 `X-Hub-Signature-256`）与 `custom-{slug}` |
 | 认证 | `GET /api/auth/providers` | 注册开关、可用登录方式与邮件验证码开关（公开） |
@@ -398,7 +419,7 @@ bun run build
 
 - 生产环境务必设置 `APP_SECRET_KEY`（缺失时默认拒绝启动），密钥丢失将无法解密已入库的敏感字段。仅本地调试可显式设置 `ALLOW_PLAINTEXT_SECRETS=true` 降级明文。
 - 使用 HTTPS，并在「系统设置」中开启 Cookie 仅限 HTTPS、填写真实对外地址，保证 OAuth 回调与 Webhook 地址正确。HTTPS 下会话 Cookie 自动使用 `__Host-` 前缀；响应下发带 `includeSubDomains` 的 HSTS，并按页面内联脚本哈希生成 CSP，不使用 `script-src 'unsafe-inline'`。
-- 过期会话、验证码、审计、推送日志、投递提醒、系统告警与终态微信待补发由 worker 定期清理；推送日志的内容预览默认 7 天后清空，可通过 `RETENTION_*` 环境变量调整或关闭。
+- 过期会话、验证码、审计、推送日志与投递明细、投递提醒、系统告警与终态微信待补发由 worker 定期清理；推送日志的内容预览与 delivery 正文默认 7 天后清空，可通过 `RETENTION_*` 环境变量调整或关闭。
 - 部署在反向代理之后必须设置 `TRUST_PROXY=true`，并把代理 CIDR 写入 `TRUSTED_PROXIES`：后端只信任命中 CIDR 的直连对端提供的 `X-Forwarded-For` / `X-Forwarded-Proto`；不设时所有用户共用一个 IP 桶，一个人就能打满全站的登录失败与验证码发码额度。
 - 应用容器只启用 HTTP/1.1；需要 HTTP/2 时由前置反向代理终止 TLS 并提供。
 - 只有在提供方确实验证过邮箱归属时才开启 OAuth2 提供方的「信任邮箱」，否则同邮箱的本地账号可能被冒名登录接管。

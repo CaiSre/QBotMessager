@@ -131,7 +131,7 @@ docker compose up -d --build
 - worker 异常退出时进程以非零码退出；`/readyz` 同时检查数据库与 `workers` 心跳，避免“HTTP 还在、队列无人消费”。
 - 插件安装与首次引导只在 `all` / `web` 模式执行。
 - HTTP 路由顺序：`health` → `auth` → `delivery` → `admin` → `webhook` → `qqbot`，最后是静态资源与 SPA 回退。
-- 关停预算：HTTP 最多 5s，`all` 模式下 worker 最多再收尾 20s（合计 25s），与 compose 的 30s `stop_grace_period` 对齐；`worker` 模式只绑回环健康端口，最多等 25s。
+- 关停预算：HTTP 最多 5s，`all` 模式下 worker 最多再收尾 20s（合计 25s），与 compose 的 30s `stop_grace_period` 对齐；`worker` 模式只绑回环健康端口，最多等 25s。进程确认 worker 结束或关停预算中止后会执行幂等租约兜底释放；worker 异常退出时不释放租约。
 
 ### 配置与密钥
 
@@ -144,10 +144,10 @@ docker compose up -d --build
 ### Webhook 与插件
 
 - `plugins/mod.rs` 定义 `HookPlugin` 与注册表；五个内置插件在 HTTP 模式启动时安装，`plugins` 表只保存安装/启停状态；自定义插件存 `custom_plugins`，管理端增删改后热重载。
-- 主流程只做通用部分：查注册表 → 查启用状态 → 提取 token（路径 > `X-Webhook-Token` > Bearer > 可选 `?token=`）→ 按哈希查通道 → 校验 `Content-Length` 与 `body_limit` → 插件 `verify` → 投递防重放 → `parse` → 渲染 → 读取通道目标快照并生成 delivery/leg/target → 入队或降级。请求体顶层 `openid` / `group_openid` 已停用，出现时返回 400。
+- 主流程只做通用部分：查注册表 → 查启用状态 → 提取 token（路径 > `X-Webhook-Token` > Bearer > 可选 `?token=`）→ 按哈希查通道 → 校验 `Content-Length` 与 `body_limit` → 插件 `verify` → 投递防重放 → `parse` → 渲染 → 读取通道目标快照并生成 delivery/leg/target → 入队或降级。请求体顶层 `openid` / `group_openid` / `wechat_user_id` 已停用，出现时返回 400。
 - 自定义插件 ID 为 `custom-{slug}`；仅接受 JSON，`delivery_headers` 的第一个非空头作为投递 ID，`message_rules` 做字段映射；`auth_mode` 为 HMAC（默认）或 token-only。
 - 平台解析统一在 `adapters/`，插件不重复转换。新增平台 = 一个 `HookPlugin` + 一个 `Adapter` + 在 `plugins::registry()` 注册，主流程无需改动。
-- 队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件（GitHub）走同步发送；队列不可用时 `all` 模式同步降级，`web`/`worker` 拆分模式一律 503，避免绕过 worker 分片内的频控。
+- 队列满时 `Reject503` 插件返回 503；`SyncFallback` 插件（GitHub）仅在 `APP_MODE=all` 且通道为 `single` 时同步发送。队列不可用时同样只有 `all + single` 可同步回退；`web`/`worker` 拆分模式与 `failover`/`parallel` 通道一律 503，避免绕过 worker 分片内的频控。
 
 ### 队列与投递
 
@@ -155,7 +155,7 @@ docker compose up -d --build
 - 单分片队列名 `push`；多分片按投递账号稳定身份映射到 `push-{shards}-{shard}`，最多 64 片。QQ 身份为 `qq:{host}:{appid}`，微信身份为 `wechat_ilink:{ilink_bot_id}`；同一投递账号只由一个 worker 分片消费。
 - worker 并发 8、任务超时 180s、失败重试 2 次（固定 5s）、入队 900s 未执行即丢弃；启动时回收崩溃残留。
 - 队列任务是 `DeliveryLegJob`；启动时检测旧 `PushJob` 活跃任务并拒绝启动，升级窗口必须先用旧 worker 排空。
-- 幂等两层：`jobs.idempotency_key` 去重；target 发送成功后写 `sent_guards`（`request_id:target`，TTL 900s）。同步降级另用 `delivery:{sha256(channel_id:delivery_id)}` 抢占投递权。
+- 幂等两层：`jobs.idempotency_key` 去重；target 发送成功后写 `sent_guards`（`{delivery_id}:{leg_id}:{target_id}`，TTL 900s）。同步回退另用 `delivery:{sha256(channel_id:delivery_id)}` 抢占投递权。
 - `services/delivery/runner.rs` 是 worker 侧 leg 执行入口，执行前重载账号与目标快照；`services/push.rs` 是同步回退与 worker 共用的 QQ / 微信发送适配。任一 target 可重试就整体重排，已成功 target 由 guard 跳过。
 - `failover` 只在主 provider 失败且逻辑接收人具备备用侧绑定时生成备用 leg；`parallel` 会为共用接收人生成两侧 leg，可能各收到一条消息。
 
