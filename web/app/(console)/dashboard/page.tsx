@@ -85,8 +85,8 @@ export default function DashboardPage() {
       <PageHeader
         description={
           me.role === "super_admin"
-            ? "全站业务投递结果与 provider 运维质量"
-            : "我的业务投递结果与 provider 运维质量"
+            ? "全站消息投递结果与 provider 运维质量"
+            : "我的消息投递结果与 provider 运维质量"
         }
         title="概览"
       />
@@ -99,7 +99,7 @@ export default function DashboardPage() {
           <section className="flex flex-col gap-3">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <div>
-                <h2 className="font-heading text-lg font-medium">业务投递</h2>
+                <h2 className="font-heading text-lg font-medium">消息投递</h2>
                 <p className="text-sm text-muted-foreground">
                   以 delivery 为单位；等待微信上下文与已取消不计入完全成功率分母。
                 </p>
@@ -222,6 +222,7 @@ export default function DashboardPage() {
                   <TableHeader>
                     <TableRow>
                       <TableHead>时间</TableHead>
+                      <TableHead>消息来源</TableHead>
                       <TableHead>钩子类型</TableHead>
                       <TableHead>目标</TableHead>
                       <TableHead>错误码</TableHead>
@@ -232,6 +233,7 @@ export default function DashboardPage() {
                     {recentFailures.map((row) => (
                       <TableRow key={row.id}>
                         <TableCell>{formatDateTime(row.created_at)}</TableCell>
+                        <TableCell>{row.push_source || "未设置"}</TableCell>
                         <TableCell>{hookTypeLabel(row.hook_type)}</TableCell>
                         <TableCell>{row.target ?? "—"}</TableCell>
                         <TableCell>{row.error_code ?? "—"}</TableCell>
