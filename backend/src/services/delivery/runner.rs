@@ -127,10 +127,14 @@ pub async fn execute_leg(
         .into_iter()
         .filter(|target| target_ids.contains(&target.id))
         .collect();
-    let prepared = prepare_targets(state, &leg, &account, targets).await?;
-    let content = job.content.clone();
-    let preview = ContentPreview::new(&content);
     let settings = state.settings().clone();
+    let content = job.content.clone();
+    let quota_policy = crate::services::wechat::WechatQuotaPolicy {
+        send_limit: settings.wechat_context_token_send_limit(),
+        reminder_at: settings.wechat_context_token_reminder_at(),
+    };
+    let prepared = prepare_targets(state, &leg, &account, &targets, &content, quota_policy).await?;
+    let preview = ContentPreview::new(&content);
 
     let sender = match prepare_sender(state, &account, &settings, &content).await {
         Ok(sender) => sender,
@@ -154,7 +158,6 @@ pub async fn execute_leg(
                     "投递目标已不存在",
                 )));
             let sender = &sender;
-            let content = &content;
             async move {
                 match target {
                     PreparedTarget::Blocked(outcome) => outcome,
@@ -179,21 +182,44 @@ pub async fn execute_leg(
                     PreparedTarget::Ready(SendTarget::Wechat {
                         user_id,
                         context_token,
+                        quota,
+                        text,
                     }) => match sender {
                         Sender::Wechat {
                             client,
                             credentials,
                         } => {
-                            send_wechat_target(
+                            let outcome = send_wechat_target(
                                 client,
                                 credentials,
                                 &user_id,
                                 context_token.as_deref(),
                                 delivery.id,
                                 target_id,
-                                content.text(),
+                                text.as_str(),
                             )
-                            .await
+                            .await;
+                            if matches!(
+                                outcome,
+                                ProviderSendOutcome::Delivered
+                                    | ProviderSendOutcome::DeliveredUnconfirmed
+                            ) && let Some(quota) = quota.as_ref()
+                            {
+                                let result = crate::services::wechat::record_success(
+                                    &state.pool,
+                                    quota,
+                                    Utc::now(),
+                                )
+                                .await;
+                                if let Err(error) = result {
+                                    tracing::warn!(
+                                        error = %error,
+                                        binding_id = quota.recipient_binding_id,
+                                        "微信 context_token 出站计数更新失败"
+                                    );
+                                }
+                            }
+                            outcome
                         }
                         Sender::Qq { .. } => ProviderSendOutcome::terminal(
                             "provider_mismatch",
@@ -589,6 +615,8 @@ enum SendTarget {
     Wechat {
         user_id: UserId,
         context_token: Option<String>,
+        quota: Option<crate::services::wechat::WechatQuotaContext>,
+        text: String,
     },
 }
 
@@ -601,7 +629,9 @@ async fn prepare_targets(
     state: &AppState,
     leg: &DeliveryLeg,
     account: &DeliveryAccount,
-    targets: Vec<DeliveryLegTarget>,
+    targets: &[DeliveryLegTarget],
+    content: &crate::services::delivery::job::RenderedLegContent,
+    quota_policy: crate::services::wechat::WechatQuotaPolicy,
 ) -> Result<HashMap<i64, PreparedTarget>, RunError> {
     let provider = leg
         .provider
@@ -679,7 +709,7 @@ async fn prepare_targets(
                 None => None,
             };
             if let Err(failure) =
-                validate_binding(&binding, &target, account, provider, recipient.as_ref())
+                validate_binding(&binding, target, account, provider, recipient.as_ref())
             {
                 prepared.insert(target.id, PreparedTarget::Blocked(failure));
                 continue;
@@ -721,11 +751,25 @@ async fn prepare_targets(
                             continue;
                         }
                     };
+                    let quota = crate::services::wechat::prepare_with_policy(
+                        &state.pool,
+                        binding.id,
+                        quota_policy,
+                    )
+                    .await?;
+                    let text = quota
+                        .as_ref()
+                        .map(|context| {
+                            crate::services::wechat::append_reminder_if_due(content.text(), context)
+                        })
+                        .unwrap_or_else(|| content.text().to_string());
                     prepared.insert(
                         target.id,
                         PreparedTarget::Ready(SendTarget::Wechat {
                             user_id,
                             context_token,
+                            quota,
+                            text,
                         }),
                     );
                 }

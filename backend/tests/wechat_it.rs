@@ -38,9 +38,12 @@ use qbotmessager::services::wechat::pending_store::{
 use qbotmessager::services::wechat::poller::{InboundText, PollerHealth, PollerHealthUpdate};
 use qbotmessager::services::wechat::token::{
     ContextToken, KEEPALIVE_NOTICE, PendingCancelReason, QQ_NEAR_EXPIRY_NOTICE,
-    RECOVERY_CONFIRMATION, WECHAT_NEAR_EXPIRY_NOTICE,
+    RECOVERY_CONFIRMATION, WECHAT_CONTEXT_QUOTA_NOTICE, WECHAT_NEAR_EXPIRY_NOTICE,
 };
 use qbotmessager::services::wechat::token_store::WechatTokenStore;
+use qbotmessager::services::wechat::{
+    append_reminder_if_due, prepare as prepare_quota, record_success as record_quota_success,
+};
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -1871,6 +1874,194 @@ async fn dual_channel_near_expiry_reminder_uses_qq_body_only_once() {
 }
 
 #[tokio::test]
+async fn context_token_refresh_resets_send_count() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-quota-refresh").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "quota-refresh").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-quota-refresh")
+        .await;
+    let now = Utc.with_ymd_and_hms(2026, 1, 9, 2, 0, 0).unwrap();
+    sqlx::query("UPDATE recipient_bindings SET context_token_send_count = 7 WHERE id = ?")
+        .bind(binding)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let token = "context-quota-refresh-new";
+    let cipher = encrypt_secret(token, Some(fixture.key.as_str()));
+
+    queries::recipient_bindings::update_context_token(
+        &fixture.pool,
+        binding,
+        &cipher,
+        &hash_token(token),
+        now.naive_utc(),
+        now.naive_utc(),
+    )
+    .await
+    .unwrap();
+
+    let count: i32 =
+        sqlx::query_scalar("SELECT context_token_send_count FROM recipient_bindings WHERE id = ?")
+            .bind(binding)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn quota_reminder_is_appended_on_ninth_successful_send() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-quota-reminder").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "quota-reminder").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-quota-reminder")
+        .await;
+    let now = Utc.with_ymd_and_hms(2026, 1, 9, 3, 0, 0).unwrap();
+    sqlx::query("UPDATE recipient_bindings SET context_token_send_count = 8 WHERE id = ?")
+        .bind(binding)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let context = prepare_quota(&fixture.pool, binding)
+        .await
+        .unwrap()
+        .expect("应读取额度上下文");
+    assert!(context.reminder);
+    assert_eq!(
+        append_reminder_if_due("业务正文", &context),
+        format!("业务正文\n\n{WECHAT_CONTEXT_QUOTA_NOTICE}")
+    );
+    assert!(WECHAT_CONTEXT_QUOTA_NOTICE.starts_with("> **"));
+    assert!(WECHAT_CONTEXT_QUOTA_NOTICE.ends_with("**"));
+
+    record_quota_success(&fixture.pool, &context, now)
+        .await
+        .unwrap();
+    let count: i32 =
+        sqlx::query_scalar("SELECT context_token_send_count FROM recipient_bindings WHERE id = ?")
+            .bind(binding)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 9);
+    let notice: (String, String) = sqlx::query_as(
+        "SELECT notice_type, status FROM delivery_notices \
+         WHERE recipient_id = ? AND notice_type = 'context_quota'",
+    )
+    .bind(recipient)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(notice, ("context_quota".to_string(), "sent".to_string()));
+
+    let after = prepare_quota(&fixture.pool, binding)
+        .await
+        .unwrap()
+        .expect("应读取第 10 次发送前的额度上下文");
+    assert!(!after.reminder);
+    record_quota_success(&fixture.pool, &after, now)
+        .await
+        .unwrap();
+    let notices: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_notices \
+         WHERE recipient_id = ? AND notice_type = 'context_quota'",
+    )
+    .bind(recipient)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(notices, 1);
+
+    sqlx::query("UPDATE recipient_bindings SET context_token_send_count = 3 WHERE id = ?")
+        .bind(binding)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let custom = qbotmessager::services::wechat::prepare_with_policy(
+        &fixture.pool,
+        binding,
+        qbotmessager::services::wechat::WechatQuotaPolicy {
+            send_limit: 5,
+            reminder_at: 4,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("应读取自定义额度上下文");
+    assert!(custom.reminder);
+}
+
+#[tokio::test]
+async fn three_pending_messages_consume_quota_without_recovery_confirmation() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-quota-pending").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "quota-pending").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-quota-pending")
+        .await;
+    let now = Utc.with_ymd_and_hms(2026, 1, 9, 4, 0, 0).unwrap();
+    let pending = fixture.pending_store();
+    let mut targets = Vec::new();
+    for index in 0..3 {
+        let target = fixture
+            .add_wechat_delivery_target(owner, account, recipient, binding, now.naive_utc())
+            .await;
+        pending
+            .stage_context_expired(target.target_id, &format!("待补发 {index}"), now)
+            .await
+            .unwrap();
+        targets.push(target);
+    }
+    assert_eq!(
+        fixture
+            .notice_service()
+            .confirm_recovery(binding, now, |text| async move {
+                let _ = text;
+                Ok(())
+            })
+            .await
+            .unwrap(),
+        RecoveryNoticeOutcome::Pending
+    );
+
+    let report = pending
+        .replay_for_binding(
+            binding,
+            now + chrono::Duration::seconds(1),
+            FixedOffset::east_opt(8 * 3600).unwrap(),
+            |_| std::future::ready(PendingReplayOutcome::Delivered),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.delivered, 3);
+    let count: i32 =
+        sqlx::query_scalar("SELECT context_token_send_count FROM recipient_bindings WHERE id = ?")
+            .bind(binding)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 3);
+    let recovery_notices: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_notices \
+         WHERE recipient_id = ? AND notice_type = 'recovery_confirmed'",
+    )
+    .bind(recipient)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(recovery_notices, 0);
+}
+
+#[tokio::test]
 async fn recovery_confirmation_waits_for_pending_and_dedupes_per_token() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
@@ -1890,7 +2081,7 @@ async fn recovery_confirmation_waits_for_pending_and_dedupes_per_token() {
         .await
         .unwrap();
     let notices = fixture.notice_service();
-    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let sent_for_pending = sent.clone();
     assert_eq!(
@@ -1931,7 +2122,10 @@ async fn recovery_confirmation_waits_for_pending_and_dedupes_per_token() {
             .unwrap(),
         RecoveryNoticeOutcome::Sent
     );
-    assert_eq!(sent.lock().unwrap().as_slice(), [RECOVERY_CONFIRMATION]);
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        [RECOVERY_CONFIRMATION.to_string()]
+    );
     assert_eq!(
         notices
             .confirm_recovery(binding, now + chrono::Duration::seconds(3), |_| {

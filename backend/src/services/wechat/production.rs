@@ -3,7 +3,7 @@
 //! 只有 `all`/`web` 且运行时允许 poller 时才启动。监督任务每 60 秒同步一次
 //! active 账号；账号停用、删除、登录失效或重新登录后，runtime 会取消旧任务。
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 use crate::crypto::{decrypt_secret, hash_token};
 use crate::db::models::WechatIlinkAccount;
 use crate::db::queries;
+use crate::services::runtime_settings::RuntimeSettings;
 use crate::services::wechat::client::{
     ApiBase, BotCredentials, BotToken, ClientSettings, SendReceipt, UpdatesBatch, UserId,
     WechatClient, WechatError, WechatErrorKind, stable_client_id,
@@ -166,6 +167,7 @@ async fn run_account(
         notices: WechatNoticeService::new(state.pool.clone()),
         health: WechatHealthStore::new(state.pool.clone()),
         secret_key: secret_key.map(str::to_string),
+        runtime: state.runtime.clone(),
     };
     let poller = Poller::new(
         account.id,
@@ -203,6 +205,7 @@ struct ProductionBackend {
     notices: WechatNoticeService,
     health: WechatHealthStore,
     secret_key: Option<String>,
+    runtime: Arc<RwLock<RuntimeSettings>>,
 }
 
 impl PollerBackend for ProductionBackend {
@@ -251,6 +254,16 @@ impl ProductionBackend {
     }
 
     async fn replay_pending(&self, binding_id: i64, now: DateTime<Utc>) {
+        let quota_policy = {
+            let settings = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::services::wechat::WechatQuotaPolicy {
+                send_limit: settings.wechat_context_token_send_limit(),
+                reminder_at: settings.wechat_context_token_reminder_at(),
+            }
+        };
         let binding = match queries::recipient_bindings::find_by_id(&self.pool, binding_id).await {
             Ok(Some(binding)) => binding,
             Ok(None) => return,
@@ -291,7 +304,7 @@ impl ProductionBackend {
         let timezone = *Local::now().offset();
         let result = self
             .pending
-            .replay_for_binding(binding_id, now, timezone, |request| {
+            .replay_for_binding_with_policy(binding_id, now, timezone, quota_policy, |request| {
                 let to_user = to_user.clone();
                 let context_token = context_token.clone();
                 async move {
@@ -325,14 +338,14 @@ impl ProductionBackend {
             );
             let confirmation = self
                 .notices
-                .confirm_recovery(binding_id, now, |text| async {
+                .confirm_recovery_with_policy(binding_id, now, quota_policy, |text| async move {
                     client
                         .send_text(
                             credentials,
                             &to_user,
                             Some(&context_token),
                             &client_id,
-                            text,
+                            text.as_str(),
                         )
                         .await
                         .map(|_| ())

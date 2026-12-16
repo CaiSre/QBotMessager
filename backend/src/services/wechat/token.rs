@@ -36,6 +36,9 @@ pub const QQ_NEAR_EXPIRY_NOTICE: &str =
 pub const RECOVERY_CONFIRMATION: &str = "微信推送上下文已恢复。";
 /// 保活提醒正文；只提示用户回复，不伪造用户消息，也不刷新 token。
 pub const KEEPALIVE_NOTICE: &str = "请回复微信机器人以保持推送能力。";
+/// 微信上下文额度即将耗尽提醒。
+pub const WECHAT_CONTEXT_QUOTA_NOTICE: &str =
+    "> **本轮 context_token 额度即将用尽，请回复任意消息以保持主动推送能力。**";
 
 /// `context_token` 明文包装。`Debug` 永远不输出明文。
 #[derive(Clone, PartialEq, Eq)]
@@ -648,6 +651,8 @@ pub fn delayed_body(
 pub enum NoticeType {
     /// 上下文临近失效。
     NearExpiry,
+    /// 上下文出站额度即将耗尽。
+    ContextQuota,
     /// token 恢复后的确认。
     RecoveryConfirmed,
     /// 定时保活提醒。
@@ -659,6 +664,7 @@ impl NoticeType {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NearExpiry => "near_expiry",
+            Self::ContextQuota => "context_quota",
             Self::RecoveryConfirmed => "recovery_confirmed",
             Self::Keepalive => "keepalive",
         }
