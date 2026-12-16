@@ -219,7 +219,7 @@
 
 ### Requirement: 队列繁忙或不可用时按插件与运行模式降级
 
-队列已满时，`Reject503` 插件 SHALL 返回 503；`SyncFallback` 插件仅在 `single` 模式且 `all` 运行模式下同步发送。`failover` 与 `parallel` 在队列已满、未配置或后端错误时 SHALL 一律返回 503，不得绕过队列执行同步双发。
+队列已满时，`Reject503` 插件 SHALL 返回 503；`SyncFallback` 插件仅在 `single` 模式且 `all` 运行模式下同步发送。`failover` 在队列已满、未配置或后端错误时 SHALL 一律返回 503，不得绕过队列执行同步发送。系统 SHALL NOT 接受新的 `parallel` 通道。
 
 #### Scenario: Reject503 插件遇到队列满
 
@@ -238,7 +238,7 @@
 
 #### Scenario: 双通道模式遇到队列不可用
 
-- **WHEN** 通道为 `failover` 或 `parallel` 且队列不可用
+- **WHEN** 通道为 `failover` 且队列不可用
 - **THEN** 系统返回 503，不执行同步发送
 
 ### Requirement: 同步回退保证单次投递
@@ -257,7 +257,7 @@
 
 #### Scenario: 双通道尝试同步回退
 
-- **WHEN** `failover` 或 `parallel` 通道试图使用同步回退
+- **WHEN** `failover` 通道试图使用同步回退
 - **THEN** 系统拒绝同步回退并返回 503
 
 #### Scenario: 部分目标失败
