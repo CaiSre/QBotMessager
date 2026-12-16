@@ -672,7 +672,9 @@ impl WechatClient {
                 "base_info": self.base_info(),
             }));
         let value = self.execute_json(request).await?;
-        business_result(&value)?;
+        if business_code_present(&value) {
+            business_result(&value)?;
+        }
         let cursor = optional_string(&value, "get_updates_buf").filter(|value| !value.is_empty());
         let longpolling_timeout_ms = value
             .get("longpolling_timeout_ms")
@@ -911,6 +913,12 @@ fn business_result(value: &Value) -> Result<(), WechatError> {
     } else {
         Err(business_error(code))
     }
+}
+
+fn business_code_present(value: &Value) -> bool {
+    ["ret", "code", "errcode"]
+        .into_iter()
+        .any(|key| value.get(key).and_then(flexible_i64).is_some())
 }
 
 fn response_message_id(value: &Value) -> Option<String> {
@@ -1250,6 +1258,26 @@ mod tests {
         assert_eq!(request.body["base_info"]["bot_agent"], bot_agent());
         let rendered = format!("{credentials:?}");
         assert!(!rendered.contains("secret-bot-token"));
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn getupdates_accepts_success_without_business_code() {
+        let mock = MockWechat::start().await;
+        mock.push_updates(json!({
+            "get_updates_buf": "next-cursor",
+            "longpolling_timeout_ms": 35000,
+            "msgs": [],
+        }));
+        let client = test_client();
+        let credentials = credentials(&mock);
+        let batch = client
+            .get_updates(&credentials, "old-cursor")
+            .await
+            .unwrap();
+        assert_eq!(batch.cursor.as_deref(), Some("next-cursor"));
+        assert_eq!(batch.longpolling_timeout_ms, Some(35_000));
+        assert!(batch.messages.is_empty());
         mock.shutdown().await;
     }
 
