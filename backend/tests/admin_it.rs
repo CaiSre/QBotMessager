@@ -4713,6 +4713,16 @@ async fn delivery_list_detail_retry_and_stats_use_message_semantics() {
     let cancelled = create_delivery_row(&fixture, user.id, None, "cancelled", 1).await;
     let other_delivery = create_delivery_row(&fixture, other.id, None, "failed", 1).await;
 
+    create_leg_row(
+        &fixture,
+        delivered,
+        user.id,
+        account,
+        "fallback",
+        "not_needed",
+        0,
+    )
+    .await;
     let primary_leg = create_leg_row(
         &fixture,
         partial,
@@ -4873,7 +4883,7 @@ async fn delivery_list_detail_retry_and_stats_use_message_semantics() {
     assert_eq!(stats["operations"]["legs_total"], json!(3));
     assert_eq!(stats["operations"]["legs_succeeded"], json!(1));
     assert_eq!(stats["operations"]["legs_failed"], json!(0));
-    assert_eq!(stats["operations"]["legs_skipped"], json!(1));
+    assert_eq!(stats["operations"]["legs_skipped"], json!(2));
     assert_eq!(stats["operations"]["targets_total"], json!(5));
     assert_eq!(stats["operations"]["targets_delivered"], json!(0));
     assert_eq!(
