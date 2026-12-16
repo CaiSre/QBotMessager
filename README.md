@@ -381,7 +381,7 @@ cd backend
 cargo test --all-features
 ```
 
-集成测试需要八个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention / qqbot / delivery / wechat）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `AGENTS.md` 的「本地集成测试数据库」一节，不在此展开。CI 使用 MySQL 8.4 与 MariaDB 11.8 service 容器；当前 `backend-it` 显式运行除 `wechat_it` 外的七个套件，微信协议套件需在本地准备 `qbot_test_wechat` 后运行。前端检查：
+集成测试需要八个 MySQL / MariaDB 库（auth / admin / webhook / bootstrap / retention / qqbot / delivery / wechat）。`MYSQL_URL` 提供服务器地址与凭据，库名由测试代码按套件替换，例如 `cargo test --test bootstrap_it`。本机测试容器的启动与连接约定见 `AGENTS.md` 的「本地集成测试数据库」一节，不在此展开。CI 使用 MySQL 8.4 与 MariaDB 11.8 service 容器，`backend-it` 运行全部八个套件。前端检查：
 
 ```bash
 cd web

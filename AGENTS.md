@@ -205,9 +205,9 @@ docker compose up -d --build
 
 ## CI 与发布
 
-- `.github/workflows/ci.yml`：`changes` 按 diff 判定范围，并识别只修改版本号的 `chore(release)` 提交；`backend-audit`、`backend-check`（fmt/clippy/单测）、`backend-it`（MySQL 8.4 + MariaDB 11.8，当前显式运行除 `wechat_it` 外的七套件）、`frontend` 并行；`quality-gate` 聚合，`ci-gate` 是 required check。本地完整集成验证仍需单独准备并运行 `wechat_it`。
+- `.github/workflows/ci.yml`：`changes` 按 diff 判定范围，并识别只修改版本号的 `chore(release)` 提交；`backend-audit`、`backend-check`（fmt/clippy/单测）、`backend-it`（MySQL 8.4 + MariaDB 11.8，八个套件全部执行）、`frontend` 并行；`quality-gate` 聚合，`ci-gate` 是 required check。
 - release-only 提交（提交说明、文件集合、diff 内容与版本号一致性全部匹配）跳过后端与前端重检查；`quality-gate` 快速通过，`image-build` 仍必须成功。main / dispatch 提交在 `quality-gate` 后构建并直接发布 `main`，默认分支额外发布 `latest`，同时把 digest 与 commit SHA 写入保留 90 天的 `image-metadata` artifact；不再生成 `sha-*` 镜像标签。
-- release-only 提交的镜像构建成功后，`release-tag` 创建 `v<version>` annotated Git tag 并通过 `workflow_dispatch` 触发发布 workflow。PR 只在 Dockerfile、compose、依赖锁文件或前端构建配置变化时跑 `image-pr`。
+- release-only 提交的镜像构建成功后，`release-tag` 创建 `v<version>` annotated Git tag 并通过 `workflow_dispatch` 触发发布 workflow。PR 在 `changes` 判定 `image=true` 时跑 `image-pr`；该判定覆盖镜像与构建输入、workflow 文件以及未知非文档路径兜底。
 - `.github/workflows/release.yml` 处理 `vX.Y.Z` 与 `vX.Y.Z-prerelease` tag：先确认 tag commit 在 main 且其 main CI 成功，再按成功 CI run ID 下载 `image-metadata` artifact，校验 commit 后用 digest 晋升版本镜像，不重新构建；预发布只打完整版本标签，不移动 minor 标签。
 - `.github/workflows/package-cleanup.yml` 仅手动触发且默认 dry-run；只允许删除超过 artifact 保留期、无 tag 且未被任何现有 tag manifest 引用的历史 untagged 版本，实际删除需要 `PACKAGE_CLEANUP_TOKEN` 与确认输入。
 - `backend/.cargo/audit.toml` 的两条 advisory 是有说明的显式豁免，不要无故删除。

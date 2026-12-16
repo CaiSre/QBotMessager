@@ -95,17 +95,17 @@ CI SHALL 执行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-fe
 
 ### Requirement: 后端集成测试矩阵
 
-CI SHALL 在 MySQL 8.4 与 MariaDB 11.8 上分别创建 `qbot_test_{auth,admin,webhook,bootstrap,retention,qqbot}` 六个数据库，并运行六套集成测试。MySQL SHALL 使用 `utf8mb4_0900_ai_ci`，MariaDB SHALL 使用 `utf8mb4_unicode_ci`。
+CI SHALL 在 MySQL 8.4 与 MariaDB 11.8 上分别创建 `qbot_test_{auth,admin,webhook,bootstrap,retention,qqbot,delivery,wechat}` 八个数据库，并运行八套集成测试。MySQL SHALL 使用 `utf8mb4_0900_ai_ci`，MariaDB SHALL 使用 `utf8mb4_unicode_ci`。
 
 #### Scenario: MySQL 矩阵
 
 - **WHEN** 运行 MySQL 8.4 任务
-- **THEN** 六个套件全部针对独立数据库执行
+- **THEN** 八个套件全部针对独立数据库执行
 
 #### Scenario: MariaDB 矩阵
 
 - **WHEN** 运行 MariaDB 11.8 任务
-- **THEN** 六个套件全部针对独立数据库执行，并使用 MariaDB 排序规则
+- **THEN** 八个套件全部针对独立数据库执行，并使用 MariaDB 排序规则
 
 ### Requirement: 前端质量检查
 
@@ -123,7 +123,7 @@ CI SHALL 执行 `bun install --frozen-lockfile`、`bun run typecheck` 与 `bun r
 
 ### Requirement: PR 镜像构建
 
-PR SHALL 只在 Dockerfile、compose、依赖锁文件或前端构建配置变化时运行 `image-pr`，且只构建不推送。
+PR SHALL 在 `changes` 判定 `image=true` 时运行 `image-pr`；该判定覆盖镜像与构建输入、workflow 文件以及未知非文档路径兜底。`image-pr` SHALL 只构建不推送。
 
 #### Scenario: 仅改后端逻辑
 
