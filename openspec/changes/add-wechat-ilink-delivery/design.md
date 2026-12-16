@@ -203,6 +203,8 @@ sent guard key 改为 `{delivery_id}:{leg_id}:{target_id}`，TTL 仍为 900 秒�
 - 网络错误 / 5xx：leg 可重试。
 - 其他非零：默认不可重试，按实际观测补充映射。
 
+`getupdates` 的成功响应可能完全省略业务码；此时应直接按 `msgs` 与 `get_updates_buf` 解析，不视为协议错误。
+
 没有 `context_token` 时绝不发起无 token 发送，也不把“服务端没报错”当作成功。
 
 微信 `context_expired` 时，系统先按 delivery 汇总该逻辑接收人的其他 provider 结果：
