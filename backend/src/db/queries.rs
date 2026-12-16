@@ -4083,7 +4083,7 @@ pub mod delivery_legs {
     /// leg 运维统计。
     #[derive(Debug, Clone, Default)]
     pub struct DeliveryLegCounts {
-        /// leg 总数。
+        /// leg 总数，不包含无需执行的备用 leg。
         pub total: i64,
         /// 成功。
         pub succeeded: i64,
@@ -4091,7 +4091,7 @@ pub mod delivery_legs {
         pub failed: i64,
         /// 跳过/不需要。
         pub skipped: i64,
-        /// fallback leg 数。
+        /// 实际进入执行的 fallback leg 数。
         pub fallback: i64,
     }
 
@@ -4106,11 +4106,13 @@ pub mod delivery_legs {
         E: Executor<'e, Database = MySql>,
     {
         let row = sqlx::query(
-            "SELECT CAST(COUNT(*) AS SIGNED) AS total, \
+            "SELECT COALESCE(CAST(SUM(l.status <> 'not_needed') AS SIGNED), 0) AS total, \
              COALESCE(CAST(SUM(l.status = 'succeeded') AS SIGNED), 0) AS succeeded, \
              COALESCE(CAST(SUM(l.status = 'failed') AS SIGNED), 0) AS failed, \
              COALESCE(CAST(SUM(l.status IN ('skipped', 'not_needed')) AS SIGNED), 0) AS skipped, \
-             COALESCE(CAST(SUM(l.leg_role = 'fallback') AS SIGNED), 0) AS fallback \
+             COALESCE( \
+               CAST(SUM(l.leg_role = 'fallback' AND l.status <> 'not_needed') AS SIGNED), 0 \
+             ) AS fallback \
              FROM delivery_legs l JOIN deliveries d ON d.id = l.delivery_id \
              WHERE d.created_at >= ? AND d.created_at < ? \
              AND (? IS NULL OR l.owner_user_id = ?)",

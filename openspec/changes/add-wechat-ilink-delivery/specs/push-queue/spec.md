@@ -80,12 +80,18 @@
 
 ### Requirement: 投递状态统计口径
 
-业务统计 SHALL 以 delivery 为单位，完全成功率分母为 `delivered + partial + failed + expired`，分子为 `delivered`；`waiting_token` 与 `cancelled` SHALL NOT 进入分母。运维统计 SHALL 单独统计 provider leg/target 成功率、fallback 使用与成功数、skipped 数及 unconfirmed 数。
+业务统计 SHALL 以 delivery 为单位，完全成功率分母为 `delivered + partial + failed + expired`，分子为 `delivered`；`waiting_token` 与 `cancelled` SHALL NOT 进入分母。运维统计 SHALL 单独统计 provider leg/target 成功率、fallback 使用与成功数、skipped 数及 unconfirmed 数。Provider leg 成功率分母 SHALL 排除 `not_needed`，skipped 统计 SHALL 同时包含 `skipped` 与 `not_needed`。
 
 #### Scenario: waiting_token 不计入失败
 
 - **WHEN** 某窗口内存在 `waiting_token` delivery
 - **THEN** 该 delivery 不进入完全成功率分母
+
+#### Scenario: not_needed 不计入 provider leg 成功率分母
+
+- **WHEN** 主 provider leg 已覆盖全部目标，备用 leg 标记为 `not_needed`
+- **THEN** provider leg 成功率分母排除该备用 leg
+- **AND** skipped 统计仍包含该备用 leg
 
 #### Scenario: unconfirmed 单独统计
 
