@@ -522,7 +522,7 @@ export interface Stats {
     error_message: string | null;
     created_at: string | null;
   }[];
-  /** 升级后的业务投递统计；旧后端未返回时前端回退到 today/success_rate。 */
+  /** 升级后的消息投递统计；旧后端未返回时前端回退到 today/success_rate。 */
   business?: {
     total?: number;
     today_total?: number;
