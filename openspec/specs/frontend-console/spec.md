@@ -121,6 +121,29 @@
 - **WHEN** 用户在调试页发送 Webhook
 - **THEN** 浏览器直接 POST `/webhook/{hookType}` 并展示原始响应
 
+### Requirement: 概览页消息投递术语
+
+概览页面向用户的消息投递统计区块 SHALL 使用「消息投递」作为展示名称，并且 SHALL 不再向用户展示「业务投递」。
+
+#### Scenario: 查看概览页
+
+- **WHEN** 用户打开概览页
+- **THEN** 页面描述和消息投递统计区块使用「消息投递」表述
+
+### Requirement: 最近失败展示消息来源
+
+概览页最近失败表格 SHALL 在时间列后展示消息来源列，并 SHALL 显示每条失败记录的推送来源。
+
+#### Scenario: 查看最近失败
+
+- **WHEN** 概览页存在失败记录
+- **THEN** 最近失败表格的列顺序为时间、消息来源、后续既有列
+
+#### Scenario: 消息来源为空
+
+- **WHEN** 失败记录没有推送来源
+- **THEN** 消息来源列显示「未设置」
+
 ### Requirement: 静态导出约束
 
 前端 SHALL 使用 `output: "export"`，不得使用 Next 的 headers、rewrites 或服务端 API。数据请求 SHALL 由浏览器直接访问 `/api/*`，推送调试直接访问 `/webhook/*`。控制台页面 SHALL 全部为客户端组件；安全头与 CSP 由 Rust 服务注入。生产构建 SHALL 移除 `console.*` 但保留 `console.error`。
