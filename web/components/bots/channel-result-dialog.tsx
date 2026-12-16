@@ -93,7 +93,7 @@ export function ChannelResultDialog({
             令牌只显示这一次，关闭后无法再次查看；如需更换请使用通道列表中的「轮换」。
           </FieldDescription>
           <FieldDescription>
-            投递目标由通道配置决定。可前往「消息调试」发送测试消息；请求体中的
+            投递目标由通道配置决定。可前往「推送调试」发送测试消息；请求体中的
             openid、group_openid、wechat_user_id 会返回 400。
           </FieldDescription>
           <div className="flex flex-wrap justify-end gap-2">

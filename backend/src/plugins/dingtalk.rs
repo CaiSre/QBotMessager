@@ -14,7 +14,7 @@ use crate::adapters::{Adapter, AdapterError, DingTalkAdapter, UnifiedMessage};
 static META: PluginMeta = PluginMeta {
     id: Cow::Borrowed("dingtalk"),
     name: Cow::Borrowed("钉钉"),
-    description: Cow::Borrowed("接收钉钉自定义机器人消息并转换为 QQ 推送。"),
+    description: Cow::Borrowed("接收钉钉自定义机器人消息，并按通道配置投递到 QQ 或微信。"),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
     replay_guard: false,

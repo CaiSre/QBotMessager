@@ -39,7 +39,7 @@ static META: PluginMeta = PluginMeta {
     id: Cow::Borrowed("github"),
     name: Cow::Borrowed("GitHub"),
     description: Cow::Borrowed(
-        "接收 GitHub Webhook，校验 HMAC-SHA256 签名并按事件转换为 QQ 推送。",
+        "接收 GitHub Webhook，校验 HMAC-SHA256 签名，并按事件和通道配置投递到 QQ 或微信。",
     ),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: true,

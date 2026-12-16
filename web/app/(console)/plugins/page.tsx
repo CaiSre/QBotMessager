@@ -162,7 +162,7 @@ export default function PluginsPage() {
       <div>
         <PageHeader
           title="插件管理"
-          description="入站接口插件随版本内置，可独立启停；停用只影响新请求，不删除通道与历史日志。"
+          description="管理内置与自定义入站插件；停用插件只影响新请求，不删除通道与历史日志。"
         />
         <EmptyHint>仅超级管理员可访问。</EmptyHint>
       </div>
@@ -191,7 +191,7 @@ export default function PluginsPage() {
     <div>
       <PageHeader
         title="插件管理"
-        description="入站接口插件随版本内置，可独立启停；停用只影响新请求，不删除通道与历史日志。"
+        description="管理内置与自定义入站插件；停用插件只影响新请求，不删除通道与历史日志。"
       />
       <ErrorAlert message={error ?? plugins.error ?? customPlugins.error} />
 

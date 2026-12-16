@@ -12,7 +12,7 @@ use crate::adapters::{Adapter, AdapterError, FeishuAdapter, UnifiedMessage};
 static META: PluginMeta = PluginMeta {
     id: Cow::Borrowed("feishu"),
     name: Cow::Borrowed("飞书"),
-    description: Cow::Borrowed("接收飞书自定义机器人消息并转换为 QQ 推送。"),
+    description: Cow::Borrowed("接收飞书自定义机器人消息，并按通道配置投递到 QQ 或微信。"),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
     replay_guard: false,
