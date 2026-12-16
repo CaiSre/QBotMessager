@@ -14,7 +14,7 @@ use crate::adapters::{Adapter, AdapterError, UnifiedMessage, WeComAdapter};
 static META: PluginMeta = PluginMeta {
     id: Cow::Borrowed("wecom"),
     name: Cow::Borrowed("企业微信"),
-    description: Cow::Borrowed("接收企业微信群机器人消息并转换为 QQ 推送。"),
+    description: Cow::Borrowed("接收企业微信群机器人消息，并按通道配置投递到 QQ 或微信。"),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
     replay_guard: false,

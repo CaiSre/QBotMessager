@@ -477,7 +477,7 @@ export default function DebugPage() {
   return (
     <div>
       <PageHeader
-        title="消息调试"
+        title="推送调试"
         description="按钩子类型填写消息参数，右侧实时生成请求代码，并向通道配置的 QQ / 微信目标试发消息"
       />
       <ErrorAlert message={error ?? channels.error} />

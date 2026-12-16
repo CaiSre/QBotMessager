@@ -28,7 +28,7 @@ import { ROLE_LABELS, type Me } from "@/lib/types";
 const NAV = [
   { href: "/dashboard", label: "概览", icon: LayoutDashboardIcon },
   { href: "/bots", label: "投递中心", icon: BotIcon },
-  { href: "/debug", label: "消息调试", icon: FlaskConicalIcon },
+  { href: "/debug", label: "推送调试", icon: FlaskConicalIcon },
   { href: "/logs", label: "投递记录", icon: ScrollTextIcon },
   { href: "/security", label: "安全设置", icon: ShieldCheckIcon },
   { href: "/account", label: "个人中心", icon: UserRoundIcon },

@@ -8,7 +8,7 @@ bun run typecheck
 bun run build
 ```
 
-静态导出不支持 headers、rewrites、Server Actions 或依赖请求的服务端 API。控制台页面均为客户端组件，浏览器直接请求 `/api/*`；消息调试页直接请求 `/webhook/*`。
+静态导出不支持 headers、rewrites、Server Actions 或依赖请求的服务端 API。控制台页面均为客户端组件，浏览器直接请求 `/api/*`；推送调试页直接请求 `/webhook/*`。
 
 ## 投递中心
 
@@ -34,7 +34,7 @@ bun run build
 - `failed`、`expired` 显示失败原因；`binding_missing`、`binding_changed` 等配置阻断以错误码展示。
 - 仅 `partial`、`failed`、`expired` delivery 提供“重试失败目标”，重试会创建新 delivery。
 
-## 消息调试
+## 推送调试
 
 `/debug` 只负责按通道试发测试消息。投递目标完全来自通道配置，页面不提供请求体 `openid`、`group_openid` 或 `wechat_user_id` 输入；旧请求带这些字段时后端返回 400，页面会显示对应说明。面向外部 Webhook 的文案统一使用“消息”语义，业务测试标识使用 `msg-`，提醒/通知使用 `notice-`。
 
@@ -45,7 +45,7 @@ bun run build
 1. 扫码登录投递账号，确认状态变为正常。
 2. 创建接收人，生成微信绑定码，用目标微信私聊机器人发送绑定码，产生首个 `context_token`。
 3. 创建单通道、主备或并行通道，保存一次性 Webhook Token。
-4. 在“消息调试”页发送测试消息；目标完全来自通道配置，请求体中的 `openid`、`group_openid`、`wechat_user_id` 会返回 400。
+4. 在“推送调试”页发送测试消息；目标完全来自通道配置，请求体中的 `openid`、`group_openid`、`wechat_user_id` 会返回 400。
 5. 在“投递记录”确认 QQ/微信 leg 与 target 状态：`delivered` 为成功，`delivered_unconfirmed` 为黄色未确认，`waiting_token` 等待私聊恢复，`failed` / `expired` 查看错误码并按需重试。
 6. 验证上下文过期、恢复私聊补发和登录失效重新扫码；拆分 `worker` 模式不运行微信 poller。
 

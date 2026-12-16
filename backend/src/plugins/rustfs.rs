@@ -21,7 +21,9 @@ use crate::crypto::hex_lower;
 static META: PluginMeta = PluginMeta {
     id: Cow::Borrowed("rustfs"),
     name: Cow::Borrowed("RustFS"),
-    description: Cow::Borrowed("接收 RustFS 桶事件通知，按事件转换为 Markdown 推送到 QQ。"),
+    description: Cow::Borrowed(
+        "接收 RustFS 桶事件通知，转换为 Markdown 并按通道配置投递到 QQ 或微信。",
+    ),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
     replay_guard: true,
