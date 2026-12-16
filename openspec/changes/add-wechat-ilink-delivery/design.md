@@ -85,7 +85,7 @@
 - 单通道只生成一个 provider 的 leg。
 - 主备先生成 primary leg；只有失败且具备另一侧绑定的接收人进入 fallback leg。
 - 并行同时生成两个 leg；共用目标使用 `both`，分侧目标按 provider 过滤。
-- 每条 leg 只解析与自身投递账号匹配的接收人绑定；缺少对应账号绑定时该 target 记录 `binding_missing`，不得借用其他账号的绑定。
+- 运行时通道快照只加载与 `channel_destinations` 匹配的接收人绑定；每条 leg 只解析与自身投递账号匹配的绑定，缺少对应账号绑定时该 target 记录 `binding_missing`，不得借用其他账号的绑定。
 - 请求体顶层出现 `openid`、`group_openid`、`wechat_user_id` 一律 400。
 - delivery 创建时快照 recipient、binding ID、QQ 群 ID 和 payload；执行时如果 binding 已删除、停用或平台身份已变化，target 标记 `binding_changed`，不按新身份误发。
 

@@ -157,6 +157,18 @@
 - **WHEN** 通道模式为 `single`
 - **THEN** 系统只允许配置一个投递 provider 及其目标
 
+#### Scenario: 单通道忽略其他 provider 绑定
+
+- **WHEN** `single` 微信通道的接收人同时存在无关 QQ 绑定
+- **THEN** 运行时通道快照只加载微信 destination 匹配的绑定
+- **AND** 系统不因无关 QQ 绑定拒绝投递
+
+#### Scenario: 单通道忽略其他方向绑定
+
+- **WHEN** `single` QQ 通道的接收人同时存在无关微信绑定
+- **THEN** 运行时通道快照只加载 QQ destination 匹配的绑定
+- **AND** 系统不因无关微信绑定拒绝投递
+
 #### Scenario: 主备
 
 - **WHEN** 通道模式为 `failover`

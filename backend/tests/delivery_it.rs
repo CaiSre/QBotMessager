@@ -35,6 +35,7 @@ use qbotmessager::services::delivery::ingest::{IngestDelivery, IngestOutcome, in
 use qbotmessager::services::delivery::job::{DeliveryLegJob, RenderedLegContent};
 use qbotmessager::services::delivery::queue_ops;
 use qbotmessager::services::delivery::runner::execute_leg;
+use qbotmessager::services::delivery::snapshot::load_channel;
 use qbotmessager::services::mail::MailError;
 use qbotmessager::services::queue::PushQueue;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
@@ -683,6 +684,80 @@ async fn ingest_creates_single_failover_and_parallel_plans() {
                 .expect("查询 delivery 失败");
         assert_eq!(delivery, ("pending".to_string(), 1));
     }
+}
+
+#[tokio::test]
+async fn load_channel_ignores_bindings_for_other_destinations() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = insert_user(&pool, &suffix, now).await;
+    let qq_account = seed_provider_account(&pool, owner, "qq", &format!("{suffix}-qq"), now).await;
+    let wechat_account =
+        seed_provider_account(&pool, owner, "wechat_ilink", &format!("{suffix}-wx"), now).await;
+    let recipient = insert_recipient(&pool, owner, &format!("接收人-{suffix}"), now).await;
+    let qq_binding = insert_binding(
+        &pool,
+        recipient,
+        qq_account,
+        "qq",
+        &format!("{suffix}-qq"),
+        now,
+    )
+    .await;
+    let wechat_binding = insert_binding(
+        &pool,
+        recipient,
+        wechat_account,
+        "wechat_ilink",
+        &format!("{suffix}-wx"),
+        now,
+    )
+    .await;
+    let wechat_channel = insert_channel(
+        &pool,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "single",
+            primary_provider: None,
+            destinations: &[("wechat_ilink", wechat_account)],
+            recipient_id: recipient,
+            suffix: &format!("{suffix}-single"),
+            now,
+        },
+    )
+    .await;
+    let qq_channel = insert_channel(
+        &pool,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "single",
+            primary_provider: None,
+            destinations: &[("qq", qq_account)],
+            recipient_id: recipient,
+            suffix: &format!("{suffix}-qq-single"),
+            now,
+        },
+    )
+    .await;
+
+    let loaded = load_channel(&pool, wechat_channel)
+        .await
+        .expect("加载通道快照失败");
+    assert_eq!(loaded.snapshot.bindings.len(), 1);
+    assert_eq!(loaded.snapshot.bindings[0].id, wechat_binding);
+    assert_eq!(loaded.snapshot.bindings[0].provider, Provider::WechatIlink);
+
+    let loaded = load_channel(&pool, qq_channel)
+        .await
+        .expect("加载通道快照失败");
+    assert_eq!(loaded.snapshot.bindings.len(), 1);
+    assert_eq!(loaded.snapshot.bindings[0].id, qq_binding);
+    assert_eq!(loaded.snapshot.bindings[0].provider, Provider::Qq);
 }
 
 #[tokio::test]
