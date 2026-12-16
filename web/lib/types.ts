@@ -131,7 +131,7 @@ export interface WechatLoginSession {
   id: number;
   delivery_account_id?: number;
   status: WechatLoginStatus | string;
-  /** 可直接展示的二维码图片 URL 或 data URL；缺省时由 `qrcode` 内容生成。 */
+  /** 上游返回的二维码图片地址或 data URL；前端优先用 `qrcode` 本地生成，避免 CSP 限制。 */
   qrcode_url?: string | null;
   qrcode?: string | null;
   redirect_host?: string | null;
