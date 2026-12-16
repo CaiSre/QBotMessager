@@ -259,12 +259,11 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     }
 }
 
-/// 关停预算耗尽、进程即将退出时的兜底：回拨本进程各分片的 worker 租约。
+/// 进程关停边界的幂等兜底：回拨本进程各分片的 worker 租约。
 ///
-/// 正常情况下租约由 [`run_shard`] 在 worker 优雅停止后释放；一旦在跑任务超过
-/// 关停预算，主进程会在 worker 结束前退出，这里补一次释放，避免新实例被
-/// 90s 租约挡在启动之外。调用前应先中止 worker 任务，防止心跳再次刷新
-/// `last_seen`。
+/// 正常情况下租约由 [`run_shard`] 在 worker 优雅停止后释放；这里在进程确认
+/// worker 已结束或已中止后补一次释放，处理分片内 CAS 与心跳写入竞争。重复
+/// 调用是安全的：若租约已被回拨，本次不会命中行，也不覆盖新实例心跳。
 pub async fn release_worker_leases(state: &AppState) {
     let shards = state.config.worker_shards.max(1);
     let heartbeat_seconds = apalis_mysql::Config::default().heartbeat_interval.as_secs();
@@ -338,10 +337,16 @@ async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
     // 仅优雅停止（run 返回 Ok）后主动过期租约：下次启动可立即回收，不必等满
     // 一个租约窗口。异常退出不释放，避免毒丸任务导致「重启即回收→再崩溃」的
     // 快速循环；崩溃时租约保护仍然生效。
-    if result.is_ok()
-        && let Err(err) = release_worker_registration(&state.pool, &name, heartbeat_seconds).await
-    {
-        tracing::warn!(error = %err, worker = %name, "释放 worker 租约失败");
+    if result.is_ok() {
+        match release_worker_registration(&state.pool, &name, heartbeat_seconds).await {
+            Ok(0) => {
+                tracing::warn!(worker = %name, "释放 worker 租约未命中，等待进程关停兜底");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, worker = %name, "释放 worker 租约失败");
+            }
+        }
     }
 
     result.map_err(|err| AppError::internal(format!("推送 worker（{name}）异常退出：{err}")))

@@ -26,6 +26,7 @@
 - [x] 3.4 实现 target guard 新键、leg 重试只处理未成功 target、数据库查询失败按可重试处理；验证成功 target 不会因重试重复发送。
 - [x] 3.5 调整同步回退为仅 `all` 模式 `single` 通道，failover/parallel 队列不可用返回 503；用 webhook 集成测试覆盖成功、部分失败、重复投递和双通道 503。
 - [x] 3.6 更新 worker 维护：清理 guard、排队超时、终态任务、恢复未派发 leg、挂载 retention；验证 worker 启动、租约回收与优雅停止不回归。
+- [x] 3.7 修复优雅关停租约释放：`all`/`worker` 进程在 worker 结束后执行幂等兜底释放，异常退出保留租约，并用集成测试覆盖重复释放与新实例立即接管。
 
 ## 4. 微信 iLink 客户端与登录
 

@@ -119,6 +119,35 @@
 - **WHEN** 同一微信机器人标识的多个 leg 入队
 - **THEN** 它们被映射到同一个分片
 
+### Requirement: worker 以租约回收崩溃残留
+
+系统 SHALL 在启动时创建 apalis 表并激活拓扑；失败即拒绝启动。worker 租约 SHALL 为 3 个 apalis 心跳间隔（默认 90 秒）。存在有效心跳或较新的 `started_at` 时 SHALL 拒绝启动；回收时 SHALL 把该 worker 的 `Running`/`Queued` 任务退回 `Pending`。优雅停止 SHALL 回拨 `last_seen` 并清空 `started_at`。`all` 与 `worker` 进程在确认 worker 正常结束或关停预算中止后 SHALL 再执行一次幂等兜底释放；worker 异常退出 SHALL NOT 释放租约。
+
+#### Scenario: 同一 worker 名重复启动
+
+- **WHEN** 旧实例租约仍有效
+- **THEN** 新实例启动失败，避免两个进程消费同一分片
+
+#### Scenario: 崩溃后接管
+
+- **WHEN** 旧实例租约过期
+- **THEN** 新实例回收其任务并继续消费
+
+#### Scenario: 优雅停止
+
+- **WHEN** worker 收到停止信号并完成收尾
+- **THEN** 系统释放租约，下个实例无需等待租约过期
+
+#### Scenario: 关停兜底释放
+
+- **WHEN** 分片内租约释放因心跳写入竞争未命中
+- **THEN** 进程确认 worker 结束后执行幂等兜底释放，下个实例可立即接管
+
+#### Scenario: 异常退出保留租约
+
+- **WHEN** worker 因执行异常或 panic 退出
+- **THEN** 系统保留租约保护，新实例等待租约过期后才能接管
+
 ### Requirement: 任务超时与重试
 
 每个 leg 任务尝试 SHALL 最多 180 秒；可重试失败后 SHALL 额外重试 2 次，固定间隔 5 秒。重试 SHALL 只处理未成功的 target，并跳过已有发送守卫的目标。微信长轮询 SHALL 使用独立超时，不占用推送任务 180 秒预算。
