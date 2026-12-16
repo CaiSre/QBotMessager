@@ -119,19 +119,6 @@ pub async fn deidentify_account_history(
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    push_logs += sqlx::query(
-        "UPDATE push_logs p \
-         JOIN delivery_accounts a ON a.legacy_bot_profile_id = p.bot_profile_id \
-         SET p.target = ?, p.error_message = NULL \
-         WHERE a.id = ? AND a.legacy_bot_profile_id IS NOT NULL \
-           AND (p.target <> ? OR p.error_message IS NOT NULL)",
-    )
-    .bind(REDACTED_PUSH_TARGET)
-    .bind(account_id)
-    .bind(REDACTED_PUSH_TARGET)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
 
     let login_sessions = sqlx::query(
         "UPDATE wechat_login_sessions \

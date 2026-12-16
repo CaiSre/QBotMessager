@@ -14,7 +14,7 @@ use serde_json::Value;
 use sqlx::{Executor, FromRow, MySql, QueryBuilder, Row};
 
 use crate::db::models::{
-    AdminAuditLog, AuthIdentity, BotProfile, Channel, ChannelDeliveryConfig, ChannelDestination,
+    AdminAuditLog, AuthIdentity, Channel, ChannelDeliveryConfig, ChannelDestination,
     ChannelRuntimeState, ChannelTarget, CustomPluginRow, Delivery, DeliveryAccount, DeliveryLeg,
     DeliveryLegTarget, DeliveryNotice, InviteCode, OAuthProvider, PluginRow, PushLog,
     PushLogDeliveryLinks, PushLogDeliveryLinksUpdate, QqAccount, Recipient, RecipientBindSession,
@@ -469,373 +469,6 @@ pub mod invites {
     }
 }
 
-/// 用户 openid 扫码绑定会话。
-pub mod qq_bind {
-    use super::*;
-    use crate::db::models::{BIND_STATUS_BOUND, BIND_STATUS_PENDING, QqBindSession};
-
-    /// 新建绑定会话的插入参数。
-    #[derive(Debug, Clone)]
-    pub struct NewBindSession<'a> {
-        /// 一次性绑定码。
-        pub code: &'a str,
-        /// 机器人配置。
-        pub bot_profile_id: i64,
-        /// 发起绑定的用户。
-        pub created_by: i64,
-        /// 创建时间。
-        pub created_at: NaiveDateTime,
-        /// 过期时间。
-        pub expires_at: NaiveDateTime,
-    }
-
-    /// 插入绑定会话，返回自增主键。
-    pub async fn insert<'e, E>(
-        executor: E,
-        session: &NewBindSession<'_>,
-    ) -> Result<i64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "INSERT INTO qq_bind_sessions \
-             (code, bot_profile_id, created_by, status, created_at, expires_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(session.code)
-        .bind(session.bot_profile_id)
-        .bind(session.created_by)
-        .bind(BIND_STATUS_PENDING)
-        .bind(session.created_at)
-        .bind(session.expires_at)
-        .execute(executor)
-        .await?;
-        Ok(result.last_insert_id() as i64)
-    }
-
-    /// 按绑定码查询会话。
-    pub async fn find_by_code<'e, E>(
-        executor: E,
-        code: &str,
-    ) -> Result<Option<QqBindSession>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, QqBindSession>(
-            "SELECT id, code, bot_profile_id, created_by, status, bound_openid, \
-             created_at, expires_at FROM qq_bind_sessions WHERE code = ?",
-        )
-        .bind(code)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 按机器人与绑定码查询会话（管理台轮询，同时校验归属）。
-    pub async fn find_for_bot<'e, E>(
-        executor: E,
-        bot_profile_id: i64,
-        code: &str,
-    ) -> Result<Option<QqBindSession>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, QqBindSession>(
-            "SELECT id, code, bot_profile_id, created_by, status, bound_openid, \
-             created_at, expires_at FROM qq_bind_sessions \
-             WHERE bot_profile_id = ? AND code = ?",
-        )
-        .bind(bot_profile_id)
-        .bind(code)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 标记绑定完成；仅当会话仍为 `pending` 且未过期时生效。
-    pub async fn mark_bound<'e, E>(
-        executor: E,
-        id: i64,
-        openid: &str,
-        now: NaiveDateTime,
-    ) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "UPDATE qq_bind_sessions SET status = ?, bound_openid = ? \
-             WHERE id = ? AND status = ? AND expires_at > ?",
-        )
-        .bind(BIND_STATUS_BOUND)
-        .bind(openid)
-        .bind(id)
-        .bind(BIND_STATUS_PENDING)
-        .bind(now)
-        .execute(executor)
-        .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// 删除指定会话（分享链接生成失败时回滚）。
-    pub async fn delete_by_id<'e, E>(executor: E, id: i64) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query("DELETE FROM qq_bind_sessions WHERE id = ?")
-            .bind(id)
-            .execute(executor)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// 清理指定机器人的过期会话，避免每次扫码都留下长期残留行。
-    pub async fn delete_expired_for_bot<'e, E>(
-        executor: E,
-        bot_profile_id: i64,
-        now: NaiveDateTime,
-    ) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "DELETE FROM qq_bind_sessions WHERE bot_profile_id = ? AND expires_at <= ?",
-        )
-        .bind(bot_profile_id)
-        .bind(now)
-        .execute(executor)
-        .await?;
-        Ok(result.rows_affected())
-    }
-}
-
-/// 机器人配置。
-pub mod bots {
-    use super::*;
-
-    /// 新机器人配置的插入参数。
-    #[derive(Debug, Clone)]
-    pub struct NewBotProfile<'a> {
-        /// 所属用户。
-        pub owner_user_id: i64,
-        /// 名称。
-        pub name: &'a str,
-        /// QQ AppID。
-        pub qq_appid: &'a str,
-        /// QQ AppSecret（密文）。
-        pub qq_app_secret: &'a str,
-        /// QQ 接口主机。
-        pub qq_host: &'a str,
-        /// 默认推送目标（JSON）。
-        pub default_openids: &'a Value,
-        /// 默认群 openid。
-        pub default_group_openid: Option<&'a str>,
-        /// 是否启用。
-        pub enabled: bool,
-        /// 创建时间。
-        pub created_at: NaiveDateTime,
-    }
-
-    /// 按主键查询。
-    pub async fn find_by_id<'e, E>(executor: E, id: i64) -> Result<Option<BotProfile>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, BotProfile>(
-            "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, default_openids, \
-             default_group_openid, enabled, created_at FROM bot_profiles WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 按主键查询并加行锁（`FOR UPDATE`）。
-    ///
-    /// 用于「读出整列后在内存合并再整列写回」的更新：行锁让同一行的并发事务
-    /// 串行化，后进入的事务读到的是前一个事务已提交的列值。
-    pub async fn find_by_id_for_update<'e, E>(
-        executor: E,
-        id: i64,
-    ) -> Result<Option<BotProfile>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, BotProfile>(
-            "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, default_openids, \
-             default_group_openid, enabled, created_at FROM bot_profiles WHERE id = ? FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 按主键查询启用的机器人配置（Webhook 用）。
-    pub async fn find_enabled_by_id<'e, E>(
-        executor: E,
-        id: i64,
-    ) -> Result<Option<BotProfile>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, BotProfile>(
-            "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, default_openids, \
-             default_group_openid, enabled, created_at FROM bot_profiles \
-             WHERE id = ? AND enabled = TRUE",
-        )
-        .bind(id)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 按 AppID 查询机器人配置（QQ 回调按 `X-Bot-Appid` 路由）。
-    ///
-    /// 正常情况下同一个 AppID 只属于一个用户；保留多条并限制数量，是为了兼容
-    /// 历史数据里不同用户绑定同一 AppID 的极端情况，验签时逐条尝试。
-    pub async fn find_by_appid<'e, E>(
-        executor: E,
-        app_id: &str,
-    ) -> Result<Vec<BotProfile>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, BotProfile>(
-            "SELECT id, owner_user_id, name, qq_appid, qq_app_secret, qq_host, default_openids, \
-             default_group_openid, enabled, created_at FROM bot_profiles \
-             WHERE qq_appid = ? ORDER BY id LIMIT 8",
-        )
-        .bind(app_id)
-        .fetch_all(executor)
-        .await
-    }
-
-    /// 机器人列表与所属用户邮箱、用户名；`owner_user_id` 为 `None` 时返回全部。
-    pub async fn list_with_owner<'e, E>(
-        executor: E,
-        owner_user_id: Option<i64>,
-    ) -> Result<Vec<(BotProfile, String, String)>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let rows =
-            match owner_user_id {
-                Some(owner_user_id) => sqlx::query(
-                    "SELECT b.id, b.owner_user_id, b.name, b.qq_appid, b.qq_app_secret, b.qq_host, \
-                     b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email, \
-                     u.name AS owner_name FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id \
-                     WHERE b.owner_user_id = ? ORDER BY b.id LIMIT ?",
-                )
-                .bind(owner_user_id)
-                .bind(NON_PAGINATED_LIST_LIMIT)
-                .fetch_all(executor)
-                .await?,
-                None => sqlx::query(
-                    "SELECT b.id, b.owner_user_id, b.name, b.qq_appid, b.qq_app_secret, b.qq_host, \
-                     b.default_openids, b.default_group_openid, b.enabled, b.created_at, u.email, \
-                     u.name AS owner_name FROM bot_profiles b JOIN users u ON u.id = b.owner_user_id \
-                     ORDER BY b.id LIMIT ?",
-                )
-                .bind(NON_PAGINATED_LIST_LIMIT)
-                .fetch_all(executor)
-                .await?,
-            };
-        warn_if_list_truncated("bot_profiles", &rows);
-        let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            let bot = BotProfile::from_row(&row)?;
-            let email: String = row.try_get("email")?;
-            let name: String = row.try_get("owner_name")?;
-            result.push((bot, email, name));
-        }
-        Ok(result)
-    }
-
-    /// 锁定机器人所属用户行，串行化同一用户的 AppID 唯一性检查与写入。
-    pub async fn lock_owner<'e, E>(executor: E, owner_user_id: i64) -> Result<(), sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query("SELECT id FROM users WHERE id = ? FOR UPDATE")
-            .bind(owner_user_id)
-            .fetch_one(executor)
-            .await?;
-        Ok(())
-    }
-
-    /// 同一用户名下是否已存在该 AppID（忽略指定机器人自身）。
-    pub async fn app_id_taken<'e, E>(
-        executor: E,
-        owner_user_id: i64,
-        qq_appid: &str,
-        exclude_id: Option<i64>,
-    ) -> Result<bool, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM bot_profiles \
-             WHERE owner_user_id = ? AND qq_appid = ? AND (? IS NULL OR id <> ?)",
-        )
-        .bind(owner_user_id)
-        .bind(qq_appid)
-        .bind(exclude_id)
-        .bind(exclude_id)
-        .fetch_one(executor)
-        .await?;
-        Ok(count > 0)
-    }
-
-    /// 插入机器人配置，返回自增主键。
-    pub async fn insert<'e, E>(executor: E, bot: &NewBotProfile<'_>) -> Result<i64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "INSERT INTO bot_profiles (owner_user_id, name, qq_appid, qq_app_secret, qq_host, \
-             default_openids, default_group_openid, enabled, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(bot.owner_user_id)
-        .bind(bot.name)
-        .bind(bot.qq_appid)
-        .bind(bot.qq_app_secret)
-        .bind(bot.qq_host)
-        .bind(bot.default_openids)
-        .bind(bot.default_group_openid)
-        .bind(bot.enabled)
-        .bind(bot.created_at)
-        .execute(executor)
-        .await?;
-        Ok(result.last_insert_id() as i64)
-    }
-
-    /// 更新机器人的默认用户 openid 列表。
-    pub async fn update_default_openids<'e, E>(
-        executor: E,
-        id: i64,
-        default_openids: &Value,
-    ) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query("UPDATE bot_profiles SET default_openids = ? WHERE id = ?")
-            .bind(default_openids)
-            .bind(id)
-            .execute(executor)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// 删除机器人配置。
-    pub async fn delete<'e, E>(executor: E, id: i64) -> Result<u64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query("DELETE FROM bot_profiles WHERE id = ?")
-            .bind(id)
-            .execute(executor)
-            .await?;
-        Ok(result.rows_affected())
-    }
-}
-
 /// 钩子类型通道。
 pub mod channels {
     use super::*;
@@ -845,8 +478,6 @@ pub mod channels {
     pub struct NewChannel<'a> {
         /// 所属用户。
         pub owner_user_id: i64,
-        /// legacy 机器人。
-        pub bot_profile_id: Option<i64>,
         /// 钩子类型。
         pub hook_type: &'a str,
         /// 推送来源（用户自填）。
@@ -873,7 +504,7 @@ pub mod channels {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, Channel>(
-            "SELECT id, owner_user_id, bot_profile_id, hook_type, push_source, \
+            "SELECT id, owner_user_id, hook_type, push_source, \
              webhook_token_hash, enabled, extra, mode, primary_provider, \
              wechat_pending_ttl_seconds, created_at \
              FROM channels WHERE id = ?",
@@ -892,7 +523,7 @@ pub mod channels {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, ChannelRuntimeState>(
-            "SELECT id, bot_profile_id, hook_type, push_source, enabled \
+            "SELECT id, owner_user_id, hook_type, push_source, enabled \
              FROM channels WHERE id = ?",
         )
         .bind(id)
@@ -927,7 +558,7 @@ pub mod channels {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, Channel>(
-            "SELECT id, owner_user_id, bot_profile_id, hook_type, push_source, \
+            "SELECT id, owner_user_id, hook_type, push_source, \
              webhook_token_hash, enabled, extra, mode, primary_provider, \
              wechat_pending_ttl_seconds, created_at \
              FROM channels WHERE webhook_token_hash = ? AND hook_type = ? AND enabled = TRUE",
@@ -947,7 +578,7 @@ pub mod channels {
         E: Executor<'e, Database = MySql>,
     {
         let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT c.id, c.owner_user_id, c.bot_profile_id, c.hook_type, c.push_source, \
+            "SELECT c.id, c.owner_user_id, c.hook_type, c.push_source, \
              c.webhook_token_hash, c.enabled, c.extra, c.mode, c.primary_provider, \
              c.wechat_pending_ttl_seconds, c.created_at, u.email AS owner_email, \
              u.name AS owner_name FROM channels c JOIN users u ON u.id = c.owner_user_id",
@@ -971,107 +602,18 @@ pub mod channels {
         Ok(result)
     }
 
-    /// 通道列表与所属机器人；`owner_user_id` 为 `None` 时返回全部。
-    pub async fn list_with_bot<'e, E>(
-        executor: E,
-        owner_user_id: Option<i64>,
-    ) -> Result<Vec<(Channel, BotProfile)>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let rows = match owner_user_id {
-            Some(owner_user_id) => {
-                sqlx::query(
-                    "SELECT c.id AS c_id, c.owner_user_id AS c_owner_user_id, \
-                     c.bot_profile_id AS c_bot_profile_id, \
-                     c.hook_type AS c_hook_type, c.push_source AS c_push_source, \
-                     c.webhook_token_hash AS c_webhook_token_hash, \
-                     c.enabled AS c_enabled, c.extra AS c_extra, c.mode AS c_mode, \
-                     c.primary_provider AS c_primary_provider, \
-                     c.wechat_pending_ttl_seconds AS c_wechat_pending_ttl_seconds, \
-                     c.created_at AS c_created_at, \
-                     b.id AS b_id, b.owner_user_id AS b_owner_user_id, b.name AS b_name, \
-                     b.qq_appid AS b_qq_appid, b.qq_app_secret AS b_qq_app_secret, \
-                     b.qq_host AS b_qq_host, b.default_openids AS b_default_openids, \
-                     b.default_group_openid AS b_default_group_openid, b.enabled AS b_enabled, \
-                     b.created_at AS b_created_at FROM channels c \
-                     JOIN bot_profiles b ON b.id = c.bot_profile_id \
-                     WHERE b.owner_user_id = ? ORDER BY c.id LIMIT ?",
-                )
-                .bind(owner_user_id)
-                .bind(NON_PAGINATED_LIST_LIMIT)
-                .fetch_all(executor)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    "SELECT c.id AS c_id, c.owner_user_id AS c_owner_user_id, \
-                     c.bot_profile_id AS c_bot_profile_id, \
-                     c.hook_type AS c_hook_type, c.push_source AS c_push_source, \
-                     c.webhook_token_hash AS c_webhook_token_hash, \
-                     c.enabled AS c_enabled, c.extra AS c_extra, c.mode AS c_mode, \
-                     c.primary_provider AS c_primary_provider, \
-                     c.wechat_pending_ttl_seconds AS c_wechat_pending_ttl_seconds, \
-                     c.created_at AS c_created_at, \
-                     b.id AS b_id, b.owner_user_id AS b_owner_user_id, b.name AS b_name, \
-                     b.qq_appid AS b_qq_appid, b.qq_app_secret AS b_qq_app_secret, \
-                     b.qq_host AS b_qq_host, b.default_openids AS b_default_openids, \
-                     b.default_group_openid AS b_default_group_openid, b.enabled AS b_enabled, \
-                     b.created_at AS b_created_at FROM channels c \
-                     JOIN bot_profiles b ON b.id = c.bot_profile_id ORDER BY c.id LIMIT ?",
-                )
-                .bind(NON_PAGINATED_LIST_LIMIT)
-                .fetch_all(executor)
-                .await?
-            }
-        };
-        let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            let channel = Channel {
-                id: row.try_get("c_id")?,
-                owner_user_id: row.try_get("c_owner_user_id")?,
-                bot_profile_id: row.try_get("c_bot_profile_id")?,
-                hook_type: row.try_get("c_hook_type")?,
-                push_source: row.try_get("c_push_source")?,
-                webhook_token_hash: row.try_get("c_webhook_token_hash")?,
-                enabled: row.try_get("c_enabled")?,
-                extra: row.try_get("c_extra")?,
-                mode: row.try_get("c_mode")?,
-                primary_provider: row.try_get("c_primary_provider")?,
-                wechat_pending_ttl_seconds: row.try_get("c_wechat_pending_ttl_seconds")?,
-                created_at: row.try_get("c_created_at")?,
-            };
-            let bot = BotProfile {
-                id: row.try_get("b_id")?,
-                owner_user_id: row.try_get("b_owner_user_id")?,
-                name: row.try_get("b_name")?,
-                qq_appid: row.try_get("b_qq_appid")?,
-                qq_app_secret: row.try_get("b_qq_app_secret")?,
-                qq_host: row.try_get("b_qq_host")?,
-                default_openids: row.try_get("b_default_openids")?,
-                default_group_openid: row.try_get("b_default_group_openid")?,
-                enabled: row.try_get("b_enabled")?,
-                created_at: row.try_get("b_created_at")?,
-            };
-            result.push((channel, bot));
-        }
-        warn_if_list_truncated("channels", &result);
-        Ok(result)
-    }
-
     /// 插入通道，返回自增主键。
     pub async fn insert<'e, E>(executor: E, channel: &NewChannel<'_>) -> Result<i64, sqlx::Error>
     where
         E: Executor<'e, Database = MySql>,
     {
         let result = sqlx::query(
-            "INSERT INTO channels (owner_user_id, bot_profile_id, hook_type, push_source, \
+            "INSERT INTO channels (owner_user_id, hook_type, push_source, \
              webhook_token_hash, enabled, extra, mode, primary_provider, \
              wechat_pending_ttl_seconds, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(channel.owner_user_id)
-        .bind(channel.bot_profile_id)
         .bind(channel.hook_type)
         .bind(channel.push_source)
         .bind(channel.webhook_token_hash)
@@ -1168,27 +710,10 @@ pub mod delivery_accounts {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, DeliveryAccount>(
-            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
-             created_at, updated_at FROM delivery_accounts WHERE id = ?",
+            "SELECT id, owner_user_id, name, provider, enabled, created_at, updated_at \
+             FROM delivery_accounts WHERE id = ?",
         )
         .bind(id)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 按 legacy 机器人映射查询（回填与迁移核对使用）。
-    pub async fn find_by_legacy_bot_profile_id<'e, E>(
-        executor: E,
-        bot_profile_id: i64,
-    ) -> Result<Option<DeliveryAccount>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, DeliveryAccount>(
-            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
-             created_at, updated_at FROM delivery_accounts WHERE legacy_bot_profile_id = ?",
-        )
-        .bind(bot_profile_id)
         .fetch_optional(executor)
         .await
     }
@@ -1202,8 +727,8 @@ pub mod delivery_accounts {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, DeliveryAccount>(
-            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
-             created_at, updated_at FROM delivery_accounts WHERE id = ? FOR UPDATE",
+            "SELECT id, owner_user_id, name, provider, enabled, created_at, updated_at \
+             FROM delivery_accounts WHERE id = ? FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(executor)
@@ -1269,9 +794,8 @@ pub mod delivery_accounts {
         E: Executor<'e, Database = MySql>,
     {
         let rows = sqlx::query_as::<_, DeliveryAccount>(
-            "SELECT id, owner_user_id, name, provider, enabled, legacy_bot_profile_id, \
-             created_at, updated_at FROM delivery_accounts WHERE owner_user_id = ? \
-             ORDER BY id LIMIT ?",
+            "SELECT id, owner_user_id, name, provider, enabled, created_at, updated_at \
+             FROM delivery_accounts WHERE owner_user_id = ? ORDER BY id LIMIT ?",
         )
         .bind(owner_user_id)
         .bind(NON_PAGINATED_LIST_LIMIT)
@@ -1291,8 +815,8 @@ pub mod delivery_accounts {
     {
         let mut qb = QueryBuilder::<MySql>::new(
             "SELECT a.id, a.owner_user_id, a.name, a.provider, a.enabled, \
-             a.legacy_bot_profile_id, a.created_at, a.updated_at, u.email AS owner_email, \
-             u.name AS owner_name FROM delivery_accounts a \
+             a.created_at, a.updated_at, u.email AS owner_email, u.name AS owner_name \
+             FROM delivery_accounts a \
              JOIN users u ON u.id = a.owner_user_id",
         );
         if let Some(owner_user_id) = owner_user_id {
@@ -1459,8 +983,7 @@ pub mod qq_accounts {
             "SELECT q.delivery_account_id, q.qq_appid, q.qq_app_secret, q.qq_host, \
              q.created_at AS q_created_at, q.updated_at AS q_updated_at, \
              a.id AS a_id, a.owner_user_id, a.name, a.provider, a.enabled, \
-             a.legacy_bot_profile_id, a.created_at AS a_created_at, \
-             a.updated_at AS a_updated_at FROM qq_accounts q \
+             a.created_at AS a_created_at, a.updated_at AS a_updated_at FROM qq_accounts q \
              JOIN delivery_accounts a ON a.id = q.delivery_account_id \
              WHERE q.qq_appid = ? AND a.enabled = TRUE ORDER BY a.id LIMIT 8",
         )
@@ -1483,7 +1006,6 @@ pub mod qq_accounts {
                 name: row.try_get("name")?,
                 provider: row.try_get("provider")?,
                 enabled: row.try_get("enabled")?,
-                legacy_bot_profile_id: row.try_get("legacy_bot_profile_id")?,
                 created_at: row.try_get("a_created_at")?,
                 updated_at: row.try_get("a_updated_at")?,
             };
@@ -1882,30 +1404,9 @@ pub mod recipients {
     {
         sqlx::query_as::<_, Recipient>(
             "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
-             legacy_identity_hash, created_at, \
-             updated_at FROM recipients WHERE id = ?",
+             created_at, updated_at FROM recipients WHERE id = ?",
         )
         .bind(id)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 按 legacy openid 哈希查询同一所有者下的逻辑接收人。
-    pub async fn find_by_legacy_identity<'e, E>(
-        executor: E,
-        owner_user_id: i64,
-        legacy_identity_hash: &str,
-    ) -> Result<Option<Recipient>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, Recipient>(
-            "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
-             legacy_identity_hash, created_at, \
-             updated_at FROM recipients WHERE owner_user_id = ? AND legacy_identity_hash = ?",
-        )
-        .bind(owner_user_id)
-        .bind(legacy_identity_hash)
         .fetch_optional(executor)
         .await
     }
@@ -1920,8 +1421,7 @@ pub mod recipients {
     {
         let rows = sqlx::query_as::<_, Recipient>(
             "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
-             legacy_identity_hash, created_at, \
-             updated_at FROM recipients WHERE owner_user_id = ? ORDER BY id LIMIT ?",
+             created_at, updated_at FROM recipients WHERE owner_user_id = ? ORDER BY id LIMIT ?",
         )
         .bind(owner_user_id)
         .bind(NON_PAGINATED_LIST_LIMIT)
@@ -1993,8 +1493,8 @@ pub mod recipients {
     {
         let mut qb = QueryBuilder::<MySql>::new(
             "SELECT r.id, r.owner_user_id, r.name, r.enabled, \
-             r.keepalive_interval_seconds, r.legacy_identity_hash, \
-             r.created_at, r.updated_at, u.email AS owner_email, u.name AS owner_name \
+             r.keepalive_interval_seconds, r.created_at, r.updated_at, \
+             u.email AS owner_email, u.name AS owner_name \
              FROM recipients r JOIN users u ON u.id = r.owner_user_id",
         );
         if let Some(owner_user_id) = owner_user_id {
@@ -2832,9 +2332,8 @@ pub mod plugins {
         E: Executor<'e, Database = MySql>,
     {
         let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT c.hook_type, COUNT(*) FROM channels c \
-             JOIN bot_profiles b ON b.id = c.bot_profile_id \
-             WHERE b.owner_user_id = ? GROUP BY c.hook_type",
+            "SELECT hook_type, COUNT(*) FROM channels \
+             WHERE owner_user_id = ? GROUP BY hook_type",
         )
         .bind(owner_user_id)
         .fetch_all(executor)
@@ -3429,8 +2928,8 @@ pub mod audit {
         Ok(result)
     }
 
-    /// 批量取机器人名称。
-    pub async fn bot_names<'e, E>(
+    /// 批量取通道的接入平台。
+    pub async fn channel_refs<'e, E>(
         executor: E,
         ids: &[i64],
     ) -> Result<HashMap<i64, String>, sqlx::Error>
@@ -3440,35 +2939,7 @@ pub mod audit {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut qb =
-            QueryBuilder::<MySql>::new("SELECT id, name AS label FROM bot_profiles WHERE id IN (");
-        let mut separated = qb.separated(", ");
-        for id in ids {
-            separated.push_bind(id);
-        }
-        qb.push(")");
-        let rows = qb.build().fetch_all(executor).await?;
-        let mut result = HashMap::with_capacity(rows.len());
-        for row in rows {
-            result.insert(row.try_get("id")?, row.try_get("label")?);
-        }
-        Ok(result)
-    }
-
-    /// 批量取通道的接入平台与所属机器人 ID。
-    pub async fn channel_refs<'e, E>(
-        executor: E,
-        ids: &[i64],
-    ) -> Result<HashMap<i64, (String, Option<i64>)>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT id, hook_type, bot_profile_id FROM channels WHERE id IN (",
-        );
+        let mut qb = QueryBuilder::<MySql>::new("SELECT id, hook_type FROM channels WHERE id IN (");
         let mut separated = qb.separated(", ");
         for id in ids {
             separated.push_bind(id);
@@ -3479,8 +2950,7 @@ pub mod audit {
         for row in rows {
             let id: i64 = row.try_get("id")?;
             let hook_type: String = row.try_get("hook_type")?;
-            let bot_profile_id: Option<i64> = row.try_get("bot_profile_id")?;
-            result.insert(id, (hook_type, bot_profile_id));
+            result.insert(id, hook_type);
         }
         Ok(result)
     }
@@ -6097,8 +5567,6 @@ pub mod push_logs {
         pub owner_user_id: i64,
         /// 通道。
         pub channel_id: Option<i64>,
-        /// 机器人。
-        pub bot_profile_id: Option<i64>,
         /// 钩子类型。
         pub hook_type: &'a str,
         /// 推送来源（用户自填）。
@@ -6146,14 +5614,13 @@ pub mod push_logs {
         E: Executor<'e, Database = MySql>,
     {
         let result = sqlx::query(
-            "INSERT INTO push_logs (owner_user_id, channel_id, bot_profile_id, hook_type, \
+            "INSERT INTO push_logs (owner_user_id, channel_id, hook_type, \
              push_source, source_msgtype, target, qq_msg_type, content_preview, content_len, \
              status, error_code, error_message, duration_ms, request_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(log.owner_user_id)
         .bind(log.channel_id)
-        .bind(log.bot_profile_id)
         .bind(log.hook_type)
         .bind(log.push_source)
         .bind(log.source_msgtype)
@@ -6184,16 +5651,15 @@ pub mod push_logs {
         E: Executor<'e, Database = MySql>,
     {
         let result = sqlx::query(
-            "INSERT INTO push_logs (owner_user_id, channel_id, bot_profile_id, \
+            "INSERT INTO push_logs (owner_user_id, channel_id, \
              delivery_id, delivery_leg_id, delivery_leg_target_id, delivery_account_id, \
              hook_type, push_source, source_msgtype, target, qq_msg_type, content_preview, \
              content_len, status, error_code, error_message, duration_ms, request_id, \
              created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(log.owner_user_id)
         .bind(log.channel_id)
-        .bind(log.bot_profile_id)
         .bind(links.delivery_id)
         .bind(links.delivery_leg_id)
         .bind(links.delivery_leg_target_id)
@@ -6272,7 +5738,7 @@ pub mod push_logs {
         E: Executor<'e, Database = MySql>,
     {
         let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT p.id, p.owner_user_id, p.channel_id, p.bot_profile_id, p.delivery_id, \
+            "SELECT p.id, p.owner_user_id, p.channel_id, p.delivery_id, \
              p.delivery_leg_id, p.delivery_leg_target_id, p.delivery_account_id, p.hook_type, \
              p.push_source, \
              p.source_msgtype, p.target, p.qq_msg_type, p.content_preview, p.content_len, \
@@ -6300,7 +5766,7 @@ pub mod push_logs {
         E: Executor<'e, Database = MySql>,
     {
         sqlx::query_as::<_, PushLog>(
-            "SELECT id, owner_user_id, channel_id, bot_profile_id, delivery_id, delivery_leg_id, \
+            "SELECT id, owner_user_id, channel_id, delivery_id, delivery_leg_id, \
              delivery_leg_target_id, delivery_account_id, hook_type, push_source, \
              source_msgtype, target, qq_msg_type, content_preview, content_len, status, \
              error_code, error_message, duration_ms, request_id, created_at \
@@ -6373,7 +5839,7 @@ pub mod push_logs {
         E: Executor<'e, Database = MySql>,
     {
         let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT p.id, p.owner_user_id, p.channel_id, p.bot_profile_id, p.delivery_id, \
+            "SELECT p.id, p.owner_user_id, p.channel_id, p.delivery_id, \
              p.delivery_leg_id, p.delivery_leg_target_id, p.delivery_account_id, p.hook_type, \
              p.push_source, \
              p.source_msgtype, p.target, p.qq_msg_type, p.content_preview, p.content_len, \
