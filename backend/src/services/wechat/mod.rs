@@ -56,8 +56,8 @@ pub use login::{
     LoginReconcile, reconcile_login,
 };
 pub use notice_store::{
-    KeepaliveClaim, KeepaliveReport, NEAR_EXPIRY_STATUS_ATTACHED, NOTICE_STATUS_PENDING,
-    NoticeError, RecoveryNoticeOutcome, WechatNoticeService,
+    KeepaliveClaim, KeepaliveReport, NoticeError, NoticeSendOutcome, PreExpiryClaim,
+    RecoveryNoticeOutcome, WechatNoticeService,
 };
 pub use pending_store::{
     ClaimedPending, PendingReplayOutcome, PendingReplayReport, PendingReplayRequest,
@@ -68,15 +68,11 @@ pub use poller::{
     PollerHealthUpdate, PollerStatus,
 };
 pub use production::{POLLER_SYNC_SECONDS, spawn_poller_supervisor, sync_active_accounts};
-pub use quota::{
-    WechatQuotaContext, WechatQuotaPolicy, append_reminder_if_due, prepare, prepare_with_policy,
-    record_success,
-};
+pub use quota::WechatQuotaPolicy;
 pub use runtime::{CancellationToken, PollerAccount, RuntimeReport, WechatRuntime};
 pub use token::{
     ContextToken, NoticeLedger, NoticeType, PendingBook, PendingCancelReason, PendingMessage,
-    PendingStageOutcome, PendingStatus, RecoveryAction, ReminderChannel, StoredContextToken,
-    TokenError, TokenPolicy, delayed_body, near_expiry_reminder, near_expiry_text,
-    recovery_confirmation,
+    PendingStageOutcome, PendingStatus, RecoveryAction, StoredContextToken, TokenError,
+    TokenPolicy, delayed_body, pre_expiry_reminder, pre_expiry_text, recovery_confirmation,
 };
 pub use token_store::{TOKEN_CLEAR_BATCH_SIZE, WechatTokenStore};

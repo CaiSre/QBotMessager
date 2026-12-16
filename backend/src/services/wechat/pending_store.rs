@@ -13,7 +13,10 @@ use thiserror::Error;
 
 use crate::crypto::{decrypt_secret, try_encrypt_secret};
 use crate::db::queries;
-use crate::services::wechat::token::{PendingCancelReason, TokenError, delayed_body};
+use crate::services::wechat::notice_store::{NoticeError, WechatNoticeService};
+use crate::services::wechat::token::{
+    PendingCancelReason, TokenError, append_reminder, delayed_body,
+};
 
 /// 原子领取后的租约；超时未完成由下一次恢复任务回收。
 pub const REPLAY_LEASE_SECONDS: i64 = 5 * 60;
@@ -53,6 +56,8 @@ pub struct ClaimedPending {
     pub id: i64,
     /// 逻辑 delivery。
     pub delivery_id: i64,
+    /// 所属通道。
+    pub channel_id: Option<i64>,
     /// 所属 leg。
     pub delivery_leg_id: i64,
     /// 原 target。
@@ -75,6 +80,7 @@ impl fmt::Debug for ClaimedPending {
             .debug_struct("ClaimedPending")
             .field("id", &self.id)
             .field("delivery_id", &self.delivery_id)
+            .field("channel_id", &self.channel_id)
             .field("delivery_leg_id", &self.delivery_leg_id)
             .field("delivery_leg_target_id", &self.delivery_leg_target_id)
             .field("original_created_at", &self.original_created_at)
@@ -116,6 +122,10 @@ pub enum PendingReplayOutcome {
     /// provider 返回成功但没有消息 ID。
     DeliveredUnconfirmed,
     /// 临时失败；记录释放回 `pending`，等待下次恢复。
+    Retryable,
+    /// provider 返回 `ret=-2`；记录释放回 `pending`，等待下一次入站 token。
+    ContextExpired,
+    /// 不可重试失败；记录释放回 `pending`，停止本轮补发。
     Failed,
 }
 
@@ -126,8 +136,10 @@ pub struct PendingReplayReport {
     pub delivered: usize,
     /// 未确认送达数量。
     pub unconfirmed: usize,
-    /// 临时失败数量；失败后停止本轮补发。
+    /// 可重试或不可重试失败数量；失败后停止本轮补发。
     pub failed: usize,
+    /// 当前 token 再次过期的数量；失败后停止本轮补发。
+    pub context_expired: usize,
 }
 
 /// 微信待补发存储服务。
@@ -231,8 +243,19 @@ impl WechatPendingStore {
     }
 
     /// 把所有到期待补发标记为过期。
-    pub async fn expire_due(&self, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-        queries::wechat_pending::expire_due(&self.pool, now.naive_utc()).await
+    pub async fn expire_due(&self, now: DateTime<Utc>) -> Result<Vec<i64>, sqlx::Error> {
+        let now = now.naive_utc();
+        let mut transaction = self.pool.begin().await?;
+        let delivery_ids =
+            queries::wechat_pending::delivery_ids_needing_expire(&mut *transaction, now).await?;
+        if delivery_ids.is_empty() {
+            transaction.commit().await?;
+            return Ok(delivery_ids);
+        }
+        queries::wechat_pending::expire_due_targets(&mut *transaction, now).await?;
+        queries::wechat_pending::expire_due(&mut *transaction, now).await?;
+        transaction.commit().await?;
+        Ok(delivery_ids)
     }
 
     /// 显式取消一条待补发。
@@ -304,6 +327,7 @@ impl WechatPendingStore {
         Ok(Some(ClaimedPending {
             id: pending.id,
             delivery_id: pending.delivery_id,
+            channel_id: pending.channel_id,
             delivery_leg_id: pending.delivery_leg_id,
             delivery_leg_target_id: pending.delivery_leg_target_id,
             original_created_at: pending.original_created_at.and_utc(),
@@ -347,21 +371,65 @@ impl WechatPendingStore {
         Fut: Future<Output = PendingReplayOutcome>,
     {
         let mut report = PendingReplayReport::default();
+        let mut affected_deliveries = std::collections::HashSet::new();
+        let notices = WechatNoticeService::new(self.pool.clone());
         while let Some(pending) = self
             .claim_next_for_binding(recipient_binding_id, now)
             .await?
         {
-            let body = delayed_body(pending.original_created_at, timezone, pending.body());
-            let quota = crate::services::wechat::prepare_with_policy(
-                &self.pool,
-                recipient_binding_id,
-                quota_policy,
-            )
-            .await?;
-            let body = quota
+            let Some(binding) =
+                queries::recipient_bindings::find_by_id(&self.pool, recipient_binding_id).await?
+            else {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            };
+            let Some(token_hash) = binding
+                .context_token_hash
+                .clone()
+                .filter(|hash| !hash.trim().is_empty())
+            else {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            };
+            if binding.provider != "wechat_ilink"
+                || binding.context_token.is_none()
+                || binding.context_token_stale_at.is_some()
+            {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            }
+            let pre_expiry = match notices
+                .claim_pre_expiry(
+                    binding.id,
+                    quota_policy,
+                    Some(pending.delivery_id),
+                    pending.channel_id,
+                    true,
+                    now,
+                )
+                .await
+            {
+                Ok(claim) => claim,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        binding_id = binding.id,
+                        "领取微信补发提醒资格失败，按无提醒补发"
+                    );
+                    None
+                }
+            };
+            let delayed = delayed_body(pending.original_created_at, timezone, pending.body());
+            let body = pre_expiry
                 .as_ref()
-                .map(|context| crate::services::wechat::append_reminder_if_due(&body, context))
-                .unwrap_or(body);
+                .map(|claim| append_reminder(&delayed, claim.body))
+                .unwrap_or(delayed);
             let outcome = send(PendingReplayRequest {
                 pending_id: pending.id,
                 delivery_id: pending.delivery_id,
@@ -377,9 +445,30 @@ impl WechatPendingStore {
                         now.naive_utc(),
                     )
                     .await?;
-                    if let Some(quota) = quota.as_ref() {
-                        crate::services::wechat::record_success(&self.pool, quota, now).await?;
+                    queries::delivery_leg_targets::update_result(
+                        &self.pool,
+                        pending.delivery_leg_target_id,
+                        "delivered",
+                        None,
+                        None,
+                        0.0,
+                        None,
+                        Some(now.naive_utc()),
+                        Some(now.naive_utc()),
+                        now.naive_utc(),
+                    )
+                    .await?;
+                    if let Some(claim) = pre_expiry.as_ref() {
+                        notices
+                            .complete_pre_expiry(claim, now)
+                            .await
+                            .map_err(notice_error)?;
                     }
+                    notices
+                        .record_success(binding.id, &token_hash, now)
+                        .await
+                        .map_err(notice_error)?;
+                    affected_deliveries.insert(pending.delivery_id);
                     report.delivered += 1;
                 }
                 PendingReplayOutcome::DeliveredUnconfirmed => {
@@ -389,10 +478,67 @@ impl WechatPendingStore {
                         now.naive_utc(),
                     )
                     .await?;
-                    if let Some(quota) = quota.as_ref() {
-                        crate::services::wechat::record_success(&self.pool, quota, now).await?;
+                    queries::delivery_leg_targets::update_result(
+                        &self.pool,
+                        pending.delivery_leg_target_id,
+                        "delivered_unconfirmed",
+                        None,
+                        None,
+                        0.0,
+                        None,
+                        Some(now.naive_utc()),
+                        Some(now.naive_utc()),
+                        now.naive_utc(),
+                    )
+                    .await?;
+                    if let Some(claim) = pre_expiry.as_ref() {
+                        notices
+                            .complete_pre_expiry(claim, now)
+                            .await
+                            .map_err(notice_error)?;
                     }
+                    notices
+                        .record_success(binding.id, &token_hash, now)
+                        .await
+                        .map_err(notice_error)?;
+                    affected_deliveries.insert(pending.delivery_id);
                     report.unconfirmed += 1;
+                }
+                PendingReplayOutcome::Retryable => {
+                    queries::wechat_pending::release_replaying(
+                        &self.pool,
+                        pending.id,
+                        now.naive_utc(),
+                    )
+                    .await?;
+                    if let Some(claim) = pre_expiry.as_ref() {
+                        notices
+                            .release_pre_expiry(claim, "补发可重试失败", now)
+                            .await
+                            .map_err(notice_error)?;
+                    }
+                    report.failed += 1;
+                    break;
+                }
+                PendingReplayOutcome::ContextExpired => {
+                    queries::wechat_pending::release_replaying(
+                        &self.pool,
+                        pending.id,
+                        now.naive_utc(),
+                    )
+                    .await?;
+                    if let Some(claim) = pre_expiry.as_ref() {
+                        notices
+                            .fail_pre_expiry(claim, "补发遇到上下文过期", now)
+                            .await
+                            .map_err(notice_error)?;
+                    }
+                    notices
+                        .mark_recovery_pending(binding.id, &token_hash, now)
+                        .await
+                        .map_err(notice_error)?;
+                    report.context_expired += 1;
+                    break;
                 }
                 PendingReplayOutcome::Failed => {
                     queries::wechat_pending::release_replaying(
@@ -401,11 +547,28 @@ impl WechatPendingStore {
                         now.naive_utc(),
                     )
                     .await?;
+                    if let Some(claim) = pre_expiry.as_ref() {
+                        notices
+                            .fail_pre_expiry(claim, "补发发送失败", now)
+                            .await
+                            .map_err(notice_error)?;
+                    }
                     report.failed += 1;
                     break;
                 }
             }
         }
+        for delivery_id in affected_deliveries {
+            crate::services::delivery::runner::aggregate_delivery(&self.pool, delivery_id).await?;
+        }
         Ok(report)
+    }
+}
+
+fn notice_error(error: NoticeError) -> PendingStoreError {
+    match error {
+        NoticeError::Database(error) => PendingStoreError::Database(error),
+        NoticeError::Token(error) => PendingStoreError::Token(error),
+        NoticeError::Unavailable => PendingStoreError::Unavailable,
     }
 }

@@ -60,7 +60,7 @@ pub enum ChannelMode {
     Single,
     /// 主备切换。
     Failover,
-    /// 双 provider 并行。
+    /// 已移除的历史并行模式；仅用于读取历史数据并返回迁移错误。
     Parallel,
 }
 
@@ -560,9 +560,9 @@ pub enum PlanError {
     /// 主备模式没有任何双边绑定接收人。
     #[error("主备模式没有双边绑定的接收人")]
     FailoverNeedsDualBinding,
-    /// 并行分侧目标缺少一侧。
-    #[error("并行分侧配置必须 QQ 与微信各至少有一个目标")]
-    ParallelSideMissing,
+    /// 并行模式已移除，旧通道必须先显式迁移。
+    #[error("parallel 模式已移除，请将通道显式迁移为 single 或 failover")]
+    ParallelModeRemoved,
     /// 运行时没有任何可用目标。
     #[error("{mode} 模式没有运行时可用目标")]
     NoUsableTargets { mode: ChannelMode },
@@ -615,25 +615,7 @@ pub fn plan_delivery(snapshot: &ChannelSnapshot) -> Result<DeliveryPlan, PlanErr
                 targets,
             });
         }
-        ChannelMode::Parallel => {
-            for provider in [Provider::Qq, Provider::WechatIlink] {
-                let account = accounts[&provider];
-                let targets: Vec<PlannedTarget> = snapshot
-                    .targets
-                    .iter()
-                    .filter(|target| target.provider.applies_to(provider))
-                    .map(|target| planned_target(target, account, &bindings))
-                    .collect();
-                if !targets.is_empty() {
-                    legs.push(LegPlan {
-                        provider,
-                        delivery_account_id: account.id,
-                        role: LegRole::Primary,
-                        targets,
-                    });
-                }
-            }
-        }
+        ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
         ChannelMode::Failover => {
             let provider = snapshot
                 .primary_provider
@@ -1096,14 +1078,7 @@ fn validate_accounts_and_mode(
                 return Err(PlanError::PrimaryProviderMissingAccount(primary));
             }
         }
-        ChannelMode::Parallel => {
-            require_both_accounts(snapshot.mode, &accounts, actual)?;
-            if snapshot.primary_provider.is_some() {
-                return Err(PlanError::UnexpectedPrimaryProvider {
-                    mode: snapshot.mode,
-                });
-            }
-        }
+        ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
     }
     Ok(accounts)
 }
@@ -1243,8 +1218,10 @@ fn validate_targets_strict(
                 {
                     return Err(PlanError::InvalidQqGroupTarget);
                 }
-                if snapshot.mode == ChannelMode::Failover {
-                    return Err(PlanError::QqGroupInFailover);
+                match snapshot.mode {
+                    ChannelMode::Single => {}
+                    ChannelMode::Failover => return Err(PlanError::QqGroupInFailover),
+                    ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
                 }
                 if !accounts.contains_key(&Provider::Qq) {
                     return Err(PlanError::TargetProviderNotConfigured {
@@ -1308,41 +1285,7 @@ fn validate_targets_strict(
                         qq_side += 1;
                         wechat_side += 1;
                     }
-                    ChannelMode::Parallel => match target.provider {
-                        TargetProvider::Both => {
-                            for provider in [Provider::Qq, Provider::WechatIlink] {
-                                require_binding(
-                                    &bindings,
-                                    target.id,
-                                    recipient_id,
-                                    accounts[&provider].id,
-                                    provider,
-                                )?;
-                            }
-                            qq_side += 1;
-                            wechat_side += 1;
-                        }
-                        TargetProvider::Qq => {
-                            require_binding(
-                                &bindings,
-                                target.id,
-                                recipient_id,
-                                accounts[&Provider::Qq].id,
-                                Provider::Qq,
-                            )?;
-                            qq_side += 1;
-                        }
-                        TargetProvider::Wechat => {
-                            require_binding(
-                                &bindings,
-                                target.id,
-                                recipient_id,
-                                accounts[&Provider::WechatIlink].id,
-                                Provider::WechatIlink,
-                            )?;
-                            wechat_side += 1;
-                        }
-                    },
+                    ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
                 }
             }
         }
@@ -1350,9 +1293,6 @@ fn validate_targets_strict(
 
     if snapshot.mode == ChannelMode::Failover && (qq_side == 0 || wechat_side == 0) {
         return Err(PlanError::FailoverNeedsDualBinding);
-    }
-    if snapshot.mode == ChannelMode::Parallel && (qq_side == 0 || wechat_side == 0) {
-        return Err(PlanError::ParallelSideMissing);
     }
     Ok(())
 }
@@ -1419,7 +1359,7 @@ fn target_is_usable_at_runtime(
     target: &ChannelTargetSnapshot,
 ) -> Result<bool, PlanError> {
     match target.kind {
-        TargetKind::QqGroup => Ok(snapshot.mode != ChannelMode::Failover
+        TargetKind::QqGroup => Ok(snapshot.mode == ChannelMode::Single
             && target.provider == TargetProvider::Qq
             && target
                 .qq_group_id
@@ -1661,30 +1601,16 @@ mod tests {
     }
 
     #[test]
-    fn parallel_plan_splits_shared_target_per_provider() {
+    fn parallel_plan_requires_explicit_migration() {
         let snapshot = dual_snapshot(ChannelMode::Parallel);
-        let plan = plan_delivery(&snapshot).expect("并行计划应有效");
-        assert_eq!(plan.legs.len(), 2);
-        assert_eq!(plan.legs[0].targets[0].binding_id, Some(1000));
-        assert_eq!(plan.legs[1].targets[0].binding_id, Some(2000));
-    }
-
-    #[test]
-    fn parallel_side_specific_targets_stay_on_their_side() {
-        let mut snapshot = dual_snapshot(ChannelMode::Parallel);
-        snapshot.recipients.push(recipient(31));
-        snapshot.targets = vec![
-            target(100, 30, TargetProvider::Qq),
-            target(101, 31, TargetProvider::Wechat),
-        ];
-        snapshot.bindings = vec![
-            binding(1000, 30, 10, Provider::Qq, "qq-user"),
-            binding(2000, 31, 20, Provider::WechatIlink, "wechat-user"),
-        ];
-
-        let plan = plan_delivery(&snapshot).expect("并行分侧计划应有效");
-        assert_eq!(plan.legs[0].targets[0].logical_target_id, 100);
-        assert_eq!(plan.legs[1].targets[0].logical_target_id, 101);
+        assert_eq!(
+            validate_channel_configuration(&snapshot),
+            Err(PlanError::ParallelModeRemoved)
+        );
+        assert_eq!(
+            plan_delivery(&snapshot),
+            Err(PlanError::ParallelModeRemoved)
+        );
     }
 
     #[test]
@@ -1717,26 +1643,15 @@ mod tests {
     }
 
     #[test]
-    fn parallel_requires_targets_on_both_sides() {
-        let mut snapshot = dual_snapshot(ChannelMode::Parallel);
-        snapshot.targets = vec![target(100, 30, TargetProvider::Qq)];
-        snapshot.bindings.truncate(1);
-        assert_eq!(
-            validate_channel_configuration(&snapshot),
-            Err(PlanError::ParallelSideMissing)
-        );
-    }
-
-    #[test]
     fn account_owner_and_identity_conflicts_are_rejected() {
-        let mut snapshot = dual_snapshot(ChannelMode::Parallel);
+        let mut snapshot = dual_snapshot(ChannelMode::Failover);
         snapshot.accounts[1].owner_user_id = 2;
         assert_eq!(
             validate_channel_configuration(&snapshot),
             Err(PlanError::AccountOwnerMismatch { account_id: 20 })
         );
 
-        let mut snapshot = dual_snapshot(ChannelMode::Parallel);
+        let mut snapshot = dual_snapshot(ChannelMode::Failover);
         snapshot.accounts.push(account(11, Provider::Qq, "qq-app"));
         assert_eq!(
             validate_channel_configuration(&snapshot),
@@ -1749,7 +1664,7 @@ mod tests {
 
     #[test]
     fn duplicate_bindings_and_platform_identities_are_rejected() {
-        let mut snapshot = dual_snapshot(ChannelMode::Parallel);
+        let mut snapshot = dual_snapshot(ChannelMode::Failover);
         snapshot
             .bindings
             .push(binding(3000, 30, 10, Provider::Qq, "qq-user-2"));
@@ -1762,7 +1677,7 @@ mod tests {
             })
         );
 
-        let mut snapshot = dual_snapshot(ChannelMode::Parallel);
+        let mut snapshot = dual_snapshot(ChannelMode::Failover);
         snapshot.recipients.push(recipient(31));
         snapshot.targets.push(target(101, 31, TargetProvider::Both));
         snapshot

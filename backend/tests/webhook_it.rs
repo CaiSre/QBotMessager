@@ -2506,7 +2506,7 @@ async fn queue_full_asks_sender_to_retry() {
 }
 
 #[actix_web::test]
-async fn failover_and_parallel_queue_unavailable_return_503() {
+async fn failover_queue_unavailable_returns_503_and_parallel_requires_migration() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -2518,26 +2518,47 @@ async fn failover_and_parallel_queue_unavailable_return_503() {
 
     let body = ping_payload();
     let signed = signature(&secret, &body);
-    for (mode, primary_provider) in [("failover", Some("qq")), ("parallel", None)] {
-        sqlx::query("UPDATE channels SET mode = ?, primary_provider = ? WHERE id = ?")
-            .bind(mode)
-            .bind(primary_provider)
-            .bind(channel_id)
-            .execute(&fixture.pool)
+    sqlx::query("UPDATE channels SET mode = 'failover', primary_provider = 'qq' WHERE id = ?")
+        .bind(channel_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("更新测试通道投递模式失败");
+    let delivery = format!("msg-{}-failover", fixture.prefix);
+    let reply = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["ok"], json!(false));
+    assert_eq!(reply.json()["error"], json!("推送队列繁忙，请稍后重试"));
+
+    sqlx::query("UPDATE channels SET mode = 'parallel', primary_provider = NULL WHERE id = ?")
+        .bind(channel_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("更新历史并行通道失败");
+    let delivery = format!("msg-{}-parallel", fixture.prefix);
+    let reply = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert_eq!(reply.json()["ok"], json!(false));
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("parallel 模式已移除"))
+    );
+    let parallel_deliveries: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE request_id = ?")
+            .bind(&delivery)
+            .fetch_one(&fixture.pool)
             .await
-            .expect("更新测试通道投递模式失败");
-        let delivery = format!("msg-{}-{mode}", fixture.prefix);
-        let reply = send!(
-            app,
-            github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
-        );
-        let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(reply.json()["ok"], json!(false));
-        assert_eq!(reply.json()["error"], json!("推送队列繁忙，请稍后重试"));
-    }
+            .expect("统计并行请求 delivery 失败");
+    assert_eq!(parallel_deliveries, 0);
     assert!(
         fixture.mock.calls().is_empty(),
-        "failover/parallel 队列不可用时不得绕过队列同步发送"
+        "主备与历史并行通道都不得绕过队列同步发送"
     );
 }
 

@@ -328,11 +328,7 @@ pub async fn ingest_delivery(
         .map(|recipient| (recipient.id, recipient.id))
         .collect::<HashMap<_, _>>();
     for leg in plan.legs {
-        let leg_role = if plan.mode == ChannelMode::Parallel {
-            "parallel"
-        } else {
-            leg.role.as_str()
-        };
+        let leg_role = leg.role.as_str();
         let leg_id = queries::delivery_legs::insert(
             &mut *tx,
             &queries::delivery_legs::NewDeliveryLeg {

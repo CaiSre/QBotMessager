@@ -20,13 +20,14 @@ use crate::services::delivery::domain::{
 };
 use crate::services::delivery::execution::{LegTargetResult, execute_leg_targets};
 use crate::services::delivery::job::DeliveryLegJob;
-use crate::services::delivery::provider::ProviderSendOutcome;
+use crate::services::delivery::provider::{ProviderFailureKind, ProviderSendOutcome};
 use crate::services::delivery::snapshot::load_channel;
 use crate::services::push::{ContentPreview, send_qq_target, send_wechat_target};
 use crate::services::qq::QqTarget;
 use crate::services::queue::{JOB_EXPIRES_SECONDS, JOB_RETRIES};
 use crate::services::wechat::{
-    ApiBase, BotCredentials, BotToken, ClientSettings, UserId, WechatClient,
+    ApiBase, BotCredentials, BotToken, ClientSettings, PendingStoreError, UserId, WechatClient,
+    WechatNoticeService, WechatPendingStore,
 };
 use crate::state::AppState;
 
@@ -129,21 +130,26 @@ pub async fn execute_leg(
         .collect();
     let settings = state.settings().clone();
     let content = job.content.clone();
-    let quota_policy = crate::services::wechat::WechatQuotaPolicy {
-        send_limit: settings.wechat_context_token_send_limit(),
-        reminder_at: settings.wechat_context_token_reminder_at(),
-    };
-    let prepared = prepare_targets(state, &leg, &account, &targets, &content, quota_policy).await?;
-    let preview = ContentPreview::new(&content);
-
-    let sender = match prepare_sender(state, &account, &settings, &content).await {
+    let sender = match prepare_sender(state, &account, &settings).await {
         Ok(sender) => sender,
         Err(block) => {
             return block_leg(state, job, &delivery, &leg, block.0, block.1, now).await;
         }
     };
+    let quota_policy = crate::services::wechat::WechatQuotaPolicy {
+        send_limit: settings.wechat_context_token_send_limit(),
+        reminder_at: settings.wechat_context_token_reminder_at(),
+    };
+    let failover_context_expired =
+        if delivery.mode == "failover" && leg.provider == "qq" && leg.leg_role == "fallback" {
+            load_failover_context_expired_targets(&state.pool, delivery.id).await?
+        } else {
+            Vec::new()
+        };
+    let mut prepared =
+        prepare_targets(state, &leg, &account, &targets, &failover_context_expired).await?;
+    let preview = ContentPreview::new(&content);
 
-    let mut prepared = prepared;
     let report = execute_leg_targets(
         delivery.id,
         leg.id,
@@ -158,19 +164,26 @@ pub async fn execute_leg(
                     "投递目标已不存在",
                 )));
             let sender = &sender;
+            let content = content.clone();
+            let notices = WechatNoticeService::new(state.pool.clone());
+            let base_text = content.text().to_string();
             async move {
                 match target {
                     PreparedTarget::Blocked(outcome) => outcome,
-                    PreparedTarget::Ready(SendTarget::Qq(target)) => match sender {
+                    PreparedTarget::Ready(SendTarget::Qq {
+                        target,
+                        append_context_expired_reminder,
+                    }) => match sender {
                         Sender::Qq {
                             limiter,
                             host,
                             app_id,
                             app_secret,
-                            payload,
                         } => {
+                            let payload = ContentPreview::new(&content)
+                                .qq_failover_payload(&content, append_context_expired_reminder);
                             send_qq_target(
-                                &state.qq, limiter, host, app_id, app_secret, &target, payload,
+                                &state.qq, limiter, host, app_id, app_secret, &target, &payload,
                             )
                             .await
                         }
@@ -182,13 +195,42 @@ pub async fn execute_leg(
                     PreparedTarget::Ready(SendTarget::Wechat {
                         user_id,
                         context_token,
-                        quota,
-                        text,
+                        binding_id,
+                        token_hash,
                     }) => match sender {
                         Sender::Wechat {
                             client,
                             credentials,
                         } => {
+                            let pre_expiry = match notices
+                                .claim_pre_expiry(
+                                    binding_id,
+                                    quota_policy,
+                                    Some(delivery.id),
+                                    delivery.channel_id,
+                                    true,
+                                    Utc::now(),
+                                )
+                                .await
+                            {
+                                Ok(claim) => claim,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        error = %error,
+                                        binding_id,
+                                        "领取微信提前提醒资格失败，按无提醒发送"
+                                    );
+                                    None
+                                }
+                            };
+                            let text = pre_expiry
+                                .as_ref()
+                                .map(|claim| {
+                                    crate::services::wechat::token::append_reminder(
+                                        &base_text, claim.body,
+                                    )
+                                })
+                                .unwrap_or_else(|| base_text.clone());
                             let outcome = send_wechat_target(
                                 client,
                                 credentials,
@@ -199,24 +241,73 @@ pub async fn execute_leg(
                                 text.as_str(),
                             )
                             .await;
-                            if matches!(
-                                outcome,
+                            match &outcome {
                                 ProviderSendOutcome::Delivered
-                                    | ProviderSendOutcome::DeliveredUnconfirmed
-                            ) && let Some(quota) = quota.as_ref()
-                            {
-                                let result = crate::services::wechat::record_success(
-                                    &state.pool,
-                                    quota,
-                                    Utc::now(),
-                                )
-                                .await;
-                                if let Err(error) = result {
-                                    tracing::warn!(
-                                        error = %error,
-                                        binding_id = quota.recipient_binding_id,
-                                        "微信 context_token 出站计数更新失败"
-                                    );
+                                | ProviderSendOutcome::DeliveredUnconfirmed => {
+                                    if let Some(claim) = pre_expiry.as_ref()
+                                        && let Err(error) =
+                                            notices.complete_pre_expiry(claim, Utc::now()).await
+                                    {
+                                        tracing::warn!(
+                                            error = %error,
+                                            "微信提前提醒状态提交失败"
+                                        );
+                                    }
+                                    if let Err(error) = notices
+                                        .record_success(binding_id, &token_hash, Utc::now())
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            error = %error,
+                                            binding_id,
+                                            "微信 context_token 出站计数更新失败"
+                                        );
+                                    }
+                                }
+                                ProviderSendOutcome::Failed(failure) => {
+                                    if let Some(claim) = pre_expiry.as_ref() {
+                                        let result = match failure.kind {
+                                            ProviderFailureKind::Retryable => {
+                                                notices
+                                                    .release_pre_expiry(
+                                                        claim,
+                                                        &failure.code,
+                                                        Utc::now(),
+                                                    )
+                                                    .await
+                                            }
+                                            _ => {
+                                                notices
+                                                    .fail_pre_expiry(
+                                                        claim,
+                                                        &failure.code,
+                                                        Utc::now(),
+                                                    )
+                                                    .await
+                                            }
+                                        };
+                                        if let Err(error) = result {
+                                            tracing::warn!(
+                                                error = %error,
+                                                "微信提前提醒状态回写失败"
+                                            );
+                                        }
+                                    }
+                                    if matches!(failure.kind, ProviderFailureKind::ContextExpired)
+                                        && let Err(error) = notices
+                                            .mark_recovery_pending(
+                                                binding_id,
+                                                &token_hash,
+                                                Utc::now(),
+                                            )
+                                            .await
+                                    {
+                                        tracing::warn!(
+                                            error = %error,
+                                            binding_id,
+                                            "记录微信上下文恢复待确认失败"
+                                        );
+                                    }
                                 }
                             }
                             outcome
@@ -253,6 +344,33 @@ pub async fn execute_leg(
         )
         .await?;
     }
+    if leg.provider == "wechat_ilink" {
+        let pending =
+            WechatPendingStore::new(state.pool.clone(), state.config.app_secret_key.clone());
+        for result in &report.targets {
+            if !matches!(result.result, LegTargetResult::WaitingToken(_)) {
+                continue;
+            }
+            match pending
+                .stage_context_expired(result.target_id, content.text(), now.and_utc())
+                .await
+            {
+                Ok(_) => {}
+                Err(PendingStoreError::Database(error)) => {
+                    return Err(RunError::Database(error));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        delivery_id = delivery.id,
+                        target_id = result.target_id,
+                        "暂存微信待补发消息失败"
+                    );
+                }
+            }
+        }
+    }
+    converge_failover_takeover(state, delivery.id, now).await?;
 
     if login_expired {
         queries::wechat_ilink_accounts::mark_login_expired(&state.pool, account.id, now).await?;
@@ -266,6 +384,42 @@ pub async fn execute_leg(
 
     let summary = aggregate_delivery(&state.pool, delivery.id).await?;
     Ok(outcome_from_summary(summary, retryable, login_expired))
+}
+
+async fn converge_failover_takeover(
+    state: &AppState,
+    delivery_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), RunError> {
+    let mut transaction = state.pool.begin().await?;
+    queries::delivery_leg_targets::cancel_superseded_for_delivery(
+        &mut *transaction,
+        delivery_id,
+        now,
+    )
+    .await?;
+    queries::wechat_pending::cancel_superseded_for_delivery(&mut *transaction, delivery_id, now)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn load_failover_context_expired_targets(
+    pool: &MySqlPool,
+    delivery_id: i64,
+) -> Result<Vec<(Option<i64>, Option<i64>)>, sqlx::Error> {
+    queries::delivery_leg_targets::list_pending_context_expired_for_delivery(pool, delivery_id)
+        .await
+}
+
+fn matches_failover_context_expired(
+    target: &DeliveryLegTarget,
+    expired: &[(Option<i64>, Option<i64>)],
+) -> bool {
+    expired.iter().any(|(logical_target_id, recipient_id)| {
+        (target.channel_target_id.is_some() && target.channel_target_id == *logical_target_id)
+            || (target.recipient_id.is_some() && target.recipient_id == *recipient_id)
+    })
 }
 
 /// 执行取消或登录失效时阻断整条 leg。
@@ -602,7 +756,6 @@ enum Sender {
         host: String,
         app_id: String,
         app_secret: String,
-        payload: crate::renderer::QqPayload,
     },
     Wechat {
         client: WechatClient,
@@ -611,12 +764,15 @@ enum Sender {
 }
 
 enum SendTarget {
-    Qq(QqTarget),
+    Qq {
+        target: QqTarget,
+        append_context_expired_reminder: bool,
+    },
     Wechat {
         user_id: UserId,
         context_token: Option<String>,
-        quota: Option<crate::services::wechat::WechatQuotaContext>,
-        text: String,
+        binding_id: i64,
+        token_hash: String,
     },
 }
 
@@ -630,8 +786,7 @@ async fn prepare_targets(
     leg: &DeliveryLeg,
     account: &DeliveryAccount,
     targets: &[DeliveryLegTarget],
-    content: &crate::services::delivery::job::RenderedLegContent,
-    quota_policy: crate::services::wechat::WechatQuotaPolicy,
+    failover_context_expired: &[(Option<i64>, Option<i64>)],
 ) -> Result<HashMap<i64, PreparedTarget>, RunError> {
     let provider = leg
         .provider
@@ -727,7 +882,13 @@ async fn prepare_targets(
                 Provider::Qq => {
                     prepared.insert(
                         target.id,
-                        PreparedTarget::Ready(SendTarget::Qq(QqTarget::user(platform_target))),
+                        PreparedTarget::Ready(SendTarget::Qq {
+                            target: QqTarget::user(platform_target),
+                            append_context_expired_reminder: matches_failover_context_expired(
+                                target,
+                                failover_context_expired,
+                            ),
+                        }),
                     );
                 }
                 Provider::WechatIlink => {
@@ -751,25 +912,14 @@ async fn prepare_targets(
                             continue;
                         }
                     };
-                    let quota = crate::services::wechat::prepare_with_policy(
-                        &state.pool,
-                        binding.id,
-                        quota_policy,
-                    )
-                    .await?;
-                    let text = quota
-                        .as_ref()
-                        .map(|context| {
-                            crate::services::wechat::append_reminder_if_due(content.text(), context)
-                        })
-                        .unwrap_or_else(|| content.text().to_string());
+                    let token_hash = binding.context_token_hash.clone().unwrap_or_default();
                     prepared.insert(
                         target.id,
                         PreparedTarget::Ready(SendTarget::Wechat {
                             user_id,
                             context_token,
-                            quota,
-                            text,
+                            binding_id: binding.id,
+                            token_hash,
                         }),
                     );
                 }
@@ -777,7 +927,10 @@ async fn prepare_targets(
         } else {
             prepared.insert(
                 target.id,
-                PreparedTarget::Ready(SendTarget::Qq(QqTarget::group(platform_target))),
+                PreparedTarget::Ready(SendTarget::Qq {
+                    target: QqTarget::group(platform_target),
+                    append_context_expired_reminder: false,
+                }),
             );
         }
     }
@@ -843,7 +996,6 @@ async fn prepare_sender(
     state: &AppState,
     account: &DeliveryAccount,
     settings: &crate::services::runtime_settings::RuntimeSettings,
-    content: &crate::services::delivery::job::RenderedLegContent,
 ) -> Result<Sender, (&'static str, &'static str)> {
     match account.provider.as_str() {
         "qq" => {
@@ -869,7 +1021,6 @@ async fn prepare_sender(
                 host,
                 app_id: qq.qq_appid,
                 app_secret,
-                payload: ContentPreview::new(content).qq_payload(content),
             })
         }
         "wechat_ilink" => {
@@ -1069,7 +1220,7 @@ async fn write_push_log(
     }
 }
 
-async fn aggregate_delivery(
+pub(crate) async fn aggregate_delivery(
     pool: &MySqlPool,
     delivery_id: i64,
 ) -> Result<DeliverySummary, sqlx::Error> {

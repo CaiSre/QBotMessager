@@ -25,20 +25,16 @@ pub const DEFAULT_REMINDER_LEAD_SECONDS: i64 = 4 * 60 * 60;
 pub const DEFAULT_PENDING_TTL_SECONDS: i64 = 60 * 60;
 /// stale token 超过该时长后清空密文与哈希。
 pub const STALE_TOKEN_CLEAR_SECONDS: i64 = 30 * 24 * 60 * 60;
+/// 数据库提醒领取租约；worker 异常退出后过期即可重新领取。
+pub const NOTICE_CLAIM_LEASE_SECONDS: i64 = 300;
 
-/// 微信正文临近失效提醒。
-pub const WECHAT_NEAR_EXPIRY_NOTICE: &str =
+/// 微信上下文提前失效提醒，时间与额度条件共享同一次提醒资格。
+pub const WECHAT_PRE_EXPIRY_NOTICE: &str =
     "微信推送上下文即将失效，请尽快回复微信机器人以保持推送。";
-/// 通过 QQ 正文提醒接收人恢复微信上下文。
-pub const QQ_NEAR_EXPIRY_NOTICE: &str =
-    "该接收人的微信推送上下文即将失效，请提醒其回复微信机器人以恢复推送。";
 /// 恢复确认正文。
 pub const RECOVERY_CONFIRMATION: &str = "微信推送上下文已恢复。";
 /// 保活提醒正文；只提示用户回复，不伪造用户消息，也不刷新 token。
-pub const KEEPALIVE_NOTICE: &str = "请回复微信机器人以保持推送能力。";
-/// 微信上下文额度即将耗尽提醒。
-pub const WECHAT_CONTEXT_QUOTA_NOTICE: &str =
-    "> **本轮 context_token 额度即将用尽，请回复任意消息以保持主动推送能力。**";
+pub const KEEPALIVE_NOTICE: &str = WECHAT_PRE_EXPIRY_NOTICE;
 
 /// `context_token` 明文包装。`Debug` 永远不输出明文。
 #[derive(Clone, PartialEq, Eq)]
@@ -238,7 +234,8 @@ impl StoredContextToken {
 
     /// 是否已进入临近失效提醒窗口。
     pub fn is_near_expiry(&self, policy: TokenPolicy, now: DateTime<Utc>) -> bool {
-        self.is_usable() && now >= policy.warning_at(self.captured_at)
+        let expires_at = self.captured_at + Duration::seconds(policy.estimated_ttl_seconds);
+        self.is_usable() && now >= policy.warning_at(self.captured_at) && now < expires_at
     }
 
     /// stale 或超过 30 天未刷新时清空。
@@ -649,31 +646,28 @@ pub fn delayed_body(
 /// 提醒类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NoticeType {
-    /// 上下文临近失效。
-    NearExpiry,
-    /// 上下文出站额度即将耗尽。
-    ContextQuota,
+    /// 时间或额度触发的上下文提前失效提醒。
+    PreExpiry,
     /// token 恢复后的确认。
     RecoveryConfirmed,
-    /// 定时保活提醒。
-    Keepalive,
 }
 
 impl NoticeType {
     /// 数据库去重键中的类型片段。
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::NearExpiry => "near_expiry",
-            Self::ContextQuota => "context_quota",
+            Self::PreExpiry => "pre_expiry",
             Self::RecoveryConfirmed => "recovery_confirmed",
-            Self::Keepalive => "keepalive",
         }
     }
 }
 
 /// `delivery_notices.dedupe_key`。
-pub fn notice_key(recipient_id: i64, notice_type: NoticeType, token_hash: &str) -> String {
-    format!("{recipient_id}:{}:{token_hash}", notice_type.as_str())
+pub fn notice_key(recipient_binding_id: i64, notice_type: NoticeType, token_hash: &str) -> String {
+    format!(
+        "{recipient_binding_id}:{}:{token_hash}",
+        notice_type.as_str()
+    )
 }
 
 /// 进程内提醒去重；数据库用同一字符串作为唯一键。
@@ -686,12 +680,12 @@ impl NoticeLedger {
     /// 首次出现时返回 true 并登记；之后同一键返回 false。
     pub fn should_emit(
         &mut self,
-        recipient_id: i64,
+        recipient_binding_id: i64,
         notice_type: NoticeType,
         token_hash: &str,
     ) -> bool {
         self.seen
-            .insert(notice_key(recipient_id, notice_type, token_hash))
+            .insert(notice_key(recipient_binding_id, notice_type, token_hash))
     }
 
     /// 已登记数量。
@@ -705,15 +699,6 @@ impl NoticeLedger {
     }
 }
 
-/// 提醒插入的通道。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReminderChannel {
-    /// 微信正文。
-    Wechat,
-    /// 该接收人的 QQ 正文。
-    Qq,
-}
-
 /// 在真实业务消息正文后追加提醒；没有业务消息时调用方不应单独发送。
 pub fn append_reminder(body: &str, reminder: &str) -> String {
     if body.trim().is_empty() {
@@ -723,79 +708,46 @@ pub fn append_reminder(body: &str, reminder: &str) -> String {
     }
 }
 
-/// 判断并消费一次临近失效提醒；相同 token 版本只提醒一次。
-pub fn near_expiry_reminder(
+/// 判断并消费一次提前失效提醒；相同绑定和 token 版本只提醒一次。
+pub fn pre_expiry_reminder(
     token: &StoredContextToken,
     policy: TokenPolicy,
-    recipient_id: i64,
-    channel: ReminderChannel,
+    recipient_binding_id: i64,
     now: DateTime<Utc>,
     ledger: &mut NoticeLedger,
 ) -> Option<&'static str> {
-    let reminder = near_expiry_text(token, policy, channel, now)?;
-    if !ledger.should_emit(recipient_id, NoticeType::NearExpiry, token.hash()) {
+    let reminder = pre_expiry_text(token, policy, now)?;
+    if !ledger.should_emit(recipient_binding_id, NoticeType::PreExpiry, token.hash()) {
         return None;
     }
     Some(reminder)
 }
 
-/// 按上下文状态与提醒通道选择正文；去重由调用方负责。
-pub fn near_expiry_text(
+/// 按上下文状态选择提前提醒正文；去重由调用方负责。
+pub fn pre_expiry_text(
     token: &StoredContextToken,
     policy: TokenPolicy,
-    channel: ReminderChannel,
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
     if !token.is_near_expiry(policy, now) {
         return None;
     }
-    Some(match channel {
-        ReminderChannel::Wechat => WECHAT_NEAR_EXPIRY_NOTICE,
-        ReminderChannel::Qq => QQ_NEAR_EXPIRY_NOTICE,
-    })
+    Some(WECHAT_PRE_EXPIRY_NOTICE)
 }
 
 /// 恢复确认只对当前 token 版本发送一次。
 pub fn recovery_confirmation(
-    recipient_id: i64,
+    recipient_binding_id: i64,
     token_hash: &str,
     ledger: &mut NoticeLedger,
 ) -> Option<&'static str> {
     ledger
-        .should_emit(recipient_id, NoticeType::RecoveryConfirmed, token_hash)
+        .should_emit(
+            recipient_binding_id,
+            NoticeType::RecoveryConfirmed,
+            token_hash,
+        )
         .then_some(RECOVERY_CONFIRMATION)
-}
-
-/// 接收人配置的定时保活提醒。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeepaliveReminder {
-    /// 是否启用。
-    pub enabled: bool,
-    /// 提醒间隔（秒）。
-    pub interval_seconds: i64,
-    /// 上次发送时间。
-    pub last_sent_at: Option<DateTime<Utc>>,
-}
-
-impl KeepaliveReminder {
-    /// 是否到达下一次提醒时间。
-    pub fn due(&self, now: DateTime<Utc>) -> bool {
-        self.enabled
-            && self.interval_seconds > 0
-            && self
-                .last_sent_at
-                .is_none_or(|last| last + Duration::seconds(self.interval_seconds) <= now)
-    }
-
-    /// 提醒正文只要求用户回复，不会伪造用户消息或刷新 token。
-    pub fn text(&self) -> &'static str {
-        KEEPALIVE_NOTICE
-    }
-
-    /// 记录已发送时间。
-    pub fn mark_sent(&mut self, now: DateTime<Utc>) {
-        self.last_sent_at = Some(now);
-    }
 }
 
 #[cfg(test)]
@@ -1015,41 +967,16 @@ mod tests {
     }
 
     #[test]
-    fn near_expiry_notice_is_deduplicated_per_token() {
+    fn pre_expiry_notice_is_deduplicated_per_token() {
         let stored = StoredContextToken::capture(&ContextToken::new("token"), None, at(0)).unwrap();
         let now = at(DEFAULT_TOKEN_TTL_SECONDS - DEFAULT_REMINDER_LEAD_SECONDS);
         let mut ledger = NoticeLedger::default();
         assert_eq!(
-            near_expiry_reminder(
-                &stored,
-                TokenPolicy::default(),
-                9,
-                ReminderChannel::Wechat,
-                now,
-                &mut ledger
-            ),
-            Some(WECHAT_NEAR_EXPIRY_NOTICE)
+            pre_expiry_reminder(&stored, TokenPolicy::default(), 9, now, &mut ledger),
+            Some(WECHAT_PRE_EXPIRY_NOTICE)
         );
         assert_eq!(
-            near_expiry_reminder(
-                &stored,
-                TokenPolicy::default(),
-                9,
-                ReminderChannel::Wechat,
-                now,
-                &mut ledger
-            ),
-            None
-        );
-        assert_eq!(
-            near_expiry_reminder(
-                &stored,
-                TokenPolicy::default(),
-                9,
-                ReminderChannel::Qq,
-                now,
-                &mut ledger
-            ),
+            pre_expiry_reminder(&stored, TokenPolicy::default(), 9, now, &mut ledger),
             None
         );
         assert_eq!(ledger.len(), 1);
@@ -1063,39 +990,21 @@ mod tests {
             StoredContextToken::capture(&ContextToken::new("token-2"), None, at(0)).unwrap();
         let now = at(DEFAULT_TOKEN_TTL_SECONDS - DEFAULT_REMINDER_LEAD_SECONDS);
         let mut ledger = NoticeLedger::default();
+        assert!(pre_expiry_reminder(&first, TokenPolicy::default(), 9, now, &mut ledger).is_some());
         assert!(
-            near_expiry_reminder(
-                &first,
-                TokenPolicy::default(),
-                9,
-                ReminderChannel::Wechat,
-                now,
-                &mut ledger
-            )
-            .is_some()
-        );
-        assert!(
-            near_expiry_reminder(
-                &second,
-                TokenPolicy::default(),
-                9,
-                ReminderChannel::Wechat,
-                now,
-                &mut ledger
-            )
-            .is_some()
+            pre_expiry_reminder(&second, TokenPolicy::default(), 9, now, &mut ledger).is_some()
         );
     }
 
     #[test]
     fn reminder_is_appended_only_to_real_body() {
         assert_eq!(
-            append_reminder("业务消息正文", WECHAT_NEAR_EXPIRY_NOTICE),
-            format!("业务消息正文\n\n{WECHAT_NEAR_EXPIRY_NOTICE}")
+            append_reminder("业务消息正文", WECHAT_PRE_EXPIRY_NOTICE),
+            format!("业务消息正文\n\n{WECHAT_PRE_EXPIRY_NOTICE}")
         );
         assert_eq!(
-            append_reminder("", WECHAT_NEAR_EXPIRY_NOTICE),
-            WECHAT_NEAR_EXPIRY_NOTICE
+            append_reminder("", WECHAT_PRE_EXPIRY_NOTICE),
+            WECHAT_PRE_EXPIRY_NOTICE
         );
     }
 
@@ -1111,20 +1020,5 @@ mod tests {
             notice_key(7, NoticeType::RecoveryConfirmed, "hash"),
             "7:recovery_confirmed:hash"
         );
-    }
-
-    #[test]
-    fn keepalive_is_scheduled_and_never_refreshes_token() {
-        let mut keepalive = KeepaliveReminder {
-            enabled: true,
-            interval_seconds: 60,
-            last_sent_at: None,
-        };
-        assert!(keepalive.due(at(100)));
-        keepalive.mark_sent(at(100));
-        assert!(!keepalive.due(at(159)));
-        assert!(keepalive.due(at(160)));
-        assert_eq!(keepalive.text(), KEEPALIVE_NOTICE);
-        assert!(keepalive.text().contains("回复微信机器人"));
     }
 }

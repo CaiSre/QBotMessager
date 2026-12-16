@@ -1931,7 +1931,7 @@ pub mod recipients {
         Ok(rows)
     }
 
-    /// 列出已到保活间隔、且微信上下文仍可用的接收人绑定。
+    /// 列出开启保活、已进入时间提醒窗口且尚未消费 `pre_expiry` 的微信绑定。
     pub async fn list_due_keepalive<'e, E>(
         executor: E,
         now: NaiveDateTime,
@@ -1943,25 +1943,39 @@ pub mod recipients {
         sqlx::query_as::<_, WechatKeepaliveCandidate>(
             "SELECT r.owner_user_id, r.id AS recipient_id, rb.id AS recipient_binding_id, \
              rb.delivery_account_id, rb.context_token_hash \
-             FROM recipients r \
-             JOIN recipient_bindings rb ON rb.recipient_id = r.id \
+             FROM recipient_bindings rb \
+             JOIN recipients r ON r.id = rb.recipient_id \
              JOIN delivery_accounts a ON a.id = rb.delivery_account_id \
              JOIN wechat_ilink_accounts w ON w.delivery_account_id = rb.delivery_account_id \
-             LEFT JOIN ( \
-               SELECT recipient_id, MAX(COALESCE(sent_at, created_at)) AS last_at \
-               FROM delivery_notices WHERE notice_type = 'keepalive' GROUP BY recipient_id \
-             ) n ON n.recipient_id = r.id \
-             WHERE r.enabled = TRUE AND r.keepalive_interval_seconds > 0 \
-               AND rb.provider = 'wechat_ilink' \
+             WHERE r.enabled = TRUE AND rb.provider = 'wechat_ilink' \
+               AND rb.keepalive_enabled = TRUE \
                AND rb.context_token IS NOT NULL AND rb.context_token_hash IS NOT NULL \
+               AND rb.context_token_captured_at IS NOT NULL \
                AND rb.context_token_stale_at IS NULL \
                AND a.enabled = TRUE AND w.login_state = 'active' \
-               AND rb.context_token_captured_at <= \
-                 TIMESTAMPADD(SECOND, -r.keepalive_interval_seconds, ?) \
-               AND (n.last_at IS NULL \
-                 OR n.last_at <= TIMESTAMPADD(SECOND, -r.keepalive_interval_seconds, ?)) \
-             ORDER BY r.id, rb.id LIMIT ?",
+               AND w.context_token_ttl_seconds > 0 \
+               AND w.context_token_remind_before_seconds >= 0 \
+               AND w.context_token_remind_before_seconds < w.context_token_ttl_seconds \
+               AND TIMESTAMPADD( \
+                     SECOND, \
+                     w.context_token_ttl_seconds - w.context_token_remind_before_seconds, \
+                     rb.context_token_captured_at) <= ? \
+               AND TIMESTAMPADD( \
+                     SECOND, \
+                     w.context_token_ttl_seconds, \
+                     rb.context_token_captured_at) > ? \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM delivery_notices n \
+                 WHERE n.recipient_binding_id = rb.id \
+                   AND n.notice_type = 'pre_expiry' \
+                   AND n.token_hash = rb.context_token_hash \
+                   AND (n.status IN ('sent', 'failed') \
+                     OR (n.status = 'claimed' \
+                       AND (n.lease_until IS NULL OR n.lease_until > ?))) \
+               ) \
+             ORDER BY rb.id LIMIT ?",
         )
+        .bind(now)
         .bind(now)
         .bind(now)
         .bind(limit)
@@ -2128,6 +2142,7 @@ pub mod recipient_bindings {
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
              context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             keepalive_enabled, context_recovery_pending, \
              created_at, updated_at \
              FROM recipient_bindings WHERE id = ?",
         )
@@ -2150,6 +2165,7 @@ pub mod recipient_bindings {
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
              context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             keepalive_enabled, context_recovery_pending, \
              created_at, updated_at \
              FROM recipient_bindings \
              WHERE delivery_account_id = ? AND provider = ? AND platform_user_hash = ?",
@@ -2173,6 +2189,7 @@ pub mod recipient_bindings {
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
              context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             keepalive_enabled, context_recovery_pending, \
              created_at, updated_at \
              FROM recipient_bindings WHERE recipient_id = ? ORDER BY delivery_account_id, id",
         )
@@ -2195,6 +2212,7 @@ pub mod recipient_bindings {
             "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
              platform_user_hash, context_token, context_token_hash, \
              context_token_captured_at, context_token_stale_at, context_token_send_count, \
+             keepalive_enabled, context_recovery_pending, \
              created_at, updated_at \
              FROM recipient_bindings \
              WHERE recipient_id = ? AND delivery_account_id = ? AND provider = ?",
@@ -2341,10 +2359,36 @@ pub mod recipient_bindings {
         Ok(result.rows_affected())
     }
 
+    /// 更新微信绑定级保活提醒开关。
+    pub async fn set_keepalive_enabled<'e, E>(
+        executor: E,
+        recipient_id: i64,
+        delivery_account_id: i64,
+        enabled: bool,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE recipient_bindings SET keepalive_enabled = ?, updated_at = ? \
+             WHERE recipient_id = ? AND delivery_account_id = ? \
+             AND provider = 'wechat_ilink'",
+        )
+        .bind(enabled)
+        .bind(now)
+        .bind(recipient_id)
+        .bind(delivery_account_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// 微信出站成功后递增当前 token 的出站计数。
     pub async fn increment_context_token_send_count<'e, E>(
         executor: E,
         id: i64,
+        expected_hash: &str,
         now: NaiveDateTime,
     ) -> Result<u64, sqlx::Error>
     where
@@ -2352,10 +2396,57 @@ pub mod recipient_bindings {
     {
         let result = sqlx::query(
             "UPDATE recipient_bindings SET context_token_send_count = context_token_send_count + 1, \
-             updated_at = ? WHERE id = ? AND provider = 'wechat_ilink'",
+             updated_at = ? WHERE id = ? AND provider = 'wechat_ilink' \
+             AND context_token_hash = ?",
         )
         .bind(now)
         .bind(id)
+        .bind(expected_hash)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 标记当前微信绑定等待恢复确认。
+    pub async fn mark_context_recovery_pending<'e, E>(
+        executor: E,
+        id: i64,
+        expected_hash: &str,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE recipient_bindings SET context_recovery_pending = TRUE, updated_at = ? \
+             WHERE id = ? AND provider = 'wechat_ilink' AND context_token_hash = ?",
+        )
+        .bind(now)
+        .bind(id)
+        .bind(expected_hash)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 当前微信上下文的恢复确认已结算。
+    pub async fn clear_context_recovery_pending<'e, E>(
+        executor: E,
+        id: i64,
+        expected_hash: &str,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE recipient_bindings SET context_recovery_pending = FALSE, updated_at = ? \
+             WHERE id = ? AND provider = 'wechat_ilink' AND context_token_hash = ? \
+               AND context_recovery_pending = TRUE",
+        )
+        .bind(now)
+        .bind(id)
+        .bind(expected_hash)
         .execute(executor)
         .await?;
         Ok(result.rows_affected())
@@ -4199,7 +4290,7 @@ pub mod delivery_leg_targets {
             "SELECT id, delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
              recipient_binding_id, \
              target_kind, platform_target, target_hash, target_label, status, attempts, \
-             error_code, error_message, duration_ms, provider_request_id, sent_at, \
+             error_code, error_message, cancel_reason, duration_ms, provider_request_id, sent_at, \
              completed_at, created_at, updated_at FROM delivery_leg_targets WHERE id = ?",
         )
         .bind(id)
@@ -4294,13 +4385,69 @@ pub mod delivery_leg_targets {
             "SELECT id, delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
              recipient_binding_id, \
              target_kind, platform_target, target_hash, target_label, status, attempts, \
-             error_code, error_message, duration_ms, provider_request_id, sent_at, \
+             error_code, error_message, cancel_reason, duration_ms, provider_request_id, sent_at, \
              completed_at, created_at, updated_at FROM delivery_leg_targets \
              WHERE delivery_leg_id = ? ORDER BY id",
         )
         .bind(delivery_leg_id)
         .fetch_all(executor)
         .await
+    }
+
+    /// 列出仍因 `ret=-2` 等待恢复的微信 target 逻辑键，用于 QQ 转投提醒匹配。
+    pub async fn list_pending_context_expired_for_delivery<'e, E>(
+        executor: E,
+        delivery_id: i64,
+    ) -> Result<Vec<(Option<i64>, Option<i64>)>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as(
+            "SELECT wt.channel_target_id, wt.recipient_id \
+             FROM delivery_leg_targets wt \
+             JOIN delivery_legs wl ON wl.id = wt.delivery_leg_id \
+             WHERE wt.delivery_id = ? AND wl.provider = 'wechat_ilink' \
+               AND wl.leg_role = 'primary' \
+               AND wt.status = 'pending' AND wt.error_code = '-2'",
+        )
+        .bind(delivery_id)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 主备 QQ 已送达时，把对应的过期微信 target 收敛为被接管。
+    pub async fn cancel_superseded_for_delivery<'e, E>(
+        executor: E,
+        delivery_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_leg_targets wt \
+             JOIN delivery_legs wl ON wl.id = wt.delivery_leg_id \
+             JOIN deliveries d ON d.id = wt.delivery_id \
+             JOIN delivery_leg_targets qt ON qt.delivery_id = wt.delivery_id \
+             JOIN delivery_legs ql ON ql.id = qt.delivery_leg_id \
+             SET wt.status = 'cancelled', wt.cancel_reason = 'superseded_by_provider', \
+                 wt.completed_at = ?, wt.updated_at = ? \
+             WHERE wt.delivery_id = ? AND d.mode = 'failover' \
+               AND wl.provider = 'wechat_ilink' AND wl.leg_role = 'primary' \
+               AND wt.status = 'pending' AND wt.error_code = '-2' \
+               AND ql.provider = 'qq' AND ql.leg_role = 'fallback' \
+               AND qt.status IN ('delivered', 'delivered_unconfirmed') \
+               AND ((wt.channel_target_id IS NOT NULL \
+                     AND wt.channel_target_id = qt.channel_target_id) \
+                 OR (wt.channel_target_id IS NULL AND wt.recipient_id IS NOT NULL \
+                     AND wt.recipient_id = qt.recipient_id))",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(delivery_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// 按 leg 读取全部 target ID，供派发任务以数组形式携带。
@@ -4331,7 +4478,7 @@ pub mod delivery_leg_targets {
             "SELECT id, delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
              recipient_binding_id, \
              target_kind, platform_target, target_hash, target_label, status, attempts, \
-             error_code, error_message, duration_ms, provider_request_id, sent_at, \
+             error_code, error_message, cancel_reason, duration_ms, provider_request_id, sent_at, \
              completed_at, created_at, updated_at FROM delivery_leg_targets \
              WHERE delivery_id = ? ORDER BY delivery_leg_id, id",
         )
@@ -4442,12 +4589,15 @@ pub mod delivery_leg_targets {
             "SELECT t.id, t.delivery_id, t.delivery_leg_id, t.channel_target_id, t.recipient_id, \
              t.recipient_binding_id, t.target_kind, t.platform_target, t.target_hash, \
              t.target_label, t.status, t.attempts, t.error_code, t.error_message, \
-             t.duration_ms, t.provider_request_id, t.sent_at, t.completed_at, \
+             t.cancel_reason, t.duration_ms, t.provider_request_id, t.sent_at, t.completed_at, \
              t.created_at, t.updated_at, l.provider, r.name AS recipient_name, \
              p.expires_at AS pending_expires_at FROM delivery_leg_targets t \
              JOIN delivery_legs l ON l.id = t.delivery_leg_id \
              LEFT JOIN recipients r ON r.id = t.recipient_id \
-             LEFT JOIN wechat_pending_outbox p ON p.delivery_leg_target_id = t.id \
+             LEFT JOIN wechat_pending_outbox p \
+               ON p.delivery_leg_target_id = t.id \
+              AND t.status = 'pending' \
+              AND p.status IN ('pending', 'replaying') \
              WHERE t.delivery_id = ? ORDER BY t.delivery_leg_id, t.id",
         )
         .bind(delivery_id)
@@ -4546,7 +4696,7 @@ pub mod delivery_notices {
     {
         let result = sqlx::query(
             "UPDATE delivery_notices SET status = 'sent', sent_at = ?, error_message = NULL, \
-             updated_at = ? WHERE id = ?",
+             lease_until = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(now)
         .bind(now)
@@ -4567,8 +4717,97 @@ pub mod delivery_notices {
         E: Executor<'e, Database = MySql>,
     {
         let result = sqlx::query(
-            "UPDATE delivery_notices SET status = 'failed', error_message = ?, updated_at = ? \
+            "UPDATE delivery_notices SET status = 'failed', error_message = ?, \
+             lease_until = NULL, updated_at = ? \
              WHERE id = ?",
+        )
+        .bind(error_message)
+        .bind(now)
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 以租约领取提醒；已有记录仅在 pending 或租约过期时可重新领取。
+    pub async fn claim_with_lease(
+        pool: &sqlx::MySqlPool,
+        notice: &NewNotice<'_>,
+        lease_until: NaiveDateTime,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO delivery_notices \
+             (owner_user_id, recipient_id, delivery_id, channel_id, recipient_binding_id, \
+              notice_type, dedupe_key, token_hash, status, lease_until, attempts, title, body, \
+              created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, 0, ?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)",
+        )
+        .bind(notice.owner_user_id)
+        .bind(notice.recipient_id)
+        .bind(notice.delivery_id)
+        .bind(notice.channel_id)
+        .bind(notice.recipient_binding_id)
+        .bind(notice.notice_type)
+        .bind(notice.dedupe_key)
+        .bind(notice.token_hash)
+        .bind(notice.title)
+        .bind(notice.body)
+        .bind(notice.now)
+        .bind(notice.now)
+        .execute(&mut *tx)
+        .await?;
+        let claimed = sqlx::query(
+            "UPDATE delivery_notices SET status = 'claimed', lease_until = ?, \
+             attempts = attempts + 1, owner_user_id = ?, recipient_id = ?, delivery_id = ?, \
+             channel_id = ?, recipient_binding_id = ?, notice_type = ?, token_hash = ?, \
+             title = ?, body = ?, error_message = NULL, updated_at = ? \
+             WHERE dedupe_key = ? \
+             AND (status = 'pending' \
+               OR (status = 'claimed' AND (lease_until IS NULL OR lease_until <= ?)))",
+        )
+        .bind(lease_until)
+        .bind(notice.owner_user_id)
+        .bind(notice.recipient_id)
+        .bind(notice.delivery_id)
+        .bind(notice.channel_id)
+        .bind(notice.recipient_binding_id)
+        .bind(notice.notice_type)
+        .bind(notice.token_hash)
+        .bind(notice.title)
+        .bind(notice.body)
+        .bind(notice.now)
+        .bind(notice.dedupe_key)
+        .bind(notice.now)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() != 1 {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let id =
+            sqlx::query_scalar("SELECT id FROM delivery_notices WHERE dedupe_key = ? FOR UPDATE")
+                .bind(notice.dedupe_key)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    /// 可重试发送未完成时释放领取，允许下一次原子领取。
+    pub async fn release_claim<'e, E>(
+        executor: E,
+        id: i64,
+        error_message: &str,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_notices SET status = 'pending', lease_until = NULL, \
+             error_message = ?, updated_at = ? WHERE id = ? AND status = 'claimed'",
         )
         .bind(error_message)
         .bind(now)
@@ -4588,7 +4827,8 @@ pub mod delivery_notices {
     {
         sqlx::query_as::<_, DeliveryNotice>(
             "SELECT id, owner_user_id, recipient_id, delivery_id, channel_id, \
-             recipient_binding_id, notice_type, dedupe_key, token_hash, status, title, body, \
+             recipient_binding_id, notice_type, dedupe_key, token_hash, status, lease_until, \
+             attempts, title, body, \
              error_message, sent_at, created_at, updated_at FROM delivery_notices \
              WHERE dedupe_key = ?",
         )
@@ -4608,7 +4848,8 @@ pub mod delivery_notices {
     {
         sqlx::query_as::<_, DeliveryNotice>(
             "SELECT id, owner_user_id, recipient_id, delivery_id, channel_id, \
-             recipient_binding_id, notice_type, dedupe_key, token_hash, status, title, body, \
+             recipient_binding_id, notice_type, dedupe_key, token_hash, status, lease_until, \
+             attempts, title, body, \
              error_message, sent_at, created_at, updated_at FROM delivery_notices \
              WHERE (? IS NULL OR owner_user_id = ?) ORDER BY id DESC LIMIT ?",
         )
@@ -4900,6 +5141,77 @@ pub mod wechat_pending {
         .bind(now)
         .bind(now)
         .bind(recipient_binding_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 取消同一 delivery 中已被其他 provider 接管的待补发。
+    pub async fn cancel_superseded_for_delivery<'e, E>(
+        executor: E,
+        delivery_id: i64,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE wechat_pending_outbox p \
+             JOIN delivery_leg_targets t ON t.id = p.delivery_leg_target_id \
+             SET p.status = 'cancelled', p.cancel_reason = 'superseded_by_provider', \
+                 p.completed_at = ?, p.updated_at = ? \
+             WHERE p.delivery_id = ? AND p.status IN ('pending', 'replaying') \
+               AND t.status = 'cancelled' \
+               AND t.cancel_reason = 'superseded_by_provider'",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(delivery_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// 查找需要因待补发到期而重新汇总的 delivery。
+    pub async fn delivery_ids_needing_expire<'e, E>(
+        executor: E,
+        now: NaiveDateTime,
+    ) -> Result<Vec<i64>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_scalar(
+            "SELECT DISTINCT p.delivery_id FROM wechat_pending_outbox p \
+             JOIN delivery_leg_targets t ON t.id = p.delivery_leg_target_id \
+             WHERE t.status = 'pending' AND t.error_code = '-2' \
+               AND (p.status = 'expired' \
+                 OR (p.status = 'pending' AND p.expires_at <= ?))",
+        )
+        .bind(now)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 把已到期的待补发对应微信 target 标记为过期。
+    pub async fn expire_due_targets<'e, E>(
+        executor: E,
+        now: NaiveDateTime,
+    ) -> Result<u64, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let result = sqlx::query(
+            "UPDATE delivery_leg_targets t \
+             JOIN wechat_pending_outbox p ON p.delivery_leg_target_id = t.id \
+             SET t.status = 'expired', t.error_code = 'expired', \
+                 t.error_message = '待补发窗口已结束', t.completed_at = ?, t.updated_at = ? \
+             WHERE t.status = 'pending' AND t.error_code = '-2' \
+               AND (p.status = 'expired' \
+                 OR (p.status = 'pending' AND p.expires_at <= ?))",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
         .execute(executor)
         .await?;
         Ok(result.rows_affected())

@@ -74,7 +74,7 @@ export const CHANNEL_TARGET_PROVIDER_LABELS: Record<ChannelTargetProvider, strin
 export const CHANNEL_MODE_LABELS: Record<ChannelMode, string> = {
   single: "单通道",
   failover: "主备",
-  parallel: "并行",
+  parallel: "旧并行",
 };
 
 export const DELIVERY_ACCOUNT_STATE_LABELS = {
@@ -155,6 +155,7 @@ export interface RecipientBinding {
   token_state?: string | null;
   context_captured_at?: string | null;
   context_expires_at?: string | null;
+  keepalive_enabled?: boolean | null;
   bound_at?: string | null;
   created_at?: string | null;
 }
@@ -219,6 +220,7 @@ export interface Channel {
   plugin_available: boolean;
   enabled: boolean;
   mode?: ChannelMode;
+  migration_required?: boolean;
   primary_provider?: ChannelSide | null;
   wechat_pending_ttl_seconds?: number;
   destinations?: ChannelDestination[];
@@ -350,6 +352,7 @@ export interface DeliveryTarget {
   status: DeliveryTargetStatus | string;
   error_code?: string | null;
   error_message?: string | null;
+  cancel_reason?: string | null;
   pending_expires_at?: string | null;
   created_at?: string | null;
   finished_at?: string | null;

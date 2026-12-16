@@ -27,7 +27,7 @@ use actix_web::http::{Method, StatusCode};
 use actix_web::test::{self, TestRequest};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
-use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
+use chrono::{Duration as ChronoDuration, NaiveDateTime, Timelike, Utc};
 use hmac::{Hmac, Mac};
 use qbotmessager::auth::{passwords, sessions};
 use qbotmessager::config::Config;
@@ -4263,6 +4263,66 @@ async fn recipient_bindings_owner_scope_and_delete_protection() {
     assert_eq!(wechat_view["token_state"], json!("active"));
     assert_eq!(wechat_view["status"], json!("active"));
     assert!(wechat_view["user_id_masked"].as_str().is_some());
+    assert_eq!(wechat_view["keepalive_enabled"], json!(false));
+
+    let forbidden_keepalive = send!(
+        app,
+        patch_json_with(
+            &format!("/api/recipients/{recipient_id}/bindings/wechat/{wechat_account}"),
+            &json!({"keepalive_enabled": true}),
+            &other_auth
+        )
+    );
+    assert_status!(forbidden_keepalive, StatusCode::NOT_FOUND);
+    let non_wechat_keepalive = send!(
+        app,
+        patch_json_with(
+            &format!("/api/recipients/{recipient_id}/bindings/qq/{qq_account}"),
+            &json!({"keepalive_enabled": true}),
+            &auth
+        )
+    );
+    assert_status!(non_wechat_keepalive, StatusCode::BAD_REQUEST);
+    let enabled = send!(
+        app,
+        patch_json_with(
+            &format!("/api/recipients/{recipient_id}/bindings/wechat/{wechat_account}"),
+            &json!({"keepalive_enabled": true}),
+            &auth
+        )
+    );
+    let enabled = assert_status!(enabled, StatusCode::OK);
+    assert_eq!(enabled.json()["keepalive_enabled"], json!(true));
+    let detail = send!(app, get_with("/api/recipients", &auth));
+    let detail = assert_status!(detail, StatusCode::OK).json();
+    let persisted = detail
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == json!(recipient_id))
+        .and_then(|item| item["bindings"].as_array())
+        .unwrap()
+        .iter()
+        .find(|binding| binding["provider"] == json!("wechat"))
+        .expect("缺少微信绑定");
+    assert_eq!(persisted["keepalive_enabled"], json!(true));
+    let disabled = send!(
+        app,
+        patch_json_with(
+            &format!("/api/recipients/{recipient_id}/bindings/wechat/{wechat_account}"),
+            &json!({"keepalive_enabled": false}),
+            &auth
+        )
+    );
+    let disabled = assert_status!(disabled, StatusCode::OK);
+    assert_eq!(disabled.json()["keepalive_enabled"], json!(false));
+    let stored: bool =
+        sqlx::query_scalar("SELECT keepalive_enabled FROM recipient_bindings WHERE id = ?")
+            .bind(wechat_binding)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(!stored);
 
     let session = send!(
         app,
@@ -4511,6 +4571,7 @@ async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
         .find(|channel| channel["id"] == json!(single_id))
         .expect("通道列表缺少单通道");
     assert_eq!(single_view["mode"], json!("single"));
+    assert_eq!(single_view["migration_required"], json!(false));
     assert!(single_view["primary_provider"].is_null());
     assert_eq!(single_view["destinations"].as_array().unwrap().len(), 1);
     assert_eq!(single_view["targets"].as_array().unwrap().len(), 1);
@@ -4554,6 +4615,7 @@ async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
         .find(|channel| channel["id"] == json!(failover_id))
         .expect("通道列表缺少主备通道");
     assert_eq!(failover_view["mode"], json!("failover"));
+    assert_eq!(failover_view["migration_required"], json!(false));
     assert_eq!(failover_view["primary_provider"], json!("wechat"));
     assert_eq!(failover_view["wechat_pending_ttl_seconds"], json!(3600));
     assert_eq!(failover_view["destinations"].as_array().unwrap().len(), 2);
@@ -4578,18 +4640,59 @@ async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
             &auth
         )
     );
-    let parallel = assert_status!(parallel, StatusCode::CREATED);
-    let parallel_id = parallel.json()["id"].as_i64().unwrap();
+    let parallel = assert_status!(parallel, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(parallel.detail().contains("并行模式已移除"));
+
+    let (legacy_parallel_id, _) = create_channel_row(
+        &fixture,
+        user.id,
+        "parallel",
+        None,
+        &[("qq", qq_account), ("wechat_ilink", wechat_account)],
+        &[("both", dual)],
+    )
+    .await;
     let channels = send!(app, get_with("/api/channels", &auth));
     let channels = assert_status!(channels, StatusCode::OK).json();
     let parallel_view = channels
         .as_array()
         .unwrap()
         .iter()
-        .find(|channel| channel["id"] == json!(parallel_id))
-        .expect("通道列表缺少并行通道");
+        .find(|channel| channel["id"] == json!(legacy_parallel_id))
+        .expect("通道列表缺少历史并行通道");
     assert_eq!(parallel_view["mode"], json!("parallel"));
+    assert_eq!(parallel_view["migration_required"], json!(true));
     assert!(parallel_view["primary_provider"].is_null());
+
+    let migrated = send!(
+        app,
+        patch_json_with(
+            &format!("/api/channels/{legacy_parallel_id}"),
+            &json!({
+                "mode": "single",
+                "destinations": [
+                    {"provider": "qq", "delivery_account_id": qq_account},
+                ],
+                "targets": [{
+                    "provider": "qq",
+                    "target_kind": "recipient",
+                    "recipient_id": qq_only,
+                }],
+            }),
+            &auth
+        )
+    );
+    assert_status!(migrated, StatusCode::OK);
+    let channels = send!(app, get_with("/api/channels", &auth));
+    let channels = assert_status!(channels, StatusCode::OK).json();
+    let migrated_view = channels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|channel| channel["id"] == json!(legacy_parallel_id))
+        .expect("通道列表缺少迁移后的通道");
+    assert_eq!(migrated_view["mode"], json!("single"));
+    assert_eq!(migrated_view["migration_required"], json!(false));
 
     let invalid_single = send!(
         app,
@@ -4656,7 +4759,8 @@ async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
             &auth
         )
     );
-    assert_status!(parallel_missing, StatusCode::UNPROCESSABLE_ENTITY);
+    let parallel_missing = assert_status!(parallel_missing, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(parallel_missing.detail().contains("并行模式已移除"));
 
     let foreign_account_patch = send!(
         app,
@@ -4898,4 +5002,107 @@ async fn delivery_list_detail_retry_and_stats_use_message_semantics() {
     assert_eq!(stats["operations"]["unconfirmed_rate"], json!(1.0));
 
     let _ = (delivered, failed, waiting, expired, cancelled);
+}
+
+#[actix_web::test]
+async fn delivery_detail_exposes_takeover_reason_and_only_active_pending_expiry() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user, token) = make_user(&fixture, "delivery-takeover-detail").await;
+    let auth = cookies(&token);
+    let account = create_qq_account_row(
+        &fixture,
+        user.id,
+        "接管展示账号",
+        &format!("takeover-detail-{}", fixture.prefix),
+        "takeover-secret",
+    )
+    .await;
+    let delivery = create_delivery_row(&fixture, user.id, None, "delivered", 2).await;
+    sqlx::query(
+        "UPDATE deliveries SET mode = 'failover', primary_provider = 'wechat_ilink' WHERE id = ?",
+    )
+    .bind(delivery)
+    .execute(&fixture.pool)
+    .await
+    .expect("更新 delivery 模式失败");
+    let leg = create_leg_row(&fixture, delivery, user.id, account, "primary", "failed", 2).await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let cancelled =
+        create_target_row(&fixture, delivery, leg, "cancelled", "takeover-cancelled").await;
+    sqlx::query(
+        "UPDATE delivery_leg_targets SET error_code = '-2', error_message = '微信上下文已失效', \
+         cancel_reason = 'superseded_by_provider', completed_at = ? WHERE id = ?",
+    )
+    .bind(now)
+    .bind(cancelled)
+    .execute(&fixture.pool)
+    .await
+    .expect("更新接管 target 失败");
+    let active = create_target_row(&fixture, delivery, leg, "pending", "takeover-active").await;
+    sqlx::query(
+        "UPDATE delivery_leg_targets SET error_code = '-2', error_message = '微信上下文已失效' \
+         WHERE id = ?",
+    )
+    .bind(active)
+    .execute(&fixture.pool)
+    .await
+    .expect("更新活跃 pending target 失败");
+    let expires_at = now + chrono::Duration::hours(1);
+    sqlx::query(
+        "INSERT INTO wechat_pending_outbox \
+         (delivery_id, delivery_leg_id, delivery_leg_target_id, content, original_created_at, \
+          expires_at, status, created_at, updated_at) \
+         VALUES (?, ?, ?, 'enc1:test', ?, ?, 'pending', ?, ?)",
+    )
+    .bind(delivery)
+    .bind(leg)
+    .bind(active)
+    .bind(now)
+    .bind(expires_at)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入活跃待补发失败");
+
+    let detail = send!(app, get_with(&format!("/api/deliveries/{delivery}"), &auth));
+    let detail = assert_status!(detail, StatusCode::OK).json();
+    let targets = detail["targets"].as_array().unwrap();
+    let cancelled_view = targets
+        .iter()
+        .find(|target| target["id"] == json!(cancelled))
+        .expect("缺少已转投 target");
+    assert_eq!(
+        cancelled_view["cancel_reason"],
+        json!("superseded_by_provider")
+    );
+    assert_eq!(cancelled_view["error_code"], json!("-2"));
+    assert_eq!(cancelled_view["error_message"], json!("微信上下文已失效"));
+    assert!(cancelled_view["pending_expires_at"].is_null());
+    let active_view = targets
+        .iter()
+        .find(|target| target["id"] == json!(active))
+        .expect("缺少活跃 pending target");
+    assert!(active_view["cancel_reason"].is_null());
+    let expires_label = if expires_at.and_utc().timestamp_subsec_micros() == 0 {
+        expires_at.format("%Y-%m-%dT%H:%M:%S").to_string()
+    } else {
+        expires_at.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
+    };
+    assert_eq!(active_view["pending_expires_at"], json!(expires_label));
+
+    sqlx::query("UPDATE deliveries SET mode = 'parallel', primary_provider = NULL WHERE id = ?")
+        .bind(delivery)
+        .execute(&fixture.pool)
+        .await
+        .expect("切换历史并行展示失败");
+    let detail = send!(app, get_with(&format!("/api/deliveries/{delivery}"), &auth));
+    let detail = assert_status!(detail, StatusCode::OK).json();
+    assert_eq!(detail["mode"], json!("parallel"));
+    assert_eq!(detail["legs"][0]["role"], json!("parallel"));
 }

@@ -24,6 +24,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { useConfirm } from "@/hooks/use-confirm";
 import { api, isConflict, messageOf } from "@/lib/api";
 import {
@@ -40,6 +41,7 @@ import {
   type BindingProvider,
   type DeliveryAccount,
   type Recipient,
+  type RecipientBinding,
   type RecipientBindingSession,
 } from "@/lib/types";
 
@@ -119,6 +121,12 @@ export function RecipientBindDialog({
   const [conflict, setConflict] = useState(false);
   const [qrImage, setQrImage] = useState<string | null>(null);
   const [polling, setPolling] = useState(false);
+  const [keepaliveValues, setKeepaliveValues] = useState<Record<string, boolean>>({});
+  const [keepaliveSaving, setKeepaliveSaving] = useState<string | null>(null);
+  const [keepaliveMessage, setKeepaliveMessage] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
   const boundRef = useRef(false);
   const confirm = useConfirm(setError);
 
@@ -153,6 +161,9 @@ export function RecipientBindDialog({
     setConflict(false);
     setQrImage(null);
     setPolling(false);
+    setKeepaliveValues({});
+    setKeepaliveSaving(null);
+    setKeepaliveMessage(null);
     boundRef.current = false;
   }, [open, recipient, defaultProvider]);
 
@@ -265,6 +276,38 @@ export function RecipientBindDialog({
     });
   }
 
+  async function updateKeepalive(binding: RecipientBinding, enabled: boolean) {
+    if (!recipient || binding.provider !== "wechat") return;
+    const bindingKey = `${binding.provider}-${binding.delivery_account_id}`;
+    const previous =
+      keepaliveValues[bindingKey] ?? binding.keepalive_enabled === true;
+    setKeepaliveSaving(bindingKey);
+    setKeepaliveMessage(null);
+    setKeepaliveValues((current) => ({ ...current, [bindingKey]: enabled }));
+    try {
+      await api(
+        `/api/recipients/${recipient.id}/bindings/wechat/${binding.delivery_account_id}`,
+        {
+          method: "PATCH",
+          body: { keepalive_enabled: enabled },
+        },
+      );
+      setKeepaliveMessage({
+        kind: "success",
+        text: enabled ? "保活提醒已开启" : "保活提醒已关闭",
+      });
+      void Promise.resolve(onChanged()).catch(() => undefined);
+    } catch (err) {
+      setKeepaliveValues((current) => ({
+        ...current,
+        [bindingKey]: previous,
+      }));
+      setKeepaliveMessage({ kind: "error", text: messageOf(err) });
+    } finally {
+      setKeepaliveSaving(null);
+    }
+  }
+
   const providerItems = (["qq", "wechat"] as BindingProvider[]).map((value) => ({
     value,
     label: `${CHANNEL_SIDE_LABELS[value]}（${eligibleByProvider[value].length} 个可用账号）`,
@@ -290,18 +333,40 @@ export function RecipientBindDialog({
             <div className="flex flex-col gap-2">
               <p className="text-sm font-medium">当前绑定</p>
               {bindings.map((binding) => {
+                const bindingKey = `${binding.provider}-${binding.delivery_account_id}`;
+                const keepaliveChecked =
+                  keepaliveValues[bindingKey] ??
+                  binding.keepalive_enabled === true;
                 return (
                   <div
                     className="flex flex-wrap items-center gap-2 rounded-2xl border px-3 py-2 text-sm"
-                    key={`${binding.provider}-${binding.delivery_account_id}`}
+                    key={bindingKey}
                   >
                     <Badge variant="outline">
                       {CHANNEL_SIDE_LABELS[binding.provider]}
                     </Badge>
                     <span>{bindingAccountName(binding, accounts)}</span>
                     <code className="text-muted-foreground">{bindingMask(binding)}</code>
+                    {binding.provider === "wechat" ? (
+                      <div className="ml-auto flex items-center gap-2">
+                        <Switch
+                          checked={keepaliveChecked}
+                          disabled={keepaliveSaving !== null}
+                          id={`keepalive-${bindingKey}`}
+                          onCheckedChange={(checked) =>
+                            void updateKeepalive(binding, checked)
+                          }
+                        />
+                        <FieldLabel
+                          className="text-xs font-normal"
+                          htmlFor={`keepalive-${bindingKey}`}
+                        >
+                          保活提醒
+                        </FieldLabel>
+                      </div>
+                    ) : null}
                     <Button
-                      className="ml-auto"
+                      className={binding.provider === "wechat" ? undefined : "ml-auto"}
                       size="xs"
                       variant="ghost"
                       onClick={() =>
@@ -314,6 +379,13 @@ export function RecipientBindDialog({
                 );
               })}
             </div>
+          ) : null}
+          {keepaliveMessage ? (
+            <Alert
+              variant={keepaliveMessage.kind === "error" ? "destructive" : "default"}
+            >
+              <AlertDescription>{keepaliveMessage.text}</AlertDescription>
+            </Alert>
           ) : null}
 
           <FieldGroup className="gap-4">

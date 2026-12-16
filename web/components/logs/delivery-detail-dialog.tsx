@@ -37,7 +37,7 @@ const ROLE_LABELS: Record<string, string> = {
   primary: "主 leg",
   fallback: "备用 leg",
   single: "单通道 leg",
-  parallel: "并行 leg",
+  parallel: "历史并行 leg",
 };
 
 const TARGET_ERROR_LABELS: Record<string, string> = {
@@ -73,49 +73,80 @@ function targetError(target: DeliveryTarget): string {
   return [code, detail].filter(Boolean).join(" · ");
 }
 
+function isTakeoverTarget(target: DeliveryTarget, showTakeover: boolean): boolean {
+  return (
+    showTakeover &&
+    target.status === "cancelled" &&
+    target.cancel_reason === "superseded_by_provider"
+  );
+}
+
+function targetsForLeg(leg: DeliveryLeg, allTargets: DeliveryTarget[]): DeliveryTarget[] {
+  return leg.targets && leg.targets.length > 0
+    ? leg.targets
+    : allTargets.filter((target) => target.delivery_leg_id === leg.id);
+}
+
 function LegTargets({
   leg,
   allTargets,
+  showTakeover,
 }: {
   leg: DeliveryLeg;
   allTargets: DeliveryTarget[];
+  showTakeover: boolean;
 }) {
-  const targets =
-    leg.targets && leg.targets.length > 0
-      ? leg.targets
-      : allTargets.filter((target) => target.delivery_leg_id === leg.id);
+  const targets = targetsForLeg(leg, allTargets);
   if (targets.length === 0) {
     return <FieldDescription>该 leg 暂无 target 明细。</FieldDescription>;
   }
   return (
     <div className="flex flex-col gap-2">
-      {targets.map((target) => (
-        <div
-          className="flex flex-col gap-2 rounded-2xl border bg-muted/20 px-3 py-2"
-          key={target.id}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">{targetName(target)}</span>
-            {target.provider ? (
-              <Badge variant="outline">
-                {CHANNEL_SIDE_LABELS[target.provider]}
-              </Badge>
-            ) : null}
-            <DeliveryStatusBadge
-              label={TARGET_STATUS_LABELS[target.status] ?? target.status}
-              status={target.status}
-            />
-            {target.pending_expires_at ? (
-              <span className="text-sm text-muted-foreground">
-                待补发至 {formatDateTime(target.pending_expires_at)}
-              </span>
+      {targets.map((target) => {
+        const superseded = isTakeoverTarget(target, showTakeover);
+        const pendingExpiresAt =
+          target.status === "pending" ? target.pending_expires_at : null;
+        return (
+          <div
+            className="flex flex-col gap-2 rounded-2xl border bg-muted/20 px-3 py-2"
+            key={target.id}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-medium">{targetName(target)}</span>
+              {target.provider ? (
+                <Badge variant="outline">
+                  {CHANNEL_SIDE_LABELS[target.provider]}
+                </Badge>
+              ) : null}
+              <DeliveryStatusBadge
+                label={
+                  superseded
+                    ? "已转投"
+                    : (TARGET_STATUS_LABELS[target.status] ?? target.status)
+                }
+                status={target.status}
+              />
+              {pendingExpiresAt ? (
+                <span className="text-sm text-muted-foreground">
+                  待补发至 {formatDateTime(pendingExpiresAt)}
+                </span>
+              ) : null}
+            </div>
+            {superseded ? (
+              <div className="flex flex-col gap-1 text-sm">
+                <p className="text-destructive">
+                  {target.error_code === "-2"
+                    ? `微信上下文已过期（-2）${target.error_message ? ` · ${target.error_message}` : ""}`
+                    : targetError(target)}
+                </p>
+                <p className="text-muted-foreground">因 QQ 已送达而取消</p>
+              </div>
+            ) : target.error_code || target.error_message ? (
+              <p className="text-sm text-destructive">{targetError(target)}</p>
             ) : null}
           </div>
-          {target.error_code || target.error_message ? (
-            <p className="text-sm text-destructive">{targetError(target)}</p>
-          ) : null}
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -140,6 +171,7 @@ export function DeliveryDetailDialog({
   const data = detail.data;
   const legs = data?.legs ?? [];
   const allTargets = data?.targets ?? [];
+  const showTakeover = data?.mode === "failover";
   const content = data?.content ?? data?.rendered_content ?? data?.content_preview;
 
   useEffect(() => {
@@ -207,7 +239,11 @@ export function DeliveryDetailDialog({
               />
               <Badge variant="outline">{hookTypeLabel(data.hook_type)}</Badge>
               {data.mode ? (
-                <Badge variant="secondary">{CHANNEL_MODE_LABELS[data.mode]}</Badge>
+                <Badge variant="secondary">
+                  {data.mode === "parallel"
+                    ? "历史并行"
+                    : CHANNEL_MODE_LABELS[data.mode]}
+                </Badge>
               ) : null}
               {data.retry_of_delivery_id ? (
                 <Badge variant="outline">重试自 #{data.retry_of_delivery_id}</Badge>
@@ -249,41 +285,58 @@ export function DeliveryDetailDialog({
                 </Alert>
               ) : (
                 <ol className="relative ml-2 flex flex-col gap-5 border-l pl-6">
-                  {legs.map((leg) => (
-                    <li className="relative" key={leg.id}>
-                      <span className="absolute top-2 -left-[1.9rem] size-3 rounded-full border-2 border-background bg-primary" />
-                      <div className="flex flex-col gap-3">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium">
-                            {ROLE_LABELS[leg.role] ?? leg.role}
-                          </span>
-                          <Badge variant="outline">
-                            {DELIVERY_PROVIDER_LABELS[leg.provider]}
-                          </Badge>
-                          <span className="text-sm text-muted-foreground">
-                            {leg.delivery_account_name ??
-                              (leg.delivery_account_id
-                                ? `账号 #${leg.delivery_account_id}`
-                                : "未绑定账号")}
-                          </span>
-                          <DeliveryStatusBadge
-                            label={LEG_STATUS_LABELS[leg.status] ?? leg.status}
-                            status={leg.status}
-                          />
-                          {leg.dispatch_state && leg.dispatch_state !== "queued" ? (
-                            <Badge variant="outline">派发：{leg.dispatch_state}</Badge>
+                  {legs.map((leg) => {
+                    const legTargets = targetsForLeg(leg, allTargets);
+                    const legSuperseded =
+                      showTakeover &&
+                      leg.role === "primary" &&
+                      leg.status === "cancelled" &&
+                      legTargets.length > 0 &&
+                      legTargets.every((target) => isTakeoverTarget(target, true));
+                    return (
+                      <li className="relative" key={leg.id}>
+                        <span className="absolute top-2 -left-[1.9rem] size-3 rounded-full border-2 border-background bg-primary" />
+                        <div className="flex flex-col gap-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium">
+                              {ROLE_LABELS[leg.role] ?? leg.role}
+                            </span>
+                            <Badge variant="outline">
+                              {DELIVERY_PROVIDER_LABELS[leg.provider]}
+                            </Badge>
+                            <span className="text-sm text-muted-foreground">
+                              {leg.delivery_account_name ??
+                                (leg.delivery_account_id
+                                  ? `账号 #${leg.delivery_account_id}`
+                                  : "未绑定账号")}
+                            </span>
+                            <DeliveryStatusBadge
+                              label={
+                                legSuperseded
+                                  ? "已转投"
+                                  : (LEG_STATUS_LABELS[leg.status] ?? leg.status)
+                              }
+                              status={leg.status}
+                            />
+                            {leg.dispatch_state && leg.dispatch_state !== "queued" ? (
+                              <Badge variant="outline">派发：{leg.dispatch_state}</Badge>
+                            ) : null}
+                          </div>
+                          {leg.error_code || leg.error_message ? (
+                            <p className="text-sm text-destructive">
+                              {leg.error_code ? `${leg.error_code} · ` : ""}
+                              {leg.error_message}
+                            </p>
                           ) : null}
+                          <LegTargets
+                            allTargets={allTargets}
+                            leg={leg}
+                            showTakeover={showTakeover}
+                          />
                         </div>
-                        {leg.error_code || leg.error_message ? (
-                          <p className="text-sm text-destructive">
-                            {leg.error_code ? `${leg.error_code} · ` : ""}
-                            {leg.error_message}
-                          </p>
-                        ) : null}
-                        <LegTargets allTargets={allTargets} leg={leg} />
-                      </div>
-                    </li>
-                  ))}
+                      </li>
+                    );
+                  })}
                 </ol>
               )}
             </div>

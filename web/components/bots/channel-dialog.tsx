@@ -44,17 +44,19 @@ import {
 } from "@/lib/types";
 import type { ChannelResultState } from "./channel-result-dialog";
 
-const MODE_OPTIONS: SelectOption<ChannelMode>[] = [
+type EditableChannelMode = Exclude<ChannelMode, "parallel">;
+type ModeSelection = EditableChannelMode | "";
+
+const MODE_OPTIONS: SelectOption<ModeSelection>[] = [
   { value: "single", label: "单通道" },
   { value: "failover", label: "主备（按接收人切换）" },
-  { value: "parallel", label: "并行双发" },
 ];
 
-const MODE_DESCRIPTIONS: Record<ChannelMode, string> = {
+const MODE_DESCRIPTIONS: Record<ModeSelection, string> = {
+  "": "旧并行模式已移除，请选择单通道或主备并确认目标后保存。",
   single: "只生成一个 provider leg；目标来自所选投递账号。",
   failover:
     "先投递主 provider，失败且具备另一侧绑定的接收人才进入备用 leg；QQ 群不能参与主备。",
-  parallel: "QQ 与微信同时投递，同一共用接收人可能收到两条消息。",
 };
 
 const GROUP_OPENID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -65,17 +67,13 @@ function sortAccounts(accounts: DeliveryAccount[]): DeliveryAccount[] {
 }
 
 function recipientPickerTitle(
-  mode: ChannelMode,
+  mode: EditableChannelMode,
   singleProvider: DeliveryProvider | null,
-  shared: boolean,
-  side?: ChannelSide,
 ): string {
   if (mode === "single") {
     return singleProvider === "wechat_ilink" ? "选择微信接收人" : "选择 QQ 接收人";
   }
-  if (mode === "failover") return "选择双边绑定的接收人";
-  if (shared) return "选择双边绑定的共用接收人";
-  return side === "qq" ? "选择 QQ 侧接收人" : "选择微信侧接收人";
+  return "选择双边绑定的接收人";
 }
 
 function RecipientPicker({
@@ -181,17 +179,14 @@ export function ChannelDialog({
   const [authMode, setAuthMode] = useState<"signature" | "token">("signature");
   const [pushSource, setPushSource] = useState("");
   const [enabled, setEnabled] = useState(true);
-  const [mode, setMode] = useState<ChannelMode>("single");
+  const [mode, setMode] = useState<ModeSelection>("single");
+  const [legacyParallel, setLegacyParallel] = useState(false);
   const [singleAccountId, setSingleAccountId] = useState("");
   const [qqAccountId, setQqAccountId] = useState("");
   const [wechatAccountId, setWechatAccountId] = useState("");
   const [primaryProvider, setPrimaryProvider] = useState<ChannelSide>("qq");
-  const [parallelShared, setParallelShared] = useState(true);
   const [selectedRecipientIds, setSelectedRecipientIds] = useState<number[]>([]);
-  const [qqRecipientIds, setQqRecipientIds] = useState<number[]>([]);
-  const [wechatRecipientIds, setWechatRecipientIds] = useState<number[]>([]);
   const [singleGroupOpenid, setSingleGroupOpenid] = useState("");
-  const [qqGroupOpenid, setQqGroupOpenid] = useState("");
   const [pendingTtl, setPendingTtl] = useState("3600");
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -205,23 +200,26 @@ export function ChannelDialog({
     if (initialized.current) return;
     initialized.current = true;
 
-    const nextMode = channel?.mode ?? "single";
+    const isLegacyParallel =
+      channel?.mode === "parallel" || channel?.migration_required === true;
+    const nextMode: ModeSelection = isLegacyParallel
+      ? ""
+      : channel?.mode === "failover"
+        ? "failover"
+        : "single";
     const singleDestination =
       channel?.destinations?.length === 1 ? channel.destinations[0] : undefined;
     const qqDestination = channelDestination(channel ?? {}, "qq");
     const wechatDestination = channelDestination(channel ?? {}, "wechat_ilink");
     const targetList = channel?.targets ?? [];
-    const splitTargets = targetList.some(
-      (target) => target.provider === "qq" || target.provider === "wechat",
-    );
     const groupTarget = targetList.find((target) => target.target_kind === "qq_group");
-    const nextParallelShared = nextMode !== "parallel" ? true : !splitTargets;
 
     setHookType(channel?.hook_type ?? selectablePlugins[0]?.id ?? "");
     setAuthMode(channel?.auth_mode ?? "signature");
     setPushSource(channel?.push_source ?? "");
     setEnabled(channel?.enabled ?? true);
     setMode(nextMode);
+    setLegacyParallel(isLegacyParallel);
     setSingleAccountId(
       String(
         singleDestination?.delivery_account_id ??
@@ -239,37 +237,23 @@ export function ChannelDialog({
       ),
     );
     setPrimaryProvider(channel?.primary_provider ?? "qq");
-    setParallelShared(nextParallelShared);
     setSingleGroupOpenid(groupTarget?.group_openid ?? groupTarget?.qq_group_openid ?? "");
-    setQqGroupOpenid(groupTarget?.group_openid ?? groupTarget?.qq_group_openid ?? "");
     setPendingTtl(String(channel?.wechat_pending_ttl_seconds ?? 3600));
     setFieldValues({});
     setValidationError(null);
 
-    if (nextMode === "parallel" && !nextParallelShared) {
-      setQqRecipientIds(
-        targetList
-          .filter((target) => target.provider === "qq" && target.recipient_id)
-          .map((target) => target.recipient_id as number),
-      );
-      setWechatRecipientIds(
-        targetList
-          .filter((target) => target.provider === "wechat" && target.recipient_id)
-          .map((target) => target.recipient_id as number),
-      );
-      setSelectedRecipientIds([]);
-    } else {
-      setSelectedRecipientIds(
-        targetList
-          .filter(
-            (target) =>
-              target.target_kind === "recipient" && target.recipient_id != null,
-          )
-          .map((target) => target.recipient_id as number),
-      );
-      setQqRecipientIds([]);
-      setWechatRecipientIds([]);
-    }
+    setSelectedRecipientIds(
+      Array.from(
+        new Set(
+          targetList
+            .filter(
+              (target) =>
+                target.target_kind === "recipient" && target.recipient_id != null,
+            )
+            .map((target) => target.recipient_id as number),
+        ),
+      ),
+    );
   }, [open, channel, selectablePlugins, qqAccounts, wechatAccounts]);
 
   const selectedPlugin = plugins.find((plugin) => plugin.id === hookType);
@@ -288,7 +272,10 @@ export function ChannelDialog({
         ? "qq"
         : null;
   const includesWechat =
-    mode !== "single" || singleAccount?.provider === "wechat_ilink";
+    mode === "failover" ||
+    (mode === "single"
+      ? singleAccount?.provider === "wechat_ilink"
+      : wechatAccount !== null);
   const singleTargetProvider: ChannelTarget["provider"] =
     singleSide === "wechat" ? "wechat" : "qq";
   const parsedPendingTtl = Number(pendingTtl);
@@ -307,18 +294,6 @@ export function ChannelDialog({
       singleSide &&
       recipientHasBinding(recipient, singleSide, singleAccount.id),
   );
-  const qqEligible = recipients.filter(
-    (recipient) =>
-      recipient.enabled &&
-      qqAccount &&
-      recipientHasBinding(recipient, "qq", qqAccount.id),
-  );
-  const wechatEligible = recipients.filter(
-    (recipient) =>
-      recipient.enabled &&
-      wechatAccount &&
-      recipientHasBinding(recipient, "wechat", wechatAccount.id),
-  );
   const bothEligible = recipients.filter(
     (recipient) =>
       recipient.enabled &&
@@ -331,25 +306,15 @@ export function ChannelDialog({
   const currentEligible =
     mode === "single"
       ? singleEligible
-      : mode === "failover" || parallelShared
+      : mode === "failover"
         ? bothEligible
         : [];
   const currentSelected =
-    mode === "single" || mode === "failover" || parallelShared
-      ? selectedRecipientIds
-      : [];
+    mode === "single" || mode === "failover" ? selectedRecipientIds : [];
   const unavailableSelection =
     currentSelected.some(
       (id) => !currentEligible.some((recipient) => recipient.id === id),
-    ) ||
-    (mode === "parallel" &&
-      !parallelShared &&
-      (qqRecipientIds.some(
-        (id) => !qqEligible.some((recipient) => recipient.id === id),
-      ) ||
-        wechatRecipientIds.some(
-          (id) => !wechatEligible.some((recipient) => recipient.id === id),
-        )));
+    );
 
   const hookTypeItems: SelectOption[] = selectablePlugins.map((plugin) => ({
     value: plugin.id,
@@ -380,17 +345,15 @@ export function ChannelDialog({
 
   function clearTargets() {
     setSelectedRecipientIds([]);
-    setQqRecipientIds([]);
-    setWechatRecipientIds([]);
     setSingleGroupOpenid("");
-    setQqGroupOpenid("");
     setValidationError(null);
   }
 
-  function changeMode(next: ChannelMode) {
+  function changeMode(next: ModeSelection) {
+    if (!next) return;
     setMode(next);
     setPrimaryProvider("qq");
-    setParallelShared(true);
+    setLegacyParallel(false);
     clearTargets();
   }
 
@@ -410,6 +373,7 @@ export function ChannelDialog({
 
   function buildTargets(): ChannelTarget[] {
     const targets: ChannelTarget[] = [];
+    if (!mode) return targets;
     if (mode === "single") {
       const provider: ChannelTarget["provider"] =
         singleSide === "wechat" ? "wechat" : "qq";
@@ -429,35 +393,16 @@ export function ChannelDialog({
       }
       return targets;
     }
-    if (mode === "failover" || parallelShared) {
-      return selectedRecipientIds.map((recipientId) => ({
-        provider: "both" as const,
-        target_kind: "recipient" as const,
-        recipient_id: recipientId,
-      }));
-    }
-    for (const recipientId of qqRecipientIds) {
-      targets.push({ provider: "qq", target_kind: "recipient", recipient_id: recipientId });
-    }
-    if (qqGroupOpenid.trim()) {
-      targets.push({
-        provider: "qq",
-        target_kind: "qq_group",
-        group_openid: qqGroupOpenid.trim(),
-      });
-    }
-    for (const recipientId of wechatRecipientIds) {
-      targets.push({
-        provider: "wechat",
-        target_kind: "recipient",
-        recipient_id: recipientId,
-      });
-    }
-    return targets;
+    return selectedRecipientIds.map((recipientId) => ({
+      provider: "both" as const,
+      target_kind: "recipient" as const,
+      recipient_id: recipientId,
+    }));
   }
 
   function validate(): string | null {
     if (!hookType) return "请选择钩子类型";
+    if (!mode) return "旧并行模式已移除，请选择单通道或主备后再保存";
     if (
       includesWechat &&
       (!Number.isInteger(parsedPendingTtl) ||
@@ -481,22 +426,8 @@ export function ChannelDialog({
     } else {
       if (!qqAccount) return "请选择 QQ 投递账号";
       if (!wechatAccount) return "请选择微信投递账号";
-      if (mode === "failover" && selectedRecipientIds.length === 0) {
+      if (selectedRecipientIds.length === 0) {
         return "主备通道至少需要一个具备 QQ 与微信双边绑定的接收人";
-      }
-      if (mode === "parallel" && parallelShared && selectedRecipientIds.length === 0) {
-        return "并行共用目标至少需要一个双边绑定接收人";
-      }
-      if (mode === "parallel" && !parallelShared) {
-        if (qqGroupOpenid.trim() && !GROUP_OPENID_PATTERN.test(qqGroupOpenid.trim())) {
-          return "QQ 群 group_openid 只能包含字母、数字、下划线与连字符，且不超过 128 字符";
-        }
-        if (qqRecipientIds.length === 0 && !qqGroupOpenid.trim()) {
-          return "并行分侧配置需要至少一个 QQ 目标";
-        }
-        if (wechatRecipientIds.length === 0) {
-          return "并行分侧配置需要至少一个微信接收人";
-        }
       }
     }
     if (unavailableSelection) {
@@ -512,9 +443,11 @@ export function ChannelDialog({
     setValidationError(invalid);
     onError(null);
     if (invalid) return;
+    if (!mode) return;
+    const selectedMode = mode;
 
     const destinations: ChannelDestination[] = [];
-    if (mode === "single" && singleAccount) {
+    if (selectedMode === "single" && singleAccount) {
       destinations.push({
         provider: singleAccount.provider,
         delivery_account_id: singleAccount.id,
@@ -533,8 +466,8 @@ export function ChannelDialog({
     const targets = buildTargets();
     const commonBody = {
       enabled,
-      mode,
-      primary_provider: mode === "failover" ? primaryProvider : null,
+      mode: selectedMode,
+      primary_provider: selectedMode === "failover" ? primaryProvider : null,
       wechat_pending_ttl_seconds: pendingTtlValue,
       destinations,
       targets,
@@ -595,6 +528,14 @@ export function ChannelDialog({
             模式、投递账号和目标共同决定每次 Webhook 的投递路径；保存后只影响新 delivery。
           </DialogDescription>
         </DialogHeader>
+        {legacyParallel ? (
+          <Alert variant="destructive">
+            <AlertTitle>旧并行模式，需迁移</AlertTitle>
+            <AlertDescription>
+              并行模式已移除，该通道已停止接收新投递。请明确选择“单通道”或“主备”，确认账号与目标后再保存；系统不会自动映射旧并行语义。
+            </AlertDescription>
+          </Alert>
+        ) : null}
         <form onSubmit={(event) => void saveChannel(event)}>
           <FieldGroup className="gap-6">
             <section className="flex flex-col gap-4">
@@ -656,6 +597,9 @@ export function ChannelDialog({
                 options={MODE_OPTIONS}
                 value={mode}
                 onChange={changeMode}
+                {...(legacyParallel
+                  ? { placeholder: "请选择迁移后的模式" }
+                  : {})}
               />
               {mode === "failover" ? (
                 <SelectField
@@ -665,38 +609,6 @@ export function ChannelDialog({
                   value={primaryProvider}
                   onChange={setPrimaryProvider}
                 />
-              ) : null}
-              {mode === "parallel" ? (
-                <div className="flex flex-col gap-2">
-                  <Label>并行目标组织方式</Label>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      type="button"
-                      variant={parallelShared ? "default" : "outline"}
-                      onClick={() => {
-                        setParallelShared(true);
-                        clearTargets();
-                      }}
-                    >
-                      共用接收人
-                    </Button>
-                    <Button
-                      size="sm"
-                      type="button"
-                      variant={!parallelShared ? "default" : "outline"}
-                      onClick={() => {
-                        setParallelShared(false);
-                        clearTargets();
-                      }}
-                    >
-                      分侧目标
-                    </Button>
-                  </div>
-                  <FieldDescription>
-                    共用接收人要求双边绑定；分侧目标可分别选择 QQ/微信接收人，QQ 侧还可加入群。
-                  </FieldDescription>
-                </div>
               ) : null}
               {includesWechat ? (
                 <Field>
@@ -721,7 +633,7 @@ export function ChannelDialog({
               <div>
                 <p className="font-heading text-base font-medium">3. 投递账号</p>
                 <p className="text-sm text-muted-foreground">
-                  主备与并行必须分别选择 QQ、微信账号；只有正常登录且启用的账号会出现在这里。
+                  主备必须分别选择 QQ、微信账号；只有正常登录且启用的账号会出现在这里。
                 </p>
               </div>
               {mode === "single" ? (
@@ -788,7 +700,7 @@ export function ChannelDialog({
                     }
                     recipients={singleEligible}
                     selected={selectedRecipientIds}
-                    title={recipientPickerTitle(mode, singleAccount?.provider ?? null, true)}
+                    title={recipientPickerTitle("single", singleAccount?.provider ?? null)}
                     onToggle={(id, checked) =>
                       toggleRecipient(setSelectedRecipientIds, id, checked)
                     }
@@ -814,58 +726,11 @@ export function ChannelDialog({
                   emptyText="没有同时绑定所选 QQ 与微信账号的接收人；请先在接收人页完成双边绑定。"
                   recipients={bothEligible}
                   selected={selectedRecipientIds}
-                  title="选择双边绑定的主备接收人"
+                  title={recipientPickerTitle("failover", null)}
                   onToggle={(id, checked) =>
                     toggleRecipient(setSelectedRecipientIds, id, checked)
                   }
                 />
-              ) : null}
-
-              {mode === "parallel" && parallelShared ? (
-                <RecipientPicker
-                  emptyText="没有同时绑定所选 QQ 与微信账号的接收人；请先完成双边绑定。"
-                  recipients={bothEligible}
-                  selected={selectedRecipientIds}
-                  title="选择并行共用接收人"
-                  onToggle={(id, checked) =>
-                    toggleRecipient(setSelectedRecipientIds, id, checked)
-                  }
-                />
-              ) : null}
-
-              {mode === "parallel" && !parallelShared ? (
-                <div className="grid gap-4 lg:grid-cols-2">
-                  <div className="flex flex-col gap-4">
-                    <RecipientPicker
-                      emptyText="没有绑定所选 QQ 账号的接收人"
-                      recipients={qqEligible}
-                      selected={qqRecipientIds}
-                      title="QQ 侧接收人"
-                      onToggle={(id, checked) =>
-                        toggleRecipient(setQqRecipientIds, id, checked)
-                      }
-                    />
-                    <Field>
-                      <FieldLabel htmlFor="channel-parallel-group">
-                        QQ 侧群 group_openid（可选）
-                      </FieldLabel>
-                      <Input
-                        id="channel-parallel-group"
-                        value={qqGroupOpenid}
-                        onChange={(event) => setQqGroupOpenid(event.target.value)}
-                      />
-                    </Field>
-                  </div>
-                  <RecipientPicker
-                    emptyText="没有绑定所选微信账号的接收人"
-                    recipients={wechatEligible}
-                    selected={wechatRecipientIds}
-                    title="微信侧接收人"
-                    onToggle={(id, checked) =>
-                      toggleRecipient(setWechatRecipientIds, id, checked)
-                    }
-                  />
-                </div>
               ) : null}
 
               {unavailableSelection ? (
@@ -880,14 +745,6 @@ export function ChannelDialog({
                   <AlertTitle>主备约束</AlertTitle>
                   <AlertDescription>
                     主 leg 只会在失败后把具备另一侧绑定的接收人交给备用 leg；QQ 群目标不能进入主备通道。
-                  </AlertDescription>
-                </Alert>
-              ) : null}
-              {mode === "parallel" ? (
-                <Alert>
-                  <AlertTitle>并行提醒</AlertTitle>
-                  <AlertDescription>
-                    共用接收人会同时收到 QQ 与微信消息；某一侧失败不会阻止另一侧继续投递。
                   </AlertDescription>
                 </Alert>
               ) : null}
@@ -963,7 +820,7 @@ export function ChannelDialog({
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 取消
               </Button>
-              <Button disabled={saving} type="submit">
+              <Button disabled={saving || !mode} type="submit">
                 {saving ? "保存中…" : channel ? "保存配置" : "创建通道"}
               </Button>
             </div>
