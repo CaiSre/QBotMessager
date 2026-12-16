@@ -146,7 +146,7 @@ openssl rand -base64 32 | tr '+/' '-_'
 
 #### 方式一：使用预构建镜像（推荐）
 
-镜像发布在 GitHub Container Registry：`latest` 对应 `main` 分支最新构建，`vX.Y.Z` 对应版本标签，`sha-<短哈希>` 对应具体提交。
+镜像发布在 GitHub Container Registry：`latest` / `main` 对应 `main` 分支最新通过门禁的构建，`vX.Y.Z` 对应稳定版本，`vX.Y.Z-rc.1` 这类 tag 对应预发布版本；不再提供 `sha-<短哈希>` 提交标签。
 
 ```bash
 docker pull ghcr.io/caisre/qbotmessager:latest
