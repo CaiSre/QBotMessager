@@ -167,19 +167,29 @@ pub async fn load_channel(
         }
     }
 
+    let account_providers: HashMap<i64, Provider> = account_snapshots
+        .iter()
+        .map(|account| (account.id, account.provider))
+        .collect();
     let mut bindings = HashMap::new();
     let mut binding_snapshots = Vec::new();
     for recipient_id in recipients.keys() {
-        for binding in queries::recipient_bindings::list_for_recipient(pool, *recipient_id).await? {
-            let provider = binding
-                .provider
-                .parse::<Provider>()
-                .map_err(|err| SnapshotError::Invalid(err.to_string()))?;
+        for (account_id, provider) in &account_providers {
+            let Some(binding) = queries::recipient_bindings::find_for_recipient_account_provider(
+                pool,
+                *recipient_id,
+                *account_id,
+                provider.as_str(),
+            )
+            .await?
+            else {
+                continue;
+            };
             binding_snapshots.push(BindingSnapshot {
                 id: binding.id,
                 recipient_id: binding.recipient_id,
                 delivery_account_id: binding.delivery_account_id,
-                provider,
+                provider: *provider,
                 platform_identity_hash: binding.platform_user_hash.clone(),
                 enabled: true,
             });
