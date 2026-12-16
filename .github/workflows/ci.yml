@@ -549,9 +549,7 @@ jobs:
   # release-only 提交在镜像构建成功后创建 Git tag，并显式触发发布 workflow。
   release-tag:
     needs: [changes, image-build]
-    if: >-
-      needs.changes.outputs.release_bump == 'true' &&
-      needs.image-build.result == 'success'
+    if: needs.changes.outputs.release_bump == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
