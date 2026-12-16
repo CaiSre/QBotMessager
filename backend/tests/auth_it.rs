@@ -146,9 +146,6 @@ async fn setup() -> Fixture {
         cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
-        qq_appid: String::new(),
-        qq_app_secret: String::new(),
-        openids: Vec::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
@@ -1142,9 +1139,10 @@ async fn cross_user_resource_isolation() {
     let created = send!(
         app,
         post_json_with(
-            "/api/bot-profiles",
+            "/api/delivery-accounts",
             &json!({
                 "name": "Alice Bot",
+                "provider": "qq",
                 "qq_appid": "123456",
                 "qq_app_secret": "super-secret-value",
                 "qq_host": "https://api.bot.qq.com",
@@ -1157,7 +1155,7 @@ async fn cross_user_resource_isolation() {
 
     let bob_list = send!(
         app,
-        get_with("/api/bot-profiles", &[("sid", bob_token.as_str())])
+        get_with("/api/delivery-accounts", &[("sid", bob_token.as_str())])
     );
     let bob_list = assert_status!(bob_list, StatusCode::OK);
     assert_eq!(bob_list.json(), json!([]));
@@ -1165,7 +1163,7 @@ async fn cross_user_resource_isolation() {
     let hijack = send!(
         app,
         patch_json_with(
-            &format!("/api/bot-profiles/{bot_id}"),
+            &format!("/api/delivery-accounts/{bot_id}"),
             &json!({"name": "hijacked"}),
             &[("sid", bob_token.as_str())]
         )
@@ -1174,7 +1172,7 @@ async fn cross_user_resource_isolation() {
 
     let alice_list = send!(
         app,
-        get_with("/api/bot-profiles", &[("sid", alice_token.as_str())])
+        get_with("/api/delivery-accounts", &[("sid", alice_token.as_str())])
     );
     let alice_list = assert_status!(alice_list, StatusCode::OK);
     let items = alice_list.json();
