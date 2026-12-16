@@ -253,12 +253,6 @@ pub struct Config {
     pub bootstrap_admin_email: String,
     /// 引导用的超管密码。
     pub bootstrap_admin_password: String,
-    /// QQ 机器人 AppID（首启导入用）。
-    pub qq_appid: String,
-    /// QQ 机器人 AppSecret（首启导入用）。
-    pub qq_app_secret: String,
-    /// 首启导入的默认推送目标 openid 列表。
-    pub openids: Vec<String>,
     /// 允许的 QQ 接口主机白名单。
     pub qq_allowed_hosts: Vec<String>,
     /// 数据库连接池大小。
@@ -331,21 +325,6 @@ impl Config {
             cookie_name: env_or("COOKIE_NAME", DEFAULT_COOKIE_NAME),
             bootstrap_admin_email: env_or("BOOTSTRAP_ADMIN_EMAIL", ""),
             bootstrap_admin_password: env_or("BOOTSTRAP_ADMIN_PASSWORD", ""),
-            qq_appid: env_or("QQ_APPID", ""),
-            qq_app_secret: env_or("QQ_APP_SECRET", ""),
-            openids: {
-                let openids = load_openids(env::var("OPENID").ok().as_deref());
-                if let Some(invalid) = openids
-                    .iter()
-                    .find(|openid| !crate::services::qq::is_valid_target(openid))
-                {
-                    return Err(ConfigError::Invalid(
-                        "OPENID",
-                        format!("推送目标只能包含字母、数字、下划线和连字符：{invalid}"),
-                    ));
-                }
-                openids
-            },
             qq_allowed_hosts: split_list(&env_or("QQ_ALLOWED_HOSTS", DEFAULT_QQ_ALLOWED_HOSTS)),
             db_pool_size: parse_positive_env("DB_POOL_SIZE", 10u32)?,
             db_max_overflow: parse_env("DB_MAX_OVERFLOW", 20)?,
@@ -699,37 +678,6 @@ fn parse_trusted_proxy_list(trust_proxy: bool, raw: &str) -> Result<Vec<IpCidr>,
         .map_err(|err| ConfigError::Invalid("TRUSTED_PROXIES", err))
 }
 
-/// 从 `OPENID` 读取 openid 列表：JSON 数组（字符串元素）或逗号分隔单值。
-pub fn load_openids(raw: Option<&str>) -> Vec<String> {
-    let Some(raw) = raw else {
-        return Vec::new();
-    };
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-
-    if raw.starts_with('[') && raw.ends_with(']') {
-        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw)
-        {
-            return items
-                .into_iter()
-                .filter_map(|item| match item {
-                    serde_json::Value::String(text) if !text.is_empty() => Some(text),
-                    _ => None,
-                })
-                .collect();
-        }
-        // 形如数组的输入解析失败时按逗号分隔处理，保留原始文本提示用户纠正格式。
-        return split_list(raw);
-    }
-
-    if raw.contains(',') {
-        return split_list(raw);
-    }
-    vec![raw.to_string()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,48 +715,6 @@ mod tests {
         assert!(IpCidr::parse("192.168.1.1/33").is_err());
         assert!(IpCidr::parse("192.168.1.1/not-number").is_err());
         assert!(IpCidr::parse("not-an-ip/24").is_err());
-    }
-
-    #[test]
-    fn openids_accept_json_array() {
-        assert_eq!(
-            load_openids(Some(r#"["openid1", "openid2"]"#)),
-            vec!["openid1", "openid2"]
-        );
-    }
-
-    #[test]
-    fn openids_accept_comma_separated() {
-        assert_eq!(
-            load_openids(Some("openid1, openid2")),
-            vec!["openid1", "openid2"]
-        );
-    }
-
-    #[test]
-    fn openids_invalid_array_falls_back_to_split() {
-        assert_eq!(
-            load_openids(Some("openid1, openid2]")),
-            vec!["openid1", "openid2]"]
-        );
-    }
-
-    #[test]
-    fn openids_accept_single_value() {
-        assert_eq!(load_openids(Some("openid1")), vec!["openid1"]);
-    }
-
-    #[test]
-    fn openids_empty_variants() {
-        assert!(load_openids(None).is_empty());
-        assert!(load_openids(Some("")).is_empty());
-        assert!(load_openids(Some("   ")).is_empty());
-        assert!(load_openids(Some("[]")).is_empty());
-    }
-
-    #[test]
-    fn openids_drop_empty_items() {
-        assert_eq!(load_openids(Some(r#"["a", "", "b"]"#)), vec!["a", "b"]);
     }
 
     fn fernet_key(seed: u8) -> String {
