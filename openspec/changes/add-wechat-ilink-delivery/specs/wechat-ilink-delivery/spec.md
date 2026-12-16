@@ -77,6 +77,11 @@
 - **WHEN** 长轮询返回一批新消息和更新后的游标
 - **THEN** 系统先处理消息，再持久化新游标，重启后从该游标继续
 
+#### Scenario: 成功轮询省略业务码
+
+- **WHEN** `getupdates` 成功响应没有 `ret`、`code` 或 `errcode`
+- **THEN** 系统按 `msgs` 与 `get_updates_buf` 正常解析，不视为协议错误或登录失效
+
 #### Scenario: 重复消息
 
 - **WHEN** 同一微信消息 ID 因重试被再次返回
