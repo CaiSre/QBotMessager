@@ -155,12 +155,16 @@ export function WechatLoginDialog({
   useEffect(() => {
     if (!open || !latest) return;
     let cancelled = false;
-    const content = latest.qrcode?.trim();
-    if (!content) {
+    const source = latest.qrcode_url?.trim();
+    if (!source) {
       setQrImage(null);
       return;
     }
-    void QRCode.toDataURL(content, { width: 260, margin: 1 })
+    if (source.startsWith("data:")) {
+      setQrImage(source);
+      return;
+    }
+    void QRCode.toDataURL(source, { width: 260, margin: 1 })
       .then((image) => {
         if (!cancelled) setQrImage(image);
       })
