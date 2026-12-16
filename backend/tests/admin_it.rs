@@ -118,9 +118,6 @@ async fn setup() -> Fixture {
         cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
-        qq_appid: String::new(),
-        qq_app_secret: String::new(),
-        openids: Vec::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
@@ -335,6 +332,41 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn single_qq_channel_body(
+    hook_type: &str,
+    push_source: &str,
+    account_id: i64,
+    recipient_id: i64,
+) -> Value {
+    let mut body = json!({
+        "hook_type": hook_type,
+        "mode": "single",
+        "destinations": [{"provider": "qq", "delivery_account_id": account_id}],
+        "targets": [{
+            "provider": "qq",
+            "target_kind": "recipient",
+            "recipient_id": recipient_id,
+        }],
+    });
+    if !push_source.is_empty() {
+        body["push_source"] = json!(push_source);
+    }
+    body
+}
+
+fn single_qq_group_channel_body(hook_type: &str, account_id: i64, group_openid: &str) -> Value {
+    json!({
+        "hook_type": hook_type,
+        "mode": "single",
+        "destinations": [{"provider": "qq", "delivery_account_id": account_id}],
+        "targets": [{
+            "provider": "qq",
+            "target_kind": "qq_group",
+            "group_openid": group_openid,
+        }],
+    })
+}
+
 // --------------------------------------------------------------------------- 账号
 
 struct Account {
@@ -475,7 +507,6 @@ async fn requires_login_returns_401() {
     let app = app!(fixture.state.clone());
 
     for uri in [
-        "/api/bot-profiles",
         "/api/channels",
         "/api/logs",
         "/api/admin/users",
@@ -501,9 +532,42 @@ async fn requires_login_returns_401() {
     );
     assert_status!(reply, StatusCode::UNAUTHORIZED);
 
-    let reply = send!(app, get_with("/api/bot-profiles", &[("sid", "bad-token")]));
+    let reply = send!(app, get_with("/api/channels", &[("sid", "bad-token")]));
     let reply = assert_status!(reply, StatusCode::UNAUTHORIZED);
     assert_eq!(reply.detail(), "未登录");
+}
+
+#[actix_web::test]
+async fn legacy_bot_routes_return_generic_404() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(fixture.state.clone()))
+            .configure(qbotmessager::api::configure)
+            .configure(qbotmessager::web::configure),
+    )
+    .await;
+    let (_user, token) = make_user(&fixture, "legacy404").await;
+    let auth = cookies(&token);
+
+    for (method, uri) in [
+        (Method::GET, "/api/bot-profiles"),
+        (Method::POST, "/api/bot-profiles"),
+        (Method::PATCH, "/api/bot-profiles/1"),
+        (Method::DELETE, "/api/bot-profiles/1"),
+        (Method::POST, "/api/bot-profiles/1/bind-codes"),
+        (Method::GET, "/api/bot-profiles/1/bind-codes/ABCD2345"),
+    ] {
+        let body = matches!(method.as_str(), "POST" | "PATCH").then(|| json!({}));
+        let reply = send!(app, request(method, uri, body.as_ref(), &auth));
+        let reply = assert_status!(reply, StatusCode::NOT_FOUND);
+        assert_eq!(reply.detail(), "接口不存在", "{uri}");
+    }
+
+    let reply = send!(app, get_with("/api/bot-profiles", &[]));
+    let reply = assert_status!(reply, StatusCode::NOT_FOUND);
+    assert_eq!(reply.detail(), "接口不存在");
 }
 
 #[actix_web::test]
@@ -511,37 +575,18 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (user, token) = make_user(&fixture, "scope").await;
+    let (_user, token) = make_user(&fixture, "scope").await;
     let auth = cookies(&token);
 
     // 资源端点可用，但只见自己的数据。
-    let bots = send!(app, get_with("/api/bot-profiles", &auth));
-    let bots = assert_status!(bots, StatusCode::OK);
-    assert_eq!(bots.json(), json!([]));
-
     let channels = send!(app, get_with("/api/channels", &auth));
-    assert_status!(channels, StatusCode::OK);
+    let channels = assert_status!(channels, StatusCode::OK);
+    assert_eq!(channels.json(), json!([]));
 
     let logs = send!(app, get_with("/api/logs", &auth));
     let logs = assert_status!(logs, StatusCode::OK);
     assert_eq!(logs.json()["total"], json!(0));
     assert_eq!(logs.json()["items"], json!([]));
-
-    let own = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "x", "qq_appid": "1", "qq_app_secret": "s"}),
-            &auth
-        )
-    );
-    let own = assert_status!(own, StatusCode::CREATED);
-    let own_id = own.json()["id"].as_i64().unwrap();
-    let list = send!(app, get_with("/api/bot-profiles", &auth));
-    let list = assert_status!(list, StatusCode::OK);
-    assert_eq!(list.json()[0]["id"], json!(own_id));
-    assert_eq!(list.json()[0]["owner_email"], json!(user.email));
-    assert_eq!(list.json()[0]["owner_name"], json!(user.name));
 
     // 超管专属端点一律 403。
     for uri in [
@@ -609,10 +654,7 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     )
     .await;
     let disabled_token = token_for(&fixture, disabled.id).await;
-    let reply = send!(
-        app,
-        get_with("/api/bot-profiles", &cookies(&disabled_token))
-    );
+    let reply = send!(app, get_with("/api/channels", &cookies(&disabled_token)));
     let reply = assert_status!(reply, StatusCode::FORBIDDEN);
     assert_eq!(reply.detail(), "账号已停用");
 }
@@ -719,460 +761,6 @@ async fn super_admin_writes_require_recent_step_up() {
     assert_status!(fresh, StatusCode::CREATED);
 }
 
-// ------------------------------------------------------------------------- 机器人
-
-#[actix_web::test]
-async fn bot_create_validates_qq_host_allowlist() {
-    // 与 test_create_bot_rejects_qq_host_outside_allowlist
-    let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
-    let app = app!(fixture.state.clone());
-    let (_user, token) = make_user(&fixture, "host").await;
-    let auth = cookies(&token);
-
-    let ok = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "白名单机器人",
-                "qq_appid": "102000002",
-                "qq_app_secret": "s",
-                "qq_host": "https://api.bot.qq.com",
-            }),
-            &auth
-        )
-    );
-    let ok = assert_status!(ok, StatusCode::CREATED);
-    assert!(ok.json()["id"].as_i64().unwrap() > 0);
-
-    let bad_host = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "白名单机器人",
-                "qq_appid": "102000002",
-                "qq_app_secret": "s",
-                "qq_host": "https://169.254.169.254",
-            }),
-            &auth
-        )
-    );
-    let bad_host = assert_status!(bad_host, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(bad_host.detail(), "QQ 接口地址不在允许的主机列表中");
-
-    let bad_scheme = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "x",
-                "qq_appid": "1",
-                "qq_app_secret": "s",
-                "qq_host": "http://api.bot.qq.com",
-            }),
-            &auth
-        )
-    );
-    let bad_scheme = assert_status!(bad_scheme, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        bad_scheme.detail(),
-        "QQ 接口地址必须是以 https:// 开头的完整地址"
-    );
-
-    for (host, expected) in [
-        ("https://api.bot.qq.com:8443", "默认端口 443"),
-        ("https://api.bot.qq.com/v2", "不能包含路径"),
-        ("https://user@api.bot.qq.com", "不能包含用户信息"),
-    ] {
-        let reply = send!(
-            app,
-            post_json_with(
-                "/api/bot-profiles",
-                &json!({
-                    "name": "x",
-                    "qq_appid": "hostcase",
-                    "qq_app_secret": "s",
-                    "qq_host": host,
-                }),
-                &auth
-            )
-        );
-        let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(
-            reply.detail().contains(expected),
-            "host={host} detail={}",
-            reply.detail()
-        );
-    }
-
-    let bad_openid = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "x",
-                "qq_appid": "openidbad",
-                "qq_app_secret": "s",
-                "default_openids": ["ok", "bad/path"],
-            }),
-            &auth
-        )
-    );
-    let bad_openid = assert_status!(bad_openid, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        bad_openid.detail().contains("只能包含字母"),
-        "{}",
-        bad_openid.detail()
-    );
-
-    let bad_group = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "x",
-                "qq_appid": "groupbad",
-                "qq_app_secret": "s",
-                "default_group_openid": "g/1",
-            }),
-            &auth
-        )
-    );
-    let bad_group = assert_status!(bad_group, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        bad_group.detail().contains("只能包含字母"),
-        "{}",
-        bad_group.detail()
-    );
-
-    let empty_name = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "", "qq_appid": "1", "qq_app_secret": "s"}),
-            &auth
-        )
-    );
-    let empty_name = assert_status!(empty_name, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(empty_name.detail(), "名称至少 1 个字符");
-
-    let too_many = (0..51).map(|index| format!("u{index}")).collect::<Vec<_>>();
-    let too_many = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "x",
-                "qq_appid": "1",
-                "qq_app_secret": "s",
-                "default_openids": too_many,
-            }),
-            &auth
-        )
-    );
-    let too_many = assert_status!(too_many, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(too_many.detail(), "默认目标最多 50 个");
-
-    // 只有第一个请求成功。
-    let list = send!(app, get_with("/api/bot-profiles", &auth));
-    let list = assert_status!(list, StatusCode::OK);
-    assert_eq!(list.json().as_array().unwrap().len(), 1);
-}
-
-#[actix_web::test]
-async fn bot_profile_crud_and_secret_masking() {
-    let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
-    let app = app!(fixture.state.clone());
-    let (user, token) = make_user(&fixture, "botcrud").await;
-    let auth = cookies(&token);
-
-    let plaintext = "super-secret-value-1234";
-    let created = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "主机器人",
-                "qq_appid": "102000001",
-                "qq_app_secret": plaintext,
-                "default_openids": [" u1 ", "", "u2"],
-                "default_group_openid": "g1",
-            }),
-            &auth
-        )
-    );
-    let created = assert_status!(created, StatusCode::CREATED);
-    let bot_id = created.json()["id"].as_i64().unwrap();
-
-    let list = send!(app, get_with("/api/bot-profiles", &auth));
-    let list = assert_status!(list, StatusCode::OK);
-    let item = &list.json()[0];
-    assert_eq!(item["id"], json!(bot_id));
-    assert_eq!(item["owner_email"], json!(user.email));
-    assert_eq!(item["owner_name"], json!(user.name));
-    assert_eq!(item["qq_appid"], json!("102000001"));
-    assert_eq!(item["qq_host"], json!("https://api.bot.qq.com"));
-    assert_eq!(item["default_openids"], json!(["u1", "u2"]));
-    assert_eq!(item["default_group_openid"], json!("g1"));
-    assert_eq!(item["enabled"], json!(true));
-    assert_eq!(item["has_secret"], json!(true));
-
-    let stored: String = sqlx::query_scalar("SELECT qq_app_secret FROM bot_profiles WHERE id = ?")
-        .bind(bot_id)
-        .fetch_one(&fixture.pool)
-        .await
-        .unwrap();
-    assert!(stored.starts_with("enc1:"), "{stored}");
-    assert!(!stored.contains(plaintext));
-    let masked = mask_expected(&stored);
-    assert_eq!(item["qq_app_secret_masked"], json!(masked));
-    assert!(!list.text().contains(plaintext), "列表不得回显明文密钥");
-
-    // 修改：名称、密钥、主机（带尾斜杠应被规范化）、目标与启用状态。
-    let patched = send!(
-        app,
-        patch_json_with(
-            &format!("/api/bot-profiles/{bot_id}"),
-            &json!({
-                "name": "改过的机器人",
-                "qq_app_secret": "rotated-secret-abcdef",
-                "qq_host": "https://api.bot.qq.com/",
-                "default_openids": ["x"],
-                "default_group_openid": "",
-                "enabled": false,
-            }),
-            &auth
-        )
-    );
-    let patched = assert_status!(patched, StatusCode::OK);
-    assert_eq!(patched.json(), json!({"id": bot_id}));
-
-    let list = send!(app, get_with("/api/bot-profiles", &auth));
-    let list = assert_status!(list, StatusCode::OK);
-    let item = &list.json()[0];
-    assert_eq!(item["name"], json!("改过的机器人"));
-    assert_eq!(item["qq_host"], json!("https://api.bot.qq.com"));
-    assert_eq!(item["default_openids"], json!(["x"]));
-    assert_eq!(item["default_group_openid"], Value::Null);
-    assert_eq!(item["enabled"], json!(false));
-    let stored_after: String =
-        sqlx::query_scalar("SELECT qq_app_secret FROM bot_profiles WHERE id = ?")
-            .bind(bot_id)
-            .fetch_one(&fixture.pool)
-            .await
-            .unwrap();
-    assert!(stored_after.starts_with("enc1:"));
-    assert_ne!(stored_after, stored);
-    assert_eq!(
-        item["qq_app_secret_masked"],
-        json!(mask_expected(&stored_after))
-    );
-
-    // 空串清空密钥。
-    let cleared = send!(
-        app,
-        patch_json_with(
-            &format!("/api/bot-profiles/{bot_id}"),
-            &json!({"qq_app_secret": ""}),
-            &auth
-        )
-    );
-    assert_status!(cleared, StatusCode::OK);
-    let list = send!(app, get_with("/api/bot-profiles", &auth));
-    let item = &list.json()[0];
-    assert_eq!(item["qq_app_secret_masked"], json!(""));
-    assert_eq!(item["has_secret"], json!(false));
-
-    let deleted = send!(
-        app,
-        delete_with(&format!("/api/bot-profiles/{bot_id}"), &auth)
-    );
-    let deleted = assert_status!(deleted, StatusCode::OK);
-    assert_eq!(deleted.json(), json!({"ok": true}));
-
-    let list = send!(app, get_with("/api/bot-profiles", &auth));
-    assert_eq!(list.json(), json!([]));
-
-    let missing = send!(
-        app,
-        delete_with(&format!("/api/bot-profiles/{bot_id}"), &auth)
-    );
-    let missing = assert_status!(missing, StatusCode::NOT_FOUND);
-    assert_eq!(missing.detail(), "机器人配置不存在");
-}
-
-#[actix_web::test]
-async fn bot_appid_is_unique_per_owner() {
-    let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
-    let app = app!(fixture.state.clone());
-    let (_user, token) = make_user(&fixture, "appid").await;
-
-    let first = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "主机器人", "qq_appid": "dup-app", "qq_app_secret": "s"}),
-            &cookies(&token)
-        )
-    );
-    let first = assert_status!(first, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
-    let duplicate = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "重复", "qq_appid": "dup-app", "qq_app_secret": "s"}),
-            &cookies(&token)
-        )
-    );
-    let duplicate = assert_status!(duplicate, StatusCode::CONFLICT);
-    assert_eq!(duplicate.detail(), "该 AppID 已绑定到您的其他机器人");
-
-    let second = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "副机器人", "qq_appid": "other-app", "qq_app_secret": "s"}),
-            &cookies(&token)
-        )
-    );
-    let second = assert_status!(second, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
-    let patch = send!(
-        app,
-        patch_json_with(
-            &format!("/api/bot-profiles/{second}"),
-            &json!({"qq_appid": "dup-app"}),
-            &cookies(&token)
-        )
-    );
-    assert_status!(patch, StatusCode::CONFLICT);
-
-    // 不同用户可以使用相同 AppID，互不影响。
-    let (_other, other_token) = make_user(&fixture, "appid2").await;
-    let other = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "他人机器人", "qq_appid": "dup-app", "qq_app_secret": "s"}),
-            &cookies(&other_token)
-        )
-    );
-    let other = assert_status!(other, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
-    assert_ne!(first, other);
-}
-
-#[actix_web::test]
-async fn bot_ownership_isolation() {
-    let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
-    let app = app!(fixture.state.clone());
-    let (admin, admin_token) = make_admin(&fixture, "botadmin").await;
-    let (user, user_token) = make_user(&fixture, "botuser").await;
-
-    let admin_bot = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "管理员机器人", "qq_appid": "1", "qq_app_secret": "s"}),
-            &cookies(&admin_token)
-        )
-    );
-    let admin_bot = assert_status!(admin_bot, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
-
-    let user_bot = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "用户机器人", "qq_appid": "2", "qq_app_secret": "s"}),
-            &cookies(&user_token)
-        )
-    );
-    let user_bot = assert_status!(user_bot, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
-
-    // 普通用户看不到、也改不了他人的机器人。
-    let list = send!(app, get_with("/api/bot-profiles", &cookies(&user_token)));
-    let list = assert_status!(list, StatusCode::OK);
-    assert_eq!(
-        list.json(),
-        json!([{
-            "id": user_bot,
-            "owner_user_id": user.id,
-            "owner_email": user.email,
-            "owner_name": user.name,
-            "name": "用户机器人",
-            "qq_appid": "2",
-            "qq_app_secret_masked": mask_expected(
-                &sqlx::query_scalar::<_, String>("SELECT qq_app_secret FROM bot_profiles WHERE id = ?")
-                    .bind(user_bot)
-                    .fetch_one(&fixture.pool)
-                    .await
-                    .unwrap()
-            ),
-            "has_secret": true,
-            "qq_host": "https://api.bot.qq.com",
-            "default_openids": [],
-            "default_group_openid": null,
-            "enabled": true,
-        }])
-    );
-
-    let hijack = send!(
-        app,
-        patch_json_with(
-            &format!("/api/bot-profiles/{admin_bot}"),
-            &json!({"name": "hijack"}),
-            &cookies(&user_token)
-        )
-    );
-    let hijack = assert_status!(hijack, StatusCode::NOT_FOUND);
-    assert_eq!(hijack.detail(), "机器人配置不存在");
-
-    let remove = send!(
-        app,
-        delete_with(
-            &format!("/api/bot-profiles/{admin_bot}"),
-            &cookies(&user_token)
-        )
-    );
-    assert_status!(remove, StatusCode::NOT_FOUND);
-
-    // 超级管理员可见全部用户资源。
-    let all = send!(app, get_with("/api/bot-profiles", &cookies(&admin_token)));
-    let all = assert_status!(all, StatusCode::OK);
-    let rows = all.json();
-    let find = |id: i64| {
-        rows.as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == json!(id))
-            .cloned()
-            .unwrap_or_else(|| panic!("管理员列表缺少机器人 {id}"))
-    };
-    assert_eq!(find(admin_bot)["owner_email"], json!(admin.email));
-    assert_eq!(find(admin_bot)["owner_name"], json!(admin.name));
-    assert_eq!(find(user_bot)["owner_email"], json!(user.email));
-    assert_eq!(find(user_bot)["owner_name"], json!(user.name));
-
-    let stats = send!(app, get_with("/api/stats", &cookies(&admin_token)));
-    assert_eq!(
-        assert_status!(stats, StatusCode::OK).json()["scope"],
-        json!("all")
-    );
-}
-
 // ------------------------------------------------------------------------- 通道
 
 #[actix_web::test]
@@ -1183,24 +771,40 @@ async fn channel_crud_rotate_and_secret() {
     let app = app!(fixture.state.clone());
     let (user, token) = make_user(&fixture, "channel").await;
     let auth = cookies(&token);
+    let account_id = create_qq_account_row(
+        &fixture,
+        user.id,
+        "通道 QQ 账号",
+        &format!("channel-{}", fixture.prefix),
+        "channel-secret",
+    )
+    .await;
+    let recipient_id = create_recipient_row(&fixture, user.id, "通道接收人", true).await;
+    create_binding_row(
+        &fixture,
+        recipient_id,
+        account_id,
+        "qq",
+        &format!("channel-openid-{}", fixture.prefix),
+    )
+    .await;
 
-    let bot = send!(
+    let legacy = send!(
         app,
         post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "通道机器人", "qq_appid": "1", "qq_app_secret": "s"}),
+            "/api/channels",
+            &json!({"hook_type": "dingtalk", "push_source": "订单系统", "bot_profile_id": 1}),
             &auth
         )
     );
-    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
+    let legacy = assert_status!(legacy, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(legacy.detail().contains("投递账号"), "{}", legacy.detail());
 
     let dingtalk = send!(
         app,
         post_json_with(
             "/api/channels",
-            &json!({"hook_type": "dingtalk", "push_source": "订单系统", "bot_profile_id": bot_id}),
+            &single_qq_channel_body("dingtalk", "订单系统", account_id, recipient_id),
             &auth
         )
     );
@@ -1216,7 +820,7 @@ async fn channel_crud_rotate_and_secret() {
     assert_eq!(item["id"], json!(dingtalk_id));
     assert_eq!(item["hook_type"], json!("dingtalk"));
     assert_eq!(item["push_source"], json!("订单系统"));
-    assert_eq!(item["bot_profile_id"], json!(bot_id));
+    assert!(item.get("bot_profile_id").is_none());
     assert_eq!(item["owner_email"], json!(user.email));
     assert_eq!(item["owner_name"], json!(user.name));
     // 令牌只存哈希，列表不再返回明文。
@@ -1269,7 +873,7 @@ async fn channel_crud_rotate_and_secret() {
         app,
         post_json_with(
             "/api/channels",
-            &json!({"hook_type": "github", "bot_profile_id": bot_id}),
+            &single_qq_channel_body("github", "", account_id, recipient_id),
             &auth
         )
     );
@@ -1312,11 +916,7 @@ async fn channel_crud_rotate_and_secret() {
     // 非法钩子类型与越权操作。
     let bad_hook_type = send!(
         app,
-        post_json_with(
-            "/api/channels",
-            &json!({"hook_type": "slack", "bot_profile_id": bot_id}),
-            &auth
-        )
+        post_json_with("/api/channels", &json!({"hook_type": "slack"}), &auth)
     );
     let bad_hook_type = assert_status!(bad_hook_type, StatusCode::BAD_REQUEST);
     assert_eq!(bad_hook_type.detail(), "钩子类型不受支持");
@@ -1325,11 +925,7 @@ async fn channel_crud_rotate_and_secret() {
         app,
         post_json_with(
             "/api/channels",
-            &json!({
-                "hook_type": "dingtalk",
-                "push_source": "x".repeat(65),
-                "bot_profile_id": bot_id
-            }),
+            &single_qq_channel_body("dingtalk", &"x".repeat(65), account_id, recipient_id,),
             &auth
         )
     );
@@ -1342,12 +938,12 @@ async fn channel_crud_rotate_and_secret() {
         app,
         post_json_with(
             "/api/channels",
-            &json!({"hook_type": "dingtalk", "bot_profile_id": bot_id}),
+            &single_qq_channel_body("dingtalk", "订单系统", account_id, recipient_id),
             &other_auth
         )
     );
     let foreign_create = assert_status!(foreign_create, StatusCode::NOT_FOUND);
-    assert_eq!(foreign_create.detail(), "机器人配置不存在");
+    assert_eq!(foreign_create.detail(), "投递账号不属于通道所有者");
 
     let foreign_patch = send!(
         app,
@@ -1460,23 +1056,11 @@ async fn plugin_metadata_is_user_readable_and_toggle_super_admin_only() {
     let patched = assert_status!(patched, StatusCode::OK).json();
     assert_eq!(patched["enabled"], json!(false));
 
-    let bot = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "插件机器人", "qq_appid": "1", "qq_app_secret": "s"}),
-            &cookies(&admin_token)
-        )
-    );
-    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
-
     let blocked = send!(
         app,
         post_json_with(
             "/api/channels",
-            &json!({"hook_type": "feishu", "bot_profile_id": bot_id}),
+            &json!({"hook_type": "feishu"}),
             &cookies(&admin_token)
         )
     );
@@ -1509,7 +1093,7 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "customadmin").await;
+    let (admin, admin_token) = make_admin(&fixture, "customadmin").await;
     let (_user, user_token) = make_user(&fixture, "customuser").await;
     let auth = cookies(&admin_token);
 
@@ -1629,23 +1213,24 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
             .any(|row| row["id"] == json!(plugin_id))
     );
 
-    // 创建机器人 + 通道：Webhook 地址必须包含本次下发的 token。
-    let bot = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "自定义机器人", "qq_appid": "1", "qq_app_secret": "s"}),
-            &auth
-        )
-    );
-    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
+    // 创建投递通道：Webhook 地址必须包含本次下发的 token。
+    let qq_account = create_qq_account_row(
+        &fixture,
+        admin.id,
+        "自定义插件 QQ 账号",
+        &format!("custom-qq-{}", fixture.prefix),
+        "custom-qq-secret",
+    )
+    .await;
     let channel = send!(
         app,
         post_json_with(
             "/api/channels",
-            &json!({"hook_type": plugin_id, "bot_profile_id": bot_id}),
+            &single_qq_group_channel_body(
+                &plugin_id,
+                qq_account,
+                &format!("custom-group-{}", fixture.prefix),
+            ),
             &auth
         )
     );
@@ -1668,8 +1253,8 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     assert_status!(missing, StatusCode::UNAUTHORIZED);
     let valid = custom_webhook_request(&plugin_id, &body, &token, &secret, None);
     let valid = send!(app, valid);
-    let valid = assert_status!(valid, StatusCode::BAD_REQUEST);
-    assert!(valid.text().contains("通道没有可用的投递目标"));
+    let valid = assert_status!(valid, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(valid.text().contains("推送队列繁忙"));
 
     // 停用后从插件注册表移除，重新启用后恢复。
     let disabled = send!(
@@ -1770,7 +1355,7 @@ async fn custom_plugin_token_only_channel_lifecycle() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "tokenonlyadmin").await;
+    let (admin, admin_token) = make_admin(&fixture, "tokenonlyadmin").await;
     let auth = cookies(&admin_token);
 
     let slug = format!("{}-tokenonly", fixture.prefix);
@@ -1789,30 +1374,19 @@ async fn custom_plugin_token_only_channel_lifecycle() {
     );
     assert_status!(created, StatusCode::CREATED);
 
-    let bot = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "Token-only 机器人", "qq_appid": "token-only", "qq_app_secret": "s"}),
-            &auth
-        )
-    );
-    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
+    let qq_account = create_qq_account_row(
+        &fixture,
+        admin.id,
+        "Token-only QQ 账号",
+        &format!("tokenonly-qq-{}", fixture.prefix),
+        "tokenonly-secret",
+    )
+    .await;
+    let group_openid = format!("tokenonly-group-{}", fixture.prefix);
 
-    let channel = send!(
-        app,
-        post_json_with(
-            "/api/channels",
-            &json!({
-                "hook_type": plugin_id,
-                "bot_profile_id": bot_id,
-                "auth_mode": "token",
-            }),
-            &auth
-        )
-    );
+    let mut channel_body = single_qq_group_channel_body(&plugin_id, qq_account, &group_openid);
+    channel_body["auth_mode"] = json!("token");
+    let channel = send!(app, post_json_with("/api/channels", &channel_body, &auth));
     let channel = assert_status!(channel, StatusCode::CREATED).json();
     let channel_id = channel["id"].as_i64().unwrap();
     let token = channel["webhook_token"].as_str().unwrap().to_string();
@@ -1831,10 +1405,10 @@ async fn custom_plugin_token_only_channel_lifecycle() {
         .insert_header(("X-Webhook-Token", token.as_str()))
         .set_payload(serde_json::to_vec(&body).expect("序列化自定义 Webhook 失败"));
     let reply = send!(app, request);
-    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
-        reply.text().contains("通道没有可用的投递目标"),
-        "token-only 请求应通过鉴权并进入目标解析"
+        reply.text().contains("推送队列繁忙"),
+        "token-only 请求应通过鉴权并进入投递"
     );
 
     let channels =
@@ -1871,32 +1445,14 @@ async fn custom_plugin_token_only_channel_lifecycle() {
     assert_eq!(extra["auth_mode"], json!("token"));
     assert!(extra.get("secret_cipher").is_none());
 
-    let github = send!(
-        app,
-        post_json_with(
-            "/api/channels",
-            &json!({
-                "hook_type": "github",
-                "bot_profile_id": bot_id,
-                "auth_mode": "token",
-            }),
-            &auth
-        )
-    );
+    let mut github_body = single_qq_group_channel_body("github", qq_account, &group_openid);
+    github_body["auth_mode"] = json!("token");
+    let github = send!(app, post_json_with("/api/channels", &github_body, &auth));
     assert_status!(github, StatusCode::BAD_REQUEST);
 
-    let invalid = send!(
-        app,
-        post_json_with(
-            "/api/channels",
-            &json!({
-                "hook_type": plugin_id,
-                "bot_profile_id": bot_id,
-                "auth_mode": "invalid",
-            }),
-            &auth
-        )
-    );
+    let mut invalid_body = single_qq_group_channel_body(&plugin_id, qq_account, &group_openid);
+    invalid_body["auth_mode"] = json!("invalid");
+    let invalid = send!(app, post_json_with("/api/channels", &invalid_body, &auth));
     assert_status!(invalid, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
@@ -2164,7 +1720,6 @@ async fn push_logs_delivery_links_are_backward_compatible() {
         &queries::push_logs::NewPushLog {
             owner_user_id: owner.id,
             channel_id: None,
-            bot_profile_id: None,
             hook_type: "dingtalk",
             push_source: "新链路",
             source_msgtype: "text",
@@ -2344,7 +1899,7 @@ async fn users_list_and_patch() {
         )
     );
     assert_status!(disable, StatusCode::OK);
-    let blocked = send!(app, get_with("/api/bot-profiles", &cookies(&target_token)));
+    let blocked = send!(app, get_with("/api/channels", &cookies(&target_token)));
     let blocked = assert_status!(blocked, StatusCode::FORBIDDEN);
     assert_eq!(blocked.detail(), "账号已停用");
 }
@@ -2963,25 +2518,31 @@ async fn settings_public_base_url_applies_immediately() {
     );
     assert_status!(patched, StatusCode::OK);
 
-    let (_user, user_token) = make_user(&fixture, "baseuser").await;
+    let (user, user_token) = make_user(&fixture, "baseuser").await;
     // 切到 https 后会话 Cookie 名变为 __Host-sid；无前缀旧名不再被接受。
     let user_auth = vec![("__Host-sid", user_token.as_str())];
-    let bot = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({"name": "x", "qq_appid": "1", "qq_app_secret": "s"}),
-            &user_auth
-        )
-    );
-    let bot_id = assert_status!(bot, StatusCode::CREATED).json()["id"]
-        .as_i64()
-        .unwrap();
+    let account_id = create_qq_account_row(
+        &fixture,
+        user.id,
+        "公开地址 QQ 账号",
+        &format!("base-{}", fixture.prefix),
+        "base-secret",
+    )
+    .await;
+    let recipient_id = create_recipient_row(&fixture, user.id, "公开地址接收人", true).await;
+    create_binding_row(
+        &fixture,
+        recipient_id,
+        account_id,
+        "qq",
+        &format!("base-openid-{}", fixture.prefix),
+    )
+    .await;
     let channel = send!(
         app,
         post_json_with(
             "/api/channels",
-            &json!({"hook_type": "dingtalk", "bot_profile_id": bot_id}),
+            &single_qq_channel_body("dingtalk", "", account_id, recipient_id),
             &user_auth
         )
     );
@@ -2990,7 +2551,7 @@ async fn settings_public_base_url_applies_immediately() {
         app,
         post_json_with(
             "/api/channels",
-            &json!({"hook_type": "github", "bot_profile_id": bot_id}),
+            &single_qq_channel_body("github", "", account_id, recipient_id),
             &user_auth
         )
     );
@@ -3351,7 +2912,7 @@ async fn admin_input_limits_reject_oversize_fields() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, token) = make_admin(&fixture, "limits").await;
+    let (admin, token) = make_admin(&fixture, "limits").await;
     let auth = [("sid", token.as_str())];
 
     let long_url = format!("https://example.com/{}", "a".repeat(520));
@@ -3378,53 +2939,31 @@ async fn admin_input_limits_reject_oversize_fields() {
         provider.detail()
     );
 
-    let bot = send!(
-        app,
-        post_json_with(
-            "/api/bot-profiles",
-            &json!({
-                "name": "Limit Bot",
-                "qq_appid": format!("limit-{}", fixture.prefix),
-                "qq_app_secret": "secret",
-            }),
-            &auth
-        )
-    );
-    let bot = assert_status!(bot, StatusCode::CREATED);
-    let bot_id = bot.json()["id"].as_i64().unwrap();
-
-    let channel = send!(
-        app,
-        post_json_with(
-            "/api/channels",
-            &json!({
-                "hook_type": "github",
-                "bot_profile_id": bot_id,
-                "secret": "a".repeat(513),
-            }),
-            &auth
-        )
-    );
+    let account_id = create_qq_account_row(
+        &fixture,
+        admin.id,
+        "限额 QQ 账号",
+        &format!("limit-{}", fixture.prefix),
+        "limit-secret",
+    )
+    .await;
+    let recipient_id = create_recipient_row(&fixture, admin.id, "限额接收人", true).await;
+    create_binding_row(
+        &fixture,
+        recipient_id,
+        account_id,
+        "qq",
+        &format!("limit-openid-{}", fixture.prefix),
+    )
+    .await;
+    let mut channel_body = single_qq_channel_body("github", "", account_id, recipient_id);
+    channel_body["secret"] = json!("a".repeat(513));
+    let channel = send!(app, post_json_with("/api/channels", &channel_body, &auth));
     let channel = assert_status!(channel, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
         channel.detail().contains("最长 512"),
         "{}",
         channel.detail()
-    );
-
-    let empty_name = send!(
-        app,
-        patch_json_with(
-            &format!("/api/bot-profiles/{bot_id}"),
-            &json!({"name": ""}),
-            &auth
-        )
-    );
-    let empty_name = assert_status!(empty_name, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(
-        empty_name.detail().contains("至少 1"),
-        "{}",
-        empty_name.detail()
     );
 }
 
@@ -3566,7 +3105,6 @@ async fn create_channel_row(
         &fixture.pool,
         &queries::channels::NewChannel {
             owner_user_id,
-            bot_profile_id: None,
             hook_type: "dingtalk",
             push_source: "投递中心测试",
             webhook_token_hash: &hash_token(&token),
