@@ -144,52 +144,6 @@ pub struct InviteCode {
     pub created_at: NaiveDateTime,
 }
 
-/// 用户的 QQ 机器人配置。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct BotProfile {
-    /// 主键。
-    pub id: i64,
-    /// 所属用户。
-    pub owner_user_id: i64,
-    /// 名称。
-    pub name: String,
-    /// QQ AppID。
-    pub qq_appid: String,
-    /// QQ AppSecret（密文，可能带 `enc1:` 前缀）。
-    pub qq_app_secret: String,
-    /// QQ 接口主机。
-    pub qq_host: String,
-    /// 默认推送目标 openid 列表（JSON）。
-    pub default_openids: Value,
-    /// 默认群 openid。
-    pub default_group_openid: Option<String>,
-    /// 是否启用。
-    pub enabled: bool,
-    /// 创建时间。
-    pub created_at: NaiveDateTime,
-}
-
-/// 用户 openid 扫码绑定会话。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct QqBindSession {
-    /// 主键。
-    pub id: i64,
-    /// 一次性绑定码（同时作为分享链接的 `callback_data`）。
-    pub code: String,
-    /// 发起绑定的机器人配置。
-    pub bot_profile_id: i64,
-    /// 发起绑定的用户。
-    pub created_by: i64,
-    /// `pending` / `bound`。
-    pub status: String,
-    /// 绑定完成后的用户 openid。
-    pub bound_openid: Option<String>,
-    /// 创建时间。
-    pub created_at: NaiveDateTime,
-    /// 过期时间。
-    pub expires_at: NaiveDateTime,
-}
-
 /// 通用投递账号；QQ 与微信私有字段分别落在 provider 子表。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct DeliveryAccount {
@@ -203,8 +157,6 @@ pub struct DeliveryAccount {
     pub provider: String,
     /// 是否启用。
     pub enabled: bool,
-    /// legacy 机器人映射；新账号为空。
-    pub legacy_bot_profile_id: Option<i64>,
     /// 创建时间。
     pub created_at: NaiveDateTime,
     /// 最近更新时间。
@@ -276,8 +228,6 @@ pub struct Recipient {
     pub enabled: bool,
     /// 微信定时保活提醒间隔（秒）；0 表示关闭。
     pub keepalive_interval_seconds: i32,
-    /// legacy openid 查找哈希；新接收人为空。
-    pub legacy_identity_hash: Option<String>,
     /// 创建时间。
     pub created_at: NaiveDateTime,
     /// 最近更新时间。
@@ -757,15 +707,13 @@ pub struct SystemAlert {
     pub updated_at: NaiveDateTime,
 }
 
-/// 钩子类型接入通道；webhook_token_hash 用于反查所属机器人。
+/// 钩子类型接入通道。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Channel {
     /// 主键。
     pub id: i64,
     /// 所属用户。
     pub owner_user_id: i64,
-    /// legacy 机器人；回滚窗口内保留，新通道可为空。
-    pub bot_profile_id: Option<i64>,
     /// 钩子类型。
     pub hook_type: String,
     /// 推送来源（用户自填）。
@@ -786,13 +734,13 @@ pub struct Channel {
     pub created_at: NaiveDateTime,
 }
 
-/// 投递执行所需的通道状态；不读取 legacy 机器人必填列。
+/// 投递执行所需的通道状态。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ChannelRuntimeState {
     /// 主键。
     pub id: i64,
-    /// legacy 机器人；新通道可以为空。
-    pub bot_profile_id: Option<i64>,
+    /// 通道所属用户。
+    pub owner_user_id: i64,
     /// 钩子类型。
     pub hook_type: String,
     /// 推送来源。
@@ -880,8 +828,6 @@ pub struct PushLog {
     pub owner_user_id: i64,
     /// 通道（删除通道后置空）。
     pub channel_id: Option<i64>,
-    /// 机器人（删除机器人后置空）。
-    pub bot_profile_id: Option<i64>,
     /// 逻辑 delivery（历史日志可为空）。
     pub delivery_id: Option<i64>,
     /// delivery leg（历史日志可为空）。

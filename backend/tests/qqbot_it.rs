@@ -1,8 +1,7 @@
-//! QQ 机器人回调与用户 openid 扫码绑定集成测试。
+//! QQ 机器人回调与接收人绑定码集成测试。
 //!
-//! 覆盖：回调地址验证签名、FRIEND_ADD 自动绑定、单聊绑定码兜底、签名篡改
-//! 拒绝、过期绑定码与重复事件的幂等。出站 QQ 接口不参与测试；分享链接生成
-//! 属于管理台接口，由单元测试覆盖其 URL 校验。
+//! 覆盖：回调地址验证签名、FRIEND_ADD 好友添加绑定、单聊发送绑定码、签名篡改拒绝、
+//! 过期/重复事件的幂等、未知或停用 AppID 与跨账号绑定拒绝。出站 QQ 接口不参与测试。
 
 mod common;
 
@@ -13,8 +12,7 @@ use std::time::Duration as StdDuration;
 
 use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
-use actix_web::http::header;
-use actix_web::http::{Method, StatusCode};
+use actix_web::http::StatusCode;
 use actix_web::test::{self, TestRequest};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
@@ -86,9 +84,6 @@ async fn setup() -> Fixture {
         cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
-        qq_appid: String::new(),
-        qq_app_secret: String::new(),
-        openids: Vec::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
@@ -159,29 +154,6 @@ impl Reply {
     }
 }
 
-fn request(
-    method: Method,
-    uri: &str,
-    body: Option<&Value>,
-    cookies: &[(&str, &str)],
-) -> TestRequest {
-    let mut request = TestRequest::default().method(method).uri(uri);
-    if let Some(body) = body {
-        request = request
-            .insert_header((header::CONTENT_TYPE, "application/json"))
-            .set_payload(body.to_string());
-    }
-    if !cookies.is_empty() {
-        let joined = cookies
-            .iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        request = request.insert_header((header::COOKIE, joined));
-    }
-    request
-}
-
 async fn call<S, R, B, E>(app: &S, request: R) -> Reply
 where
     S: Service<R, Response = ServiceResponse<B>, Error = E>,
@@ -213,18 +185,6 @@ macro_rules! assert_status {
         );
         reply
     }};
-}
-
-fn cookies(token: &str) -> Vec<(&str, &str)> {
-    vec![("sid", token)]
-}
-
-fn get_with(uri: &str, cookies: &[(&str, &str)]) -> TestRequest {
-    request(Method::GET, uri, None, cookies)
-}
-
-fn post_json_with(uri: &str, body: &Value, cookies: &[(&str, &str)]) -> TestRequest {
-    request(Method::POST, uri, Some(body), cookies)
 }
 
 /// 构造带平台签名的回调请求。
@@ -272,59 +232,26 @@ async fn make_user(fixture: &Fixture) -> (i64, String) {
     (id, token)
 }
 
-/// 通过管理接口创建机器人；宏展开处才能推断出服务的请求类型。
-macro_rules! create_bot {
-    ($app:expr, $token:expr, $appid:expr, $secret:expr) => {{
-        let body = json!({
-            "name": "扫码测试机器人",
-            "qq_appid": $appid,
-            "qq_app_secret": $secret,
-            "qq_host": "https://api.bot.qq.com",
-            "default_openids": [],
-            "default_group_openid": "",
-            "enabled": true,
-        });
-        let reply = call(
-            &$app,
-            post_json_with("/api/bot-profiles", &body, &cookies($token)).to_request(),
-        )
-        .await;
-        assert_eq!(
-            reply.status,
-            StatusCode::CREATED,
-            "创建机器人失败：{}",
-            reply.text()
-        );
-        reply.json()["id"].as_i64().expect("响应缺少机器人 id")
-    }};
-}
-
-/// 插入一条待绑定的会话。
-async fn insert_session(fixture: &Fixture, bot_id: i64, code: &str, user_id: i64, ttl: i64) {
-    let now = Utc::now().naive_utc();
-    queries::qq_bind::insert(
-        &fixture.pool,
-        &queries::qq_bind::NewBindSession {
-            code,
-            bot_profile_id: bot_id,
-            created_by: user_id,
-            created_at: now,
-            expires_at: now + ChronoDuration::seconds(ttl),
-        },
+async fn create_qq_delivery_account(fixture: &Fixture, owner_user_id: i64, name: &str) -> i64 {
+    create_qq_delivery_account_with(
+        fixture,
+        owner_user_id,
+        name,
+        &fixture.appid,
+        &fixture.secret,
+        true,
     )
     .await
-    .expect("插入绑定会话失败");
 }
 
-async fn stored_openids(fixture: &Fixture, bot_id: i64) -> Value {
-    sqlx::query_scalar::<_, Value>("SELECT default_openids FROM bot_profiles WHERE id = ?")
-        .bind(bot_id)
-        .fetch_one(&fixture.pool)
-        .await
-        .expect("查询默认 openid 失败")
-}
-
-async fn create_qq_delivery_account(fixture: &Fixture, owner_user_id: i64, name: &str) -> i64 {
+async fn create_qq_delivery_account_with(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    name: &str,
+    appid: &str,
+    secret: &str,
+    enabled: bool,
+) -> i64 {
     let now = Utc::now().naive_utc();
     let account_id = queries::delivery_accounts::insert(
         &fixture.pool,
@@ -332,7 +259,7 @@ async fn create_qq_delivery_account(fixture: &Fixture, owner_user_id: i64, name:
             owner_user_id,
             name,
             provider: "qq",
-            enabled: true,
+            enabled,
             created_at: now,
             updated_at: now,
         },
@@ -343,11 +270,8 @@ async fn create_qq_delivery_account(fixture: &Fixture, owner_user_id: i64, name:
         &fixture.pool,
         &queries::qq_accounts::NewQqAccount {
             delivery_account_id: account_id,
-            qq_appid: &fixture.appid,
-            qq_app_secret: &encrypt_secret(
-                &fixture.secret,
-                fixture.state.config.app_secret_key.as_deref(),
-            ),
+            qq_appid: appid,
+            qq_app_secret: &encrypt_secret(secret, fixture.state.config.app_secret_key.as_deref()),
             qq_host: "https://api.bot.qq.com",
             created_at: now,
             updated_at: now,
@@ -411,18 +335,39 @@ async fn recipient_binding_count(fixture: &Fixture, account_id: i64) -> i64 {
     .expect("查询接收人绑定数失败")
 }
 
+async fn bound_recipient(fixture: &Fixture, account_id: i64, openid: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT recipient_id FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND provider = 'qq' AND platform_user_hash = ?",
+    )
+    .bind(account_id)
+    .bind(hash_token(openid))
+    .fetch_optional(&fixture.pool)
+    .await
+    .expect("查询接收人绑定失败")
+}
+
+async fn session_status(fixture: &Fixture, code: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE code_hash = ?")
+        .bind(hash_token(code))
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("查询接收人绑定会话失败")
+}
+
 // --------------------------------------------------------------------------- 用例
 
 #[actix_web::test]
 async fn callback_validation_returns_expected_signature() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_, token) = make_user(&fixture).await;
-    let _ = create_bot!(app, &token, &fixture.appid, &fixture.secret);
+    let (user_id, _) = make_user(&fixture).await;
+    create_qq_delivery_account(&fixture, user_id, "回调验证账号").await;
 
+    let plain_token = "Arq0D5A61EgUu4OxUvOp";
     let payload = json!({
         "op": 13,
-        "d": {"plain_token": "Arq0D5A61EgUu4OxUvOp", "event_ts": "1725442341"},
+        "d": {"plain_token": plain_token, "event_ts": "1725442341"},
     });
     let reply = send!(
         app,
@@ -433,11 +378,10 @@ async fn callback_validation_returns_expected_signature() {
     );
     let reply = assert_status!(reply, StatusCode::OK);
     let body = reply.json();
-    assert_eq!(body["plain_token"], "Arq0D5A61EgUu4OxUvOp");
+    assert_eq!(body["plain_token"], plain_token);
     assert_eq!(
         body["signature"],
-        qq_bind::validation_signature(&fixture.secret, "1725442341", "Arq0D5A61EgUu4OxUvOp")
-            .unwrap()
+        qq_bind::validation_signature(&fixture.secret, "1725442341", plain_token).unwrap()
     );
 }
 
@@ -445,10 +389,11 @@ async fn callback_validation_returns_expected_signature() {
 async fn friend_add_binds_openid_and_is_idempotent() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (user_id, token) = make_user(&fixture).await;
-    let bot_id = create_bot!(app, &token, &fixture.appid, &fixture.secret);
+    let (user_id, _) = make_user(&fixture).await;
+    let account_id = create_qq_delivery_account(&fixture, user_id, "好友添加账号").await;
+    let recipient_id = create_recipient(&fixture, user_id, "好友添加接收人").await;
     let code = qq_bind::generate_code();
-    insert_session(&fixture, bot_id, &code, user_id, 600).await;
+    insert_recipient_session(&fixture, account_id, recipient_id, user_id, &code, 600).await;
 
     let openid = "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4";
     let event = json!({
@@ -461,8 +406,14 @@ async fn friend_add_binds_openid_and_is_idempotent() {
         app,
         signed_callback(&fixture.appid, &fixture.secret, &event)
     );
-    assert_status!(reply, StatusCode::OK);
-    assert_eq!(stored_openids(&fixture, bot_id).await, json!([openid]));
+    let reply = assert_status!(reply, StatusCode::OK);
+    assert_eq!(reply.json(), json!({"op": 12, "d": 0}));
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 1);
+    assert_eq!(
+        bound_recipient(&fixture, account_id, openid).await,
+        Some(recipient_id)
+    );
+    assert_eq!(session_status(&fixture, &code).await, "bound");
 
     // 平台可能重复推送同一事件：不得重复写入。
     let reply = send!(
@@ -470,24 +421,19 @@ async fn friend_add_binds_openid_and_is_idempotent() {
         signed_callback(&fixture.appid, &fixture.secret, &event)
     );
     assert_status!(reply, StatusCode::OK);
-    assert_eq!(stored_openids(&fixture, bot_id).await, json!([openid]));
-
-    let session = queries::qq_bind::find_by_code(&fixture.pool, &code)
-        .await
-        .expect("查询会话失败")
-        .expect("会话不存在");
-    assert_eq!(session.status, "bound");
-    assert_eq!(session.bound_openid.as_deref(), Some(openid));
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 1);
+    assert_eq!(session_status(&fixture, &code).await, "bound");
 }
 
 #[actix_web::test]
 async fn c2c_message_binds_existing_friend() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (user_id, token) = make_user(&fixture).await;
-    let bot_id = create_bot!(app, &token, &fixture.appid, &fixture.secret);
+    let (user_id, _) = make_user(&fixture).await;
+    let account_id = create_qq_delivery_account(&fixture, user_id, "私聊绑定账号").await;
+    let recipient_id = create_recipient(&fixture, user_id, "私聊绑定接收人").await;
     let code = qq_bind::generate_code();
-    insert_session(&fixture, bot_id, &code, user_id, 600).await;
+    insert_recipient_session(&fixture, account_id, recipient_id, user_id, &code, 600).await;
 
     let openid = "B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5";
     let event = json!({
@@ -504,16 +450,22 @@ async fn c2c_message_binds_existing_friend() {
         app,
         signed_callback(&fixture.appid, &fixture.secret, &event)
     );
-    assert_status!(reply, StatusCode::OK);
-    assert_eq!(stored_openids(&fixture, bot_id).await, json!([openid]));
+    let reply = assert_status!(reply, StatusCode::OK);
+    assert_eq!(reply.json(), json!({"op": 12, "d": 0}));
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 1);
+    assert_eq!(
+        bound_recipient(&fixture, account_id, openid).await,
+        Some(recipient_id)
+    );
+    assert_eq!(session_status(&fixture, &code).await, "bound");
 }
 
 #[actix_web::test]
 async fn tampered_signature_is_rejected() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_, token) = make_user(&fixture).await;
-    let _ = create_bot!(app, &token, &fixture.appid, &fixture.secret);
+    let (user_id, _) = make_user(&fixture).await;
+    create_qq_delivery_account(&fixture, user_id, "验签账号").await;
 
     let body = serde_json::to_vec(&json!({
         "op": 0,
@@ -534,13 +486,14 @@ async fn tampered_signature_is_rejected() {
 }
 
 #[actix_web::test]
-async fn expired_code_is_not_bound_and_status_reports_expired() {
+async fn expired_code_is_not_bound() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (user_id, token) = make_user(&fixture).await;
-    let bot_id = create_bot!(app, &token, &fixture.appid, &fixture.secret);
+    let (user_id, _) = make_user(&fixture).await;
+    let account_id = create_qq_delivery_account(&fixture, user_id, "过期绑定账号").await;
+    let recipient_id = create_recipient(&fixture, user_id, "过期绑定接收人").await;
     let code = qq_bind::generate_code();
-    insert_session(&fixture, bot_id, &code, user_id, -1).await;
+    insert_recipient_session(&fixture, account_id, recipient_id, user_id, &code, -1).await;
 
     let openid = "C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6";
     let event = json!({
@@ -553,19 +506,19 @@ async fn expired_code_is_not_bound_and_status_reports_expired() {
         app,
         signed_callback(&fixture.appid, &fixture.secret, &event)
     );
-    assert_status!(reply, StatusCode::OK);
-    assert_eq!(stored_openids(&fixture, bot_id).await, json!([]));
-
-    let uri = format!("/api/bot-profiles/{bot_id}/bind-codes/{code}");
-    let reply = send!(app, get_with(&uri, &cookies(&token)));
     let reply = assert_status!(reply, StatusCode::OK);
-    let status = reply.json();
-    assert_eq!(status["status"], "expired");
-    assert!(status["openid"].is_null());
+    assert_eq!(reply.json(), json!({"op": 12, "d": 0}));
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 0);
+    assert!(
+        bound_recipient(&fixture, account_id, openid)
+            .await
+            .is_none()
+    );
+    assert_eq!(session_status(&fixture, &code).await, "expired");
 }
 
 #[actix_web::test]
-async fn unknown_appid_is_rejected() {
+async fn unknown_or_disabled_appid_is_rejected() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
 
@@ -581,6 +534,81 @@ async fn unknown_appid_is_rejected() {
             .set_json(payload)
     );
     assert_status!(reply, StatusCode::NOT_FOUND);
+
+    let (user_id, _) = make_user(&fixture).await;
+    create_qq_delivery_account_with(
+        &fixture,
+        user_id,
+        "停用 QQ 账号",
+        &fixture.appid,
+        &fixture.secret,
+        false,
+    )
+    .await;
+    let payload = json!({
+        "op": 13,
+        "d": {"plain_token": "token", "event_ts": "1725442341"},
+    });
+    let reply = send!(
+        app,
+        TestRequest::post()
+            .uri("/qqbot/callback")
+            .insert_header(("X-Bot-Appid", fixture.appid.clone()))
+            .set_json(payload)
+    );
+    assert_status!(reply, StatusCode::NOT_FOUND);
+}
+
+#[actix_web::test]
+async fn cross_account_bind_code_is_rejected() {
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user_id, _) = make_user(&fixture).await;
+    let first_account = create_qq_delivery_account_with(
+        &fixture,
+        user_id,
+        "绑定账号 A",
+        &fixture.appid,
+        &fixture.secret,
+        true,
+    )
+    .await;
+    let other_appid = format!("{}-other", fixture.appid);
+    let other_secret = "other-secret-for-qqbot-callback";
+    let second_account = create_qq_delivery_account_with(
+        &fixture,
+        user_id,
+        "绑定账号 B",
+        &other_appid,
+        other_secret,
+        true,
+    )
+    .await;
+    let recipient_id = create_recipient(&fixture, user_id, "跨账号接收人").await;
+    let code = qq_bind::generate_code();
+    insert_recipient_session(&fixture, second_account, recipient_id, user_id, &code, 600).await;
+
+    let openid = "D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6A1";
+    let event = json!({
+        "id": "cross-account-event",
+        "op": 0,
+        "t": "FRIEND_ADD",
+        "d": {"openid": openid, "scene": 2003, "scene_param": code},
+    });
+    let reply = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &event)
+    );
+    let reply = assert_status!(reply, StatusCode::OK);
+    assert_eq!(reply.json(), json!({"op": 12, "d": 0}));
+    assert_eq!(recipient_binding_count(&fixture, first_account).await, 0);
+    assert_eq!(recipient_binding_count(&fixture, second_account).await, 0);
+    assert!(
+        bound_recipient(&fixture, second_account, openid)
+            .await
+            .is_none()
+    );
+    assert_eq!(session_status(&fixture, &code).await, "pending");
 }
 
 #[actix_web::test]

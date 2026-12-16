@@ -1,7 +1,6 @@
 //! 控制台端点。
 //!
 //! 仅需登录、按 owner 隔离的用户级资源：
-//! - `GET/POST   /api/bot-profiles`；`PATCH/DELETE /api/bot-profiles/{id}`
 //! - `GET/POST   /api/channels`；`PATCH/DELETE /api/channels/{id}`；
 //!   `POST /api/channels/{id}/rotate`
 //! - `GET  /api/logs?page=&page_size=&hook_type=&status=&keyword=`；
@@ -37,11 +36,10 @@ use super::{AuthUser, require_super_admin_step_up_mw, require_user_mw};
 
 use crate::crypto::{encrypt_secret, hash_token, mask_stored_secret, random_token};
 use crate::db::models::{
-    ACCOUNT_PROVIDER_QQ, ACCOUNT_PROVIDER_WECHAT_ILINK, BotProfile, Channel, ChannelTarget,
-    CustomPluginRow, PluginRow, PushLog, User,
+    ACCOUNT_PROVIDER_QQ, ACCOUNT_PROVIDER_WECHAT_ILINK, Channel, ChannelTarget, CustomPluginRow,
+    PluginRow, PushLog, User,
 };
 use crate::db::queries;
-use crate::db::queries::bots::NewBotProfile;
 use crate::db::queries::channels::NewChannel;
 use crate::db::queries::invites::NewInviteCode;
 use crate::error::AppError;
@@ -53,7 +51,6 @@ use crate::services::delivery::{
     validate_channel_configuration,
 };
 use crate::services::qq;
-use crate::services::qq_bind;
 use crate::services::runtime_settings::{
     self, RuntimeSettings, SettingKind, SettingSource, SettingValue,
 };
@@ -62,10 +59,6 @@ use crate::state::AppState;
 
 /// 默认目标数量上限。
 const MAX_DEFAULT_TARGETS: usize = 50;
-/// 机器人名称 / AppID 上限。
-const BOT_TEXT_MAX: usize = 128;
-/// AppSecret 上限。
-const BOT_SECRET_MAX: usize = 512;
 /// 用户名上限。
 const USER_NAME_MAX: usize = 128;
 
@@ -82,25 +75,6 @@ const GITHUB_PRESET_NAME_FIELD: &str = "login";
 pub fn configure(cfg: &mut web::ServiceConfig) {
     // 用户级资源：仅要求登录，按 owner 在处理器内隔离。
     cfg.service(
-        web::scope("/api/bot-profiles")
-            .app_data(json_config())
-            .wrap(from_fn(require_user_mw))
-            .service(
-                web::resource("")
-                    .route(web::get().to(list_bots))
-                    .route(web::post().to(create_bot)),
-            )
-            .service(
-                web::resource("/{bot_id}")
-                    .route(web::patch().to(patch_bot))
-                    .route(web::delete().to(delete_bot)),
-            )
-            .service(web::resource("/{bot_id}/bind-codes").route(web::post().to(create_bind_code)))
-            .service(
-                web::resource("/{bot_id}/bind-codes/{code}").route(web::get().to(get_bind_code)),
-            ),
-    )
-    .service(
         web::scope("/api/channels")
             .app_data(json_config())
             .wrap(from_fn(require_user_mw))
@@ -182,47 +156,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 // --------------------------------------------------------------------- 请求体
 
-/// 新建机器人配置。
-#[derive(Debug, Deserialize)]
-struct BotIn {
-    name: String,
-    qq_appid: String,
-    qq_app_secret: String,
-    #[serde(default = "default_qq_host")]
-    qq_host: String,
-    #[serde(default)]
-    default_openids: Vec<String>,
-    #[serde(default)]
-    default_group_openid: Option<String>,
-    #[serde(default = "default_true")]
-    enabled: bool,
-}
-
-/// 修改机器人配置；缺失字段保持不变。
-#[derive(Debug, Deserialize)]
-struct BotPatch {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    qq_appid: Option<String>,
-    #[serde(default)]
-    qq_app_secret: Option<String>,
-    #[serde(default)]
-    qq_host: Option<String>,
-    #[serde(default)]
-    default_openids: Option<Vec<String>>,
-    #[serde(default)]
-    default_group_openid: Option<String>,
-    #[serde(default)]
-    enabled: Option<bool>,
-}
-
 /// 新建通道。
 #[derive(Debug, Deserialize)]
 struct ChannelIn {
     hook_type: String,
-    #[serde(default)]
-    bot_profile_id: Option<i64>,
     #[serde(default)]
     push_source: String,
     #[serde(default = "default_true")]
@@ -248,8 +185,6 @@ struct ChannelIn {
 struct ChannelPatch {
     #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
-    bot_profile_id: Option<i64>,
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -404,10 +339,6 @@ struct OAuthPatch {
     email_verified: Option<bool>,
 }
 
-fn default_qq_host() -> String {
-    qq::DEFAULT_HOST.to_string()
-}
-
 fn default_true() -> bool {
     true
 }
@@ -502,48 +433,7 @@ fn validate_qq_host(value: &str, allowed_hosts: &[String]) -> Result<String, App
     Ok(format!("https://{}", hostname.to_ascii_lowercase()))
 }
 
-/// 校验单个推送目标（默认群 openid 等）。
-fn validate_target(label: &str, value: &str) -> Result<String, AppError> {
-    let value = value.trim();
-    if !qq::is_valid_target(value) {
-        return Err(AppError::validation(format!(
-            "{label}只能包含字母、数字、下划线和连字符，且最长 {} 个字符",
-            qq::MAX_TARGET_LEN
-        )));
-    }
-    Ok(value.to_string())
-}
-
-/// 校验默认目标列表。
-fn validate_openids(values: &[String]) -> Result<Vec<String>, AppError> {
-    if values.len() > MAX_DEFAULT_TARGETS {
-        return Err(AppError::validation(format!(
-            "默认目标最多 {MAX_DEFAULT_TARGETS} 个"
-        )));
-    }
-    let mut out = Vec::with_capacity(values.len());
-    for item in values {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        out.push(validate_target("单个 openid", item)?);
-    }
-    Ok(out)
-}
-
-/// 读取机器人配置并校验归属；超级管理员可操作全部。
-async fn owned_bot(state: &AppState, actor: &User, bot_id: i64) -> Result<BotProfile, AppError> {
-    let Some(bot) = queries::bots::find_by_id(&state.pool, bot_id).await? else {
-        return Err(AppError::not_found("机器人配置不存在"));
-    };
-    if bot.owner_user_id != actor.id && !users::is_super_admin(actor) {
-        return Err(AppError::not_found("机器人配置不存在"));
-    }
-    Ok(bot)
-}
-
-/// 读取通道并校验其机器人归属。
+/// 读取通道并校验其所有者归属。
 async fn owned_channel(
     state: &AppState,
     actor: &User,
@@ -912,15 +802,6 @@ fn isoformat_opt(value: Option<NaiveDateTime>) -> Value {
     value.map_or(Value::Null, |value| Value::String(isoformat(value)))
 }
 
-/// `default_openids` 字段：`null` 视为空数组。
-fn json_openids(value: &Value) -> Value {
-    if value.is_null() {
-        json!([])
-    } else {
-        value.clone()
-    }
-}
-
 /// JSON 值是否视为配置了密钥（用于 `has_secret`）。
 fn json_truthy(value: &Value) -> bool {
     match value {
@@ -1028,423 +909,6 @@ fn query_params(req: &HttpRequest) -> HashMap<String, String> {
     params
 }
 
-// ------------------------------------------------------------------- 机器人配置
-
-/// 机器人列表项；字段与 `web/lib/types.ts` 的 `BotProfile` 对齐。
-#[derive(Debug, Serialize)]
-struct BotProfileView {
-    id: i64,
-    owner_user_id: i64,
-    owner_email: String,
-    owner_name: String,
-    name: String,
-    qq_appid: String,
-    qq_app_secret_masked: String,
-    has_secret: bool,
-    qq_host: String,
-    default_openids: Value,
-    default_group_openid: Option<String>,
-    enabled: bool,
-}
-
-impl BotProfileView {
-    fn new(bot: BotProfile, owner_email: String, owner_name: String) -> Self {
-        Self {
-            has_secret: !bot.qq_app_secret.is_empty(),
-            qq_app_secret_masked: mask_stored_secret(&bot.qq_app_secret),
-            default_openids: json_openids(&bot.default_openids),
-            id: bot.id,
-            owner_user_id: bot.owner_user_id,
-            owner_email,
-            owner_name,
-            name: bot.name,
-            qq_appid: bot.qq_appid,
-            qq_host: bot.qq_host,
-            default_group_openid: bot.default_group_openid,
-            enabled: bot.enabled,
-        }
-    }
-}
-
-/// `GET /api/bot-profiles`
-async fn list_bots(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let owner = if users::is_super_admin(&actor) {
-        None
-    } else {
-        Some(actor.id)
-    };
-    let rows = queries::bots::list_with_owner(&state.pool, owner).await?;
-    let items: Vec<BotProfileView> = rows
-        .into_iter()
-        .map(|(bot, owner_email, owner_name)| BotProfileView::new(bot, owner_email, owner_name))
-        .collect();
-    Ok(HttpResponse::Ok().json(items))
-}
-
-/// `POST /api/bot-profiles`
-async fn create_bot(
-    actor: AuthUser,
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    body: web::Json<BotIn>,
-) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let data = body.into_inner();
-    ensure_min_length("名称", &data.name, 1)?;
-    ensure_max_length("名称", &data.name, BOT_TEXT_MAX)?;
-    ensure_min_length("AppID", &data.qq_appid, 1)?;
-    ensure_max_length("AppID", &data.qq_appid, BOT_TEXT_MAX)?;
-    ensure_min_length("AppSecret", &data.qq_app_secret, 1)?;
-    ensure_max_length("AppSecret", &data.qq_app_secret, BOT_SECRET_MAX)?;
-    let qq_host = validate_qq_host(&data.qq_host, &state.config.qq_allowed_hosts)?;
-    let openids = validate_openids(&data.default_openids)?;
-    let group_openid = data
-        .default_group_openid
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| validate_target("默认群 openid", value))
-        .transpose()?;
-
-    let encrypted = encrypt_secret(&data.qq_app_secret, state.config.app_secret_key.as_deref());
-    let openids_value = Value::Array(openids.into_iter().map(Value::String).collect());
-    let now = Utc::now().naive_utc();
-    let ip = state.client_ip(&req);
-
-    let mut tx = state.pool.begin().await?;
-    // 同一用户的行锁串行化 AppID 唯一性检查：并发创建不会各自通过检查。
-    queries::bots::lock_owner(&mut *tx, actor.id).await?;
-    if queries::bots::app_id_taken(&mut *tx, actor.id, &data.qq_appid, None).await? {
-        return Err(AppError::conflict("该 AppID 已绑定到您的其他机器人"));
-    }
-    let bot_id = queries::bots::insert(
-        &mut *tx,
-        &NewBotProfile {
-            owner_user_id: actor.id,
-            name: &data.name,
-            qq_appid: &data.qq_appid,
-            qq_app_secret: &encrypted,
-            qq_host: &qq_host,
-            default_openids: &openids_value,
-            default_group_openid: group_openid.as_deref(),
-            enabled: data.enabled,
-            created_at: now,
-        },
-    )
-    .await?;
-    audit_tx(
-        &mut tx,
-        &actor,
-        "bot.create",
-        "bot_profile",
-        Some(bot_id.to_string()),
-        Some(json!({"name": data.name, "appid": data.qq_appid})),
-        ip.as_deref(),
-    )
-    .await?;
-    tx.commit().await?;
-
-    Ok(HttpResponse::Created().json(json!({"id": bot_id})))
-}
-
-/// `PATCH /api/bot-profiles/{bot_id}`
-async fn patch_bot(
-    actor: AuthUser,
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    path: web::Path<i64>,
-    body: web::Json<BotPatch>,
-) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let bot = owned_bot(&state, &actor, path.into_inner()).await?;
-    let data = body.into_inner();
-    let ip = state.client_ip(&req);
-
-    // 先校验全部字段，再在同一事务里更新并写审计。
-    if let Some(name) = data.name.as_deref() {
-        ensure_min_length("名称", name, 1)?;
-        ensure_max_length("名称", name, BOT_TEXT_MAX)?;
-    }
-    if let Some(appid) = data.qq_appid.as_deref() {
-        ensure_min_length("AppID", appid, 1)?;
-        ensure_max_length("AppID", appid, BOT_TEXT_MAX)?;
-    }
-    if let Some(secret) = data.qq_app_secret.as_deref() {
-        ensure_max_length("AppSecret", secret, BOT_SECRET_MAX)?;
-    }
-    let qq_host = match data.qq_host.as_deref() {
-        Some(value) => Some(validate_qq_host(value, &state.config.qq_allowed_hosts)?),
-        None => None,
-    };
-    // 轮换 AppID/域名/密钥后旧 token 已不属于当前配置，提交后需清缓存。
-    let credential_changed =
-        data.qq_app_secret.is_some() || qq_host.is_some() || data.qq_appid.is_some();
-    let openids = match data.default_openids.as_deref() {
-        Some(values) => Some(validate_openids(values)?),
-        None => None,
-    };
-    let group_openid = data
-        .default_group_openid
-        .as_deref()
-        .map(|value| {
-            let value = value.trim();
-            if value.is_empty() {
-                Ok(None)
-            } else {
-                validate_target("默认群 openid", value).map(Some)
-            }
-        })
-        .transpose()?;
-    let new_appid = data.qq_appid.clone();
-
-    let mut fields: Vec<&'static str> = Vec::new();
-    let mut has_updates = false;
-    let mut update = QueryBuilder::<MySql>::new("UPDATE bot_profiles SET ");
-    let mut separator = "";
-
-    if let Some(name) = data.name {
-        update.push(separator).push("name = ").push_bind(name);
-        separator = ", ";
-        has_updates = true;
-        fields.push("name");
-    }
-    if let Some(appid) = data.qq_appid {
-        update.push(separator).push("qq_appid = ").push_bind(appid);
-        separator = ", ";
-        has_updates = true;
-        fields.push("qq_appid");
-    }
-    if let Some(secret) = data.qq_app_secret {
-        // 空串表示清空；非空值加密后入库。
-        let stored = if secret.is_empty() {
-            secret
-        } else {
-            encrypt_secret(&secret, state.config.app_secret_key.as_deref())
-        };
-        update
-            .push(separator)
-            .push("qq_app_secret = ")
-            .push_bind(stored);
-        separator = ", ";
-        has_updates = true;
-    }
-    if let Some(host) = qq_host {
-        update.push(separator).push("qq_host = ").push_bind(host);
-        separator = ", ";
-        has_updates = true;
-        fields.push("qq_host");
-    }
-    if let Some(values) = openids {
-        let value = Value::Array(values.into_iter().map(Value::String).collect());
-        update
-            .push(separator)
-            .push("default_openids = ")
-            .push_bind(value);
-        separator = ", ";
-        has_updates = true;
-        fields.push("default_openids");
-    }
-    if let Some(group) = group_openid {
-        update
-            .push(separator)
-            .push("default_group_openid = ")
-            .push_bind(group);
-        separator = ", ";
-        has_updates = true;
-        fields.push("default_group_openid");
-    }
-    if let Some(enabled) = data.enabled {
-        update.push(separator).push("enabled = ").push_bind(enabled);
-        has_updates = true;
-        fields.push("enabled");
-    }
-
-    fields.sort_unstable();
-
-    let mut tx = state.pool.begin().await?;
-    if let Some(appid) = new_appid.as_deref() {
-        queries::bots::lock_owner(&mut *tx, bot.owner_user_id).await?;
-        if queries::bots::app_id_taken(&mut *tx, bot.owner_user_id, appid, Some(bot.id)).await? {
-            return Err(AppError::conflict("该 AppID 已绑定到您的其他机器人"));
-        }
-    }
-    if has_updates {
-        update.push(" WHERE id = ").push_bind(bot.id);
-        update.build().execute(&mut *tx).await?;
-    }
-    audit_tx(
-        &mut tx,
-        &actor,
-        "bot.update",
-        "bot_profile",
-        Some(bot.id.to_string()),
-        Some(json!({"fields": fields})),
-        ip.as_deref(),
-    )
-    .await?;
-    tx.commit().await?;
-
-    // 缓存键含 AppSecret 指纹，轮换后旧条目已不会命中；这里仍显式清理，
-    // 避免旧密钥的 token 长期滞留内存。
-    if credential_changed {
-        state
-            .qq
-            .invalidate(&qq::account_key(&bot.qq_host, &bot.qq_appid));
-    }
-
-    Ok(HttpResponse::Ok().json(json!({"id": bot.id})))
-}
-
-/// `DELETE /api/bot-profiles/{bot_id}`
-async fn delete_bot(
-    actor: AuthUser,
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    path: web::Path<i64>,
-) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let bot = owned_bot(&state, &actor, path.into_inner()).await?;
-    let ip = state.client_ip(&req);
-
-    let mut tx = state.pool.begin().await?;
-    // 级联删除的通道一并记入审计：通道凭据随机器人消失后，这是唯一的追溯线索。
-    let channel_ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM channels WHERE bot_profile_id = ?")
-            .bind(bot.id)
-            .fetch_all(&mut *tx)
-            .await?;
-    // 与旧实现一致：先删通道，再删机器人（push_logs 的外键会置空）。
-    sqlx::query("DELETE FROM channels WHERE bot_profile_id = ?")
-        .bind(bot.id)
-        .execute(&mut *tx)
-        .await?;
-    queries::bots::delete(&mut *tx, bot.id).await?;
-    audit_tx(
-        &mut tx,
-        &actor,
-        "bot.delete",
-        "bot_profile",
-        Some(bot.id.to_string()),
-        Some(json!({"channel_ids": channel_ids})),
-        ip.as_deref(),
-    )
-    .await?;
-    tx.commit().await?;
-
-    Ok(HttpResponse::Ok().json(json!({"ok": true})))
-}
-
-/// `POST /api/bot-profiles/{bot_id}/bind-codes`
-///
-/// 生成一次性绑定码，并向 QQ 换取带 `callback_data` 的分享链接。二维码由
-/// 前端渲染；后端只返回官方链接，避免把任意 URL 当作可扫码内容。
-async fn create_bind_code(
-    actor: AuthUser,
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    path: web::Path<i64>,
-) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let bot = owned_bot(&state, &actor, path.into_inner()).await?;
-    let now = Utc::now().naive_utc();
-    let expires_at = now + ChronoDuration::seconds(qq_bind::BIND_CODE_TTL_SECONDS);
-    let secret = decrypt_bot_secret(&bot.qq_app_secret, state.config.app_secret_key.as_deref())?;
-
-    // 清理该机器人的过期会话，控制表规模。
-    queries::qq_bind::delete_expired_for_bot(&state.pool, bot.id, now).await?;
-
-    let mut session_id = None;
-    let mut code = String::new();
-    for _ in 0..3 {
-        let candidate = qq_bind::generate_code();
-        match queries::qq_bind::insert(
-            &state.pool,
-            &queries::qq_bind::NewBindSession {
-                code: &candidate,
-                bot_profile_id: bot.id,
-                created_by: actor.id,
-                created_at: now,
-                expires_at,
-            },
-        )
-        .await
-        {
-            Ok(id) => {
-                code = candidate;
-                session_id = Some(id);
-                break;
-            }
-            Err(err) if is_duplicate(&err) => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let Some(session_id) = session_id else {
-        return Err(AppError::Internal("生成绑定码失败，请重试".to_string()));
-    };
-
-    let key = qq::account_key(&bot.qq_host, &bot.qq_appid);
-    let url = match state
-        .qq
-        .generate_url_link(&key, &bot.qq_host, &bot.qq_appid, &secret, &code)
-        .await
-    {
-        Ok(url) => url,
-        Err(err) => {
-            // 链接没生成成功时不能留下可被回调消费的会话。
-            let _ = queries::qq_bind::delete_by_id(&state.pool, session_id).await;
-            return Err(AppError::ExternalService(err.message));
-        }
-    };
-
-    audit::record_audit(
-        &state.pool,
-        AuditEntry {
-            actor_user_id: Some(actor.id),
-            action: "bot.bind_code",
-            target_type: Some("bot_profile"),
-            target_id: Some(bot.id.to_string()),
-            detail: Some(json!({"expires_at": expires_at})),
-            ip: state.client_ip(&req).as_deref(),
-        },
-    )
-    .await?;
-
-    Ok(HttpResponse::Ok().json(json!({
-        "code": code,
-        "url": url,
-        "expires_at": expires_at,
-    })))
-}
-
-/// `GET /api/bot-profiles/{bot_id}/bind-codes/{code}`
-async fn get_bind_code(
-    actor: AuthUser,
-    state: web::Data<AppState>,
-    path: web::Path<(i64, String)>,
-) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let (bot_id, code) = path.into_inner();
-    let bot = owned_bot(&state, &actor, bot_id).await?;
-    let now = Utc::now().naive_utc();
-    let Some(status) = qq_bind::binding_status(&state.pool, bot.id, &code, now).await? else {
-        return Err(AppError::not_found("绑定码不存在或已失效"));
-    };
-    Ok(HttpResponse::Ok().json(status))
-}
-
-/// 唯一键冲突（绑定码碰撞）返回 true。
-fn is_duplicate(err: &sqlx::Error) -> bool {
-    err.as_database_error()
-        .is_some_and(|error| error.is_unique_violation())
-}
-
-/// 还原机器人 AppSecret 明文；未配置加密主密钥时与入库逻辑一致地按明文处理。
-fn decrypt_bot_secret(stored: &str, key: Option<&str>) -> Result<String, AppError> {
-    crate::crypto::decrypt_secret(stored, key)
-        .map_err(|err| AppError::Internal(format!("机器人 AppSecret 解密失败：{err}")))
-}
-
 // ------------------------------------------------------------------------- 通道
 
 /// 通道列表项；字段与 `web/lib/types.ts` 的 `Channel` 对齐。
@@ -1456,7 +920,6 @@ struct ChannelView {
     owner_name: String,
     hook_type: String,
     push_source: String,
-    bot_profile_id: Option<i64>,
     webhook_url: String,
     has_secret: bool,
     auth_mode: String,
@@ -1568,7 +1031,6 @@ async fn list_channels(
             owner_name,
             hook_type: channel.hook_type,
             push_source: channel.push_source,
-            bot_profile_id: channel.bot_profile_id,
             // 令牌只存哈希，明文无法再取回；路径凭据地址用占位符表示。
             webhook_url,
             has_secret,
@@ -1607,50 +1069,30 @@ async fn create_channel(
     if push_source.chars().count() > 64 {
         return Err(AppError::bad_request("推送来源最长为 64 个字符"));
     }
-    if let Some(bot_profile_id) = data.bot_profile_id {
-        owned_bot(&state, &actor, bot_profile_id).await?;
-    }
-
-    let has_configuration = data.mode.is_some()
-        || data.primary_provider.is_some()
-        || data.wechat_pending_ttl_seconds.is_some()
-        || data.destinations.is_some()
-        || data.targets.is_some();
-    let (mode, primary_provider, wechat_pending_ttl_seconds, validated) = if has_configuration {
-        let destinations = data
-            .destinations
-            .as_deref()
-            .ok_or_else(|| AppError::validation("通道必须配置投递账号"))?;
-        let targets = data
-            .targets
-            .as_deref()
-            .ok_or_else(|| AppError::validation("通道必须配置投递目标"))?;
-        let validated = validate_channel_configuration_input(
-            &state,
-            actor.id,
-            destinations,
-            targets,
-            data.mode.as_deref().unwrap_or("single"),
-            data.primary_provider.as_deref(),
-            data.wechat_pending_ttl_seconds.unwrap_or(3600),
-        )
-        .await?;
-        (
-            validated.mode.as_str().to_string(),
-            validated
-                .primary_provider
-                .map(Provider::as_str)
-                .map(str::to_string),
-            validated.wechat_pending_ttl_seconds,
-            Some(validated),
-        )
-    } else {
-        if data.bot_profile_id.is_none() {
-            return Err(AppError::validation("通道必须配置投递账号和目标"));
-        }
-        // 升级窗口内的旧请求：保留 legacy 机器人关联，由回填任务补齐新配置。
-        ("single".to_string(), None, 3600, None)
-    };
+    let destinations = data
+        .destinations
+        .as_deref()
+        .ok_or_else(|| AppError::validation("通道必须配置投递账号"))?;
+    let targets = data
+        .targets
+        .as_deref()
+        .ok_or_else(|| AppError::validation("通道必须配置投递目标"))?;
+    let validated = validate_channel_configuration_input(
+        &state,
+        actor.id,
+        destinations,
+        targets,
+        data.mode.as_deref().unwrap_or("single"),
+        data.primary_provider.as_deref(),
+        data.wechat_pending_ttl_seconds.unwrap_or(3600),
+    )
+    .await?;
+    let mode = validated.mode.as_str().to_string();
+    let primary_provider = validated
+        .primary_provider
+        .map(Provider::as_str)
+        .map(str::to_string);
+    let wechat_pending_ttl_seconds = validated.wechat_pending_ttl_seconds;
 
     let requested_auth_mode = match data.auth_mode.as_deref() {
         Some(value) => plugins::ChannelAuthMode::parse(value)
@@ -1687,7 +1129,6 @@ async fn create_channel(
         &mut *tx,
         &NewChannel {
             owner_user_id: actor.id,
-            bot_profile_id: data.bot_profile_id,
             hook_type: &data.hook_type,
             push_source,
             // 库里只留哈希，明文仅在本次响应里交付一次。
@@ -1701,9 +1142,7 @@ async fn create_channel(
         },
     )
     .await?;
-    if let Some(validated) = validated.as_ref() {
-        insert_channel_configuration(&mut tx, channel_id, validated, now).await?;
-    }
+    insert_channel_configuration(&mut tx, channel_id, &validated, now).await?;
     audit_tx(
         &mut tx,
         &actor,
@@ -1739,11 +1178,6 @@ async fn patch_channel(
     let channel = owned_channel(&state, &actor, path.into_inner()).await?;
     let data = body.into_inner();
 
-    let mut bot_profile_id = None;
-    if let Some(value) = data.bot_profile_id {
-        let bot = owned_bot(&state, &actor, value).await?;
-        bot_profile_id = Some(bot.id);
-    }
     let enabled = data.enabled;
     let config_touched = data.mode.is_some()
         || data.primary_provider.is_some()
@@ -1814,17 +1248,9 @@ async fn patch_channel(
     let ip = state.client_ip(&req);
     let mut tx = state.pool.begin().await?;
     let mut fields: Vec<&'static str> = Vec::new();
-    if bot_profile_id.is_some() || enabled.is_some() || config_touched {
+    if enabled.is_some() || config_touched {
         let mut update = QueryBuilder::<MySql>::new("UPDATE channels SET ");
         let mut separator = "";
-        if let Some(value) = bot_profile_id {
-            update
-                .push(separator)
-                .push("bot_profile_id = ")
-                .push_bind(value);
-            separator = ", ";
-            fields.push("bot_profile_id");
-        }
         if let Some(value) = enabled {
             update.push(separator).push("enabled = ").push_bind(value);
             separator = ", ";
@@ -3763,7 +3189,6 @@ mod tests {
             id: 7,
             owner_user_id: 3,
             channel_id: None,
-            bot_profile_id: None,
             delivery_id: None,
             delivery_leg_id: None,
             delivery_leg_target_id: None,
@@ -3785,39 +3210,7 @@ mod tests {
     }
 
     #[test]
-    fn bot_and_channel_views_match_frontend_contract() {
-        let bot = BotProfileView {
-            id: 1,
-            owner_user_id: 2,
-            owner_email: "owner@example.com".to_string(),
-            owner_name: "owner".to_string(),
-            name: "bot".to_string(),
-            qq_appid: "appid".to_string(),
-            qq_app_secret_masked: "******".to_string(),
-            has_secret: true,
-            qq_host: "https://api.bot.qq.com".to_string(),
-            default_openids: json!(["a"]),
-            default_group_openid: None,
-            enabled: true,
-        };
-        assert_fields(
-            &serde_json::to_value(&bot).unwrap(),
-            &[
-                "id",
-                "owner_user_id",
-                "owner_email",
-                "owner_name",
-                "name",
-                "qq_appid",
-                "qq_app_secret_masked",
-                "has_secret",
-                "qq_host",
-                "default_openids",
-                "default_group_openid",
-                "enabled",
-            ],
-        );
-
+    fn channel_views_match_frontend_contract() {
         let channel = ChannelView {
             id: 1,
             owner_user_id: 2,
@@ -3825,7 +3218,6 @@ mod tests {
             owner_name: "owner".to_string(),
             hook_type: "feishu".to_string(),
             push_source: "监控".to_string(),
-            bot_profile_id: Some(1),
             webhook_url: "/webhook/feishu".to_string(),
             has_secret: false,
             auth_mode: "token".to_string(),
@@ -3847,7 +3239,6 @@ mod tests {
                 "owner_name",
                 "hook_type",
                 "push_source",
-                "bot_profile_id",
                 "webhook_url",
                 "has_secret",
                 "auth_mode",

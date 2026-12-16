@@ -252,9 +252,6 @@ async fn setup_with_queue_limits(
         cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
-        qq_appid: String::new(),
-        qq_app_secret: String::new(),
-        openids: Vec::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
@@ -465,40 +462,27 @@ async fn make_user(fixture: &Fixture) -> i64 {
     .last_insert_id() as i64
 }
 
+#[derive(Clone, Copy)]
+struct TestBot {
+    account_id: i64,
+    group_openid: Option<&'static str>,
+}
+
 async fn make_bot(
     fixture: &Fixture,
     owner_user_id: i64,
-    openids: &[&str],
-    group: Option<&str>,
-) -> i64 {
-    let default_openids = serde_json::to_value(openids).expect("序列化默认目标失败");
+    openids: &[&'static str],
+    group: Option<&'static str>,
+) -> TestBot {
     let secret = encrypt_secret("test-app-secret", Some(&fixture.fernet_key));
     let now = Utc::now().naive_utc();
-    let bot_id = sqlx::query(
-        "INSERT INTO bot_profiles (owner_user_id, name, qq_appid, qq_app_secret, qq_host, \
-         default_openids, default_group_openid, enabled, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, TRUE, ?)",
-    )
-    .bind(owner_user_id)
-    .bind(format!("{}-bot", fixture.prefix))
-    .bind(format!("{}-app", fixture.prefix))
-    .bind(&secret)
-    .bind(fixture.mock.base_url.clone())
-    .bind(default_openids)
-    .bind(group)
-    .bind(now)
-    .execute(&fixture.pool)
-    .await
-    .expect("插入测试机器人失败")
-    .last_insert_id() as i64;
     let account_id = sqlx::query(
         "INSERT INTO delivery_accounts \
-         (owner_user_id, name, provider, enabled, legacy_bot_profile_id, created_at, updated_at) \
-         VALUES (?, ?, 'qq', TRUE, ?, ?, ?)",
+         (owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'qq', TRUE, ?, ?)",
     )
     .bind(owner_user_id)
-    .bind(format!("{}-account-{bot_id}", fixture.prefix))
-    .bind(bot_id)
+    .bind(format!("{}-account", fixture.prefix))
     .bind(now)
     .bind(now)
     .execute(&fixture.pool)
@@ -522,12 +506,11 @@ async fn make_bot(
     for (index, openid) in openids.iter().enumerate() {
         let recipient_id = sqlx::query(
             "INSERT INTO recipients \
-             (owner_user_id, name, enabled, legacy_identity_hash, created_at, updated_at) \
-             VALUES (?, ?, TRUE, ?, ?, ?)",
+             (owner_user_id, name, enabled, created_at, updated_at) \
+             VALUES (?, ?, TRUE, ?, ?)",
         )
         .bind(owner_user_id)
-        .bind(format!("{}-recipient-{bot_id}-{index}", fixture.prefix))
-        .bind(hash_token(openid))
+        .bind(format!("{}-recipient-{account_id}-{index}", fixture.prefix))
         .bind(now)
         .bind(now)
         .execute(&fixture.pool)
@@ -549,22 +532,25 @@ async fn make_bot(
         .await
         .expect("插入测试 QQ 绑定失败");
     }
-    bot_id
+    TestBot {
+        account_id,
+        group_openid: group,
+    }
 }
 
 /// 创建通道；GitHub 通道同时生成签名密钥并加密存入 `extra`。
 async fn make_channel(
     fixture: &Fixture,
-    bot_id: i64,
+    bot: TestBot,
     hook_type: &str,
 ) -> (i64, String, Option<String>) {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let owner_user_id: i64 =
-        sqlx::query_scalar("SELECT owner_user_id FROM bot_profiles WHERE id = ?")
-            .bind(bot_id)
+        sqlx::query_scalar("SELECT owner_user_id FROM delivery_accounts WHERE id = ?")
+            .bind(bot.account_id)
             .fetch_one(&fixture.pool)
             .await
-            .expect("查询测试机器人所有者失败");
+            .expect("查询测试投递账号所有者失败");
     let (extra, secret) = if hook_type == "github" {
         let plain = uuid::Uuid::new_v4().simple().to_string();
         let cipher = encrypt_secret(&plain, Some(&fixture.fernet_key));
@@ -573,12 +559,11 @@ async fn make_channel(
         (None, None)
     };
     let id = sqlx::query(
-        "INSERT INTO channels (owner_user_id, bot_profile_id, hook_type, push_source, \
+        "INSERT INTO channels (owner_user_id, hook_type, push_source, \
          webhook_token_hash, enabled, extra, created_at) \
-         VALUES (?, ?, ?, '集成测试', ?, TRUE, ?, ?)",
+         VALUES (?, ?, '集成测试', ?, TRUE, ?, ?)",
     )
     .bind(owner_user_id)
-    .bind(bot_id)
     .bind(hook_type)
     .bind(sessions::hash_token(&token))
     .bind(extra)
@@ -587,25 +572,28 @@ async fn make_channel(
     .await
     .expect("插入测试通道失败")
     .last_insert_id() as i64;
-    link_channel_to_bot(fixture, id, bot_id).await;
+    link_channel_to_bot(fixture, id, bot).await;
     (id, token, secret)
 }
 
-async fn make_token_only_channel(fixture: &Fixture, bot_id: i64, hook_type: &str) -> (i64, String) {
+async fn make_token_only_channel(
+    fixture: &Fixture,
+    bot: TestBot,
+    hook_type: &str,
+) -> (i64, String) {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let owner_user_id: i64 =
-        sqlx::query_scalar("SELECT owner_user_id FROM bot_profiles WHERE id = ?")
-            .bind(bot_id)
+        sqlx::query_scalar("SELECT owner_user_id FROM delivery_accounts WHERE id = ?")
+            .bind(bot.account_id)
             .fetch_one(&fixture.pool)
             .await
-            .expect("查询测试机器人所有者失败");
+            .expect("查询测试投递账号所有者失败");
     let id = sqlx::query(
-        "INSERT INTO channels (owner_user_id, bot_profile_id, hook_type, push_source, \
+        "INSERT INTO channels (owner_user_id, hook_type, push_source, \
          webhook_token_hash, enabled, extra, created_at) \
-         VALUES (?, ?, ?, '仅 Token 集成测试', ?, TRUE, ?, ?)",
+         VALUES (?, ?, '仅 Token 集成测试', ?, TRUE, ?, ?)",
     )
     .bind(owner_user_id)
-    .bind(bot_id)
     .bind(hook_type)
     .bind(sessions::hash_token(&token))
     .bind(json!({"auth_mode": "token"}))
@@ -614,26 +602,20 @@ async fn make_token_only_channel(fixture: &Fixture, bot_id: i64, hook_type: &str
     .await
     .expect("插入 token-only 通道失败")
     .last_insert_id() as i64;
-    link_channel_to_bot(fixture, id, bot_id).await;
+    link_channel_to_bot(fixture, id, bot).await;
     (id, token)
 }
 
-/// 把 legacy 机器人对应的新投递账号、接收人和群目标挂到通道上。
-async fn link_channel_to_bot(fixture: &Fixture, channel_id: i64, bot_id: i64) {
+/// 把测试投递账号、接收人和群目标挂到通道上。
+async fn link_channel_to_bot(fixture: &Fixture, channel_id: i64, bot: TestBot) {
     let now = Utc::now().naive_utc();
-    let account_id: i64 =
-        sqlx::query_scalar("SELECT id FROM delivery_accounts WHERE legacy_bot_profile_id = ?")
-            .bind(bot_id)
-            .fetch_one(&fixture.pool)
-            .await
-            .expect("查询测试投递账号失败");
     sqlx::query(
         "INSERT INTO channel_destinations \
          (channel_id, provider, delivery_account_id, created_at, updated_at) \
          VALUES (?, 'qq', ?, ?, ?)",
     )
     .bind(channel_id)
-    .bind(account_id)
+    .bind(bot.account_id)
     .bind(now)
     .bind(now)
     .execute(&fixture.pool)
@@ -647,18 +629,11 @@ async fn link_channel_to_bot(fixture: &Fixture, channel_id: i64, bot_id: i64) {
     )
     .bind(channel_id)
     .bind(now)
-    .bind(account_id)
+    .bind(bot.account_id)
     .execute(&fixture.pool)
     .await
     .expect("插入测试通道接收人失败");
-    if let Some(group) = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT default_group_openid FROM bot_profiles WHERE id = ?",
-    )
-    .bind(bot_id)
-    .fetch_one(&fixture.pool)
-    .await
-    .expect("查询测试默认群失败")
-    {
+    if let Some(group) = bot.group_openid {
         sqlx::query(
             "INSERT INTO channel_targets \
              (channel_id, provider, target_kind, recipient_id, qq_group_openid, created_at) \
@@ -673,22 +648,19 @@ async fn link_channel_to_bot(fixture: &Fixture, channel_id: i64, bot_id: i64) {
     }
 }
 
-async fn link_wechat_destination(fixture: &Fixture, channel_id: i64, bot_id: i64) {
+async fn link_wechat_destination(fixture: &Fixture, channel_id: i64, bot: TestBot) {
     let now = Utc::now().naive_utc();
-    let (owner_user_id, qq_account_id): (i64, i64) = sqlx::query_as(
-        "SELECT b.owner_user_id, a.id FROM bot_profiles b \
-         JOIN delivery_accounts a ON a.legacy_bot_profile_id = b.id \
-         WHERE b.id = ? AND a.provider = 'qq'",
-    )
-    .bind(bot_id)
-    .fetch_one(&fixture.pool)
-    .await
-    .expect("查询 QQ 测试账号失败");
+    let owner_user_id: i64 =
+        sqlx::query_scalar("SELECT owner_user_id FROM delivery_accounts WHERE id = ?")
+            .bind(bot.account_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 QQ 测试账号所有者失败");
     let recipient_id: i64 = sqlx::query_scalar(
         "SELECT recipient_id FROM recipient_bindings \
          WHERE delivery_account_id = ? AND provider = 'qq' ORDER BY id LIMIT 1",
     )
-    .bind(qq_account_id)
+    .bind(bot.account_id)
     .fetch_one(&fixture.pool)
     .await
     .expect("查询 QQ 测试接收人失败");
@@ -842,7 +814,6 @@ async fn make_snapshot_channel(
         &fixture.pool,
         &queries::channels::NewChannel {
             owner_user_id,
-            bot_profile_id: None,
             hook_type: "dingtalk",
             push_source: "业务消息",
             webhook_token_hash: &sessions::hash_token(&token),
@@ -1406,7 +1377,7 @@ async fn push_logs_recorded() {
     assert_eq!(row.2, "success");
     assert_eq!(
         row.3,
-        format!("{}-recipient-{bot_id}-0", fixture.prefix),
+        format!("{}-recipient-{}-0", fixture.prefix, bot_id.account_id),
         "推送日志应记录脱敏后的接收人标签"
     );
     assert!(
@@ -1521,12 +1492,11 @@ async fn mysql_sha2_matches_rust_token_hash() {
 
     // 用 SQL 算出的哈希入库（等同迁移改写的结果），明文令牌仍应通过鉴权。
     let channel_id = sqlx::query(
-        "INSERT INTO channels (owner_user_id, bot_profile_id, hook_type, push_source, \
+        "INSERT INTO channels (owner_user_id, hook_type, push_source, \
          webhook_token_hash, enabled, extra, created_at) \
-         VALUES (?, ?, 'dingtalk', '迁移校验', ?, TRUE, NULL, ?)",
+         VALUES (?, 'dingtalk', '迁移校验', ?, TRUE, NULL, ?)",
     )
     .bind(owner)
-    .bind(bot_id)
     .bind(&sql_hash)
     .bind(Utc::now().naive_utc())
     .execute(&fixture.pool)
@@ -2059,12 +2029,7 @@ async fn queued_push_rechecks_account_and_channel_state() {
             .expect("查询队列任务失败");
     let job: DeliveryLegJob =
         serde_json::from_slice(&rows[0].0).expect("队列任务必须是 DeliveryLegJob");
-    let account_id: i64 =
-        sqlx::query_scalar("SELECT id FROM delivery_accounts WHERE legacy_bot_profile_id = ?")
-            .bind(bot_id)
-            .fetch_one(&fixture.pool)
-            .await
-            .expect("查询投递账号失败");
+    let account_id = bot_id.account_id;
 
     reset_delivery_target(&fixture.pool, job.delivery_id, job.leg_id).await;
     sqlx::query("UPDATE delivery_accounts SET enabled = FALSE WHERE id = ?")
@@ -2078,18 +2043,16 @@ async fn queued_push_rechecks_account_and_channel_state() {
     assert_eq!(outcome.failed, 1);
     assert!(!outcome.any_retryable, "停用后不应重试");
     assert!(fixture.mock.calls().is_empty(), "停用后不应请求 QQ");
-    let (status, code, bot_ref, channel_ref): (String, Option<String>, Option<i64>, Option<i64>) =
-        sqlx::query_as(
-            "SELECT status, error_code, bot_profile_id, channel_id FROM push_logs \
-             WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
-        )
-        .bind(owner)
-        .fetch_one(&fixture.pool)
-        .await
-        .expect("查询推送日志失败");
+    let (status, code, channel_ref): (String, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT status, error_code, channel_id FROM push_logs \
+         WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(owner)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询推送日志失败");
     assert_eq!(status, "failed");
     assert_eq!(code.as_deref(), Some("account_disabled"));
-    assert_eq!(bot_ref, Some(bot_id));
     assert_eq!(channel_ref, Some(channel_id));
 
     reset_delivery_target(&fixture.pool, job.delivery_id, job.leg_id).await;
@@ -2108,8 +2071,8 @@ async fn queued_push_rechecks_account_and_channel_state() {
         .expect("执行 leg 失败");
     assert_eq!(outcome.failed, 1);
     assert!(!outcome.any_retryable);
-    let (code, bot_ref, channel_ref): (Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT error_code, bot_profile_id, channel_id FROM push_logs \
+    let (code, channel_ref): (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT error_code, channel_id FROM push_logs \
          WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
     )
     .bind(owner)
@@ -2117,7 +2080,6 @@ async fn queued_push_rechecks_account_and_channel_state() {
     .await
     .expect("查询通道停用日志失败");
     assert_eq!(code.as_deref(), Some("channel_disabled"));
-    assert_eq!(bot_ref, Some(bot_id));
     assert_eq!(channel_ref, Some(channel_id));
 
     reset_delivery_target(&fixture.pool, job.delivery_id, job.leg_id).await;
@@ -2131,8 +2093,8 @@ async fn queued_push_rechecks_account_and_channel_state() {
         .expect("执行 leg 失败");
     assert_eq!(outcome.failed, 1);
     assert!(!outcome.any_retryable);
-    let (code, bot_ref, channel_ref): (Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT error_code, bot_profile_id, channel_id FROM push_logs \
+    let (code, channel_ref): (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT error_code, channel_id FROM push_logs \
          WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
     )
     .bind(owner)
@@ -2140,7 +2102,6 @@ async fn queued_push_rechecks_account_and_channel_state() {
     .await
     .expect("查询通道删除日志失败");
     assert_eq!(code.as_deref(), Some("channel_missing"));
-    assert_eq!(bot_ref, Some(bot_id));
     assert_eq!(channel_ref, None);
     assert!(fixture.mock.calls().is_empty(), "上下文失效时不应请求 QQ");
 
@@ -2610,12 +2571,7 @@ async fn queue_per_user_limit_does_not_block_other_users() {
     let queue = fixture.state.queue.as_ref().expect("测试夹具必须配置队列");
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-queue"], None).await;
-    let account_id: i64 =
-        sqlx::query_scalar("SELECT id FROM delivery_accounts WHERE legacy_bot_profile_id = ?")
-            .bind(bot_id)
-            .fetch_one(&fixture.pool)
-            .await
-            .expect("查询投递账号失败");
+    let account_id = bot_id.account_id;
     let mut leg_id = 0_i64;
     let mut job = |owner_user_id: i64| {
         leg_id += 1;
