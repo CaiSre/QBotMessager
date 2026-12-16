@@ -32,6 +32,8 @@ jobs:
       backend: ${{ steps.scope.outputs.backend }}
       web: ${{ steps.scope.outputs.web }}
       image: ${{ steps.scope.outputs.image }}
+      release_bump: ${{ steps.scope.outputs.release_bump }}
+      release_version: ${{ steps.scope.outputs.release_version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -54,10 +56,11 @@ jobs:
               echo "backend=true"
               echo "web=true"
               echo "image=true"
+              echo "release_bump=false"
+              echo "release_version="
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
           if [ "$EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags origin "$BASE_REF"
             CHANGED=$(git diff --name-only "origin/$BASE_REF...HEAD")
@@ -69,6 +72,8 @@ jobs:
                 echo "backend=true"
                 echo "web=true"
                 echo "image=true"
+                echo "release_bump=false"
+                echo "release_version="
               } >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -79,8 +84,97 @@ jobs:
           BACKEND=false
           WEB=false
           IMAGE=false
+          RELEASE_BUMP=false
+          RELEASE_VERSION=
+          if [ "$EVENT_NAME" = "push" ] && [[ "$(git log -1 --format=%s "$HEAD_SHA")" =~ ^chore\(release\)(!:|:)[[:space:]] ]]; then
+            RELEASE_BUMP=true
+            if [ "$RELEASE_BUMP" = "true" ]; then
+              INVALID_VERSION_CHANGE="$(
+                git diff --unified=0 "$BEFORE" "$HEAD_SHA" \
+                  -- backend/Cargo.toml backend/Cargo.lock web/package.json |
+                awk '
+                  /^diff --git / { next }
+                  /^index / { next }
+                  /^@@ / { next }
+                  /^(---|\+\+\+) / { next }
+                  /^[-+]version = "[^"]+"$/ { next }
+                  /^[-+][[:space:]]*"version": "[^"]+",?$/ { next }
+                  { print; exit }
+                '
+              )"
+              OLD_CARGO_VERSION="$(
+                git show "${BEFORE}:backend/Cargo.toml" 2>/dev/null |
+                sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1
+              )" || true
+              OLD_LOCK_VERSION="$(
+                git show "${BEFORE}:backend/Cargo.lock" 2>/dev/null |
+                awk '
+                  $0 == "name = \"qbotmessager\"" { found = 1; next }
+                  found && /^version = "/ {
+                    sub(/^version = "/, "")
+                    sub(/"$/, "")
+                    print
+                    exit
+                  }
+                '
+              )" || true
+              OLD_PACKAGE_VERSION="$(
+                git show "${BEFORE}:web/package.json" 2>/dev/null | jq -r '.version // empty'
+              )" || true
+              CARGO_VERSION="$(
+                git show "${HEAD_SHA}:backend/Cargo.toml" 2>/dev/null |
+                sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1
+              )" || true
+              LOCK_VERSION="$(
+                git show "${HEAD_SHA}:backend/Cargo.lock" 2>/dev/null |
+                awk '
+                  $0 == "name = \"qbotmessager\"" { found = 1; next }
+                  found && /^version = "/ {
+                    sub(/^version = "/, "")
+                    sub(/"$/, "")
+                    print
+                    exit
+                  }
+                '
+              )" || true
+              PACKAGE_VERSION="$(
+                git show "${HEAD_SHA}:web/package.json" 2>/dev/null | jq -r '.version // empty'
+              )" || true
+              if [ -n "$INVALID_VERSION_CHANGE" ] ||
+                 [ -z "$CARGO_VERSION" ] ||
+                 [ -z "$LOCK_VERSION" ] ||
+                 [ -z "$PACKAGE_VERSION" ] ||
+                 [ -z "$OLD_CARGO_VERSION" ] ||
+                 [ -z "$OLD_LOCK_VERSION" ] ||
+                 [ -z "$OLD_PACKAGE_VERSION" ] ||
+                 [ "$CARGO_VERSION" = "$OLD_CARGO_VERSION" ] ||
+                 [ "$LOCK_VERSION" = "$OLD_LOCK_VERSION" ] ||
+                 [ "$PACKAGE_VERSION" = "$OLD_PACKAGE_VERSION" ] ||
+                 [ "$CARGO_VERSION" != "$LOCK_VERSION" ] ||
+                 [ "$CARGO_VERSION" != "$PACKAGE_VERSION" ]; then
+                RELEASE_BUMP=false
+              fi
+              RELEASE_VERSION="$CARGO_VERSION"
+              if [ "$RELEASE_BUMP" = "true" ] &&
+                 ! [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                RELEASE_BUMP=false
+                RELEASE_VERSION=
+              fi
+            fi
+          fi
+
           while IFS= read -r file; do
             [ -z "$file" ] && continue
+            if [ "$RELEASE_BUMP" = "true" ]; then
+              case "$file" in
+                backend/Cargo.toml|backend/Cargo.lock|web/package.json)
+                  ;;
+                *)
+                  RELEASE_BUMP=false
+                  ;;
+              esac
+            fi
+
             case "$file" in
               *.md|openspec/*|docs/*|LICENSE|.env.example)
                 continue
@@ -118,16 +212,33 @@ jobs:
                 ;;
             esac
           done <<< "$CHANGED"
+          if [ "$RELEASE_BUMP" = "true" ] &&
+             ! grep -qx 'backend/Cargo.toml' <<<"$CHANGED"; then
+            RELEASE_BUMP=false
+          fi
+          if [ "$RELEASE_BUMP" = "true" ] &&
+             ! grep -qx 'backend/Cargo.lock' <<<"$CHANGED"; then
+            RELEASE_BUMP=false
+          fi
+          if [ "$RELEASE_BUMP" = "true" ] &&
+             ! grep -qx 'web/package.json' <<<"$CHANGED"; then
+            RELEASE_BUMP=false
+          fi
+          if [ "$RELEASE_BUMP" != "true" ]; then
+            RELEASE_VERSION=
+          fi
 
           echo "run_ci=$RUN_CI" >> "$GITHUB_OUTPUT"
           echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
           echo "web=$WEB" >> "$GITHUB_OUTPUT"
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "release_bump=$RELEASE_BUMP" >> "$GITHUB_OUTPUT"
+          echo "release_version=${RELEASE_VERSION:-}" >> "$GITHUB_OUTPUT"
 
   # 依赖审计独立运行，不再阻塞 Rust 检查与数据库测试。
   backend-audit:
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.release_bump != 'true' && needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -146,7 +257,7 @@ jobs:
   # 静态检查与单元测试不需要数据库，单独并行。
   backend-check:
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.release_bump != 'true' && needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -180,7 +291,7 @@ jobs:
   backend-it:
     name: backend-it (${{ matrix.name }})
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: needs.changes.outputs.release_bump != 'true' && needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -262,7 +373,7 @@ jobs:
 
   frontend:
     needs: changes
-    if: needs.changes.outputs.web == 'true'
+    if: needs.changes.outputs.release_bump != 'true' && needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -318,6 +429,7 @@ jobs:
           BACKEND: ${{ needs.changes.outputs.backend }}
           WEB: ${{ needs.changes.outputs.web }}
           IMAGE: ${{ needs.changes.outputs.image }}
+          RELEASE_BUMP: ${{ needs.changes.outputs.release_bump }}
           EVENT: ${{ github.event_name }}
           AUDIT: ${{ needs.backend-audit.result }}
           CHECK: ${{ needs.backend-check.result }}
@@ -326,6 +438,10 @@ jobs:
           IMAGE_PR: ${{ needs.image-pr.result }}
         run: |
           [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
+          if [ "$RELEASE_BUMP" = "true" ]; then
+            echo "Release version bump; quality checks skipped, image build remains required."
+            exit 0
+          fi
           if [ "$RUN_CI" != "true" ]; then
             echo "Docs-only change; quality gates skipped."
             exit 0
@@ -342,16 +458,20 @@ jobs:
             [ "$IMAGE_PR" = "success" ] || { echo "image-pr: $IMAGE_PR"; exit 1; }
           fi
 
-  # main / dispatch 上与测试并行构建 sha 镜像；只推内部标签，不移动 main/latest。
+  # main / dispatch 上在质量门禁后构建；只发布 main/latest，不再生成 sha-* 标签。
   image-build:
-    needs: changes
-    if: github.event_name != 'pull_request' && needs.changes.outputs.run_ci == 'true'
+    needs: [changes, quality-gate]
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.run_ci == 'true' &&
+      needs.changes.outputs.image == 'true' &&
+      needs.quality-gate.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    outputs:
-      image_tag: ${{ steps.sha.outputs.image_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -370,9 +490,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute short SHA tag
-        id: sha
-        run: echo "image_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Compute publish tags
+        id: publish
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TARGET="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          TAGS="${TARGET}:${REF_NAME}"
+          if [ "$REF_NAME" = "$DEFAULT_BRANCH" ]; then
+            TAGS+=$'\n'"${TARGET}:latest"
+          fi
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Extract labels
         id: meta
@@ -382,63 +516,107 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=sha,prefix=sha-
+            type=raw,value=${{ github.ref_name }}
 
-      - name: Build and push sha image
+      - name: Build and publish validated image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           push: true
-          tags: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:${{ steps.sha.outputs.image_tag }}
+          tags: ${{ steps.publish.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # 质量门禁通过后，把同一个 sha 镜像晋升为 main/latest（非默认分支只打分支名）。
-  image-promote:
-    needs: [quality-gate, image-build]
+      - name: Save image metadata
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          jq -n \
+            --arg digest "$DIGEST" \
+            --arg commit "$GITHUB_SHA" \
+            '{digest: $digest, commit: $commit}' > image-metadata.json
+
+      - name: Upload image metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-metadata
+          path: image-metadata.json
+          retention-days: 90
+          if-no-files-found: error
+
+  # release-only 提交在镜像构建成功后创建 Git tag，并显式触发发布 workflow。
+  release-tag:
+    needs: [changes, image-build]
     if: >-
-      always() && github.event_name != 'pull_request' &&
-      needs.quality-gate.result == 'success' &&
+      needs.changes.outputs.release_bump == 'true' &&
       needs.image-build.result == 'success'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: write
+      contents: write
+      actions: write
+    env:
+      VERSION: ${{ needs.changes.outputs.release_version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Promote validated image
-        env:
-          IMAGE_TAG: ${{ needs.image-build.outputs.image_tag }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      - name: Create release tag and dispatch release
         run: |
           set -euo pipefail
-          TARGET="${REGISTRY}/${GITHUB_REPOSITORY,,}"
-          SOURCE="${TARGET}:${IMAGE_TAG}"
-          if ! docker buildx imagetools inspect "$SOURCE" >/dev/null 2>&1; then
-            echo "Source image not found: $SOURCE" >&2
+          if [ -z "$VERSION" ] ||
+             ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release version: ${VERSION:-<empty>}" >&2
             exit 1
           fi
 
-          TAGS=(-t "${TARGET}:${GITHUB_REF_NAME}")
-          if [ "${GITHUB_REF_NAME}" = "${DEFAULT_BRANCH}" ]; then
-            TAGS+=(-t "${TARGET}:latest")
+          TAG="v${VERSION}"
+          TAG_REF="repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}"
+          if gh api "$TAG_REF" >/dev/null 2>&1; then
+            REF_SHA="$(gh api "$TAG_REF" --jq '.object.sha')"
+            if [ "$REF_SHA" = "$GITHUB_SHA" ]; then
+              TAG_COMMIT="$REF_SHA"
+            else
+              TAG_COMMIT="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${REF_SHA}" --jq '.object.sha')"
+            fi
+            if [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
+              echo "Release tag already points to another commit: ${TAG}" >&2
+              exit 1
+            fi
+            echo "Release tag already exists at ${GITHUB_SHA}; dispatching release again."
+          else
+            TAG_OBJECT_SHA="$(
+              jq -n \
+                --arg tag "$TAG" \
+                --arg message "Release ${VERSION}" \
+                --arg object "$GITHUB_SHA" \
+                --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                --arg email "${GITHUB_ACTOR}@users.noreply.github.com" \
+                '{
+                  tag: $tag,
+                  message: $message,
+                  object: $object,
+                  type: "commit",
+                  tagger: {
+                    name: "QBotMessager CI",
+                    email: $email,
+                    date: $date
+                  }
+                }' |
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/git/tags" --input - --jq '.sha'
+            )"
+            jq -n \
+              --arg ref "refs/tags/${TAG}" \
+              --arg sha "$TAG_OBJECT_SHA" \
+              '{ref: $ref, sha: $sha}' |
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" --input - >/dev/null
           fi
-          docker buildx imagetools create "${TAGS[@]}" "$SOURCE"
+
+          gh workflow run release.yml --ref "$TAG"
 
   # 聚合门禁：branch protection 只需要这一个 required check。
   ci-gate:
     if: always()
-    needs: [changes, quality-gate, image-build, image-promote]
+    needs: [changes, quality-gate, image-build, release-tag]
     runs-on: ubuntu-latest
     steps:
       - name: Aggregate CI result
@@ -448,15 +626,18 @@ jobs:
           EVENT: ${{ github.event_name }}
           QUALITY: ${{ needs.quality-gate.result }}
           IMAGE_BUILD: ${{ needs.image-build.result }}
-          IMAGE_PROMOTE: ${{ needs.image-promote.result }}
+          RELEASE_BUMP: ${{ needs.changes.outputs.release_bump }}
+          RELEASE_TAG: ${{ needs.release-tag.result }}
         run: |
           [ "$CHANGES" = "success" ] || { echo "changes: $CHANGES"; exit 1; }
           [ "$QUALITY" = "success" ] || { echo "quality-gate: $QUALITY"; exit 1; }
+          if [ "$RELEASE_BUMP" = "true" ]; then
+            [ "$RELEASE_TAG" = "success" ] || { echo "release-tag: $RELEASE_TAG"; exit 1; }
+          fi
           if [ "$RUN_CI" != "true" ]; then
             echo "Docs-only change; heavy gates skipped."
             exit 0
           fi
           if [ "$EVENT" != "pull_request" ]; then
             [ "$IMAGE_BUILD" = "success" ] || { echo "image-build: $IMAGE_BUILD"; exit 1; }
-            [ "$IMAGE_PROMOTE" = "success" ] || { echo "image-promote: $IMAGE_PROMOTE"; exit 1; }
           fi

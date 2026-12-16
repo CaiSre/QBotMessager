@@ -27,6 +27,35 @@ CI SHALL 在 push `main`、PR 到 `main` 与 `workflow_dispatch` 时触发，同
 - **WHEN** PR 修改 `.github/workflows/*`
 - **THEN** 后端、前端与镜像检查都被触发
 
+### Requirement: Release-only 快速通道
+
+push 到 `main` 的 release-only 提交 SHALL 满足全部条件：提交说明匹配 `chore(release)`、只修改 `backend/Cargo.toml`、`backend/Cargo.lock` 与 `web/package.json`、diff 只包含版本字段、三个文件的新版本号一致且相对父提交发生变化。新版本 SHALL 匹配 `X.Y.Z` 或 `X.Y.Z-prerelease`（如 `2.0.0-rc.1`）。命中时后端与前端质量检查 SHALL 跳过，`quality-gate` SHALL 快速通过，`image-build` SHALL 仍必须成功。
+
+#### Scenario: release-only 版本提交
+
+- **WHEN** push 提交说明为 `chore(release): ...`
+- **AND** 只把三个版本文件更新为同一版本号
+- **THEN** 后端与前端质量检查跳过
+- **AND** 镜像构建仍执行且必须成功
+
+#### Scenario: 夹带代码变更
+
+- **WHEN** 提交说明为 `chore(release): ...`
+- **AND** 变更包含版本文件之外的代码或配置
+- **THEN** 不命中 release-only 快速通道，按完整质量门禁执行
+
+#### Scenario: 版本号不一致
+
+- **WHEN** 提交说明与文件集合匹配 release-only
+- **AND** 任一版本文件与其他文件版本号不同
+- **THEN** 不命中 release-only 快速通道，按完整质量门禁执行
+
+#### Scenario: 预发布版本
+
+- **WHEN** release-only 提交把版本号更新为 `2.0.0-rc.1`
+- **THEN** 快速通道识别该版本号
+- **AND** 后续 Git tag 为 `v2.0.0-rc.1`
+
 ### Requirement: 工具链版本固定
 
 CI SHALL 使用 Bun 1.4.5 与 Rust 1.100，并与 Dockerfile 保持一致；测试数据库密码 SHALL 使用 `testpw`。
@@ -122,39 +151,27 @@ PR SHALL 只在 Dockerfile、compose、依赖锁文件或前端构建配置变�
 
 ### Requirement: 镜像构建
 
-非 PR 运行且 `run_ci=true` 时，`image-build` SHALL 构建并推送 `sha-${GITHUB_SHA::7}` 到 GHCR，不得移动 `main` 或 `latest`。
+非 PR 运行且 `run_ci=true` 时，`image-build` SHALL 在 `quality-gate` 成功后构建并推送镜像到 GHCR：非默认分支只打 `GITHUB_REF_NAME`，默认分支额外打 `latest`。构建 SHALL 不生成 `sha-*` 标签，并把镜像 digest 与 commit SHA 写入 `image-metadata` artifact，保留 90 天。
 
 #### Scenario: main 推送
 
 - **WHEN** main 上的质量门禁通过
-- **THEN** 系统构建并推送 sha 镜像
-
-#### Scenario: 构建阶段
-
-- **WHEN** 镜像刚构建完成
-- **THEN** `main` 与 `latest` 标签仍指向旧镜像
-
-### Requirement: 镜像晋升
-
-`quality-gate` 与 `image-build` 都成功后，`image-promote` SHALL 把同一 `sha-*` 镜像晋升为 `GITHUB_REF_NAME`，默认分支额外打 `latest`；SHALL 只使用 `imagetools create`，不得重新构建。
-
-#### Scenario: 默认分支
-
-- **WHEN** main 的质量门禁与构建都成功
-- **THEN** sha 镜像被晋升为 `main` 与 `latest`
+- **THEN** 系统构建并推送 `main` 与 `latest` 镜像
+- **AND** digest 与 commit SHA 被写入 `image-metadata` artifact
 
 #### Scenario: 非默认分支
 
-- **WHEN** 其他分支完成晋升
+- **WHEN** 非默认分支上的质量门禁与构建通过
 - **THEN** 只打该分支名标签，不移动 `latest`
+
 
 ### Requirement: 最终 CI 门禁
 
-`ci-gate` SHALL 是唯一 required check，聚合 `changes`、`quality-gate`、`image-build` 与 `image-promote`。文档-only 允许跳过后端、前端与镜像门禁；非 PR 运行要求 `image-build` 与 `image-promote` 都 success。
+`ci-gate` SHALL 是唯一 required check，聚合 `changes`、`quality-gate`、`image-build` 与 `release-tag`。文档-only 允许跳过后端、前端与镜像门禁；非 PR 运行要求 `image-build` success；release-only 提交还要求 `release-tag` success。
 
 #### Scenario: 非 PR 缺镜像
 
-- **WHEN** 非 PR 运行没有成功构建或晋升镜像
+- **WHEN** 非 PR 运行没有成功构建镜像
 - **THEN** `ci-gate` 失败
 
 #### Scenario: 文档-only
@@ -162,9 +179,30 @@ PR SHALL 只在 Dockerfile、compose、依赖锁文件或前端构建配置变�
 - **WHEN** 变更判定为纯文档
 - **THEN** `ci-gate` 允许镜像门禁 skipped
 
+### Requirement: 自动 Release Tag
+
+release-only 提交的 `image-build` 成功后，CI SHALL 创建 annotated Git tag `v<version>` 并通过 `workflow_dispatch` 触发 Release workflow。若 tag 已存在且指向同一 commit，CI SHALL 允许重复 dispatch；若指向其他 commit，CI SHALL 失败。`GITHUB_TOKEN` 的 tag push 不用于触发 workflow， SHALL 以显式 `workflow_dispatch` 保证 Release workflow 启动。
+
+该流程不要求 `main` 与 `latest` 在 Release 完成时仍指向同一 digest；并发 main 构建可以移动浮动标签，版本镜像 SHALL 以 `image-metadata` artifact 中的 digest 为准。
+
+#### Scenario: 稳定版自动发布
+
+- **WHEN** release-only 提交版本号为 `2.0.0`
+- **THEN** CI 创建 `v2.0.0` 并触发 Release workflow
+
+#### Scenario: 预发布自动发布
+
+- **WHEN** release-only 提交版本号为 `2.0.0-rc.1`
+- **THEN** CI 创建 `v2.0.0-rc.1` 并触发 Release workflow
+
+#### Scenario: tag 指向冲突
+
+- **WHEN** `v<version>` 已存在且指向其他 commit
+- **THEN** `release-tag` 失败，`ci-gate` 失败
+
 ### Requirement: Tag 发布
 
-`v*` tag SHALL 触发发布：先确认 tag commit 是 `origin/main` 的祖先，再轮询最多 60 次、每次 30 秒等待该 commit 的 main CI success；随后复用已有 `sha-*` 镜像打版本标签，不得重新构建。稳定版 SHALL 额外打 `minor` 标签，预发布 SHALL 只打完整版本标签。
+`vX.Y.Z` 或 `vX.Y.Z-prerelease` tag 的 push 或 `workflow_dispatch` SHALL 触发发布：先确认 tag commit 是 `origin/main` 的祖先，再轮询最多 60 次、每次 30 秒等待该 commit 的 main CI success；随后按成功 CI run ID 下载 `image-metadata` artifact，校验 artifact 中的 commit SHA 与 tag commit 一致，并用 digest 引用同一镜像打版本标签，不得重新构建。稳定版 SHALL 额外打 `minor` 标签，预发布 SHALL 只打完整版本标签。
 
 #### Scenario: tag 不在 main
 
@@ -179,7 +217,26 @@ PR SHALL 只在 Dockerfile、compose、依赖锁文件或前端构建配置变�
 #### Scenario: 稳定版发布
 
 - **WHEN** 发布稳定版 tag
-- **THEN** 已有 sha 镜像被标记为完整版本与 `minor`
+- **THEN** artifact digest 指向的镜像被标记为完整版本与 `minor`
+
+### Requirement: Package 清理
+
+Package 清理 SHALL 只通过手动 `Package Cleanup` workflow 执行，默认 dry-run。候选 SHALL 同时满足：无 tag、未被任何现有 tag 的 manifest 引用、创建时间超过 `image-metadata` artifact 的 90 天保留期。实际删除 SHALL 要求具有 Packages 删除权限的 `PACKAGE_CLEANUP_TOKEN`，且输入 `delete-untagged` 确认。
+
+#### Scenario: dry-run
+
+- **WHEN** 手动触发 Package 清理且保持 dry-run
+- **THEN** 只输出候选版本，不执行删除
+
+#### Scenario: 引用保护
+
+- **WHEN** untagged 版本是任一现有 tag 的平台子 manifest
+- **THEN** 该版本不会被列为删除候选
+
+#### Scenario: 过期孤儿版本
+
+- **WHEN** untagged 版本未被保留 tag 引用且创建时间超过 90 天 artifact 保留期
+- **THEN** 该版本可被列为删除候选
 
 ### Requirement: 容器镜像构建
 

@@ -3,6 +3,7 @@ name: Release Image
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,6 +12,8 @@ permissions:
 jobs:
   # tag 不再重复跑质量门禁；只确认该 commit 已在 main 上通过 CI。
   verify:
+    outputs:
+      ci_run_id: ${{ steps.ci.outputs.run_id }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -26,17 +29,31 @@ jobs:
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
 
+      - name: Release ref must be version tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != "tag" ] ||
+             ! [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release workflow must run on a vX.Y.Z or vX.Y.Z-prerelease tag: ${REF_NAME:-<empty>}" >&2
+            exit 1
+          fi
+
       - name: Main CI must be green for this commit
+        id: ci
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Rust + 两套数据库集成测试 + 前端 + 镜像构建在冷缓存下可能超过 10 分钟。
           for attempt in $(seq 1 60); do
-            COUNT=$(gh api \
+            RUN_ID=$(gh api \
               "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&branch=main&event=push&status=success" \
-              --jq '.workflow_runs | length')
-            if [ "$COUNT" -gt 0 ]; then
+              --jq '.workflow_runs[0].id // empty')
+            if [ -n "$RUN_ID" ]; then
               echo "Found successful main CI run for ${GITHUB_SHA}"
+              echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "Waiting for main CI to succeed (${attempt}/60)..."
@@ -50,6 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       packages: write
     steps:
       - name: Set up Buildx
@@ -62,14 +80,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Download image metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image-metadata
+          run-id: ${{ needs.verify.outputs.ci_run_id }}
+          path: metadata
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Promote the validated image
         run: |
           set -euo pipefail
           TARGET="ghcr.io/${GITHUB_REPOSITORY,,}"
-          SOURCE="${TARGET}:sha-${GITHUB_SHA::7}"
+          DIGEST=$(jq -er '.digest' metadata/image-metadata.json)
+          IMAGE_COMMIT=$(jq -er '.commit' metadata/image-metadata.json)
+          SOURCE="${TARGET}@${DIGEST}"
           VERSION="${GITHUB_REF_NAME#v}"
           CORE="${VERSION%%-*}"
           MINOR="${CORE%.*}"
+
+          if [ "$IMAGE_COMMIT" != "$GITHUB_SHA" ]; then
+            echo "Image metadata commit does not match release commit: ${IMAGE_COMMIT} != ${GITHUB_SHA}" >&2
+            exit 1
+          fi
 
           if ! docker buildx imagetools inspect "$SOURCE" >/dev/null 2>&1; then
             echo "Source image not found: $SOURCE" >&2

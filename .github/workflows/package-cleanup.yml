@@ -1,0 +1,136 @@
+name: Package Cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅输出候选版本，不删除"
+        required: true
+        type: boolean
+        default: true
+      minimum_age_days:
+        description: "untagged 版本至少存在多少天才可删除；必须大于 90 天 artifact 保留期"
+        required: true
+        type: number
+        default: 91
+      confirm_delete:
+        description: "非 dry-run 时必须输入 delete-untagged"
+        required: true
+        type: string
+        default: ""
+
+concurrency:
+  group: package-cleanup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PACKAGE_CLEANUP_TOKEN }}
+      MINIMUM_AGE_DAYS_INPUT: ${{ inputs.minimum_age_days }}
+      DRY_RUN_INPUT: ${{ inputs.dry_run }}
+      CONFIRM_DELETE_INPUT: ${{ inputs.confirm_delete }}
+    steps:
+      - name: Clean up expired untagged images
+        run: |
+          set -euo pipefail
+          PACKAGE="${GITHUB_REPOSITORY##*/}"
+          PACKAGE="${PACKAGE,,}"
+          IMAGE_REPOSITORY="${GITHUB_REPOSITORY,,}"
+          MINIMUM_AGE_DAYS="$MINIMUM_AGE_DAYS_INPUT"
+          DRY_RUN="$DRY_RUN_INPUT"
+          CONFIRM_DELETE="$CONFIRM_DELETE_INPUT"
+
+          [[ "$MINIMUM_AGE_DAYS" =~ ^[0-9]+$ ]] || {
+            echo "minimum_age_days must be an integer" >&2
+            exit 1
+          }
+          [ "$MINIMUM_AGE_DAYS" -ge 91 ] || {
+            echo "minimum_age_days must be at least 91 to outlive the 90-day CI artifact retention" >&2
+            exit 1
+          }
+
+          VERSIONS_JSON="$(
+            gh api --paginate -H 'Accept: application/vnd.github+json' \
+              "/user/packages/container/${PACKAGE}/versions"
+          )"
+          mapfile -t PROTECTED_TAGS < <(
+            jq -r '
+              [.[] | .metadata.container.tags[]?] |
+              unique | .[]
+            ' <<<"$VERSIONS_JSON"
+          )
+
+          PROTECTED_DIGESTS='{}'
+          add_digest() {
+            PROTECTED_DIGESTS="$(
+              jq -c --arg digest "$1" --argjson acc "$PROTECTED_DIGESTS" \
+                '$acc + {($digest): true}' <<<'{}'
+            )"
+          }
+
+          for tag in "${PROTECTED_TAGS[@]}"; do
+            while IFS= read -r digest; do
+              add_digest "$digest"
+            done < <(
+              jq -r --arg tag "$tag" '
+                [.[] | select(any(.metadata.container.tags[]?; . == $tag)) | .name] |
+                unique | .[]
+              ' <<<"$VERSIONS_JSON"
+            )
+          done
+
+          REGISTRY_TOKEN="$(
+            curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${IMAGE_REPOSITORY}:pull" |
+            jq -r '.token'
+          )"
+          for tag in "${PROTECTED_TAGS[@]}"; do
+            while IFS= read -r digest; do
+              add_digest "$digest"
+            done < <(
+              curl -fsS \
+                -H "Authorization: Bearer ${REGISTRY_TOKEN}" \
+                -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+                "https://ghcr.io/v2/${IMAGE_REPOSITORY}/manifests/${tag}" |
+              jq -r '.manifests[]?.digest'
+            )
+          done
+
+          CUTOFF="$(date -u -d "${MINIMUM_AGE_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)"
+          CANDIDATES_JSON="$(
+            jq -c --arg cutoff "$CUTOFF" --argjson protected "$PROTECTED_DIGESTS" '
+              [.[] |
+                select(((.metadata.container.tags // []) | length) == 0) |
+                select($protected[.name] != true) |
+                select(.created_at < $cutoff) |
+                {id, name, created_at}]
+            ' <<<"$VERSIONS_JSON"
+          )"
+          CANDIDATE_COUNT="$(jq 'length' <<<"$CANDIDATES_JSON")"
+          echo "Protected tags: ${PROTECTED_TAGS[*]:-<none>}"
+          echo "Protected manifest digests: $(jq 'length' <<<"$PROTECTED_DIGESTS")"
+          echo "Deletion candidates: ${CANDIDATE_COUNT}"
+          jq -r '.[] | "\(.id)\t\(.created_at)\t\(.name)"' <<<"$CANDIDATES_JSON"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run complete; no versions were deleted."
+            exit 0
+          fi
+          if [ "$CONFIRM_DELETE" != "delete-untagged" ]; then
+            echo "Set confirm_delete to delete-untagged to delete candidates." >&2
+            exit 1
+          fi
+
+          mapfile -t DELETE_IDS < <(jq -r '.[].id' <<<"$CANDIDATES_JSON")
+          for version_id in "${DELETE_IDS[@]}"; do
+            gh api --method DELETE \
+              -H 'Accept: application/vnd.github+json' \
+              "/user/packages/container/${PACKAGE}/versions/${version_id}" >/dev/null
+            echo "Deleted ${version_id}"
+          done
+          echo "Deleted ${#DELETE_IDS[@]}/${CANDIDATE_COUNT} versions."
