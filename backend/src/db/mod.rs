@@ -10,9 +10,16 @@ pub use models::*;
 
 use sqlx::migrate::{Migration, Migrator};
 use sqlx::{AssertSqlSafe, MySqlPool, SqlSafeStr};
+use thiserror::Error;
 
 /// 初始迁移的版本号（`20260101000000_init.sql`）。
 const INIT_MIGRATION_VERSION: i64 = 20260101000000;
+
+/// 破坏性 cleanup 迁移的起始版本（`20261219000000_drop_legacy_identity.sql`）。
+pub const CLEANUP_MIGRATION_VERSION: i64 = 20261219000000;
+
+/// cleanup 前最后一个迁移的版本；两阶段迁移在此后运行身份迁移 adapter。
+pub const PRE_CLEANUP_MIGRATION_VERSION: i64 = CLEANUP_MIGRATION_VERSION - 1;
 
 /// 初始迁移中用户名唯一索引的 MySQL 写法：函数索引（8.0.13+）。
 const MYSQL_NAME_INDEX: &str = concat!(
@@ -84,17 +91,76 @@ fn rewrite_init_migration_for_mariadb(migrator: &mut Migrator) {
     );
 }
 
+/// 数据库迁移失败。
+#[derive(Debug, Error)]
+pub enum MigrationError {
+    /// 数据库连接或 SQL 执行失败。
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    /// sqlx 迁移器校验或应用失败。
+    #[error(transparent)]
+    Migrator(#[from] sqlx::migrate::MigrateError),
+    /// 一次性 legacy 身份迁移失败。
+    #[error(transparent)]
+    Identity(#[from] backfill::LegacyIdentityMigrationError),
+}
+
 /// 按服务端方言执行全部迁移。
 ///
 /// MySQL 与 MariaDB 的差异只有初始迁移里的那一处索引定义，`SELECT VERSION()`
 /// 的返回里带 `MariaDB` 即可判定；连接失败按迁移失败向上返回。
-pub async fn run_migrations(pool: &MySqlPool) -> Result<(), sqlx::Error> {
+///
+/// 迁移分为三段并共用 `_qbot_migrations`：
+/// 1. 应用 cleanup 边界前的历史迁移（旧表与投递聚合并存）；
+/// 2. 执行一次性的 legacy 身份迁移 adapter 并核对映射；
+/// 3. 仅在校验通过后应用 cleanup 迁移，删除旧表、旧列与旧完成标记。
+pub async fn run_migrations(pool: &MySqlPool) -> Result<(), MigrationError> {
+    run_migrations_with_secret(pool, None).await
+}
+
+/// 携带 Fernet 密钥执行全部迁移。
+///
+/// legacy 默认 openid 必须在应用侧加密后才能写入 `recipient_bindings`，因此生产
+/// 启动入口应传入 `APP_SECRET_KEY`；未传密钥时仅适用于空库或测试环境。
+pub async fn run_migrations_with_secret(
+    pool: &MySqlPool,
+    secret_key: Option<&str>,
+) -> Result<(), MigrationError> {
     let version: String = sqlx::query_scalar("SELECT VERSION()")
         .fetch_one(pool)
         .await?;
     let is_mariadb = version.contains("MariaDB");
     tracing::info!(version = %version, is_mariadb, "执行数据库迁移");
-    migrator(is_mariadb).run(pool).await?;
+
+    let migrator = migrator(is_mariadb);
+    migrator.run_to(PRE_CLEANUP_MIGRATION_VERSION, pool).await?;
+
+    let report = backfill::run_legacy_identity_migration(pool, secret_key).await?;
+    if report.skipped {
+        tracing::debug!("未发现 legacy 身份 schema，跳过一次性迁移");
+    } else {
+        tracing::info!(
+            bot_profiles = report.bot_profiles,
+            delivery_accounts_created = report.delivery_accounts_created,
+            qq_accounts_created = report.qq_accounts_created,
+            recipients = report.recipients,
+            recipients_created = report.recipients_created,
+            recipient_bindings = report.recipient_bindings,
+            recipient_bindings_created = report.recipient_bindings_created,
+            channel_destinations = report.channel_destinations,
+            channel_destinations_created = report.channel_destinations_created,
+            recipient_targets = report.recipient_targets,
+            recipient_targets_created = report.recipient_targets_created,
+            group_targets = report.group_targets,
+            group_targets_created = report.group_targets_created,
+            push_logs_linked = report.push_logs_linked,
+            push_logs_verified = report.push_logs_verified,
+            qq_bind_sessions_discarded = report.qq_bind_sessions_discarded,
+            "legacy 投递身份迁移已核对"
+        );
+    }
+
+    migrator.run(pool).await?;
     Ok(())
 }
 
@@ -157,6 +223,82 @@ mod tests {
             "attempts",
         ] {
             assert!(sql.contains(field), "微信投递契约迁移缺少字段 {field}");
+        }
+    }
+
+    #[test]
+    fn embedded_migrations_are_complete_and_ordered() {
+        for is_mariadb in [false, true] {
+            let migrator = migrator(is_mariadb);
+            let migrations = &migrator.migrations;
+            assert!(!migrations.is_empty(), "迁移集合不应为空");
+            assert!(
+                migrations.iter().all(|migration| migration.version > 0),
+                "迁移版本号必须为正数"
+            );
+            assert!(
+                migrations
+                    .windows(2)
+                    .all(|pair| pair[0].version < pair[1].version),
+                "迁移集合必须按版本严格递增且无重复"
+            );
+            assert_eq!(migrator.table_name.as_ref(), "_qbot_migrations");
+
+            let boundary = migrations
+                .iter()
+                .find(|migration| migration.version == CLEANUP_MIGRATION_VERSION)
+                .expect("cleanup 迁移应嵌入");
+            let pre_cleanup: Vec<_> = migrations
+                .iter()
+                .filter(|migration| migration.version < CLEANUP_MIGRATION_VERSION)
+                .collect();
+            let post_cleanup: Vec<_> = migrations
+                .iter()
+                .filter(|migration| migration.version >= CLEANUP_MIGRATION_VERSION)
+                .collect();
+            assert!(!pre_cleanup.is_empty(), "cleanup 前迁移不能为空");
+            assert_eq!(post_cleanup[0].version, boundary.version);
+            assert!(
+                pre_cleanup
+                    .iter()
+                    .all(|migration| migration.version <= PRE_CLEANUP_MIGRATION_VERSION),
+                "cleanup 前迁移必须落在边界之前"
+            );
+            assert!(
+                pre_cleanup
+                    .iter()
+                    .any(|migration| migration.version == 20261218000000),
+                "最新历史迁移应保持在 cleanup 之前"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_migration_drops_legacy_identity_schema() {
+        let migrator = migrator(false);
+        let migration = migrator
+            .migrations
+            .iter()
+            .find(|migration| migration.version == CLEANUP_MIGRATION_VERSION)
+            .expect("cleanup 迁移应存在");
+        let sql = migration.sql.as_str();
+        for fragment in [
+            "fk_push_logs_bot_profile_id_bot_profiles",
+            "fk_channels_bot_profile_id_bot_profiles",
+            "ix_channels_bot_profile_id",
+            "fk_delivery_accounts_legacy_bot_profile_id_bot_profiles",
+            "uq_delivery_accounts_legacy_bot",
+            "legacy_bot_profile_id",
+            "uq_recipients_owner_legacy_identity",
+            "legacy_identity_hash",
+            "DROP TABLE IF EXISTS qq_bind_sessions",
+            "DROP TABLE IF EXISTS bot_profiles",
+            "DELETE FROM system_settings WHERE `key` = 'delivery_legacy_backfill_v1'",
+        ] {
+            assert!(
+                sql.contains(fragment),
+                "cleanup 迁移缺少预期语句片段 {fragment}"
+            );
         }
     }
 

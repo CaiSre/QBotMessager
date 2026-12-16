@@ -1,17 +1,19 @@
-//! 启动引导集成测试。
+//! 启动引导、数据库迁移与 legacy 身份迁移集成测试。
 //!
-//! 覆盖 `src/bootstrap.rs` 的四个分支：
-//! - 凭据齐全时创建超管，并导入默认机器人与三条通道；
-//! - 重复执行幂等，不重复写入；
-//! - 缺少管理员或 QQ 凭据时相应跳过；
-//! - 邮箱已存在时仅在系统没有启用超管的情况下提升角色，且不改密码。
+//! 覆盖：
+//! - 首次引导只创建/提升管理员，不创建投递账号、接收人、绑定或通道；
+//! - 新库迁移直接得到无 legacy 表/列的新 schema；
+//! - 旧库升级先完成一次性身份映射与核对，再执行 cleanup 迁移；
+//! - 不一致数据 fail-closed 中止且不执行后续破坏性 DDL；
+//! - 重复迁移与重复启动保持幂等。
 //!
-//! 数据库为真实 MySQL（默认 `qbot_test_bootstrap`）。引导逻辑读写的是全局表，
-//! 因此用例用进程内互斥锁串行化，并在每个用例开始时清空相关表。
+//! 数据库为真实 MySQL/MariaDB（默认 `qbot_test_bootstrap`）。所有用例共享全局
+//! schema 与数据，因此用进程内互斥锁串行化。
 
 mod common;
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use actix_web::http::StatusCode;
@@ -19,30 +21,33 @@ use actix_web::test::TestRequest;
 use actix_web::{App, web};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use qbotmessager::auth::passwords::{hash_password_async, verify_password_async};
 use qbotmessager::bootstrap;
 use qbotmessager::config::Config;
 use qbotmessager::crypto::{ENC_PREFIX, decrypt_secret};
-use qbotmessager::db::backfill::{LegacyBackfillError, run_legacy_backfill};
+use qbotmessager::db::backfill::{LegacyIdentityMigrationError, run_legacy_identity_migration};
 use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::db::queries::users::NewUser;
+use qbotmessager::db::{
+    CLEANUP_MIGRATION_VERSION, MigrationError, PRE_CLEANUP_MIGRATION_VERSION, migrator,
+};
 use qbotmessager::services::queue::{QueueError, ensure_no_legacy_active_jobs};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
 use serde_json::json;
+use sqlx::AssertSqlSafe;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
-use std::sync::Arc;
 
 /// 测试管理员密码。
 const ADMIN_PASSWORD: &str = "BootstrapPassw0rd!";
 /// 既有账号的旧密码。
 const OLD_PASSWORD: &str = "OldPassw0rd!";
 
-/// 引导会改写全局表，进程内串行化。
+/// 全局 schema / 数据操作串行化。
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// 进程内只执行一次迁移，避免并发 DDL 冲突。
+/// 进程内只执行一次默认迁移，避免并发 DDL 冲突。
 static MIGRATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 fn database_url() -> String {
@@ -81,70 +86,65 @@ async fn test_pool() -> MySqlPool {
         .expect("连接测试 MySQL 失败（请设置 MYSQL_URL）")
 }
 
-/// 清空引导涉及的表（先子表后父表）。
-async fn reset(pool: &MySqlPool) {
-    reset_backfill(pool).await;
-    sqlx::query("DELETE FROM users")
-        .execute(pool)
-        .await
-        .expect("清空 users 失败");
+/// 在 TEST_LOCK 保护下用环境变量构造 Config，避免测试直接依赖 Config 字段列表。
+fn config_from_env(pairs: &[(&str, &str)]) -> Config {
+    let saved: Vec<(&str, Option<OsString>)> = pairs
+        .iter()
+        .map(|(key, _)| (*key, std::env::var_os(key)))
+        .collect();
+    for (key, value) in pairs {
+        // SAFETY: 所有 bootstrap_it 用例都在 TEST_LOCK 下串行读写进程环境。
+        unsafe { std::env::set_var(key, value) };
+    }
+    let config = Config::from_env().expect("从环境变量加载测试配置失败");
+    for (key, value) in saved.into_iter().rev() {
+        // SAFETY: 同上，按原值恢复环境变量。
+        match value {
+            Some(value) => unsafe { std::env::set_var(key, value) },
+            None => unsafe { std::env::remove_var(key) },
+        }
+    }
+    config
 }
 
-/// 清空 legacy 回填涉及的聚合表；顺序先子表后父表。
-async fn reset_backfill(pool: &MySqlPool) {
-    for sql in [
-        "DELETE FROM system_settings WHERE `key` = 'delivery_legacy_backfill_v1'",
-        "DELETE FROM push_logs",
-        "DELETE FROM channel_targets",
-        "DELETE FROM channel_destinations",
-        "DELETE FROM recipient_bindings",
-        "DELETE FROM recipients",
-        "DELETE FROM qq_accounts",
-        "DELETE FROM delivery_accounts",
-        "DELETE FROM channels",
-        "DELETE FROM qq_bind_sessions",
-        "DELETE FROM bot_profiles",
-    ] {
-        sqlx::query(sql)
-            .execute(pool)
-            .await
-            .expect("清空 legacy 回填表失败");
+fn test_config_with_env(
+    fernet_key: Option<String>,
+    maintenance_mode: bool,
+    extra: &[(&str, &str)],
+) -> Config {
+    let mut pairs: Vec<(&str, String)> = vec![
+        ("MYSQL_URL", database_url()),
+        ("APP_MODE", "all".to_string()),
+        ("MAINTENANCE_MODE", maintenance_mode.to_string()),
+        ("TRUST_PROXY", "false".to_string()),
+        ("TRUSTED_PROXIES", String::new()),
+        ("WORKER_SHARDS", "1".to_string()),
+        ("WORKER_SHARD_INDEX", "0".to_string()),
+        ("BOOTSTRAP_ADMIN_EMAIL", String::new()),
+        ("BOOTSTRAP_ADMIN_PASSWORD", String::new()),
+        ("QQ_APPID", String::new()),
+        ("QQ_APP_SECRET", String::new()),
+        ("OPENID", String::new()),
+    ];
+    match fernet_key {
+        Some(key) => {
+            pairs.push(("APP_SECRET_KEY", key));
+            pairs.push(("ALLOW_PLAINTEXT_SECRETS", "false".to_string()));
+        }
+        None => {
+            pairs.push(("APP_SECRET_KEY", String::new()));
+            pairs.push(("ALLOW_PLAINTEXT_SECRETS", "true".to_string()));
+        }
     }
+    for (key, value) in extra {
+        pairs.push((key, (*value).to_string()));
+    }
+    let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    config_from_env(&borrowed)
 }
 
 fn test_config_with_maintenance(fernet_key: Option<String>, maintenance_mode: bool) -> Config {
-    Config {
-        mysql_url: database_url(),
-        app_secret_key: fernet_key,
-        app_name: "QBotMessager".to_string(),
-        cookie_name: "sid".to_string(),
-        bootstrap_admin_email: String::new(),
-        bootstrap_admin_password: String::new(),
-        qq_appid: String::new(),
-        qq_app_secret: String::new(),
-        openids: Vec::new(),
-        qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
-        db_pool_size: 5,
-        db_max_overflow: 5,
-        db_pool_timeout: 10,
-        push_queue_max: 20,
-        push_queue_max_per_user: 20,
-        app_mode: Default::default(),
-        maintenance_mode,
-        worker_shards: 1,
-        worker_shard_indices: vec![0],
-        retention: Default::default(),
-        trust_proxy: false,
-        trusted_proxies: Vec::new(),
-        static_dir: PathBuf::from("./web/out"),
-        http_port: 3000,
-        worker_health_addr: None,
-        actix_workers: 2,
-    }
-}
-
-fn test_config(fernet_key: Option<String>) -> Config {
-    test_config_with_maintenance(fernet_key, false)
+    test_config_with_env(fernet_key, maintenance_mode, &[])
 }
 
 fn suffix() -> String {
@@ -154,16 +154,131 @@ fn suffix() -> String {
 async fn count(pool: &MySqlPool, table: &str) -> i64 {
     // sqlx 0.9 只接受静态 SQL；表名仅用于选择本文件内的常量语句。
     let sql = match table {
-        "users" => "SELECT COUNT(*) FROM users",
-        "bot_profiles" => "SELECT COUNT(*) FROM bot_profiles",
-        "channels" => "SELECT COUNT(*) FROM channels",
+        "users" => "SELECT CAST(COUNT(*) AS SIGNED) FROM users",
+        "delivery_accounts" => "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts",
+        "qq_accounts" => "SELECT CAST(COUNT(*) AS SIGNED) FROM qq_accounts",
+        "recipients" => "SELECT CAST(COUNT(*) AS SIGNED) FROM recipients",
+        "recipient_bindings" => "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings",
+        "channels" => "SELECT CAST(COUNT(*) AS SIGNED) FROM channels",
+        "channel_destinations" => "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_destinations",
+        "channel_targets" => "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_targets",
+        "push_logs" => "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs",
         other => panic!("未登记的表名：{other}"),
     };
-    let (total,): (i64,) = sqlx::query_as(sql)
+    sqlx::query_scalar(sql)
         .fetch_one(pool)
         .await
-        .unwrap_or_else(|err| panic!("统计 {table} 失败：{err}"));
-    total
+        .unwrap_or_else(|err| panic!("统计 {table} 失败：{err}"))
+}
+
+/// 清空引导涉及的投递与账号表（先子表后父表）。
+async fn reset(pool: &MySqlPool) {
+    for sql in [
+        "DELETE FROM push_logs",
+        "DELETE FROM channel_targets",
+        "DELETE FROM channel_destinations",
+        "DELETE FROM recipient_bindings",
+        "DELETE FROM recipients",
+        "DELETE FROM qq_accounts",
+        "DELETE FROM delivery_accounts",
+        "DELETE FROM channels",
+        "DELETE FROM users",
+        "DELETE FROM system_settings WHERE `key` = 'delivery_legacy_backfill_v1'",
+    ] {
+        sqlx::query(sql)
+            .execute(pool)
+            .await
+            .expect("清空引导测试表失败");
+    }
+}
+
+async fn table_exists(pool: &MySqlPool, table: &str) -> bool {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_name = ?",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|err| panic!("检查表 {table} 失败：{err}"));
+    count > 0
+}
+
+async fn column_exists(pool: &MySqlPool, table: &str, column: &str) -> bool {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.columns \
+         WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|err| panic!("检查列 {table}.{column} 失败：{err}"));
+    count > 0
+}
+
+async fn drop_all_tables(pool: &MySqlPool) {
+    let mut conn = pool.acquire().await.expect("获取迁移测试连接失败");
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("读取测试库表列表失败");
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
+        .execute(&mut *conn)
+        .await
+        .expect("关闭外键检查失败");
+    for table in tables {
+        let escaped = table.replace('`', "``");
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE IF EXISTS `{escaped}`")))
+            .execute(&mut *conn)
+            .await
+            .unwrap_or_else(|err| panic!("删除测试表 {table} 失败：{err}"));
+    }
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut *conn)
+        .await
+        .expect("恢复外键检查失败");
+}
+
+async fn reset_to_pre_cleanup_schema(pool: &MySqlPool) {
+    drop_all_tables(pool).await;
+    let version: String = sqlx::query_scalar("SELECT VERSION()")
+        .fetch_one(pool)
+        .await
+        .expect("读取数据库版本失败");
+    let migrator = migrator(version.contains("MariaDB"));
+    migrator
+        .run_to(PRE_CLEANUP_MIGRATION_VERSION, pool)
+        .await
+        .expect("执行 cleanup 前迁移失败");
+}
+
+async fn restore_full_schema(pool: &MySqlPool) {
+    drop_all_tables(pool).await;
+    qbotmessager::db::run_migrations(pool)
+        .await
+        .expect("恢复完整迁移 schema 失败");
+    qbotmessager::plugins::install_builtins(pool)
+        .await
+        .expect("播种内置插件失败");
+}
+
+async fn migration_versions(pool: &MySqlPool) -> Vec<i64> {
+    sqlx::query_scalar("SELECT version FROM _qbot_migrations ORDER BY version")
+        .fetch_all(pool)
+        .await
+        .expect("读取迁移版本失败")
+}
+
+fn assert_versions_ordered(versions: &[i64]) {
+    assert!(!versions.is_empty(), "迁移记录不能为空");
+    assert!(
+        versions.windows(2).all(|pair| pair[0] < pair[1]),
+        "迁移版本必须严格递增且无重复：{versions:?}"
+    );
 }
 
 /// 创建一条既有账号，返回其 id 与密码哈希。
@@ -187,13 +302,24 @@ async fn insert_user(pool: &MySqlPool, email: &str, role: &str, status: &str) ->
     (id, password_hash)
 }
 
-/// 插入一个带两个默认接收人、一个默认群、一条历史日志和待绑定会话的 legacy 夹具。
+struct LegacyFixture {
+    bot_id: i64,
+    channel_id: i64,
+    openids: Vec<String>,
+    group_openid: String,
+}
+
 async fn insert_legacy_fixture(
     pool: &MySqlPool,
     owner_user_id: i64,
-    now: chrono::NaiveDateTime,
-) -> i64 {
+    now: NaiveDateTime,
+) -> LegacyFixture {
     let marker = suffix();
+    let openids = vec![
+        format!("legacy-openid-a-{marker}"),
+        format!("legacy-openid-b-{marker}"),
+    ];
+    let group_openid = format!("legacy-group-{marker}");
     let bind_code = format!("bind{}", &marker[..12]);
     let bot_id = sqlx::query(
         "INSERT INTO bot_profiles \
@@ -204,12 +330,9 @@ async fn insert_legacy_fixture(
     .bind(owner_user_id)
     .bind(format!("legacy-bot-{marker}"))
     .bind(format!("legacy-appid-{marker}"))
-    .bind("legacy-app-secret")
-    .bind(json!([
-        format!("legacy-openid-a-{marker}"),
-        format!("legacy-openid-b-{marker}")
-    ]))
-    .bind(format!("legacy-group-{marker}"))
+    .bind("plain1:legacy-app-secret")
+    .bind(json!(openids))
+    .bind(&group_openid)
     .bind(now)
     .execute(pool)
     .await
@@ -260,10 +383,15 @@ async fn insert_legacy_fixture(
     .await
     .expect("插入 legacy 绑定会话失败");
 
-    bot_id
+    LegacyFixture {
+        bot_id,
+        channel_id,
+        openids,
+        group_openid,
+    }
 }
 
-// --------------------------------------------------------------------------- 用例
+// --------------------------------------------------------------------------- 引导与运行时
 
 /// 内置插件播种幂等，且不覆盖已有启停状态。
 #[tokio::test]
@@ -292,32 +420,35 @@ async fn builtin_plugin_seed_preserves_disabled_state() {
         .expect("恢复 GitHub 插件失败");
 }
 
-/// 凭据齐全：创建超管、写入默认机器人，密文可解密；不创建接入通道。
+/// 旧环境变量存在时仍只创建管理员，不创建任何投递数据。
 #[tokio::test]
-async fn creates_admin_bot() {
+async fn creates_admin_and_ignores_legacy_delivery_env() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
 
-    let suffix = suffix();
-    let email = format!("Boot{suffix}@Example.COM");
+    let marker = suffix();
+    let email = format!("Boot{marker}@Example.COM");
     let normalized = email.trim().to_lowercase();
     let key = URL_SAFE.encode([7u8; 32]);
-    let mut config = test_config(Some(key.clone()));
-    config.bootstrap_admin_email = email;
-    config.bootstrap_admin_password = ADMIN_PASSWORD.to_string();
-    config.qq_appid = "102000001".to_string();
-    config.qq_app_secret = "bootstrap-app-secret".to_string();
-    config.openids = vec!["openid-a".to_string(), "openid-b".to_string()];
-    let runtime = RuntimeSettings::new(Some(key.clone()));
+    let config = test_config_with_env(
+        Some(key),
+        false,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+            ("QQ_APPID", "102000001"),
+            ("QQ_APP_SECRET", "bootstrap-app-secret"),
+            ("OPENID", "openid-a,openid-b"),
+        ],
+    );
+    let runtime = RuntimeSettings::new(config.app_secret_key.clone());
 
     let summary = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("启动引导失败");
-
     assert_eq!(summary.admin_created.as_deref(), Some(normalized.as_str()));
     assert!(summary.admin_promoted.is_none());
-    assert!(summary.bot_created);
 
     let user = queries::users::find_by_email(&pool, &normalized)
         .await
@@ -325,7 +456,7 @@ async fn creates_admin_bot() {
         .expect("未创建超管账号");
     assert_eq!(user.role, ROLE_SUPER_ADMIN);
     assert_eq!(user.status, STATUS_ACTIVE);
-    assert_eq!(user.name, format!("boot{suffix}"));
+    assert_eq!(user.name, format!("boot{marker}"));
     assert!(
         verify_password_async(
             ADMIN_PASSWORD,
@@ -335,31 +466,17 @@ async fn creates_admin_bot() {
         "引导写入的密码无法校验"
     );
 
-    let bots = queries::bots::list_with_owner(&pool, Some(user.id))
-        .await
-        .expect("查询机器人失败");
-    assert_eq!(bots.len(), 1);
-    let bot = &bots[0].0;
-    assert_eq!(bot.name, "默认机器人");
-    assert_eq!(bot.qq_appid, "102000001");
-    assert_eq!(bot.qq_host, runtime.qq_host());
-    assert_eq!(bot.default_openids, json!(["openid-a", "openid-b"]));
-    assert!(bot.enabled);
-    assert!(
-        bot.qq_app_secret.starts_with("enc1:"),
-        "AppSecret 未加密：{}",
-        bot.qq_app_secret
-    );
-    assert_eq!(
-        decrypt_secret(&bot.qq_app_secret, Some(key.as_str())).expect("解密失败"),
-        "bootstrap-app-secret"
-    );
-
-    // 接入通道不在引导里创建：令牌只存哈希，明文只能在控制台创建时交付一次。
-    let channels = queries::channels::list_with_bot(&pool, Some(user.id))
-        .await
-        .expect("查询通道失败");
-    assert!(channels.is_empty(), "引导不应创建接入通道");
+    for table in [
+        "delivery_accounts",
+        "qq_accounts",
+        "recipients",
+        "recipient_bindings",
+        "channels",
+        "channel_destinations",
+        "channel_targets",
+    ] {
+        assert_eq!(count(&pool, table).await, 0, "{table} 不应在引导中创建");
+    }
 }
 
 /// 同一配置重复执行：不再写入任何行。
@@ -369,44 +486,53 @@ async fn rerun_is_idempotent() {
     let pool = test_pool().await;
     reset(&pool).await;
 
-    let suffix = suffix();
-    let email = format!("boot{suffix}@example.com");
+    let marker = suffix();
+    let email = format!("boot{marker}@example.com");
     let key = URL_SAFE.encode([8u8; 32]);
-    let mut config = test_config(Some(key.clone()));
-    config.bootstrap_admin_email = email.clone();
-    config.bootstrap_admin_password = ADMIN_PASSWORD.to_string();
-    config.qq_appid = "102000002".to_string();
-    config.qq_app_secret = "bootstrap-app-secret".to_string();
-    let runtime = RuntimeSettings::new(Some(key));
+    let config = test_config_with_env(
+        Some(key),
+        false,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+            ("QQ_APPID", "102000002"),
+            ("QQ_APP_SECRET", "bootstrap-app-secret"),
+        ],
+    );
+    let runtime = RuntimeSettings::new(config.app_secret_key.clone());
 
     let first = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("首次引导失败");
     assert_eq!(first.admin_created.as_deref(), Some(email.as_str()));
-    assert!(first.bot_created);
 
     let second = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("重复引导失败");
     assert!(second.admin_created.is_none());
     assert!(second.admin_promoted.is_none());
-    assert!(!second.bot_created);
 
     assert_eq!(count(&pool, "users").await, 1);
-    assert_eq!(count(&pool, "bot_profiles").await, 1);
+    assert_eq!(count(&pool, "delivery_accounts").await, 0);
+    assert_eq!(count(&pool, "recipients").await, 0);
     assert_eq!(count(&pool, "channels").await, 0);
 }
 
-/// 未配置管理员凭据：不创建账号，也不导入机器人。
+/// 未配置管理员凭据：不创建账号，也不创建投递数据。
 #[tokio::test]
 async fn skips_without_admin_credentials() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
 
-    let mut config = test_config(None);
-    config.qq_appid = "102000003".to_string();
-    config.qq_app_secret = "bootstrap-app-secret".to_string();
+    let config = test_config_with_env(
+        None,
+        false,
+        &[
+            ("QQ_APPID", "102000003"),
+            ("QQ_APP_SECRET", "bootstrap-app-secret"),
+        ],
+    );
     let runtime = RuntimeSettings::new(None);
 
     let summary = bootstrap::run(&pool, &config, &runtime)
@@ -415,36 +541,12 @@ async fn skips_without_admin_credentials() {
 
     assert!(summary.admin_created.is_none());
     assert!(summary.admin_promoted.is_none());
-    assert!(!summary.bot_created);
     assert_eq!(count(&pool, "users").await, 0);
-    assert_eq!(count(&pool, "bot_profiles").await, 0);
-}
-
-/// 有管理员但缺少 QQ 凭据：只创建账号，不导入机器人。
-#[tokio::test]
-async fn creates_admin_without_qq_credentials() {
-    let _guard = TEST_LOCK.lock().await;
-    let pool = test_pool().await;
-    reset(&pool).await;
-
-    let email = format!("boot{}@example.com", suffix());
-    let mut config = test_config(None);
-    config.bootstrap_admin_email = email.clone();
-    config.bootstrap_admin_password = ADMIN_PASSWORD.to_string();
-    let runtime = RuntimeSettings::new(None);
-
-    let summary = bootstrap::run(&pool, &config, &runtime)
-        .await
-        .expect("启动引导失败");
-
-    assert_eq!(summary.admin_created.as_deref(), Some(email.as_str()));
-    assert!(!summary.bot_created);
-    assert_eq!(count(&pool, "users").await, 1);
-    assert_eq!(count(&pool, "bot_profiles").await, 0);
+    assert_eq!(count(&pool, "delivery_accounts").await, 0);
     assert_eq!(count(&pool, "channels").await, 0);
 }
 
-/// 邮箱已存在且系统没有启用超管：提升为超管，保留原密码，并为该账号导入机器人。
+/// 邮箱已存在且系统没有启用超管：提升为超管，保留原密码，不创建投递数据。
 #[tokio::test]
 async fn promotes_existing_user_without_active_super_admin() {
     let _guard = TEST_LOCK.lock().await;
@@ -455,11 +557,17 @@ async fn promotes_existing_user_without_active_super_admin() {
     let (user_id, original_hash) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
 
     let key = URL_SAFE.encode([9u8; 32]);
-    let mut config = test_config(Some(key));
-    config.bootstrap_admin_email = email.to_uppercase();
-    config.bootstrap_admin_password = OLD_PASSWORD.to_string();
-    config.qq_appid = "102000004".to_string();
-    config.qq_app_secret = "bootstrap-app-secret".to_string();
+    let uppercase = email.to_uppercase();
+    let config = test_config_with_env(
+        Some(key),
+        false,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", uppercase.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+            ("QQ_APPID", "102000004"),
+            ("QQ_APP_SECRET", "bootstrap-app-secret"),
+        ],
+    );
     let runtime = RuntimeSettings::new(None);
 
     let summary = bootstrap::run(&pool, &config, &runtime)
@@ -468,7 +576,6 @@ async fn promotes_existing_user_without_active_super_admin() {
 
     assert!(summary.admin_created.is_none());
     assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
-    assert!(summary.bot_created);
 
     let user = queries::users::find_by_id(&pool, user_id)
         .await
@@ -478,11 +585,7 @@ async fn promotes_existing_user_without_active_super_admin() {
     assert_eq!(user.password_hash.as_deref(), Some(original_hash.as_str()));
     assert!(verify_password_async(OLD_PASSWORD, &original_hash).await);
     assert!(!verify_password_async(ADMIN_PASSWORD, &original_hash).await);
-
-    let bots = queries::bots::list_with_owner(&pool, Some(user_id))
-        .await
-        .expect("查询机器人失败");
-    assert_eq!(bots.len(), 1);
+    assert_eq!(count(&pool, "delivery_accounts").await, 0);
 }
 
 /// 已存在其他启用的超管：普通账号保持原角色。
@@ -497,9 +600,14 @@ async fn keeps_role_when_another_active_super_admin_exists() {
     let email = format!("boot{}@example.com", suffix());
     let (user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
 
-    let mut config = test_config(None);
-    config.bootstrap_admin_email = email;
-    config.bootstrap_admin_password = ADMIN_PASSWORD.to_string();
+    let config = test_config_with_env(
+        None,
+        false,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+        ],
+    );
     let runtime = RuntimeSettings::new(None);
 
     let summary = bootstrap::run(&pool, &config, &runtime)
@@ -527,9 +635,14 @@ async fn promotes_when_existing_super_admin_is_disabled() {
     let email = format!("boot{}@example.com", suffix());
     let (user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
 
-    let mut config = test_config(None);
-    config.bootstrap_admin_email = email.clone();
-    config.bootstrap_admin_password = OLD_PASSWORD.to_string();
+    let config = test_config_with_env(
+        None,
+        false,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+        ],
+    );
     let runtime = RuntimeSettings::new(None);
 
     let summary = bootstrap::run(&pool, &config, &runtime)
@@ -551,9 +664,15 @@ async fn rejects_weak_bootstrap_password() {
     let pool = test_pool().await;
     reset(&pool).await;
 
-    let mut config = test_config(None);
-    config.bootstrap_admin_email = format!("boot{}@example.com", suffix());
-    config.bootstrap_admin_password = "short".to_string();
+    let email = format!("boot{}@example.com", suffix());
+    let config = test_config_with_env(
+        None,
+        false,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", "short"),
+        ],
+    );
     let runtime = RuntimeSettings::new(None);
 
     let error = bootstrap::run(&pool, &config, &runtime)
@@ -567,7 +686,7 @@ async fn rejects_weak_bootstrap_password() {
     assert_eq!(count(&pool, "users").await, 0);
 }
 
-/// 邮箱匹配但密码不匹配时不得提升，也不能导入机器人。
+/// 邮箱匹配但密码不匹配时不得提升，也不能创建投递数据。
 #[tokio::test]
 async fn does_not_promote_without_matching_password() {
     let _guard = TEST_LOCK.lock().await;
@@ -577,11 +696,16 @@ async fn does_not_promote_without_matching_password() {
     let email = format!("boot{}@example.com", suffix());
     let (user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
 
-    let mut config = test_config(None);
-    config.bootstrap_admin_email = email;
-    config.bootstrap_admin_password = ADMIN_PASSWORD.to_string();
-    config.qq_appid = "102000009".to_string();
-    config.qq_app_secret = "bootstrap-app-secret".to_string();
+    let config = test_config_with_env(
+        None,
+        false,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+            ("QQ_APPID", "102000009"),
+            ("QQ_APP_SECRET", "bootstrap-app-secret"),
+        ],
+    );
     let runtime = RuntimeSettings::new(None);
 
     let summary = bootstrap::run(&pool, &config, &runtime)
@@ -589,194 +713,12 @@ async fn does_not_promote_without_matching_password() {
         .expect("启动引导失败");
 
     assert!(summary.admin_promoted.is_none());
-    assert!(!summary.bot_created);
     let user = queries::users::find_by_id(&pool, user_id)
         .await
         .expect("查询账号失败")
         .expect("账号丢失");
     assert_eq!(user.role, ROLE_USER);
-    assert_eq!(count(&pool, "bot_profiles").await, 0);
-}
-
-/// legacy 夹具回填后数量一致、唯一约束成立，重复执行只读取完成标记。
-#[tokio::test]
-async fn legacy_backfill_maps_fixture_and_is_idempotent() {
-    let _guard = TEST_LOCK.lock().await;
-    let pool = test_pool().await;
-    reset_backfill(&pool).await;
-
-    let email = format!("backfill{}@example.com", suffix());
-    let (owner_user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
-    let now = Utc::now().naive_utc();
-    let bot_id = insert_legacy_fixture(&pool, owner_user_id, now).await;
-    let secret_key = fernet::Fernet::generate_key();
-
-    let report = run_legacy_backfill(&pool, Some(&secret_key))
-        .await
-        .expect("legacy 回填失败");
-    assert!(!report.skipped);
-    assert_eq!(report.delivery_accounts, 1);
-    assert_eq!(report.qq_accounts, 1);
-    assert_eq!(report.recipients, 2);
-    assert_eq!(report.recipient_bindings, 2);
-    assert_eq!(report.channel_destinations, 1);
-    assert_eq!(report.recipient_targets, 2);
-    assert_eq!(report.group_targets, 1);
-    assert_eq!(report.push_logs_linked, 1);
-    assert_eq!(report.qq_bind_sessions_expired, 1);
-
-    let delivery_account: (i64, i64) = sqlx::query_as(
-        "SELECT CAST(COUNT(*) AS SIGNED), \
-         CAST(SUM(id = (SELECT delivery_account_id FROM qq_accounts LIMIT 1)) AS SIGNED) \
-         FROM delivery_accounts WHERE legacy_bot_profile_id = ?",
-    )
-    .bind(bot_id)
-    .fetch_one(&pool)
-    .await
-    .expect("读取回填账号失败");
-    assert_eq!(delivery_account, (1, 1));
-
-    let bindings: Vec<String> =
-        sqlx::query_scalar("SELECT platform_user_id FROM recipient_bindings ORDER BY id")
-            .fetch_all(&pool)
-            .await
-            .expect("读取回填绑定失败");
-    assert_eq!(bindings.len(), 2);
-    assert!(bindings.iter().all(|cipher| cipher.starts_with(ENC_PREFIX)));
-
-    let duplicate_bindings: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM ( \
-           SELECT delivery_account_id, provider, platform_user_hash FROM recipient_bindings \
-           GROUP BY delivery_account_id, provider, platform_user_hash HAVING COUNT(*) > 1 \
-         ) duplicates",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("核对绑定唯一性失败");
-    assert_eq!(duplicate_bindings, 0);
-
-    let target_counts: (i64, i64) = sqlx::query_as(
-        "SELECT CAST(SUM(target_kind = 'recipient') AS SIGNED), \
-         CAST(SUM(target_kind = 'qq_group') AS SIGNED) FROM channel_targets",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("读取通道目标失败");
-    assert_eq!(target_counts, (2, 1));
-
-    let linked_logs: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs WHERE delivery_account_id IS NOT NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("核对历史日志失败");
-    assert_eq!(linked_logs, 1);
-
-    let marker: String = sqlx::query_scalar(
-        "SELECT `value` FROM system_settings WHERE `key` = 'delivery_legacy_backfill_v1'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("读取回填标记失败");
-    assert_eq!(marker, "done");
-
-    let repeated = run_legacy_backfill(&pool, Some(&secret_key))
-        .await
-        .expect("重复回填失败");
-    assert!(repeated.skipped);
-    let account_count: i64 =
-        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts")
-            .fetch_one(&pool)
-            .await
-            .expect("重复回填后统计账号失败");
-    assert_eq!(account_count, 1);
-}
-
-/// 回填核对失败时必须整体回滚，不能写入完成标记或半迁移数据。
-#[tokio::test]
-async fn legacy_backfill_verification_failure_rolls_back() {
-    let _guard = TEST_LOCK.lock().await;
-    let pool = test_pool().await;
-    reset_backfill(&pool).await;
-
-    let email = format!("backfill-fail{}@example.com", suffix());
-    let (owner_user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
-    let now = Utc::now().naive_utc();
-    insert_legacy_fixture(&pool, owner_user_id, now).await;
-
-    sqlx::query(
-        "INSERT INTO recipients \
-         (owner_user_id, name, enabled, legacy_identity_hash, created_at, updated_at) \
-         VALUES (?, '额外接收人', TRUE, 'unexpected-legacy-identity', ?, ?)",
-    )
-    .bind(owner_user_id)
-    .bind(now)
-    .bind(now)
-    .execute(&pool)
-    .await
-    .expect("插入核对冲突接收人失败");
-
-    let error = run_legacy_backfill(&pool, None)
-        .await
-        .expect_err("核对不一致不应提交");
-    assert!(
-        matches!(error, LegacyBackfillError::Verification(ref message) if message.contains("接收人数不一致")),
-        "{error:?}"
-    );
-
-    for (label, sql) in [
-        (
-            "delivery_accounts",
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts",
-        ),
-        (
-            "recipient_bindings",
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings",
-        ),
-        (
-            "channel_destinations",
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_destinations",
-        ),
-        (
-            "channel_targets",
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_targets",
-        ),
-        (
-            "linked_push_logs",
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs WHERE delivery_account_id IS NOT NULL",
-        ),
-        (
-            "backfill_marker",
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM system_settings \
-             WHERE `key` = 'delivery_legacy_backfill_v1'",
-        ),
-    ] {
-        let total: i64 = sqlx::query_scalar(sql)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or_else(|err| panic!("统计 {label} 失败：{err}"));
-        assert_eq!(total, 0, "{label} 应随核对失败回滚");
-    }
-
-    let pending_sessions: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM qq_bind_sessions WHERE status = 'pending'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("统计绑定会话失败");
-    assert_eq!(pending_sessions, 1);
-
-    sqlx::query("DELETE FROM recipients WHERE legacy_identity_hash = 'unexpected-legacy-identity'")
-        .execute(&pool)
-        .await
-        .expect("清理核对冲突失败");
-    let recovered = run_legacy_backfill(&pool, None)
-        .await
-        .expect("回滚后修正数据应可恢复回填");
-    assert!(!recovered.skipped);
-    assert_eq!(recovered.delivery_accounts, 1);
-    assert_eq!(recovered.recipients, 2);
-    assert_eq!(recovered.recipient_bindings, 2);
+    assert_eq!(count(&pool, "delivery_accounts").await, 0);
 }
 
 /// 新 worker 只允许在旧 `PushJob` 队列完全排空后启动。
@@ -887,19 +829,437 @@ async fn maintenance_mode_blocks_writes_and_pollers() {
     }
 }
 
-/// 迁移结果必须具备 delivery 结构，且版本记录不允许重复。
+// --------------------------------------------------------------------------- 迁移
+
+/// 新数据库直接迁移到 cleanup 后的新 schema，不创建任何 legacy 结构。
 #[tokio::test]
-async fn migrated_database_has_delivery_schema_and_unique_versions() {
+async fn new_database_migrates_to_clean_schema() {
+    let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
-    let versions: (i64, i64) = sqlx::query_as(
-        "SELECT CAST(COUNT(*) AS SIGNED), CAST(COUNT(DISTINCT version) AS SIGNED) \
-         FROM _qbot_migrations",
+
+    drop_all_tables(&pool).await;
+    qbotmessager::db::run_migrations_with_secret(&pool, None)
+        .await
+        .expect("新库迁移失败");
+
+    for table in ["bot_profiles", "qq_bind_sessions"] {
+        assert!(!table_exists(&pool, table).await, "{table} 不应存在");
+    }
+    for (table, column) in [
+        ("channels", "bot_profile_id"),
+        ("delivery_accounts", "legacy_bot_profile_id"),
+        ("recipients", "legacy_identity_hash"),
+        ("push_logs", "bot_profile_id"),
+    ] {
+        assert!(
+            !column_exists(&pool, table, column).await,
+            "{table}.{column} 不应存在"
+        );
+    }
+    for table in [
+        "delivery_accounts",
+        "qq_accounts",
+        "wechat_ilink_accounts",
+        "recipients",
+        "recipient_bindings",
+        "channel_destinations",
+        "channel_targets",
+        "deliveries",
+        "delivery_legs",
+        "delivery_leg_targets",
+        "wechat_pending_outbox",
+        "recipient_bind_sessions",
+    ] {
+        assert!(table_exists(&pool, table).await, "迁移后缺少 {table}");
+    }
+    let marker_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM system_settings \
+         WHERE `key` = 'delivery_legacy_backfill_v1'",
     )
     .fetch_one(&pool)
     .await
-    .expect("读取迁移记录失败");
-    assert!(versions.0 > 0);
-    assert_eq!(versions.0, versions.1);
+    .expect("查询旧回填标记失败");
+    assert_eq!(marker_count, 0, "cleanup 后不应保留旧回填标记");
+
+    let first_versions = migration_versions(&pool).await;
+    assert_versions_ordered(&first_versions);
+    assert!(
+        first_versions.contains(&CLEANUP_MIGRATION_VERSION),
+        "迁移记录缺少 cleanup 版本"
+    );
+
+    qbotmessager::db::run_migrations_with_secret(&pool, None)
+        .await
+        .expect("重复迁移失败");
+    assert_eq!(migration_versions(&pool).await, first_versions);
+
+    qbotmessager::plugins::install_builtins(&pool)
+        .await
+        .expect("播种内置插件失败");
+}
+
+/// 旧库升级：adapter 忽略旧标记，映射剩余数据、丢弃旧绑定会话并保持幂等；
+/// cleanup 通过后才删除旧表/旧列/旧标记。
+#[tokio::test]
+async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_to_pre_cleanup_schema(&pool).await;
+
+    let email = format!("backfill{}@example.com", suffix());
+    let (owner_user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
+    let now = Utc::now().naive_utc();
+    let fixture = insert_legacy_fixture(&pool, owner_user_id, now).await;
+    // 旧标记写成 done，但当前 bot_profiles 仍有未映射行；adapter 不能信任它。
+    sqlx::query(
+        "INSERT INTO system_settings (`key`, `value`, updated_at, created_at) \
+         VALUES ('delivery_legacy_backfill_v1', 'done', ?, ?) \
+         ON DUPLICATE KEY UPDATE `value` = VALUES(`value`)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("写入旧回填标记失败");
+    let secret_key = fernet::Fernet::generate_key();
+
+    let report = run_legacy_identity_migration(&pool, Some(&secret_key))
+        .await
+        .expect("legacy 身份迁移失败");
+    assert!(!report.skipped);
+    assert_eq!(report.bot_profiles, 1);
+    assert_eq!(report.delivery_accounts_created, 1);
+    assert_eq!(report.qq_accounts_created, 1);
+    assert_eq!(report.recipients, 2);
+    assert_eq!(report.recipients_created, 2);
+    assert_eq!(report.recipient_bindings, 2);
+    assert_eq!(report.recipient_bindings_created, 2);
+    assert_eq!(report.channel_destinations, 1);
+    assert_eq!(report.channel_destinations_created, 1);
+    assert_eq!(report.recipient_targets, 2);
+    assert_eq!(report.recipient_targets_created, 2);
+    assert_eq!(report.group_targets, 1);
+    assert_eq!(report.group_targets_created, 1);
+    assert_eq!(report.push_logs_linked, 1);
+    assert_eq!(report.push_logs_verified, 1);
+    assert_eq!(report.qq_bind_sessions_discarded, 1);
+    assert_eq!(report.qq_bind_sessions_pending, 1);
+
+    // adapter 只负责数据映射，不执行破坏性 DDL；旧表/旧列与旧标记仍存在。
+    assert!(table_exists(&pool, "bot_profiles").await);
+    assert!(table_exists(&pool, "qq_bind_sessions").await);
+    assert!(column_exists(&pool, "channels", "bot_profile_id").await);
+    assert!(column_exists(&pool, "delivery_accounts", "legacy_bot_profile_id").await);
+    assert!(column_exists(&pool, "recipients", "legacy_identity_hash").await);
+    assert!(column_exists(&pool, "push_logs", "bot_profile_id").await);
+
+    let mapped_accounts: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, owner_user_id FROM delivery_accounts \
+         WHERE legacy_bot_profile_id = ?",
+    )
+    .bind(fixture.bot_id)
+    .fetch_all(&pool)
+    .await
+    .expect("查询回填账号失败");
+    assert_eq!(mapped_accounts.len(), 1);
+    let account_id = mapped_accounts[0].0;
+
+    let bindings: Vec<String> =
+        sqlx::query_scalar("SELECT platform_user_id FROM recipient_bindings ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("读取回填绑定失败");
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.iter().all(|cipher| cipher.starts_with(ENC_PREFIX)));
+    let mut decrypted: Vec<String> = bindings
+        .iter()
+        .map(|cipher| decrypt_secret(cipher, Some(&secret_key)).expect("解密回填绑定失败"))
+        .collect();
+    decrypted.sort();
+    let mut expected_openids = fixture.openids.clone();
+    expected_openids.sort();
+    assert_eq!(decrypted, expected_openids);
+
+    let target_counts: (i64, i64) = sqlx::query_as(
+        "SELECT CAST(SUM(target_kind = 'recipient') AS SIGNED), \
+         CAST(SUM(target_kind = 'qq_group') AS SIGNED) FROM channel_targets \
+         WHERE channel_id = ?",
+    )
+    .bind(fixture.channel_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取通道目标失败");
+    assert_eq!(target_counts, (2, 1));
+
+    let group_targets: Vec<String> = sqlx::query_scalar(
+        "SELECT qq_group_openid FROM channel_targets \
+         WHERE channel_id = ? AND target_kind = 'qq_group'",
+    )
+    .bind(fixture.channel_id)
+    .fetch_all(&pool)
+    .await
+    .expect("读取群目标失败");
+    assert_eq!(group_targets, vec![fixture.group_openid.clone()]);
+
+    let linked_logs: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs \
+         WHERE channel_id = ? AND delivery_account_id = ?",
+    )
+    .bind(fixture.channel_id)
+    .bind(account_id)
+    .fetch_one(&pool)
+    .await
+    .expect("核对历史日志失败");
+    assert_eq!(linked_logs, 1);
+
+    // 重复执行 adapter：不重复写入，仍保持完整映射与核对结果。
+    let repeated = run_legacy_identity_migration(&pool, Some(&secret_key))
+        .await
+        .expect("重复执行身份迁移失败");
+    assert!(!repeated.skipped);
+    assert_eq!(repeated.bot_profiles, 1);
+    assert_eq!(repeated.delivery_accounts_created, 0);
+    assert_eq!(repeated.qq_accounts_created, 0);
+    assert_eq!(repeated.recipients, 2);
+    assert_eq!(repeated.recipients_created, 0);
+    assert_eq!(repeated.recipient_bindings, 2);
+    assert_eq!(repeated.recipient_bindings_created, 0);
+    assert_eq!(repeated.channel_destinations, 1);
+    assert_eq!(repeated.channel_destinations_created, 0);
+    assert_eq!(repeated.recipient_targets, 2);
+    assert_eq!(repeated.recipient_targets_created, 0);
+    assert_eq!(repeated.group_targets, 1);
+    assert_eq!(repeated.group_targets_created, 0);
+    assert_eq!(repeated.push_logs_linked, 0);
+    assert_eq!(repeated.push_logs_verified, 1);
+    assert_eq!(repeated.qq_bind_sessions_discarded, 1);
+
+    // 执行完整两阶段迁移：pre 迁移无操作、adapter 幂等、cleanup 生效。
+    qbotmessager::db::run_migrations_with_secret(&pool, Some(&secret_key))
+        .await
+        .expect("执行完整迁移失败");
+
+    for table in ["bot_profiles", "qq_bind_sessions"] {
+        assert!(
+            !table_exists(&pool, table).await,
+            "cleanup 后 {table} 应删除"
+        );
+    }
+    for (table, column) in [
+        ("channels", "bot_profile_id"),
+        ("delivery_accounts", "legacy_bot_profile_id"),
+        ("recipients", "legacy_identity_hash"),
+        ("push_logs", "bot_profile_id"),
+    ] {
+        assert!(
+            !column_exists(&pool, table, column).await,
+            "cleanup 后 {table}.{column} 应删除"
+        );
+    }
+    let marker_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM system_settings \
+         WHERE `key` = 'delivery_legacy_backfill_v1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("查询旧回填标记失败");
+    assert_eq!(marker_count, 0, "cleanup 应删除旧回填标记");
+
+    assert_eq!(count(&pool, "delivery_accounts").await, 1);
+    assert_eq!(count(&pool, "qq_accounts").await, 1);
+    assert_eq!(count(&pool, "recipients").await, 2);
+    assert_eq!(count(&pool, "recipient_bindings").await, 2);
+    assert_eq!(count(&pool, "channel_destinations").await, 1);
+    assert_eq!(count(&pool, "channel_targets").await, 3);
+    assert_eq!(count(&pool, "push_logs").await, 1);
+
+    let versions = migration_versions(&pool).await;
+    assert_versions_ordered(&versions);
+    assert!(versions.contains(&CLEANUP_MIGRATION_VERSION));
+
+    // cleanup 后重启：adapter 检测不到 legacy schema，跳过且不重复写入。
+    let after_cleanup = run_legacy_identity_migration(&pool, Some(&secret_key))
+        .await
+        .expect("cleanup 后 adapter 应可跳过");
+    assert!(after_cleanup.skipped);
+    qbotmessager::db::run_migrations_with_secret(&pool, Some(&secret_key))
+        .await
+        .expect("cleanup 后重复迁移失败");
+    assert_eq!(migration_versions(&pool).await, versions);
+    assert_eq!(count(&pool, "delivery_accounts").await, 1);
+    assert_eq!(count(&pool, "recipient_bindings").await, 2);
+
+    restore_full_schema(&pool).await;
+}
+
+/// 不一致数据：未映射通道缺少 destination 时 fail-closed，回滚映射且不执行 cleanup。
+#[tokio::test]
+async fn legacy_migration_aborts_on_unmapped_channel_without_cleanup() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_to_pre_cleanup_schema(&pool).await;
+
+    let email = format!("fail-unmapped{}@example.com", suffix());
+    let (owner_user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
+    let now = Utc::now().naive_utc();
+    insert_legacy_fixture(&pool, owner_user_id, now).await;
+    let unmatched_channel_id = sqlx::query(
+        "INSERT INTO channels \
+         (owner_user_id, bot_profile_id, hook_type, webhook_token_hash, push_source, enabled, \
+          extra, created_at) \
+         VALUES (?, NULL, 'dingtalk', ?, 'unmatched', TRUE, NULL, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(format!("unmatched-token-hash-{}", suffix()))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入未映射通道失败")
+    .last_insert_id() as i64;
+    let secret_key = fernet::Fernet::generate_key();
+
+    let error = qbotmessager::db::run_migrations_with_secret(&pool, Some(&secret_key))
+        .await
+        .expect_err("未映射通道缺少 destination 时必须中止");
+    assert!(
+        matches!(
+            &error,
+            MigrationError::Identity(LegacyIdentityMigrationError::Verification(message))
+                if message.contains("缺少 destination")
+        ),
+        "期望 destination 核对失败，实际 {error:?}"
+    );
+
+    // 校验通过前不得执行 cleanup。
+    assert!(table_exists(&pool, "bot_profiles").await);
+    assert!(table_exists(&pool, "qq_bind_sessions").await);
+    assert!(column_exists(&pool, "channels", "bot_profile_id").await);
+    assert!(column_exists(&pool, "delivery_accounts", "legacy_bot_profile_id").await);
+    assert!(column_exists(&pool, "recipients", "legacy_identity_hash").await);
+    assert!(column_exists(&pool, "push_logs", "bot_profile_id").await);
+    assert!(
+        !migration_versions(&pool)
+            .await
+            .contains(&CLEANUP_MIGRATION_VERSION)
+    );
+
+    // 事务回滚：不留下半迁移的投递聚合数据，旧绑定会话也未被清除。
+    for table in [
+        "delivery_accounts",
+        "qq_accounts",
+        "recipients",
+        "recipient_bindings",
+        "channel_destinations",
+        "channel_targets",
+    ] {
+        assert_eq!(
+            count(&pool, table).await,
+            0,
+            "核对失败后 {table} 应随事务回滚"
+        );
+    }
+    let unlinked_logs: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs WHERE delivery_account_id IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("统计历史日志关联失败");
+    assert_eq!(unlinked_logs, 0);
+    let pending_sessions: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM qq_bind_sessions WHERE status = 'pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("统计旧绑定会话失败");
+    assert_eq!(pending_sessions, 1);
+
+    // 修正数据后重跑：映射与 cleanup 均成功。
+    sqlx::query("DELETE FROM channels WHERE id = ?")
+        .bind(unmatched_channel_id)
+        .execute(&pool)
+        .await
+        .expect("清理未映射通道失败");
+    qbotmessager::db::run_migrations_with_secret(&pool, Some(&secret_key))
+        .await
+        .expect("修正数据后迁移应成功");
+    assert!(!table_exists(&pool, "bot_profiles").await);
+    assert!(!table_exists(&pool, "qq_bind_sessions").await);
+    assert_eq!(count(&pool, "delivery_accounts").await, 1);
+    assert_eq!(count(&pool, "recipients").await, 2);
+    assert_eq!(count(&pool, "recipient_bindings").await, 2);
+
+    restore_full_schema(&pool).await;
+}
+
+/// 不一致数据：存在无法映射的 legacy 接收人身份时报告计数、回滚且不执行 cleanup。
+#[tokio::test]
+async fn legacy_migration_aborts_on_unmapped_identity_without_cleanup() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_to_pre_cleanup_schema(&pool).await;
+
+    let email = format!("fail-identity{}@example.com", suffix());
+    let (owner_user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
+    let now = Utc::now().naive_utc();
+    insert_legacy_fixture(&pool, owner_user_id, now).await;
+    sqlx::query(
+        "INSERT INTO recipients \
+         (owner_user_id, name, enabled, legacy_identity_hash, created_at, updated_at) \
+         VALUES (?, 'unexpected', TRUE, 'unexpected-legacy-identity', ?, ?)",
+    )
+    .bind(owner_user_id)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入无法映射的 legacy 接收人失败");
+    let secret_key = fernet::Fernet::generate_key();
+
+    let error = qbotmessager::db::run_migrations_with_secret(&pool, Some(&secret_key))
+        .await
+        .expect_err("无法映射的 legacy 身份必须中止");
+    assert!(
+        matches!(
+            &error,
+            MigrationError::Identity(LegacyIdentityMigrationError::Verification(message))
+                if message.contains("legacy 接收人数不一致")
+                    && message.contains("期望 2")
+                    && message.contains("实际 3")
+        ),
+        "期望报告期望/实际计数，实际 {error:?}"
+    );
+    assert!(
+        !migration_versions(&pool)
+            .await
+            .contains(&CLEANUP_MIGRATION_VERSION)
+    );
+    assert!(table_exists(&pool, "bot_profiles").await);
+    assert!(column_exists(&pool, "recipients", "legacy_identity_hash").await);
+    assert_eq!(count(&pool, "delivery_accounts").await, 0);
+    assert_eq!(count(&pool, "recipient_bindings").await, 0);
+
+    sqlx::query("DELETE FROM recipients WHERE legacy_identity_hash = 'unexpected-legacy-identity'")
+        .execute(&pool)
+        .await
+        .expect("清理冲突接收人失败");
+    qbotmessager::db::run_migrations_with_secret(&pool, Some(&secret_key))
+        .await
+        .expect("修正数据后迁移应成功");
+    assert!(!table_exists(&pool, "bot_profiles").await);
+    assert_eq!(count(&pool, "recipients").await, 2);
+    assert_eq!(count(&pool, "recipient_bindings").await, 2);
+
+    restore_full_schema(&pool).await;
+}
+
+/// 迁移结果必须具备 delivery 结构，且版本记录不允许重复。
+#[tokio::test]
+async fn migrated_database_has_delivery_schema_and_unique_versions() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    let versions = migration_versions(&pool).await;
+    assert_versions_ordered(&versions);
+    assert!(versions.contains(&CLEANUP_MIGRATION_VERSION));
     for table in [
         "delivery_accounts",
         "recipient_bindings",
@@ -909,14 +1269,6 @@ async fn migrated_database_has_delivery_schema_and_unique_versions() {
         "delivery_leg_targets",
         "wechat_pending_outbox",
     ] {
-        let exists: i64 = sqlx::query_scalar(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.tables \
-             WHERE table_schema = DATABASE() AND table_name = ?",
-        )
-        .bind(table)
-        .fetch_one(&pool)
-        .await
-        .unwrap_or_else(|err| panic!("检查 {table} 失败：{err}"));
-        assert_eq!(exists, 1, "迁移后缺少 {table}");
+        assert!(table_exists(&pool, table).await, "迁移后缺少 {table}");
     }
 }
