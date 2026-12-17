@@ -2291,6 +2291,68 @@ async fn settings_readonly_load_never_imports_env_or_writes_db() {
 }
 
 #[actix_web::test]
+async fn worker_settings_refresh_loads_db_without_importing_env() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let now = Utc::now().naive_utc();
+    sqlx::query("DELETE FROM system_settings WHERE `key` = 'public_base_url'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理旧设置失败");
+    sqlx::query(
+        "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+         VALUES ('public_base_url', ?, ?, ?)",
+    )
+    .bind("https://db-worker-refresh.example")
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("写入数据库设置失败");
+    // 持 TEST_LOCK 串行执行，避免与其他环境变量用例并发。
+    unsafe {
+        std::env::set_var(
+            "PUBLIC_BASE_URL",
+            "https://env-worker-refresh-should-not-import.example",
+        );
+    }
+    let refreshed = qbotmessager::worker::refresh_runtime_settings(apalis::prelude::Data(
+        fixture.state.clone(),
+    ))
+    .await;
+    unsafe {
+        std::env::remove_var("PUBLIC_BASE_URL");
+    }
+    refreshed.expect("worker 刷新运行期设置失败");
+
+    {
+        let runtime = fixture.state.settings();
+        assert_eq!(
+            runtime.public_base_url(),
+            "https://db-worker-refresh.example"
+        );
+        assert_eq!(runtime.source_of("public_base_url").as_str(), "database");
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM system_settings WHERE `key` = 'public_base_url'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1, "worker 刷新设置不得导入环境变量写库");
+    let stored: String =
+        sqlx::query_scalar("SELECT `value` FROM system_settings WHERE `key` = 'public_base_url'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, "https://db-worker-refresh.example");
+
+    sqlx::query("DELETE FROM system_settings WHERE `key` = 'public_base_url'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理设置失败");
+}
+
+#[actix_web::test]
 async fn settings_invalid_values_are_rejected() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;

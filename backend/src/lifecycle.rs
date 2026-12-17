@@ -95,6 +95,36 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn await_worker_reports_panicked_task() {
+        let mut handle: tokio::task::JoinHandle<Result<(), AppError>> =
+            tokio::spawn(async { panic!("模拟 worker panic") });
+        let abort = handle.abort_handle();
+        let outcome =
+            await_worker_until(&mut handle, abort, Instant::now() + Duration::from_secs(1)).await;
+        match outcome {
+            WorkerWaitOutcome::Finished(Err(err)) => assert!(err.is_panic()),
+            other => panic!("意外的 worker panic 结果：{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_shutdown_timeout_aborts_wechat_stop_task() {
+        let mut task = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let started = Instant::now();
+        let waited = wait_until(started + Duration::from_millis(20), &mut task).await;
+        assert!(waited.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "关停预算耗尽后应立即中止任务，不追加等待"
+        );
+        task.abort();
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
+    }
+
     #[test]
     fn worker_deadline_respects_total_and_worker_budgets() {
         let started = Instant::now();
@@ -115,6 +145,15 @@ mod tests {
             Duration::from_secs(20),
         );
         assert_eq!(d2, started + Duration::from_secs(25));
+        // HTTP 自身超时也不得突破 25s 总预算。
+        let late_http = started + Duration::from_secs(8);
+        let d3 = worker_deadline(
+            started,
+            late_http,
+            Duration::from_secs(25),
+            Duration::from_secs(20),
+        );
+        assert_eq!(d3, started + Duration::from_secs(25));
     }
 
     #[tokio::test]

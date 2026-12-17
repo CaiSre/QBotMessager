@@ -43,7 +43,7 @@
 
 - [x] 7.1 将 `backend/src/services/wechat/binding_store.rs` 的失败计数接入生产入站路径：未知绑定码、账号不匹配、重复微信身份冲突累计对应未完成会话失败次数，达到 5 次置 `invalidated`；未鉴权响应不泄露码存在性或所属机器人。
 - [x] 7.2 修复同一微信 `user_id` 已绑定其他接收人时返回冲突语义并结束/标记会话，不再只加 1 次 attempts 保持 `pending`；用 `wechat_it` 覆盖入站/轮询链路而非仅直接调用状态机。
-- [ ] 7.3 前端 `web/components/bots/recipient-bind-dialog.tsx` 将 `invalidated` 纳入终态并停止轮询、提示失败；运行 `bun run typecheck`。
+- [x] 7.3 前端 `web/components/bots/recipient-bind-dialog.tsx` 将 `invalidated` 纳入终态并停止轮询、提示失败；运行 `bun run typecheck`。
 
 ## 8. 微信上下文、保活与辅助发送门禁
 
@@ -62,9 +62,9 @@
 
 ## 10. 启动顺序与关停预算
 
-- [ ] 10.1 调整 `backend/src/main.rs` 启动流程：worker 不执行环境变量默认值导入写库，仅 HTTP 模式执行设置初始化/导入；worker 启动与 60 秒重载只读加载数据库设置；补启动级单测/集成验证（如需可增加进程级测试）。
-- [ ] 10.2 修复关停预算：将 `wechat.stop_all()` 纳入统一截止时间或并行收尾；移除 abort 后额外 2 秒等待；worker 健康端口在 1 秒预算内停止；确保 `web` 最多 5 秒、`all` 合计 25 秒、`worker` 25 秒，异常退出保持非零码。
-- [ ] 10.3 补关停时序测试或可测辅助函数测试，覆盖 HTTP/worker 超时、租约释放与异常退出分支。
+- [x] 10.1 调整 `backend/src/main.rs` 启动流程：worker 不执行环境变量默认值导入写库，仅 HTTP 模式执行设置初始化/导入；worker 启动与 60 秒重载只读加载数据库设置；补启动级单测/集成验证（如需可增加进程级测试）。
+- [x] 10.2 修复关停预算：将 `wechat.stop_all()` 纳入统一截止时间或并行收尾；移除 abort 后额外 2 秒等待；worker 健康端口在 1 秒预算内停止；确保 `web` 最多 5 秒、`all` 合计 25 秒、`worker` 25 秒，异常退出保持非零码。
+- [x] 10.3 补关停时序测试或可测辅助函数测试，覆盖 HTTP/worker 超时、租约释放与异常退出分支。
 
 ## 11. 发布门禁与清理工作流
 
