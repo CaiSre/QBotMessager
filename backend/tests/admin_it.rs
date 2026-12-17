@@ -2404,7 +2404,7 @@ async fn insert_stats_target(
 
 #[actix_web::test]
 async fn stats_today_follows_timezone_and_trend() {
-    // `_local_midnight_utc` 是私有函数，改为通过 HTTP + UTC 时区验证边界行为。
+    // `services::timezone::local_midnight_utc` 是 crate 内私有函数，改为通过 HTTP + UTC 时区验证边界行为。
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());

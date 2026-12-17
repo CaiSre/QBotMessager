@@ -1,9 +1,11 @@
 //! 投递编排与身份领域逻辑。
 //!
 //! provider、通道模式、目标快照、delivery/leg/target 状态与账号/接收人/绑定
-//! 生命周期在这里统一收敛，便于 API、worker 与单元测试共用同一套约束。
+//! 生命周期在这里统一收敛，便于 API、worker 与单元测试共用同一套约束；
+//! 通道配置校验与事务写入由 `channel_admin` 提供。
 
 pub mod binding;
+pub(crate) mod channel_admin;
 pub mod deidentify;
 pub mod domain;
 pub mod execution;
@@ -17,6 +19,10 @@ pub mod shard;
 pub mod snapshot;
 pub mod submit;
 
+pub(crate) use channel_admin::{
+    ChannelDestinationIn, ChannelTargetIn, insert_channel_configuration,
+    validate_channel_configuration_input,
+};
 pub use deidentify::{
     DeidentifyReport, REDACTED_GROUP_LABEL, REDACTED_RECIPIENT_LABEL, deidentify_account_history,
     deidentify_recipient_history,
