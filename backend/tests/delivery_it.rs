@@ -18,7 +18,7 @@ use base64::engine::general_purpose::URL_SAFE;
 use chrono::{Duration, NaiveDateTime, Timelike, Utc};
 use qbotmessager::auth::sessions;
 use qbotmessager::config::Config;
-use qbotmessager::crypto::{encrypt_secret, hash_token};
+use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use qbotmessager::db::queries;
 use qbotmessager::db::queries::delivery_leg_targets;
 use qbotmessager::services::alerts::criteria::{
@@ -29,11 +29,15 @@ use qbotmessager::services::alerts::{
     AlertSignal, AlertTransition, Severity, notify_alert, record_firing, record_recovery,
     sync_alerts,
 };
+use qbotmessager::services::delivery::binding::{
+    RecipientBindOutcome, consume_recipient_bind_code,
+};
 use qbotmessager::services::delivery::deidentify::{
     REDACTED_PUSH_TARGET, REDACTED_RECIPIENT_LABEL, deidentify_account_history,
     deidentify_recipient_history,
 };
 use qbotmessager::services::delivery::domain::Provider;
+use qbotmessager::services::delivery::identity::{self, IdentityActor, NewAccount};
 use qbotmessager::services::delivery::ingest::{
     IngestDelivery, IngestError, IngestOutcome, ingest_delivery,
 };
@@ -367,9 +371,6 @@ async fn make_app_state(pool: &MySqlPool, fernet_key: &str) -> Arc<AppState> {
         cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
-        qq_appid: String::new(),
-        qq_app_secret: String::new(),
-        openids: Vec::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 5,
         db_max_overflow: 5,
@@ -575,7 +576,6 @@ async fn insert_channel(pool: &MySqlPool, seed: ChannelSeed<'_>) -> i64 {
         pool,
         &queries::channels::NewChannel {
             owner_user_id: seed.owner_user_id,
-            bot_profile_id: None,
             hook_type: "dingtalk",
             push_source: "投递集成测试",
             webhook_token_hash: &hash_token(&format!("token-{}", seed.suffix)),
@@ -2527,6 +2527,465 @@ async fn dispatch_recovery_uses_stable_leg_key_once() {
             .await
             .expect("查询补派状态失败");
     assert_eq!(dispatch_state, "queued");
+}
+
+#[tokio::test]
+async fn identity_account_recipient_and_binding_lifecycle() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([11u8; 32]);
+    let owner = insert_user(&pool, &format!("{suffix}-owner"), now).await;
+    let other = insert_user(&pool, &format!("{suffix}-other"), now).await;
+    let owner_user = queries::users::find_by_id(&pool, owner)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者不存在");
+    let other_user = queries::users::find_by_id(&pool, other)
+        .await
+        .expect("查询其他用户失败")
+        .expect("其他用户不存在");
+    let state = make_app_state(&pool, &key).await;
+    let ctx = IdentityActor {
+        user: &owner_user,
+        ip: Some("127.0.0.1"),
+    };
+    let other_ctx = IdentityActor {
+        user: &other_user,
+        ip: None,
+    };
+
+    let appid = format!("identity-qq-{suffix}");
+    let qq_account = identity::create_account(
+        &state,
+        ctx,
+        NewAccount {
+            name: &format!("身份账号-{suffix}"),
+            provider: Some("qq"),
+            enabled: true,
+            qq_appid: Some(&appid),
+            qq_app_secret: Some("identity-secret"),
+            qq_host: Some("https://api.bot.qq.com"),
+        },
+    )
+    .await
+    .expect("创建 QQ 投递账号失败");
+    assert_eq!(qq_account.qq_appid.as_deref(), Some(appid.as_str()));
+    assert_eq!(qq_account.qq_app_secret_masked.as_deref(), Some("********"));
+    let stored: String =
+        sqlx::query_scalar("SELECT qq_app_secret FROM qq_accounts WHERE delivery_account_id = ?")
+            .bind(qq_account.account.id)
+            .fetch_one(&pool)
+            .await
+            .expect("读取 QQ AppSecret 失败");
+    assert!(stored.starts_with("enc1:"));
+    assert_eq!(
+        decrypt_secret(&stored, Some(&key)).expect("解密 AppSecret 失败"),
+        "identity-secret"
+    );
+
+    let duplicate = identity::create_account(
+        &state,
+        ctx,
+        NewAccount {
+            name: &format!("重复账号-{suffix}"),
+            provider: Some("qq"),
+            enabled: true,
+            qq_appid: Some(&appid),
+            qq_app_secret: Some("other-secret"),
+            qq_host: Some("https://api.bot.qq.com"),
+        },
+    )
+    .await
+    .expect_err("同一 AppID 应被拒绝");
+    assert_eq!(duplicate.detail(), "该 AppID 已绑定到您的其他投递账号");
+
+    let enabled_accounts = identity::enabled_qq_accounts_by_app_id(&pool, &appid)
+        .await
+        .expect("查询启用 QQ 账号失败");
+    assert_eq!(enabled_accounts.len(), 1);
+    assert_eq!(enabled_accounts[0].1.id, qq_account.account.id);
+
+    let denied = identity::owned_account(&state, &other_user, qq_account.account.id)
+        .await
+        .expect_err("其他用户不应访问该账号");
+    assert_eq!(denied.detail(), "投递账号不存在");
+    let update_denied = identity::update_account(
+        &state,
+        other_ctx,
+        qq_account.account.id,
+        identity::AccountPatch {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("其他用户不应修改该账号");
+    assert_eq!(update_denied.detail(), "投递账号不存在");
+
+    let recipient = identity::create_recipient(&state, ctx, &format!("身份接收人-{suffix}"), true)
+        .await
+        .expect("创建接收人失败");
+    let recipient_id = recipient.recipient.id;
+    let other_recipient =
+        identity::create_recipient(&state, other_ctx, &format!("其他接收人-{suffix}"), true)
+            .await
+            .expect("创建其他接收人失败");
+    let denied_recipient = identity::owned_recipient(&state, &other_user, recipient_id)
+        .await
+        .expect_err("其他用户不应访问该接收人");
+    assert_eq!(denied_recipient.detail(), "接收人不存在");
+
+    let wechat = identity::create_account(
+        &state,
+        ctx,
+        NewAccount {
+            name: &format!("微信身份账号-{suffix}"),
+            provider: Some("wechat_ilink"),
+            enabled: true,
+            qq_appid: None,
+            qq_app_secret: None,
+            qq_host: None,
+        },
+    )
+    .await
+    .expect("创建微信投递账号失败");
+    sqlx::query(
+        "INSERT INTO wechat_ilink_accounts \
+         (delivery_account_id, ilink_bot_id, ilink_user_id, bot_token, login_state, \
+          created_at, updated_at) \
+         VALUES (?, ?, NULL, ?, 'active', ?, ?)",
+    )
+    .bind(wechat.account.id)
+    .bind(format!("identity-bot-{suffix}"))
+    .bind(encrypt_secret("identity-token", Some(&key)))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("写入微信账号凭据失败");
+
+    let issued =
+        identity::create_binding_session(&state, ctx, recipient_id, "wechat", wechat.account.id)
+            .await
+            .expect("创建微信绑定会话失败");
+    assert_eq!(issued.provider, "wechat_ilink");
+    assert_eq!(issued.code.chars().count(), 8);
+    assert!(issued.url.is_none());
+    let stored_hash: String =
+        sqlx::query_scalar("SELECT code_hash FROM recipient_bind_sessions WHERE id = ?")
+            .bind(issued.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("查询绑定码哈希失败");
+    assert_eq!(stored_hash, hash_token(&issued.code));
+    let session =
+        identity::get_binding_session(&state, &owner_user, recipient_id, issued.session_id)
+            .await
+            .expect("读取绑定会话失败");
+    assert_eq!(session.session.status, "pending");
+    let cross_session =
+        identity::get_binding_session(&state, &other_user, recipient_id, issued.session_id)
+            .await
+            .expect_err("其他用户不应读取绑定会话");
+    assert_eq!(cross_session.detail(), "接收人不存在");
+
+    let qq_code = format!("qq-bind-{suffix}");
+    let qq_session = queries::recipient_bind_sessions::insert(
+        &pool,
+        &queries::recipient_bind_sessions::NewRecipientBindSession {
+            code_hash: &hash_token(&qq_code),
+            created_by: owner,
+            recipient_id,
+            delivery_account_id: qq_account.account.id,
+            provider: "qq",
+            created_at: now,
+            updated_at: now,
+            expires_at: now + Duration::minutes(5),
+        },
+    )
+    .await
+    .expect("插入 QQ 绑定会话失败");
+    let openid = format!("openid-{suffix}");
+    let wrong_account = consume_recipient_bind_code(
+        &pool,
+        wechat.account.id,
+        "qq",
+        &qq_code,
+        &openid,
+        Some(&key),
+        now,
+    )
+    .await
+    .expect("跨账号消费绑定码失败");
+    assert_eq!(wrong_account, RecipientBindOutcome::Unavailable);
+    let still_pending: String =
+        sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE id = ?")
+            .bind(qq_session)
+            .fetch_one(&pool)
+            .await
+            .expect("查询绑定会话状态失败");
+    assert_eq!(still_pending, "pending");
+
+    let bound = consume_recipient_bind_code(
+        &pool,
+        qq_account.account.id,
+        "qq",
+        &qq_code,
+        &openid,
+        Some(&key),
+        now,
+    )
+    .await
+    .expect("消费 QQ 绑定码失败");
+    let RecipientBindOutcome::Bound { binding_id } = bound else {
+        panic!("首次消费应完成绑定");
+    };
+    let (cipher, hash): (String, String) = sqlx::query_as(
+        "SELECT platform_user_id, platform_user_hash FROM recipient_bindings WHERE id = ?",
+    )
+    .bind(binding_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取绑定记录失败");
+    assert!(cipher.starts_with("enc1:"));
+    assert_eq!(decrypt_secret(&cipher, Some(&key)).unwrap(), openid);
+    assert_eq!(hash, hash_token(&openid));
+
+    let idempotent = consume_recipient_bind_code(
+        &pool,
+        qq_account.account.id,
+        "qq",
+        &qq_code,
+        &openid,
+        Some(&key),
+        now,
+    )
+    .await
+    .expect("重复消费绑定码失败");
+    assert_eq!(
+        idempotent,
+        RecipientBindOutcome::AlreadyBound { binding_id }
+    );
+
+    let conflict_recipient =
+        identity::create_recipient(&state, ctx, &format!("冲突接收人-{suffix}"), true)
+            .await
+            .expect("创建冲突接收人失败");
+    let conflict_code = format!("qq-conflict-{suffix}");
+    let conflict_session = queries::recipient_bind_sessions::insert(
+        &pool,
+        &queries::recipient_bind_sessions::NewRecipientBindSession {
+            code_hash: &hash_token(&conflict_code),
+            created_by: owner,
+            recipient_id: conflict_recipient.recipient.id,
+            delivery_account_id: qq_account.account.id,
+            provider: "qq",
+            created_at: now,
+            updated_at: now,
+            expires_at: now + Duration::minutes(5),
+        },
+    )
+    .await
+    .expect("插入冲突绑定会话失败");
+    let conflict = consume_recipient_bind_code(
+        &pool,
+        qq_account.account.id,
+        "qq",
+        &conflict_code,
+        &openid,
+        Some(&key),
+        now,
+    )
+    .await
+    .expect("消费冲突绑定码失败");
+    assert_eq!(conflict, RecipientBindOutcome::Conflict);
+    let conflict_status: String =
+        sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE id = ?")
+            .bind(conflict_session)
+            .fetch_one(&pool)
+            .await
+            .expect("查询冲突会话状态失败");
+    assert_eq!(conflict_status, "conflict");
+
+    let owner_mismatch_code = format!("qq-owner-mismatch-{suffix}");
+    let owner_mismatch_session = queries::recipient_bind_sessions::insert(
+        &pool,
+        &queries::recipient_bind_sessions::NewRecipientBindSession {
+            code_hash: &hash_token(&owner_mismatch_code),
+            created_by: other,
+            recipient_id: other_recipient.recipient.id,
+            delivery_account_id: qq_account.account.id,
+            provider: "qq",
+            created_at: now,
+            updated_at: now,
+            expires_at: now + Duration::minutes(5),
+        },
+    )
+    .await
+    .expect("插入跨所有者绑定会话失败");
+    let owner_mismatch = consume_recipient_bind_code(
+        &pool,
+        qq_account.account.id,
+        "qq",
+        &owner_mismatch_code,
+        &format!("other-openid-{suffix}"),
+        Some(&key),
+        now,
+    )
+    .await
+    .expect("消费跨所有者绑定码失败");
+    assert_eq!(owner_mismatch, RecipientBindOutcome::Unavailable);
+    let owner_mismatch_status: String =
+        sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE id = ?")
+            .bind(owner_mismatch_session)
+            .fetch_one(&pool)
+            .await
+            .expect("查询跨所有者会话状态失败");
+    assert_eq!(owner_mismatch_status, "pending");
+}
+
+#[tokio::test]
+async fn plugin_channel_counts_follow_channel_owner() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = insert_user(&pool, &format!("{suffix}-count-owner"), now).await;
+    let other = insert_user(&pool, &format!("{suffix}-count-other"), now).await;
+    for (index, hook_type, user_id) in [
+        (0, "dingtalk", owner),
+        (1, "dingtalk", owner),
+        (2, "github", owner),
+        (3, "dingtalk", other),
+    ] {
+        queries::channels::insert(
+            &pool,
+            &queries::channels::NewChannel {
+                owner_user_id: user_id,
+                hook_type,
+                push_source: "通道计数测试",
+                webhook_token_hash: &hash_token(&format!("count-token-{suffix}-{index}")),
+                enabled: true,
+                extra: None,
+                mode: "single",
+                primary_provider: None,
+                wechat_pending_ttl_seconds: 3600,
+                created_at: now,
+            },
+        )
+        .await
+        .expect("插入通道计数测试通道失败");
+    }
+    let counts = queries::plugins::channel_counts_for_owner(&pool, owner)
+        .await
+        .expect("查询 owner 通道计数失败");
+    assert_eq!(counts.get("dingtalk"), Some(&2));
+    assert_eq!(counts.get("github"), Some(&1));
+    let other_counts = queries::plugins::channel_counts_for_owner(&pool, other)
+        .await
+        .expect("查询其他 owner 通道计数失败");
+    assert_eq!(other_counts.get("dingtalk"), Some(&1));
+    assert_eq!(other_counts.get("github"), None);
+}
+
+#[tokio::test]
+async fn runner_blocks_channel_owner_mismatch() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = insert_user(&pool, &format!("{suffix}-runner-owner"), now).await;
+    let intruder = insert_user(&pool, &format!("{suffix}-runner-intruder"), now).await;
+    let qq_account = seed_provider_account(&pool, owner, "qq", &suffix, now).await;
+    let recipient =
+        insert_recipient(&pool, owner, &format!("runner-recipient-{suffix}"), now).await;
+    insert_binding(
+        &pool,
+        recipient,
+        qq_account,
+        "qq",
+        &format!("{suffix}-runner"),
+        now,
+    )
+    .await;
+    let channel_id = insert_channel(
+        &pool,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "single",
+            primary_provider: None,
+            destinations: &[("qq", qq_account)],
+            recipient_id: recipient,
+            suffix: &format!("{suffix}-runner"),
+            now,
+        },
+    )
+    .await;
+    let state = make_app_state(&pool, "unused-key").await;
+    let delivery_id = ingest_message(
+        &state,
+        channel_id,
+        &format!("msg-owner-mismatch-{suffix}"),
+        now,
+    )
+    .await;
+    let (leg_id, target_id): (i64, i64) = sqlx::query_as(
+        "SELECT l.id, t.id FROM delivery_legs l \
+         JOIN delivery_leg_targets t ON t.delivery_leg_id = l.id WHERE l.delivery_id = ?",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询 leg 与 target 失败");
+    sqlx::query("UPDATE channels SET owner_user_id = ? WHERE id = ?")
+        .bind(intruder)
+        .bind(channel_id)
+        .execute(&pool)
+        .await
+        .expect("模拟通道归属变更失败");
+    let job = DeliveryLegJob::new(
+        delivery_id,
+        leg_id,
+        Provider::Qq,
+        qq_account,
+        owner,
+        vec![target_id],
+        RenderedLegContent {
+            msg_type: 0,
+            content: "业务消息".to_string(),
+            markdown: None,
+        },
+        now.and_utc().timestamp(),
+    )
+    .expect("构造 leg 任务失败");
+    let outcome = execute_leg(&state, &job, true)
+        .await
+        .expect("执行 leg 失败");
+    assert_eq!(outcome.failed, 1);
+    assert_eq!(outcome.delivered, 0);
+    let target: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code, error_message FROM delivery_leg_targets WHERE id = ?",
+    )
+    .bind(target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取 target 结果失败");
+    assert_eq!(
+        target,
+        (
+            "failed".to_string(),
+            Some("owner_mismatch".to_string()),
+            Some("推送通道归属已变更".to_string())
+        )
+    );
 }
 
 #[tokio::test]

@@ -2,12 +2,13 @@
 //!
 //! 入口不经过登录鉴权，安全性完全依赖 Ed25519 签名：平台用机器人 AppSecret
 //! 派生密钥，对 `X-Signature-Timestamp + Body` 签名；请求头 `X-Bot-Appid`
-//! 只用于选择凭据，不构成身份证明。
+//! 只用于选择启用的 QQ 投递账号凭据，不构成身份证明。
 //!
 //! 本模块只消费扫码绑定需要的两类事件：
 //! - `FRIEND_ADD`：用户通过带 `callback_data` 的分享链接添加机器人；
 //! - `C2C_MESSAGE_CREATE`：已是好友的用户在单聊中发送绑定码。
 //!
+//! 绑定只消费接收人绑定会话，不再回退旧机器人配置或默认用户目标。
 //! 其余事件只回 ACK，由平台按需重试；未知 opcode 同样回 ACK，避免反复推送。
 
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -15,10 +16,10 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::crypto::decrypt_secret;
-use crate::db::models::{BotProfile, DeliveryAccount, QqAccount};
-use crate::db::queries;
+use crate::db::models::{ACCOUNT_PROVIDER_QQ, DeliveryAccount, QqAccount};
 use crate::error::AppError;
 use crate::services::delivery::binding::{RecipientBindOutcome, consume_recipient_bind_code};
+use crate::services::delivery::identity::enabled_qq_accounts_by_app_id;
 use crate::services::qq::is_valid_target;
 use crate::services::qq_bind;
 use crate::state::AppState;
@@ -54,30 +55,22 @@ async fn handle_callback(
         return Ok(ack());
     }
 
-    let profiles = queries::bots::find_by_appid(&state.pool, app_id).await?;
-    let accounts =
-        queries::qq_accounts::find_enabled_by_appid_with_owner(&state.pool, app_id).await?;
-    if profiles.is_empty() && accounts.is_empty() {
-        return Err(AppError::not_found("未找到对应的机器人配置"));
+    let accounts = enabled_qq_accounts_by_app_id(&state.pool, app_id).await?;
+    if accounts.is_empty() {
+        return Err(AppError::not_found("未找到对应的 QQ 投递账号"));
     }
     let secret_key = state.config.app_secret_key.as_deref();
 
     if op == 13 {
-        return validation_response(&payload, &profiles, &accounts, secret_key);
+        return validation_response(&payload, &accounts, secret_key);
     }
 
     let signature = required_header(&req, "x-signature-ed25519")?;
     let timestamp = required_header(&req, "x-signature-timestamp")?;
-    let verified = profiles.iter().any(|profile| {
-        secret_of(profile, secret_key).is_some_and(|secret| {
+    let verified = accounts.iter().any(|(qq, _)| {
+        secret_of(qq, secret_key).is_some_and(|secret| {
             qq_bind::verify_event_signature(&secret, timestamp, &body, signature)
         })
-    }) || accounts.iter().any(|(qq, _)| {
-        decrypt_secret(&qq.qq_app_secret, secret_key)
-            .ok()
-            .is_some_and(|secret| {
-                qq_bind::verify_event_signature(&secret, timestamp, &body, signature)
-            })
     });
     if !verified {
         return Err(AppError::unauthorized("回调签名校验失败"));
@@ -129,7 +122,6 @@ async fn handle_callback(
 /// `op = 13`：返回 `event_ts + plain_token` 的签名。
 fn validation_response(
     payload: &Value,
-    profiles: &[BotProfile],
     accounts: &[(QqAccount, DeliveryAccount)],
     secret_key: Option<&str>,
 ) -> Result<HttpResponse, AppError> {
@@ -149,16 +141,6 @@ fn validation_response(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::bad_request("缺少 event_ts"))?;
 
-    for profile in profiles {
-        if let Some(secret) = secret_of(profile, secret_key)
-            && let Some(signature) = qq_bind::validation_signature(&secret, event_ts, plain_token)
-        {
-            return Ok(HttpResponse::Ok().json(json!({
-                "plain_token": plain_token,
-                "signature": signature,
-            })));
-        }
-    }
     for (qq, _) in accounts {
         if let Ok(secret) = decrypt_secret(&qq.qq_app_secret, secret_key)
             && let Some(signature) = qq_bind::validation_signature(&secret, event_ts, plain_token)
@@ -170,7 +152,7 @@ fn validation_response(
         }
     }
     Err(AppError::Internal(
-        "机器人 AppSecret 无法解密，无法完成回调验证".to_string(),
+        "QQ 投递账号 AppSecret 无法解密，无法完成回调验证".to_string(),
     ))
 }
 
@@ -187,7 +169,7 @@ async fn complete_binding(
         match consume_recipient_bind_code(
             &state.pool,
             account.id,
-            "qq",
+            ACCOUNT_PROVIDER_QQ,
             code,
             openid,
             state.config.app_secret_key.as_deref(),
@@ -214,17 +196,7 @@ async fn complete_binding(
             }
         }
     }
-    match qq_bind::complete_binding(&state.pool, app_id, code, openid, now).await {
-        Ok(qq_bind::BindOutcome::Bound { .. }) => {}
-        Ok(qq_bind::BindOutcome::AlreadyBound { .. }) => {}
-        Ok(qq_bind::BindOutcome::Unavailable) => {
-            tracing::debug!(app_id, "回调中的绑定码不可用（不存在、跨机器人或已过期）");
-        }
-        Ok(qq_bind::BindOutcome::Full) => {
-            tracing::warn!(app_id, "默认用户 openid 已达上限，扫码绑定未写入");
-        }
-        Err(err) => tracing::warn!(app_id, error = %err, "扫码绑定写入失败"),
-    }
+    tracing::debug!(app_id, "回调中的绑定码不可用（不存在、跨账号或已过期）");
 }
 
 /// 读取必填请求头。
@@ -237,9 +209,9 @@ fn required_header<'a>(req: &'a HttpRequest, name: &str) -> Result<&'a str, AppE
         .ok_or_else(|| AppError::bad_request(format!("缺少请求头 {name}")))
 }
 
-/// 解密机器人 AppSecret；失败视为该凭据不可用。
-fn secret_of(profile: &BotProfile, key: Option<&str>) -> Option<String> {
-    decrypt_secret(&profile.qq_app_secret, key).ok()
+/// 解密 QQ 投递账号 AppSecret；失败视为该凭据不可用。
+fn secret_of(qq: &QqAccount, key: Option<&str>) -> Option<String> {
+    decrypt_secret(&qq.qq_app_secret, key).ok()
 }
 
 /// HTTP 回调 ACK。

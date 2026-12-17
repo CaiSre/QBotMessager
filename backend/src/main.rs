@@ -1,8 +1,9 @@
 //! QBotMessager 二进制入口。
 //!
 //! 启动顺序：dotenvy → tracing（读 `RUST_LOG`）→ 安装 rustls ring
-//! provider → `Config::from_env` → MySQL 连接池 → `sqlx::migrate!` → 运行期设置
-//! → `AppState` → 按 `APP_MODE` 启动 → SIGTERM/SIGINT 优雅关停。
+//! provider → `Config::from_env` → MySQL 连接池 → 迁移（历史迁移、一次性 legacy
+//! 身份迁移 adapter 与 cleanup 迁移）→ 运行期设置 → `AppState` → 按 `APP_MODE`
+//! 启动 → SIGTERM/SIGINT 优雅关停。
 //!
 //! 运行模式（`APP_MODE`）：
 //! - `all`（默认）：同进程提供 HTTP 并消费推送队列，行为与旧版一致；
@@ -59,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&config.mysql_url)
         .await?;
 
-    qbotmessager::db::run_migrations(&pool).await?;
+    qbotmessager::db::run_migrations_with_secret(&pool, config.app_secret_key.as_deref()).await?;
 
     // 插件安装与首次引导只在提供 HTTP 的模式执行：worker 进程只消费队列，
     // 避免多进程重复执行。
@@ -77,40 +78,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = RuntimeSettings::new(config.app_secret_key.clone());
     runtime.load(&pool).await?;
 
-    // 首次启动引导：初始超级管理员与环境变量中的默认机器人（幂等）。
+    // 首次启动引导：初始超级管理员（幂等）。
     // 只在 HTTP 模式执行，避免多个 worker 进程重复引导。
     if config.app_mode.runs_http() {
         let bootstrap = qbotmessager::bootstrap::run(&pool, &config, &runtime).await?;
-        if bootstrap.admin_created.is_some()
-            || bootstrap.admin_promoted.is_some()
-            || bootstrap.bot_created
-        {
+        if bootstrap.admin_created.is_some() || bootstrap.admin_promoted.is_some() {
             tracing::info!(
                 admin_created = ?bootstrap.admin_created,
                 admin_promoted = ?bootstrap.admin_promoted,
-                bot_created = bootstrap.bot_created,
                 "启动引导完成"
             );
         }
-    }
-
-    let backfill =
-        qbotmessager::db::backfill::run_legacy_backfill(&pool, config.app_secret_key.as_deref())
-            .await?;
-    if backfill.skipped {
-        tracing::debug!("legacy 投递数据已完成回填，跳过");
-    } else if backfill.delivery_accounts > 0 {
-        tracing::info!(
-            delivery_accounts = backfill.delivery_accounts,
-            recipients = backfill.recipients,
-            bindings = backfill.recipient_bindings,
-            destinations = backfill.channel_destinations,
-            recipient_targets = backfill.recipient_targets,
-            group_targets = backfill.group_targets,
-            push_logs_linked = backfill.push_logs_linked,
-            qq_bind_sessions_expired = backfill.qq_bind_sessions_expired,
-            "legacy 投递数据回填完成"
-        );
     }
 
     let http = qbotmessager::services::http::client()?;

@@ -708,13 +708,8 @@ async fn blocking_context(
     if !channel.enabled {
         return Ok(Some(("channel_disabled", "推送通道已停用")));
     }
-    if let Some(bot_id) = channel.bot_profile_id {
-        let Some(bot) = queries::bots::find_by_id(pool, bot_id).await? else {
-            return Ok(Some(("channel_missing", "推送通道所属机器人已删除")));
-        };
-        if bot.owner_user_id != delivery.owner_user_id {
-            return Ok(Some(("owner_mismatch", "推送通道归属已变更")));
-        }
+    if channel.owner_user_id != delivery.owner_user_id {
+        return Ok(Some(("owner_mismatch", "推送通道归属已变更")));
     }
     Ok(None)
 }
@@ -1189,7 +1184,6 @@ async fn write_push_log(
     let log = NewPushLog {
         owner_user_id: delivery.owner_user_id,
         channel_id: delivery.channel_id,
-        bot_profile_id: account.and_then(|account| account.legacy_bot_profile_id),
         hook_type: &delivery.hook_type,
         push_source: &delivery.push_source,
         source_msgtype: &delivery.source_msgtype,

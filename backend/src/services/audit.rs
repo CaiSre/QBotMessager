@@ -81,7 +81,7 @@ pub struct AuditLogView {
     pub row: AdminAuditLog,
     /// 操作者用户名；系统操作为 `None`。
     pub actor_name: Option<String>,
-    /// 目标的可读描述，例如 `机器人 MyBot（#3）`。
+    /// 目标的可读描述，例如 `通道 #5（飞书）`。
     pub target_label: String,
 }
 
@@ -169,9 +169,8 @@ fn optional_text(value: Option<&str>) -> Option<&str> {
 #[derive(Default)]
 struct TargetNames {
     users: HashMap<i64, String>,
-    bots: HashMap<i64, String>,
-    /// 通道 ID →（接入平台, legacy 机器人 ID）。
-    channels: HashMap<i64, (String, Option<i64>)>,
+    /// 通道 ID → 接入平台。
+    channels: HashMap<i64, String>,
     custom_plugins: HashMap<String, String>,
     oauth_providers: HashMap<String, String>,
 }
@@ -183,7 +182,6 @@ impl TargetNames {
         rows: impl Iterator<Item = &'a AdminAuditLog>,
     ) -> Result<Self, AppError> {
         let mut user_ids = Vec::new();
-        let mut bot_ids = Vec::new();
         let mut channel_ids = Vec::new();
         let mut slugs = Vec::new();
         let mut provider_keys = Vec::new();
@@ -193,7 +191,6 @@ impl TargetNames {
             };
             match row.target_type.as_deref() {
                 Some("user") => user_ids.extend(parse_id(target_id)),
-                Some("bot_profile") => bot_ids.extend(parse_id(target_id)),
                 Some("channel") => channel_ids.extend(parse_id(target_id)),
                 Some("custom_plugin") => slugs.push(target_id),
                 Some("oauth_provider") => provider_keys.push(target_id),
@@ -201,18 +198,14 @@ impl TargetNames {
             }
         }
         sorted_unique(&mut user_ids);
-        sorted_unique(&mut bot_ids);
         sorted_unique(&mut channel_ids);
         sorted_unique(&mut slugs);
         sorted_unique(&mut provider_keys);
 
         let channels = queries::audit::channel_refs(pool, &channel_ids).await?;
-        bot_ids.extend(channels.values().filter_map(|(_, bot_id)| *bot_id));
-        sorted_unique(&mut bot_ids);
 
         Ok(Self {
             users: queries::audit::user_names(pool, &user_ids).await?,
-            bots: queries::audit::bot_names(pool, &bot_ids).await?,
             channels,
             custom_plugins: queries::audit::custom_plugin_names(pool, &slugs).await?,
             oauth_providers: queries::audit::oauth_provider_names(pool, &provider_keys).await?,
@@ -227,23 +220,14 @@ impl TargetNames {
         let target_id = row.target_id.as_deref();
         match target_type {
             "bot_profile" => match target_id.and_then(parse_id) {
-                Some(id) => named("机器人", id, self.bots.get(&id)),
-                None => "机器人".to_string(),
+                Some(id) => format!("旧机器人 #{id}"),
+                None => "旧机器人".to_string(),
             },
             "channel" => match target_id.and_then(parse_id) {
                 Some(id) => match self.channels.get(&id) {
-                    Some((hook_type, bot_id)) => {
+                    Some(hook_type) => {
                         let platform = plugin_name(hook_type).unwrap_or_else(|| hook_type.clone());
-                        match *bot_id {
-                            Some(bot_id) => {
-                                let bot = self
-                                    .bots
-                                    .get(&bot_id)
-                                    .map_or_else(|| format!("#{bot_id}"), Clone::clone);
-                                format!("通道 #{id}（{platform} · 机器人 {bot}）")
-                            }
-                            None => format!("通道 #{id}（{platform}）"),
-                        }
+                        format!("通道 #{id}（{platform}）")
                     }
                     None => format!("通道 #{id}（已删除）"),
                 },
@@ -404,16 +388,15 @@ mod tests {
     fn target_label_names_existing_and_deleted_targets() {
         let names = TargetNames {
             users: HashMap::from([(2, "alice".to_string())]),
-            bots: HashMap::from([(3, "MyBot".to_string())]),
             ..TargetNames::default()
         };
         assert_eq!(
             names.label(&row(Some("bot_profile"), Some("3"), None)),
-            "机器人 MyBot（#3）"
+            "旧机器人 #3"
         );
         assert_eq!(
             names.label(&row(Some("bot_profile"), Some("9"), None)),
-            "机器人 #9（已删除）"
+            "旧机器人 #9"
         );
         assert_eq!(
             names.label(&row(Some("user"), Some("2"), None)),
@@ -431,15 +414,14 @@ mod tests {
     }
 
     #[test]
-    fn target_label_describes_channel_with_platform_and_bot() {
+    fn target_label_describes_channel_with_platform() {
         let names = TargetNames {
-            bots: HashMap::from([(3, "MyBot".to_string())]),
-            channels: HashMap::from([(5, ("feishu".to_string(), Some(3)))]),
+            channels: HashMap::from([(5, "feishu".to_string())]),
             ..TargetNames::default()
         };
         assert_eq!(
             names.label(&row(Some("channel"), Some("5"), None)),
-            "通道 #5（飞书 · 机器人 MyBot）"
+            "通道 #5（飞书）"
         );
         assert_eq!(
             names.label(&row(Some("channel"), Some("6"), None)),

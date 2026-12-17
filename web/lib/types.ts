@@ -212,8 +212,6 @@ export interface Channel {
   owner_name: string;
   hook_type: HookType;
   push_source: string;
-  /** 旧字段仅用于升级期兼容，前端不再依赖。 */
-  bot_profile_id?: number | null;
   webhook_url: string;
   has_secret: boolean;
   auth_mode: "signature" | "token";

@@ -102,11 +102,11 @@ Rust worker 层（APP_MODE=all/worker）
   +- 写入接收人绑定、上下文与 poller 健康
 ```
 
-- 启动时执行 `sqlx::migrate!` 内嵌迁移（幂等），无需额外迁移容器或命令。
+- 启动时按版本边界执行 `sqlx::migrate!` 内嵌迁移（幂等），无需额外迁移容器或命令；升级时先完成一次性、fail-closed 的旧投递身份迁移并校验，通过后才执行清理旧表与旧列的 destructive DDL。
 - 入队与幂等守卫均落在 MySQL；worker 按 provider 账号频控节奏发送并写入 delivery/leg/target 与兼容日志，全链路无外部中间件。
 - 运行模式由 `APP_MODE` 决定：默认 `all`；拆分部署时 `web` 只提供 HTTP，`worker` 只消费队列，不绑定业务 HTTP 端口，仅提供回环健康探针。消费端按投递账号稳定身份分片（`WORKER_SHARDS` 1~64）：QQ 为 `qq:{host}:{appid}`，微信为 `wechat_ilink:{ilink_bot_id}`；同一账号只由一个分片消费，`all` 模式要求单副本。
 - 微信 poller 只在 `all` / `web` 模式运行，`worker` 模式不启动 poller；单个 poller 失败不阻塞 QQ 投递，也不使 `/readyz` 失败。
-- 启动时执行幂等引导：超管已存在则跳过；提供 `QQ_APPID` / `QQ_APP_SECRET` 时导入默认 QQ 机器人，随后由 legacy 回填生成投递账号、逻辑接收人与绑定，不覆盖已有配置。
+- 启动时执行幂等引导：仅在提供 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 时创建或提升超级管理员，不创建投递账号、逻辑接收人、绑定或通道；重复执行不修改身份数据。
 
 ### 插件模型
 
@@ -195,7 +195,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 访问 `http://localhost:3000`，使用 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 登录。首次启动会：
 
 1. 创建超级管理员账号；
-2. 若配置了 `QQ_APPID` / `QQ_APP_SECRET`，首次启动导入默认 QQ 机器人并回填为投递账号、逻辑接收人与绑定；接入通道仍需在「投递中心」创建；
+2. 首次引导只创建或提升管理员，不创建投递账号、逻辑接收人、绑定或通道；登录后请在「投递中心」创建投递账号与逻辑接收人；
 3. 默认关闭注册入口，需要时在「安全设置」中开启，并在「用户管理」中生成邀请码。
 
 如需邮箱验证码（注册验证、找回密码、修改邮箱），先在「系统设置 → 邮件服务」填写 SMTP 服务器与发件人；注册发码前需先校验邀请码。
@@ -211,7 +211,6 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `APP_SECRET_KEY` | Fernet 主密钥，用于加密库内敏感字段；缺失时默认拒绝启动 | 空（必须设置） |
 | `ALLOW_PLAINTEXT_SECRETS` | 仅本地调试使用：设为 `true` 时允许缺少主密钥并以明文保存敏感字段 | `false` |
 | `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` | 初始超级管理员；账号已存在时仅在密码匹配且系统无启用的超管时提升，不改密码 | 空 |
-| `QQ_APPID` / `QQ_APP_SECRET` / `OPENID` | 首启导入的 legacy QQ 机器人凭据与默认目标；启动回填后成为 QQ 投递账号、逻辑接收人与绑定 | 空 |
 | `TRUST_PROXY` | 是否启用上游反向代理转发头；直连部署保持 `false`，由 Nginx/Caddy 转发时**必须**设 `true`，否则所有用户共用一个来源 IP 额度 | `false` |
 | `TRUSTED_PROXIES` | 允许提供转发头的直连代理 CIDR，逗号分隔；仅命中时读取 `X-Forwarded-For` 最右一跳与 `X-Forwarded-Proto`。`TRUST_PROXY=false` 时必须留空 | 留空且 `TRUST_PROXY=true` 时信任回环与常见私网 |
 | `PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER` | 推送队列总积压上限 / 单用户积压上限；单用户超额时仅该用户的新投递返回忙 | `200` / `20` |
@@ -226,6 +225,8 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `PORT` / `APP_PORT` | 容器内监听端口 / 宿主机映射端口 | `3000` / `3000` |
 | `APP_BIND` | compose 发布端口时绑定的宿主机地址；默认只绑回环，需要从其他机器直连时设为 `0.0.0.0`（后端无 TLS，生产应前置 HTTPS 反代） | `127.0.0.1` |
 | `ALPINE_VERSION` / `BUN_VERSION` / `RUST_VERSION` | 构建阶段基础镜像版本（compose 构建参数） | `3.24` / `1.4.5` / `1.100` |
+
+> QQ / 微信投递账号与逻辑接收人由登录后的用户在「投递中心」创建。
 
 ### 系统设置（数据库内持久化）
 
@@ -254,26 +255,26 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | 内容长度上限（`MARKDOWN_MAX_LEN` / `TEXT_MAX_LEN`） | 下发内容长度上限 | `4000` / `2000` |
 | 微信渠道版本（`WECHAT_ILINK_CHANNEL_VERSION`） | iLink 请求的 `base_info.channel_version`，三段数字、可带 `v` 前缀；新请求立即生效 | `2.4.10` |
 
-### 微信 iLink（实验性）升级与回滚
+### 升级与回滚
 
 微信 iLink 是首版实验性投递能力。协议字段、`ret=0` 的确认语义与 `context_token` 有效期都依赖真实账号验证；当前没有全站功能开关，止损方式是停用对应微信账号或通道。正式放开前应先备份、在 staging 演练，并用一个真实微信账号完成扫码、绑定、测试发送、`single` / `failover` / `parallel`、上下文失效与恢复补发验证。
 
 `wechat_ilink_channel_version` 默认 `2.4.10`，可在「系统设置 → 微信 iLink」修改；`WECHAT_ILINK_CHANNEL_VERSION` 只在库中尚无该设置时作为初始值导入。版本号必须包含三段数字，可带 `v` 前缀，非法值会被拒绝。
 
-升级窗口：
+本版本一次性退役旧投递身份模型。升级窗口：
 
-1. 完成全库备份，并在 staging 用生产备份演练迁移与回滚。
+1. 完成全库冷备份，并在 staging 用生产备份演练升级。冷备份仅作为运维安全手段，应用不提供旧 schema 或旧二进制的原地回滚路径。
 2. 由部署层停止外部 HTTP/写流量，保留旧 worker 消费旧 `PushJob` 队列，最多等待 20 分钟；未排空则重启旧版本并中止升级。
-3. 停止旧 worker，确认旧队列为空，再做一次最终备份。
-4. 以 `MAINTENANCE_MODE=true` 启动新二进制。启动会自动执行数据库迁移与 legacy 回填，禁止新的微信 poller，并让 Webhook 与 `/api` 写请求返回 503；入口流量仍应保持停止。
-5. 核对账号数、QQ 账号数、通道 destination 数、用户/群目标数与 `push_logs` 关联数，并检查 `/healthz`、`/readyz` 与迁移记录；不一致立即停止。
-6. 关闭维护模式并重启，先启用一个测试微信账号/通道，验证后再逐步放开用户。
+3. 停止旧 worker，确认旧队列为空，再做一次最终冷备份。
+4. 以 `MAINTENANCE_MODE=true` 启动新二进制。启动先执行清理边界之前的迁移，再运行一次性、fail-closed 的旧投递身份迁移：把剩余旧机器人、默认目标、旧通道与 `push_logs` 关联映射到投递账号、逻辑接收人、绑定与通道目标，丢弃未完成的旧绑定会话，并核对映射数量与唯一性。只有该阶段成功提交后，才执行删除旧表与旧身份列的 destructive DDL；任何映射缺失、冲突或校验不一致都会中止启动，不执行 destructive DDL，也不开始提供写服务。维护模式同时禁止新的微信 poller，并让 Webhook 与 `/api` 写请求返回 503；入口流量仍应保持停止。
+5. 启动失败时不要跳过校验：按日志修正旧数据后，从同一版本重新启动。迁移成功后核对投递账号数、QQ 账号数、通道 destination 数、用户/群目标数与 `push_logs` 关联数，并检查 `/healthz`、`/readyz` 与迁移记录；不一致立即停止。
+6. 关闭维护模式并重启，先启用一个测试微信账号/通道，验证后再逐步放开用户。此前依赖环境变量导入的用户，需要登录后在「投递中心」创建投递账号与逻辑接收人。
 
 回滚边界：
 
-1. 将新实例切回维护模式或停止，停止 worker，确认没有新的 delivery 正在执行。
-2. 恢复升级前全库备份，回退旧二进制与旧 worker/web；旧队列格式与旧版本必须匹配。
-3. 这是冷回滚。切换后到回滚前写入的新 delivery、账号、绑定与设置不会保留；发布说明和值班手册必须明确该数据丢失边界。
+1. 身份迁移通过并执行 destructive DDL 后，旧表与旧列已被删除，无法原地回滚到旧 schema 或旧二进制，应用不提供降级路径。
+2. 确需回退时，停止新实例与 worker（确认没有新的 delivery 正在执行），恢复升级前全库冷备份，再回退旧二进制与旧 worker/web；旧队列格式与旧版本必须匹配。
+3. 这是冷回滚。冷备份只承载升级前的数据；切换后到回滚前写入的新 delivery、账号、绑定与设置不会保留，发布说明和值班手册必须明确该数据丢失边界。
 
 ## 使用指南
 
@@ -335,7 +336,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | | `/api/recipients` | 逻辑接收人、QQ / 微信绑定与绑定码会话 |
 | | `/api/deliveries`、`POST /api/deliveries/{id}/retry` | 投递列表、详情时间线与失败目标重试 |
 | | `/api/channels` | Webhook 通道与目标配置（按归属过滤） |
-| | `/api/bot-profiles`、`GET /api/logs`、`GET /api/logs/{log_id}`、`GET /api/stats` | legacy QQ 机器人、兼容日志与统计（按归属过滤） |
+| | `GET /api/logs`、`GET /api/logs/{log_id}`、`GET /api/stats` | 兼容日志与统计（按归属过滤） |
 | | `GET /api/plugins` | 插件元数据（登录可读，供创建通道选择） |
 | 超管 | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
 | | `GET /api/admin/alerts` | 系统告警查询 |

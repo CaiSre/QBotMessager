@@ -777,7 +777,6 @@ mod tests {
         crate::db::models::Channel {
             id: 1,
             owner_user_id: 1,
-            bot_profile_id: Some(1),
             hook_type: "custom-demo".to_string(),
             push_source: String::new(),
             webhook_token_hash: String::new(),
