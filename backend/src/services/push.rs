@@ -141,14 +141,6 @@ pub async fn send_wechat_target(
     wechat_send_outcome(result)
 }
 
-/// 微信发送回执映射。
-pub fn wechat_receipt_outcome(receipt: SendReceipt) -> ProviderSendOutcome {
-    match receipt {
-        SendReceipt::Delivered { .. } => ProviderSendOutcome::Delivered,
-        SendReceipt::DeliveredUnconfirmed => ProviderSendOutcome::DeliveredUnconfirmed,
-    }
-}
-
 /// 微信主动发送结果映射为提醒或保活状态。
 pub fn wechat_notice_outcome(result: Result<SendReceipt, WechatError>) -> NoticeSendOutcome {
     match result {
@@ -188,16 +180,26 @@ mod tests {
     }
 
     #[test]
-    fn wechat_receipts_keep_unconfirmed_distinct() {
+    fn wechat_send_and_notice_outcomes_keep_unconfirmed_distinct() {
         assert_eq!(
-            wechat_receipt_outcome(SendReceipt::Delivered {
+            wechat_send_outcome(Ok(SendReceipt::Delivered {
                 message_id: "m1".to_string()
-            }),
+            })),
             ProviderSendOutcome::Delivered
         );
         assert_eq!(
-            wechat_receipt_outcome(SendReceipt::DeliveredUnconfirmed),
+            wechat_send_outcome(Ok(SendReceipt::DeliveredUnconfirmed)),
             ProviderSendOutcome::DeliveredUnconfirmed
+        );
+        assert_eq!(
+            wechat_notice_outcome(Ok(SendReceipt::Delivered {
+                message_id: "m1".to_string()
+            })),
+            NoticeSendOutcome::Delivered
+        );
+        assert_eq!(
+            wechat_notice_outcome(Ok(SendReceipt::DeliveredUnconfirmed)),
+            NoticeSendOutcome::DeliveredUnconfirmed
         );
     }
 

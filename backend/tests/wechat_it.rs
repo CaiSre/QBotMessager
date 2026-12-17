@@ -13,9 +13,11 @@ use std::time::Duration as StdDuration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use chrono::{FixedOffset, NaiveDateTime, TimeZone, Utc};
+use qbotmessager::config::RetentionPolicy;
 use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_USER, STATUS_ACTIVE};
 use qbotmessager::db::queries;
+use qbotmessager::services::retention;
 use qbotmessager::services::wechat::WechatQuotaPolicy;
 use qbotmessager::services::wechat::account::{
     LoginAccountOutcome, WechatAccountError, WechatAccountService,
@@ -43,7 +45,6 @@ use qbotmessager::services::wechat::token::{
     ContextToken, KEEPALIVE_NOTICE, PendingCancelReason, RECOVERY_CONFIRMATION,
     WECHAT_PRE_EXPIRY_NOTICE, append_reminder,
 };
-use qbotmessager::services::wechat::token_store::WechatTokenStore;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -387,10 +388,6 @@ impl Fixture {
 
     fn inbound_service(&self) -> WechatInboundService {
         WechatInboundService::new(self.pool.clone(), Some(self.key.clone()))
-    }
-
-    fn token_store(&self) -> WechatTokenStore {
-        WechatTokenStore::new(self.pool.clone())
     }
 
     fn pending_store(&self) -> WechatPendingStore {
@@ -786,6 +783,25 @@ async fn context_token_expiry_clears_cipher_and_recipient_delete_cascades() {
         .add_binding(account, recipient, "expired-context")
         .await;
     let now = Utc::now();
+
+    let staled = queries::recipient_bindings::mark_context_stale_for_account(
+        &fixture.pool,
+        account,
+        now.naive_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(staled, 1);
+    let (context_token, stale_at): (Option<String>, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT context_token, context_token_stale_at FROM recipient_bindings WHERE id = ?",
+    )
+    .bind(binding_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert!(context_token.is_some());
+    assert!(stale_at.is_some());
+
     let old = now.naive_utc() - chrono::Duration::days(31);
     sqlx::query(
         "UPDATE recipient_bindings SET context_token_captured_at = ?, \
@@ -797,12 +813,11 @@ async fn context_token_expiry_clears_cipher_and_recipient_delete_cascades() {
     .await
     .unwrap();
 
-    let cleared = fixture
-        .token_store()
-        .clear_expired(now, 1_000)
-        .await
-        .unwrap();
-    assert!(cleared >= 1);
+    let report =
+        retention::cleanup_once(&fixture.pool, &RetentionPolicy::default(), now.naive_utc())
+            .await
+            .unwrap();
+    assert!(report.stale_context_tokens >= 1);
     let (context_token, context_hash, stale_at): (
         Option<String>,
         Option<String>,

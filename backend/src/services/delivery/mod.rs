@@ -5,7 +5,6 @@
 
 pub mod binding;
 pub mod deidentify;
-pub mod dispatch;
 pub mod domain;
 pub mod execution;
 pub mod identity;
@@ -22,7 +21,6 @@ pub use deidentify::{
     DeidentifyReport, REDACTED_GROUP_LABEL, REDACTED_PUSH_TARGET, REDACTED_RECIPIENT_LABEL,
     deidentify_account_history, deidentify_recipient_history,
 };
-pub use dispatch::{DispatchOutcome, DispatchReport, ReadyLeg, dispatch_ready_legs};
 pub use domain::{
     AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
     DeliveryPlan, DeliveryState, DeliveryStatus, DeliverySummary, DispatchState, FallbackCandidate,

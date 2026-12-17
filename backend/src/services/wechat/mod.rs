@@ -7,7 +7,6 @@
 //! - `binding_store`：绑定码与接收人绑定的数据库事务；
 //! - `inbound`：私聊消息的绑定与上下文持久化；
 //! - `token`：上下文加密、待补发、提醒与恢复动作；
-//! - `token_store`：上下文 token 的 stale 标记与超期清空；
 //! - `poller`：游标、长轮询、消息解析、去重与健康；
 //! - `runtime`：按 `APP_MODE` 管理每账号 poller 生命周期。
 //! - `production`：生产 poller 后端与进程级监督任务。
@@ -26,7 +25,6 @@ pub mod production;
 pub mod quota;
 pub mod runtime;
 pub mod token;
-pub mod token_store;
 
 #[cfg(test)]
 mod test_support;
@@ -75,4 +73,3 @@ pub use token::{
     PendingStageOutcome, PendingStatus, RecoveryAction, StoredContextToken, TokenError,
     TokenPolicy, delayed_body, pre_expiry_reminder, pre_expiry_text, recovery_confirmation,
 };
-pub use token_store::{TOKEN_CLEAR_BATCH_SIZE, WechatTokenStore};
