@@ -81,15 +81,15 @@
 ## 7. 微信 iLink 入站语义
 
 - [x] 7.1 处理入站私聊的 `original_created_at` 与消息 ID 语义（持久化去重/刷新用途按规格落地）；缺少 `context_token` 的忽略增加原因日志；补 `wechat_it`。
-- [ ] 7.2 核查账号重新登录后旧 poller 立即停止/游标清理（与 P0 6 衔接，若 P0 已完整落地则补回归断言，不重复实现）。
-- [ ] 7.3 核查保活/恢复/待补发发送前账号与接收人启用状态校验（与 P0 8 衔接），补剩余边界测试。
+- [x] 7.2 核查账号重新登录后旧 poller 立即停止/游标清理（与 P0 6 衔接，若 P0 已完整落地则补回归断言，不重复实现）。
+- [x] 7.3 核查保活/恢复/待补发发送前账号与接收人启用状态校验（与 P0 8 衔接），补剩余边界测试。
 
 ## 8. 集成验证
 
 - [x] 8.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
 - [x] 8.2 使用 MySQL 8.4 与 MariaDB 11.8 运行八个集成套件；记录无法执行的环境限制与剩余风险。
 - [x] 8.3 在 `web/` 运行 `bun run typecheck`；改前端构建/路由时运行 `bun run build`。
-- [ ] 8.4 对 0.x 决策项更新 design Open Questions/规格 delta，运行 `openspec validate fix-audit-p1 --strict`，确认所有 delta 与实现一致后按流程归档。
+- [x] 8.4 对 0.x 决策项更新 design Open Questions/规格 delta，运行 `openspec validate fix-audit-p1 --strict`，确认所有 delta 与实现一致后按流程归档。
 
 ## Workflow follow-up
 

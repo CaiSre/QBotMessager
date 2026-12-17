@@ -23,12 +23,17 @@
 
 ### Requirement: 环境变量一次性导入
 
-系统 SHALL 只在数据库缺少某 key 时读取同名大写环境变量；空值跳过，非敏感项 `trim`，敏感项保留首尾空白。类型或范围非法的值 SHALL 告警并忽略；`qq_host` 还 SHALL 校验 `QQ_ALLOWED_HOSTS` 白名单并规范化为小写 `https://host`，不在白名单同样告警忽略。等于默认值时不入库。非默认值 SHALL 以 `INSERT IGNORE` 写入 `system_settings`，来源记为 `environment`；库中已有该 key 后，后续 SHALL 永不覆盖。
+系统 SHALL 只在数据库缺少某 key 时读取同名大写环境变量；空值跳过，非敏感项 `trim`，敏感项保留首尾空白。类型、范围或布尔格式非法的值 SHALL 告警并忽略；`qq_host` 还 SHALL 校验 `QQ_ALLOWED_HOSTS` 白名单并规范化为小写 `https://host`，不在白名单同样告警忽略。等于默认值时不入库。非默认值 SHALL 以 `INSERT IGNORE` 写入 `system_settings`，来源记为 `environment`；库中已有该 key 后，后续 SHALL 永不覆盖。环境变量默认值导入与写库 SHALL 只由 `APP_MODE=all`/`web` 的 HTTP 进程在启动时执行；`worker` 模式启动与周期重载 SHALL 只读加载数据库设置，不导入环境变量、不写 `system_settings`。
 
 #### Scenario: 首次启动导入
 
-- **WHEN** 数据库中缺少 `PUBLIC_BASE_URL` 且环境变量非空
+- **WHEN** HTTP 模式（`all`/`web`）启动且数据库中缺少 `PUBLIC_BASE_URL`、环境变量非空
 - **THEN** 系统把该值写入数据库并标记来源为 `environment`
+
+#### Scenario: worker 不导入环境变量
+
+- **WHEN** `APP_MODE=worker` 启动且数据库缺少某 key、同名环境变量为非默认值
+- **THEN** worker 不写入数据库，只读加载数据库设置并使用默认值
 
 #### Scenario: 数据库已有值
 
