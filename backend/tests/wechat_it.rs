@@ -7,20 +7,31 @@ mod common;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::fmt::Debug;
 use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration as StdDuration;
 
+use actix_web::http::StatusCode;
+use actix_web::http::header;
+use actix_web::test::{self, TestRequest};
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
-use qbotmessager::config::RetentionPolicy;
+use qbotmessager::auth::sessions;
+use qbotmessager::config::{Config, RetentionPolicy};
 use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_USER, STATUS_ACTIVE};
 use qbotmessager::db::queries;
 use qbotmessager::services::retention;
+use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::services::wechat::WechatQuotaPolicy;
 use qbotmessager::services::wechat::account::{
     LoginAccountOutcome, WechatAccountError, WechatAccountService,
@@ -48,11 +59,14 @@ use qbotmessager::services::wechat::pending_store::{
 use qbotmessager::services::wechat::poller::{
     InboundText, Poller, PollerBackend, PollerConfig, PollerExit, PollerHealth, PollerHealthUpdate,
 };
-use qbotmessager::services::wechat::runtime::CancellationToken;
+use qbotmessager::services::wechat::runtime::{CancellationToken, PollerAccount};
 use qbotmessager::services::wechat::token::{
     ContextToken, KEEPALIVE_NOTICE, PendingCancelReason, RECOVERY_CONFIRMATION,
     WECHAT_PRE_EXPIRY_NOTICE, append_reminder,
 };
+use qbotmessager::state::AppState;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde_json::{Value, json};
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -4712,4 +4726,683 @@ async fn replaying_pending_is_released_after_lease_and_expired_by_due_cleanup() 
             .unwrap();
     assert_eq!(target_status, "expired");
     assert_eq!(error_message.as_deref(), Some("待补发窗口已结束"));
+}
+
+// ------------------------------------------------------------------ 微信登录 API 生产路径
+
+struct MockWechatLoginState {
+    qr: VecDeque<Value>,
+    status: VecDeque<Value>,
+    requests: Vec<String>,
+}
+
+/// 本地 HTTPS iLink 登录 mock。
+///
+/// 生产路径固定访问 `https://ilinkai.weixin.qq.com`，测试客户端通过 reqwest
+/// `resolve` 把该域名指向本地回环端口并接受自签名证书；域名白名单与端口校验
+/// 在服务端仍按生产规则执行。
+struct MockWechatLogin {
+    address: SocketAddr,
+    state: Arc<Mutex<MockWechatLoginState>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MockWechatLogin {
+    fn start() -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = pem_der(include_str!("fixtures/wechat_login_tls_cert.pem"));
+        let key = pem_der(include_str!("fixtures/wechat_login_tls_key.pem"));
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+                )
+                .expect("构造 TLS mock 配置失败"),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("绑定 TLS mock 端口失败");
+        listener
+            .set_nonblocking(true)
+            .expect("设置 TLS mock 非阻塞失败");
+        let address = listener.local_addr().expect("读取 TLS mock 地址失败");
+        let state = Arc::new(Mutex::new(MockWechatLoginState {
+            qr: VecDeque::new(),
+            status: VecDeque::new(),
+            requests: Vec::new(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_state = state.clone();
+        let thread_stop = stop.clone();
+        thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        serve_mock_login(stream, config.clone(), thread_state.clone())
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(StdDuration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            address,
+            state,
+            stop,
+        }
+    }
+
+    fn push_qr(&self, value: Value) {
+        self.state.lock().unwrap().qr.push_back(value);
+    }
+
+    fn push_status(&self, value: Value) {
+        self.state.lock().unwrap().status.push_back(value);
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().requests.clone()
+    }
+}
+
+impl Drop for MockWechatLogin {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn pem_der(pem: &str) -> Vec<u8> {
+    let content: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::trim)
+        .collect();
+    STANDARD.decode(content).expect("PEM 解码失败")
+}
+
+fn serve_mock_login(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    state: Arc<Mutex<MockWechatLoginState>>,
+) {
+    let _ = stream.set_read_timeout(Some(StdDuration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(StdDuration::from_secs(5)));
+    let Ok(connection) = rustls::ServerConnection::new(config) else {
+        return;
+    };
+    let mut tls = rustls::StreamOwned::new(connection, stream);
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        match tls.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let path = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let content_length = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .next()
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while buffer.len() < body_start + content_length {
+        match tls.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let response = {
+        let mut inner = state.lock().unwrap();
+        inner.requests.push(path.clone());
+        if path.starts_with("/ilink/bot/get_bot_qrcode") {
+            inner.qr.pop_front().unwrap_or_else(|| json!({"ret": 500}))
+        } else if path.starts_with("/ilink/bot/get_qrcode_status") {
+            inner
+                .status
+                .pop_front()
+                .unwrap_or_else(|| json!({"status": "wait"}))
+        } else {
+            json!({"ret": 404})
+        }
+    };
+    let body = serde_json::to_vec(&response).expect("序列化 mock 响应失败");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = tls.write_all(head.as_bytes());
+    let _ = tls.write_all(&body);
+    let _ = tls.flush();
+    tls.conn.send_close_notify();
+}
+
+async fn login_api_state(
+    fixture: &Fixture,
+    mock_address: SocketAddr,
+    owner: i64,
+) -> (Arc<AppState>, String) {
+    let client = reqwest::Client::builder()
+        .timeout(StdDuration::from_secs(10))
+        .connect_timeout(StdDuration::from_secs(5))
+        .resolve("ilinkai.weixin.qq.com", mock_address)
+        .tls_danger_accept_invalid_certs(true)
+        .build()
+        .expect("构造 TLS mock 客户端失败");
+    let config = Config {
+        mysql_url: database_url(),
+        app_secret_key: Some(fixture.key.clone()),
+        app_name: "QBotMessager".to_string(),
+        cookie_name: "sid".to_string(),
+        bootstrap_admin_email: String::new(),
+        bootstrap_admin_password: String::new(),
+        qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
+        db_pool_size: 10,
+        db_max_overflow: 20,
+        db_pool_timeout: 10,
+        push_queue_max: 20,
+        push_queue_max_per_user: 20,
+        app_mode: Default::default(),
+        worker_shards: 1,
+        worker_shard_indices: vec![0],
+        retention: Default::default(),
+        trust_proxy: false,
+        trusted_proxies: Vec::new(),
+        static_dir: PathBuf::from("./web/out"),
+        http_port: 3000,
+        worker_health_addr: None,
+        actix_workers: 2,
+    };
+    let runtime = RuntimeSettings::new(Some(fixture.key.clone()));
+    let mut state = AppState::new(
+        fixture.pool.clone(),
+        Arc::new(config),
+        runtime,
+        client.clone(),
+        None,
+    );
+    state.wechat_http = client;
+    let user = queries::users::find_by_id(&fixture.pool, owner)
+        .await
+        .expect("查询测试用户失败")
+        .expect("测试用户不存在");
+    let token = sessions::create_session(&fixture.pool, &user, 72, None, None)
+        .await
+        .expect("创建测试会话失败");
+    (Arc::new(state), token)
+}
+
+macro_rules! login_api_app {
+    ($state:expr) => {
+        actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(actix_web::web::Data::from($state))
+                .configure(qbotmessager::api::configure),
+        )
+        .await
+    };
+}
+
+macro_rules! login_api_send {
+    ($app:expr, $request:expr) => {{
+        let response = test::call_service(&$app, $request.to_request()).await;
+        let status = response.status();
+        let body = test::read_body(response).await;
+        let value: Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
+            panic!(
+                "响应不是 JSON（{status}）：{}",
+                String::from_utf8_lossy(&body)
+            )
+        });
+        (status, value)
+    }};
+}
+
+fn auth_request(method: actix_web::http::Method, uri: String, token: &str) -> TestRequest {
+    TestRequest::default()
+        .method(method)
+        .uri(&uri)
+        .insert_header((header::COOKIE, format!("sid={token}")))
+}
+
+fn qr_response(qrcode: &str) -> Value {
+    json!({
+        "qrcode": qrcode,
+        "qrcode_img_content": format!("https://example.invalid/qr/{qrcode}"),
+    })
+}
+
+fn confirmed_status(bot_id: &str, token: &str, user_id: &str) -> Value {
+    json!({
+        "status": "confirmed",
+        "bot_token": token,
+        "ilink_bot_id": bot_id,
+        "baseurl": "https://ilinkai.weixin.qq.com",
+        "ilink_user_id": user_id,
+    })
+}
+
+#[tokio::test]
+async fn api_wechat_login_same_bot_updates_account_stops_old_poller_and_clears_cursor() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-api-same").await;
+    let mock = MockWechatLogin::start();
+    let (state, session_token) = login_api_state(&fixture, mock.address, owner).await;
+    let bot_id = format!("bot-api-same-{}", fixture.prefix);
+    let account = fixture
+        .service()
+        .apply_confirmed_login(
+            owner,
+            None,
+            &Fixture::credentials(&bot_id, "api-old-token", "api-old-user"),
+            false,
+            Utc::now(),
+        )
+        .await
+        .expect("创建微信账号失败")
+        .delivery_account_id;
+    let recipient = fixture.add_recipient(owner).await;
+    let binding_id = fixture
+        .add_binding(account, recipient, "api-old-context")
+        .await;
+    let previous_poll = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .unwrap()
+        .naive_utc();
+    sqlx::query(
+        "UPDATE wechat_ilink_accounts SET get_updates_buf = 'cursor-api-old', \
+         last_success_poll_at = ?, poller_state = 'running' WHERE delivery_account_id = ?",
+    )
+    .bind(previous_poll)
+    .bind(account)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled_runner = cancelled.clone();
+    let started_runner = started.clone();
+    let report = state
+        .wechat
+        .sync_accounts(
+            vec![PollerAccount {
+                id: account,
+                revision: 1,
+            }],
+            move |_account, token| {
+                let cancelled = cancelled_runner.clone();
+                let started = started_runner.clone();
+                async move {
+                    started.notify_one();
+                    token.cancelled().await;
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+    assert_eq!(report.started, 1);
+    tokio::time::timeout(StdDuration::from_secs(2), started.notified())
+        .await
+        .expect("旧 poller 应已启动");
+
+    mock.push_qr(qr_response("api-qr-same"));
+    mock.push_status(confirmed_status(&bot_id, "api-new-token", "api-new-user"));
+    let app = login_api_app!(state.clone());
+
+    let start = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::POST,
+            format!("/api/delivery-accounts/{account}/wechat-login"),
+            &session_token,
+        )
+    );
+    assert_eq!(start.0, StatusCode::CREATED, "{}", start.1);
+    assert_eq!(start.1["status"], "wait");
+    assert_eq!(start.1["qrcode"], "api-qr-same");
+    assert_eq!(
+        start.1["qrcode_url"],
+        "https://example.invalid/qr/api-qr-same"
+    );
+    let session_id = start.1["id"].as_i64().expect("响应应包含 session id");
+
+    let poll = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::GET,
+            format!("/api/wechat-login-sessions/{session_id}"),
+            &session_token,
+        )
+    );
+    assert_eq!(poll.0, StatusCode::OK, "{}", poll.1);
+    assert_eq!(poll.1["status"], "confirmed");
+    assert_eq!(poll.1["delivery_account_id"], account);
+
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "同 bot 重新登录后必须立即停止旧 poller"
+    );
+    assert_eq!(state.wechat.running_accounts().await, 0);
+
+    let updated = fixture.account(account).await;
+    assert_eq!(updated.login_state, "active");
+    assert_eq!(
+        decrypt_secret(&updated.bot_token, Some(&fixture.key)).unwrap(),
+        "api-new-token"
+    );
+    assert_eq!(
+        decrypt_secret(
+            updated.ilink_user_id.as_deref().expect("应有扫码者"),
+            Some(&fixture.key)
+        )
+        .unwrap(),
+        "api-new-user"
+    );
+    assert!(updated.get_updates_buf.is_none(), "重新登录必须清理旧游标");
+    assert!(updated.last_success_poll_at.is_none());
+    assert_eq!(updated.poller_state, "stopped");
+
+    let stale_at: Option<NaiveDateTime> =
+        sqlx::query_scalar("SELECT context_token_stale_at FROM recipient_bindings WHERE id = ?")
+            .bind(binding_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(stale_at.is_some(), "旧 context_token 必须标记 stale");
+
+    let session = queries::wechat_login_sessions::find_by_id(&fixture.pool, session_id)
+        .await
+        .unwrap()
+        .expect("登录会话应存在");
+    assert_eq!(session.status, "confirmed");
+    assert_eq!(session.delivery_account_id, Some(account));
+    assert_eq!(session.ilink_bot_id.as_deref(), Some(bot_id.as_str()));
+    assert_eq!(
+        decrypt_secret(
+            session.bot_token.as_deref().expect("会话应保存 token"),
+            Some(&fixture.key)
+        )
+        .unwrap(),
+        "api-new-token"
+    );
+    assert_eq!(
+        decrypt_secret(
+            session.ilink_user_id.as_deref().expect("会话应保存扫码者"),
+            Some(&fixture.key)
+        )
+        .unwrap(),
+        "api-new-user"
+    );
+    assert!(session.confirmed_at.is_some());
+
+    let requests = mock.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|path| path.starts_with("/ilink/bot/get_bot_qrcode")),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().any(|path| {
+            path.starts_with("/ilink/bot/get_qrcode_status") && path.contains("qrcode=api-qr-same")
+        }),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn api_wechat_login_different_bot_is_rejected_without_overwriting_account() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-api-different").await;
+    let mock = MockWechatLogin::start();
+    let (state, session_token) = login_api_state(&fixture, mock.address, owner).await;
+    let original_bot = format!("bot-api-original-{}", fixture.prefix);
+    let account = fixture
+        .service()
+        .apply_confirmed_login(
+            owner,
+            None,
+            &Fixture::credentials(&original_bot, "api-original-token", "api-original-user"),
+            false,
+            Utc::now(),
+        )
+        .await
+        .expect("创建微信账号失败")
+        .delivery_account_id;
+    let recipient = fixture.add_recipient(owner).await;
+    let binding_id = fixture
+        .add_binding(account, recipient, "api-original-context")
+        .await;
+
+    mock.push_qr(qr_response("api-qr-different"));
+    mock.push_status(confirmed_status(
+        &format!("bot-api-other-{}", fixture.prefix),
+        "api-other-token",
+        "api-other-user",
+    ));
+    let app = login_api_app!(state.clone());
+
+    let start = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::POST,
+            format!("/api/delivery-accounts/{account}/wechat-login"),
+            &session_token,
+        )
+    );
+    assert_eq!(start.0, StatusCode::CREATED, "{}", start.1);
+    let session_id = start.1["id"].as_i64().unwrap();
+
+    let poll = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::GET,
+            format!("/api/wechat-login-sessions/{session_id}"),
+            &session_token,
+        )
+    );
+    assert_eq!(poll.0, StatusCode::OK, "{}", poll.1);
+    assert_eq!(poll.1["status"], "error");
+    let message = poll.1["message"].as_str().unwrap_or_default();
+    assert!(message.contains("未覆盖原账号"), "{message}");
+
+    let account_row = fixture.account(account).await;
+    assert_eq!(account_row.ilink_bot_id, original_bot);
+    assert_eq!(
+        decrypt_secret(&account_row.bot_token, Some(&fixture.key)).unwrap(),
+        "api-original-token"
+    );
+    let session = queries::wechat_login_sessions::find_by_id(&fixture.pool, session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, "error");
+    assert_eq!(
+        session.last_error_code.as_deref(),
+        Some("bot_already_linked")
+    );
+    let stale_at: Option<NaiveDateTime> =
+        sqlx::query_scalar("SELECT context_token_stale_at FROM recipient_bindings WHERE id = ?")
+            .bind(binding_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(stale_at.is_none(), "被拒绝的不同 bot 登录不得标记旧绑定");
+}
+
+#[tokio::test]
+async fn api_wechat_login_owner_change_requires_confirmation() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-api-before").await;
+    let next_owner = fixture.user("owner-api-after").await;
+    let mock = MockWechatLogin::start();
+    let (state, session_token) = login_api_state(&fixture, mock.address, owner).await;
+    let bot_id = format!("bot-api-owner-{}", fixture.prefix);
+    let account = fixture
+        .service()
+        .apply_confirmed_login(
+            owner,
+            None,
+            &Fixture::credentials(&bot_id, "api-owner-token", "api-owner-user"),
+            false,
+            Utc::now(),
+        )
+        .await
+        .expect("创建微信账号失败")
+        .delivery_account_id;
+
+    mock.push_qr(qr_response("api-qr-owner"));
+    let app = login_api_app!(state.clone());
+    let start = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::POST,
+            format!("/api/delivery-accounts/{account}/wechat-login"),
+            &session_token,
+        )
+    );
+    assert_eq!(start.0, StatusCode::CREATED, "{}", start.1);
+    let session_id = start.1["id"].as_i64().unwrap();
+
+    sqlx::query("UPDATE delivery_accounts SET owner_user_id = ? WHERE id = ?")
+        .bind(next_owner)
+        .bind(account)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    mock.push_status(confirmed_status(
+        &bot_id,
+        "api-owner-new-token",
+        "api-owner-new-user",
+    ));
+
+    let poll = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::GET,
+            format!("/api/wechat-login-sessions/{session_id}"),
+            &session_token,
+        )
+    );
+    assert_eq!(poll.0, StatusCode::OK, "{}", poll.1);
+    assert_eq!(poll.1["status"], "error");
+    let message = poll.1["message"].as_str().unwrap_or_default();
+    assert!(message.contains("需要二次确认"), "{message}");
+
+    let account_row = fixture.delivery_account(account).await;
+    assert_eq!(account_row.owner_user_id, next_owner);
+    let wechat = fixture.account(account).await;
+    assert_eq!(
+        decrypt_secret(&wechat.bot_token, Some(&fixture.key)).unwrap(),
+        "api-owner-token"
+    );
+    let session = queries::wechat_login_sessions::find_by_id(&fixture.pool, session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, "error");
+    assert_eq!(
+        session.last_error_code.as_deref(),
+        Some("owner_change_requires_confirmation")
+    );
+}
+
+#[tokio::test]
+async fn api_wechat_login_binded_redirect_without_token_is_not_active() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-api-binded").await;
+    let mock = MockWechatLogin::start();
+    let (state, session_token) = login_api_state(&fixture, mock.address, owner).await;
+    let bot_id = format!("bot-api-binded-{}", fixture.prefix);
+    let account = fixture
+        .service()
+        .apply_confirmed_login(
+            owner,
+            None,
+            &Fixture::credentials(&bot_id, "api-binded-token", "api-binded-user"),
+            false,
+            Utc::now(),
+        )
+        .await
+        .expect("创建微信账号失败")
+        .delivery_account_id;
+    sqlx::query(
+        "UPDATE wechat_ilink_accounts SET login_state = 'login_expired', \
+         poller_state = 'stopped', get_updates_buf = 'cursor-binded-old' \
+         WHERE delivery_account_id = ?",
+    )
+    .bind(account)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    mock.push_qr(qr_response("api-qr-binded"));
+    mock.push_status(json!({"status": "binded_redirect"}));
+    let app = login_api_app!(state.clone());
+
+    let start = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::POST,
+            format!("/api/delivery-accounts/{account}/wechat-login"),
+            &session_token,
+        )
+    );
+    assert_eq!(start.0, StatusCode::CREATED, "{}", start.1);
+    let session_id = start.1["id"].as_i64().unwrap();
+
+    let poll = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::GET,
+            format!("/api/wechat-login-sessions/{session_id}"),
+            &session_token,
+        )
+    );
+    assert_eq!(poll.0, StatusCode::OK, "{}", poll.1);
+    assert_eq!(poll.1["status"], "binded_redirect");
+    let message = poll.1["message"].as_str().unwrap_or_default();
+    assert!(message.contains("不会标记为正常"), "{message}");
+
+    let account_row = fixture.account(account).await;
+    assert_eq!(
+        account_row.login_state, "login_expired",
+        "无新 token 的 binded_redirect 不得把账号置为 active"
+    );
+    assert_eq!(
+        decrypt_secret(&account_row.bot_token, Some(&fixture.key)).unwrap(),
+        "api-binded-token"
+    );
+    assert_eq!(
+        account_row.get_updates_buf.as_deref(),
+        Some("cursor-binded-old")
+    );
+    let session = queries::wechat_login_sessions::find_by_id(&fixture.pool, session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, "binded_redirect");
+    assert_eq!(session.last_error_code.as_deref(), Some("missing_token"));
 }

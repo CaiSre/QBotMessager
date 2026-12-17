@@ -35,9 +35,9 @@
 
 ## 6. 微信重新登录协调
 
-- [ ] 6.1 让 `backend/src/services/delivery/identity.rs` 的 `finish_wechat_login` 复用 `WechatAccountService` 的 `reconcile_login`/`apply_confirmed_login` 语义；实现相同 `ilink_bot_id` 原地更新、旧 `context_token` 标 stale、清理旧游标并停止旧 poller。
-- [ ] 6.2 实现不同 `ilink_bot_id` 不覆盖旧账号（要求新建或显式替换）、扫码所有者变化二次确认、`binded_redirect` 且无新 token 不置 active；更新 `db/queries/wechat_ilink_accounts.rs` 的登录更新字段。
-- [ ] 6.3 通过 API 会话创建 → 轮询 → `finish_wechat_login` 的生产路径补 `wechat_it` 集成测试，覆盖同 bot、不同 bot、所有者变化、`binded_redirect`、旧 poller 收敛与游标清理。
+- [x] 6.1 让 `backend/src/services/delivery/identity.rs` 的 `finish_wechat_login` 复用 `WechatAccountService` 的 `reconcile_login`/`apply_confirmed_login` 语义；实现相同 `ilink_bot_id` 原地更新、旧 `context_token` 标 stale、清理旧游标并停止旧 poller。
+- [x] 6.2 实现不同 `ilink_bot_id` 不覆盖旧账号（要求新建或显式替换）、扫码所有者变化二次确认、`binded_redirect` 且无新 token 不置 active；更新 `db/queries/wechat_ilink_accounts.rs` 的登录更新字段。
+- [x] 6.3 通过 API 会话创建 → 轮询 → `finish_wechat_login` 的生产路径补 `wechat_it` 集成测试，覆盖同 bot、不同 bot、所有者变化、`binded_redirect`、旧 poller 收敛与游标清理。
 
 ## 7. 微信绑定失败限制与重复身份
 

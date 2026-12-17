@@ -625,7 +625,7 @@ pub async fn start_wechat_login(
     if !account.enabled {
         return Err(AppError::conflict("请先启用该投递账号"));
     }
-    let client = wechat_client(state)?;
+    let client = wechat_client(state);
     let api = ApiBase::parse(DEFAULT_API_BASE)
         .map_err(|err| AppError::configuration(format!("微信 API 地址不可用：{err}")))?;
     let now = Utc::now();
@@ -694,13 +694,9 @@ pub async fn submit_wechat_verify_code(
     wechat_login_details(state, session).await
 }
 
-fn wechat_client(state: &AppState) -> Result<WechatClient, AppError> {
-    let long = crate::services::http::wechat_long_poll_client()
-        .map_err(|err| AppError::Internal(format!("构造微信长轮询客户端失败：{err}")))?;
-    let normal = crate::services::http::client()
-        .map_err(|err| AppError::Internal(format!("构造微信客户端失败：{err}")))?;
+fn wechat_client(state: &AppState) -> WechatClient {
     let settings = ClientSettings::from_setting(state.settings().wechat_ilink_channel_version());
-    Ok(WechatClient::new(normal, long, settings))
+    WechatClient::new(state.http.clone(), state.wechat_http.clone(), settings)
 }
 
 async fn wechat_login_details(
@@ -756,7 +752,7 @@ async fn poll_login_session(
             .await;
         }
     };
-    let client = wechat_client(state)?;
+    let client = wechat_client(state);
     let poll = match client
         .poll_login_status(&api, &session.qrcode, verify_code)
         .await
@@ -886,7 +882,7 @@ async fn refresh_wechat_qrcode(
     session: &WechatLoginSession,
     now: NaiveDateTime,
 ) -> Result<(), AppError> {
-    let client = wechat_client(state)?;
+    let client = wechat_client(state);
     let api = ApiBase::parse(DEFAULT_API_BASE)
         .map_err(|err| AppError::configuration(format!("微信 API 地址不可用：{err}")))?;
     let qr = client
