@@ -35,7 +35,7 @@
 - [ ] 4.3 补运行期设置测试：34 项目录数量与微信 3 项默认值/范围/跨字段、PATCH 非对象 400、非法布尔、数据库非法值来源、`qq_host` 环境/库白名单、并发 PATCH、敏感项解密失败、60 秒 worker 重载失败保留旧值。
 - [ ] 4.4 补健康探针测试（数据库失败中文 detail、workers 心跳过期、all/web 全部分片、worker 自身分片）与 `AppError` sqlx 映射/`Retry-After` 测试。
 - [x] 4.5 补静态资源真实 HTTP 测试：六个安全头、`/api/*` no-store、HTML CSP 哈希、缓存头、SPA 回退、API JSON 404、路径穿越变体；补 `web.rs` 相关单测。
-- [ ] 4.6 补进程级启动/关停测试（非法 APP_MODE、`WORKER_HEALTH_BIND`、SIGTERM/SIGINT 预算、worker 异常退出非零码、租约释放）与 bootstrap 禁用超管边界、配置默认值/分片告警测试。
+- [x] 4.6 补进程级启动/关停测试（非法 APP_MODE、`WORKER_HEALTH_BIND`、SIGTERM/SIGINT 预算、worker 异常退出非零码、租约释放）与 bootstrap 禁用超管边界、配置默认值/分片告警测试。
 - [x] 4.7 补 CI 工作流判定脚本测试/检查（release-only diff 矩阵、release.yml tag 版本校验、package-cleanup 多页/org/90 天边界）；评估 MariaDB 初始化使用 `mysql` 客户端的兼容性。
 
 ## 5. 前端与文档收尾

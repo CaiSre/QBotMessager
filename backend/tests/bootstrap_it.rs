@@ -1554,7 +1554,8 @@ async fn reset_queue_runtime_state(pool: &MySqlPool) {
         .expect("初始化推送队列表失败");
     for sql in [
         "DELETE FROM jobs WHERE job_type LIKE 'push%'",
-        "DELETE FROM workers WHERE id = 'push-worker'",
+        "DELETE FROM workers WHERE id LIKE 'push-worker%'",
+        "UPDATE push_topology SET shards = 1 WHERE id = 1",
     ] {
         sqlx::query(sql)
             .execute(pool)
@@ -1767,6 +1768,83 @@ async fn process_worker_abnormal_exit_returns_nonzero_and_keeps_lease() {
         "异常退出不得释放租约（lease={lease}s，实际 age={age}s）"
     );
     assert!(has_started_at, "异常退出不得清除 started_at 启动认领标记");
+
+    reset_queue_runtime_state(&pool).await;
+}
+
+/// 多分片但未显式设置 WORKER_SHARD_INDEX 时，真实 worker 必须告警只消费分片 0。
+#[tokio::test]
+async fn process_multi_shard_worker_without_explicit_index_warns() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_queue_runtime_state(&pool).await;
+    let cwd = TempCwd::new();
+
+    let mut process = SpawnedProcess::spawn(
+        "worker",
+        &[
+            ("WORKER_SHARDS", "2"),
+            ("WORKER_SHARD_INDEX", ""),
+            ("WORKER_HEALTH_BIND", "127.0.0.1:0"),
+        ],
+        &cwd.path,
+    );
+    let warning = process
+        .wait_for_output(
+            "WORKER_SHARDS > 1 但未显式设置 WORKER_SHARD_INDEX",
+            StdDuration::from_secs(20),
+        )
+        .await;
+    assert!(
+        warning.contains("只消费分片 0"),
+        "告警文案应说明默认只消费分片 0：{warning}"
+    );
+
+    let line = process
+        .wait_for_output("worker 本地健康服务已监听", StdDuration::from_secs(20))
+        .await;
+    let port = parse_address_port(&line)
+        .unwrap_or_else(|| panic!("无法从日志解析 worker 健康端口：{line}"));
+    wait_http_status(port, "/healthz", "HTTP/1.1 200", StdDuration::from_secs(10)).await;
+
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(20);
+    loop {
+        if let Some(status) = process.child.try_wait().expect("查询 worker 进程状态失败") {
+            panic!(
+                "worker 在就绪前退出（{status:?}）；输出：\n{}",
+                process.plain_output()
+            );
+        }
+        let registered: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM workers WHERE id = 'push-worker-2-0'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("查询多分片 worker 注册失败");
+        if registered > 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "等待多分片 worker 注册超时；输出：\n{}",
+                process.plain_output()
+            );
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    send_process_signal(process.pid(), "TERM");
+    let status = process.wait_exit(StdDuration::from_secs(15)).await;
+    let output = process.plain_output();
+    assert!(
+        status.success(),
+        "多分片 worker SIGTERM 后应正常退出，实际 {status:?}；输出：\n{output}"
+    );
+    assert!(
+        output.contains("推送 worker 已停止"),
+        "缺少多分片 worker 停止日志：\n{output}"
+    );
 
     reset_queue_runtime_state(&pool).await;
 }
