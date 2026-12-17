@@ -123,7 +123,6 @@ export function DeliveryAccountsCard({
                         <Badge variant={wechat ? "secondary" : "outline"}>
                           {DELIVERY_PROVIDER_LABELS[account.provider]}
                         </Badge>
-                        {wechat ? <Badge variant="outline">实验性</Badge> : null}
                       </div>
                     </TableCell>
                     <TableCell>
@@ -185,7 +184,7 @@ export function DeliveryAccountsCard({
                               variant="ghost"
                               onClick={() => onWechatGuide(account)}
                             >
-                              测试与指引
+                              使用指引
                             </Button>
                           </>
                         ) : null}

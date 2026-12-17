@@ -4,7 +4,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -218,9 +217,8 @@ export function WechatLoginDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-center gap-2">
+          <DialogTitle>
             {account?.name ?? "微信账号"}扫码登录
-            <Badge variant="outline">实验性</Badge>
           </DialogTitle>
           <DialogDescription>
             使用手机微信扫描二维码。登录只保存机器人凭据，不会自动创建接收人或绑定。

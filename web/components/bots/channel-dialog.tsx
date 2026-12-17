@@ -520,9 +520,8 @@ export function ChannelDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="grid-cols-[minmax(0,1fr)] max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-center gap-2">
+          <DialogTitle>
             {channel ? "编辑 Webhook 通道" : "新增 Webhook 通道"}
-            {includesWechat ? <Badge variant="outline">微信实验性</Badge> : null}
           </DialogTitle>
           <DialogDescription>
             模式、投递账号和目标共同决定每次 Webhook 的投递路径；保存后只影响新 delivery。
@@ -795,10 +794,9 @@ export function ChannelDialog({
 
             {includesWechat ? (
               <Alert>
-                <AlertTitle>微信 iLink 为实验性能力</AlertTitle>
+                <AlertTitle>微信 iLink 说明</AlertTitle>
                 <AlertDescription>
-                  上线前请用真实微信完成扫码、私聊绑定、测试消息与上下文失效恢复；微信 target
-                  返回成功但无消息 ID 时会记录为黄色“已送达（未确认）”。
+                  微信 target 返回成功但无消息 ID 时会记录为黄色“已送达（未确认）”。
                 </AlertDescription>
               </Alert>
             ) : null}
