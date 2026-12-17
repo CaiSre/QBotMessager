@@ -136,7 +136,7 @@ docker compose up -d --build
 ### 配置与密钥
 
 - `backend/src/config.rs`：环境变量、启动后不可变。
-- `backend/src/services/runtime_settings.rs`：32 项运行配置存 `system_settings`，管理台修改即时生效；敏感项加密入库，缓存保留明文。同名环境变量只在库中尚无该项时一次性导入，之后以数据库为准。
+- `backend/src/services/runtime_settings.rs`：34 项运行配置存 `system_settings`，管理台修改即时生效；敏感项加密入库，缓存保留明文。同名环境变量只在库中尚无该项时一次性导入，之后以数据库为准。
 - 拆分 `worker` 收不到 PATCH，每 60s 重载并 `apply_side_effects` 重建限流器。
 - QQ AppSecret、微信机器人 token / iLink 用户 ID / 平台用户 ID / `context_token` / 待补发正文、OAuth Client Secret、SMTP 密码用 Fernet 加密；缺少 `APP_SECRET_KEY` 默认拒绝启动，`ALLOW_PLAINTEXT_SECRETS=true` 只用于本地调试。
 - Webhook token 只存 SHA-256 哈希，明文仅在创建/轮换时展示一次。

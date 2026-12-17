@@ -22,9 +22,9 @@ use crate::db::models::{
     WechatReminderContext,
 };
 
-/// 默认分页大小（与管理端日志接口一致）。
+/// 默认分页大小。
 pub const DEFAULT_PAGE_SIZE: i64 = 20;
-/// 单页上限（与管理端日志接口一致）。
+/// 单页上限。
 pub const MAX_PAGE_SIZE: i64 = 200;
 /// 页码上限：offset 随页码线性增长，大页码会让索引扫描退化为长距离跳跃。
 /// 默认页大小下约 200 万行、上限页大小下约 400 万行，超出正常部署的数据量。

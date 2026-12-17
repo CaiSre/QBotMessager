@@ -4,13 +4,13 @@
 
 ## Purpose
 
-维护 31 项可在管理台修改并即时生效的运行期设置，处理环境变量一次性导入、敏感项加密、事务持久化、缓存更新与进程内限流器重建。
+维护 34 项可在管理台修改并即时生效的运行期设置，处理环境变量一次性导入、敏感项加密、事务持久化、缓存更新与进程内限流器重建。
 
 ## Requirements
 
 ### Requirement: 设置目录与来源
 
-系统 SHALL 维护 31 项设置，类型为 `bool`、`int`、`float`、`str` 或 `select`。每项来源 SHALL 标记为 `default`、`environment` 或 `database`；仅 `smtp_password` 为敏感项。未命中的来源 SHALL 回退 `default`。
+系统 SHALL 维护 34 项设置，类型为 `bool`、`int`、`float`、`str` 或 `select`。每项来源 SHALL 标记为 `default`、`environment` 或 `database`；仅 `smtp_password` 为敏感项。未命中的来源 SHALL 回退 `default`。
 
 #### Scenario: 读取来源
 
@@ -221,7 +221,7 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 #### Scenario: 读取设置
 
 - **WHEN** 超管 GET 设置
-- **THEN** 响应按分组返回 31 项与来源信息
+- **THEN** 响应按分组返回 34 项与来源信息
 
 #### Scenario: 非超管写入
 
