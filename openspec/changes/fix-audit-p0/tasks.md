@@ -41,23 +41,23 @@
 
 ## 7. 微信绑定失败限制与重复身份
 
-- [ ] 7.1 将 `backend/src/services/wechat/binding_store.rs` 的失败计数接入生产入站路径：未知绑定码、账号不匹配、重复微信身份冲突累计对应未完成会话失败次数，达到 5 次置 `invalidated`；未鉴权响应不泄露码存在性或所属机器人。
-- [ ] 7.2 修复同一微信 `user_id` 已绑定其他接收人时返回冲突语义并结束/标记会话，不再只加 1 次 attempts 保持 `pending`；用 `wechat_it` 覆盖入站/轮询链路而非仅直接调用状态机。
+- [x] 7.1 将 `backend/src/services/wechat/binding_store.rs` 的失败计数接入生产入站路径：未知绑定码、账号不匹配、重复微信身份冲突累计对应未完成会话失败次数，达到 5 次置 `invalidated`；未鉴权响应不泄露码存在性或所属机器人。
+- [x] 7.2 修复同一微信 `user_id` 已绑定其他接收人时返回冲突语义并结束/标记会话，不再只加 1 次 attempts 保持 `pending`；用 `wechat_it` 覆盖入站/轮询链路而非仅直接调用状态机。
 - [ ] 7.3 前端 `web/components/bots/recipient-bind-dialog.tsx` 将 `invalidated` 纳入终态并停止轮询、提示失败；运行 `bun run typecheck`。
 
 ## 8. 微信上下文、保活与辅助发送门禁
 
-- [ ] 8.1 在 `claim_pre_expiry` 与 `list_due_keepalive` 增加 `context_recovery_pending = FALSE` 门禁；在保活候选 SQL 检查当前 token 出站计数未达到额度提醒条件；补“窗口前已 `ret=-2` 后进入窗口不得发送”与 `send_count` 边界测试。
-- [ ] 8.2 为保活/提前提醒实现有界重试与退避：可重试失败不再每个 60 秒 tick 无限重领；窗口结束后清理/终止 pending notice；通过 notice 状态/次数字段与 worker 调度实现，补迁移与 `wechat_it` 用例。
-- [ ] 8.3 在 `backend/src/services/push.rs` 的 `wechat_notice_outcome` 区分 `LoginExpired`，在保活、恢复确认、待补发路径调用账号 `login_expired` 标记并停止 poller；补三路径 `ret=-14` 测试。
-- [ ] 8.4 保活发送前重新读取并校验账号/接收人启用状态、绑定 token/stale/hash；补候选后被停用的 TOCTOU 测试。
-- [ ] 8.5 恢复确认与待补发可重试失败接入自动重试调度（按普通发送策略，有界/退避），不再依赖用户再次私聊触发；补不依赖下一次入站的恢复确认与待补发成功测试。
-- [ ] 8.6 校验 `ret=-2` 后资源清理：标记 recovery pending、停止后续 `pre_expiry`、失败 notice 不重复叠加；运行 `wechat_it` 相关测试。
+- [x] 8.1 在 `claim_pre_expiry` 与 `list_due_keepalive` 增加 `context_recovery_pending = FALSE` 门禁；在保活候选 SQL 检查当前 token 出站计数未达到额度提醒条件；补“窗口前已 `ret=-2` 后进入窗口不得发送”与 `send_count` 边界测试。
+- [x] 8.2 为保活/提前提醒实现有界重试与退避：可重试失败不再每个 60 秒 tick 无限重领；窗口结束后清理/终止 pending notice；通过 notice 状态/次数字段与 worker 调度实现，补迁移与 `wechat_it` 用例。
+- [x] 8.3 在 `backend/src/services/push.rs` 的 `wechat_notice_outcome` 区分 `LoginExpired`，在保活、恢复确认、待补发路径调用账号 `login_expired` 标记并停止 poller；补三路径 `ret=-14` 测试。
+- [x] 8.4 保活发送前重新读取并校验账号/接收人启用状态、绑定 token/stale/hash；补候选后被停用的 TOCTOU 测试。
+- [x] 8.5 恢复确认与待补发可重试失败接入自动重试调度（按普通发送策略，有界/退避），不再依赖用户再次私聊触发；补不依赖下一次入站的恢复确认与待补发成功测试。
+- [x] 8.6 校验 `ret=-2` 后资源清理：标记 recovery pending、停止后续 `pre_expiry`、失败 notice 不重复叠加；运行 `wechat_it` 相关测试。
 
 ## 9. 恢复确认、待补发与 Poller 告警通知
 
-- [ ] 9.1 将 `backend/src/services/wechat/health_store.rs` 改为通过统一告警路径（`alerts::record_firing`/`record_recovery`/`notify_alert` 或等效实现）写入并发送 P0 告警/恢复通知；消除与 `evaluate_alerts` 的竞态。
-- [ ] 9.2 补 `wechat_it`/告警测试捕获触发与恢复通知（含 P0 恢复通知必发一次），验证 `system_alerts` 状态与通知去重一致。
+- [x] 9.1 将 `backend/src/services/wechat/health_store.rs` 改为通过统一告警路径（`alerts::record_firing`/`record_recovery`/`notify_alert` 或等效实现）写入并发送 P0 告警/恢复通知；消除与 `evaluate_alerts` 的竞态。
+- [x] 9.2 补 `wechat_it`/告警测试捕获触发与恢复通知（含 P0 恢复通知必发一次），验证 `system_alerts` 状态与通知去重一致。
 - [ ] 9.3 清理解绑后 `replaying` 状态待补发孤儿：解绑路径取消/回收非终态 outbox，`expire_due` 覆盖 `replaying` 或按租约回收；补 `wechat_it`/`delivery_it` 用例。
 
 ## 10. 启动顺序与关停预算

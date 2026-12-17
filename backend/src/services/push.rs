@@ -206,6 +206,29 @@ mod tests {
             wechat_notice_outcome(Ok(SendReceipt::DeliveredUnconfirmed)),
             NoticeSendOutcome::DeliveredUnconfirmed
         );
+        let error = |kind, retryable| WechatError {
+            kind,
+            code: None,
+            retryable,
+            http_status: None,
+            message: "测试错误".to_string(),
+        };
+        assert_eq!(
+            wechat_notice_outcome(Err(error(WechatErrorKind::LoginExpired, false))),
+            NoticeSendOutcome::LoginExpired
+        );
+        assert_eq!(
+            wechat_notice_outcome(Err(error(WechatErrorKind::ContextExpired, false))),
+            NoticeSendOutcome::ContextExpired
+        );
+        assert_eq!(
+            wechat_notice_outcome(Err(error(WechatErrorKind::Network, true))),
+            NoticeSendOutcome::Retryable
+        );
+        assert_eq!(
+            wechat_notice_outcome(Err(error(WechatErrorKind::InvalidResponse, false))),
+            NoticeSendOutcome::Failed
+        );
     }
 
     #[test]
