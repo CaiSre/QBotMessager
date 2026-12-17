@@ -19,22 +19,9 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { EmptyHint } from "@/components/ui";
-import { bindingAccountName, bindingMask } from "@/lib/delivery";
+import { bindingAccountName, bindingMask, tokenStateLabel } from "@/lib/delivery";
 import { CHANNEL_SIDE_LABELS, type DeliveryAccount, type Recipient } from "@/lib/types";
 import { OwnerCell } from "./owner-cell";
-
-function tokenStateLabel(binding: {
-  provider: string;
-  token_state?: string | null;
-  status?: string | null;
-}): string | null {
-  if (binding.provider !== "wechat") return null;
-  const state = (binding.token_state ?? binding.status ?? "").toLowerCase();
-  if (state.includes("stale") || state.includes("expired")) return "上下文失效";
-  if (state.includes("missing") || state.includes("pending")) return "待激活";
-  if (state.includes("near")) return "临近失效";
-  return null;
-}
 
 export function RecipientsCard({
   recipients,

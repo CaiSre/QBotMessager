@@ -24,7 +24,7 @@
 - [x] 3.1 补执行前任务年龄过期集成测试（覆盖 target 状态、attempts、leg/delivery 汇总），以及缺失 `enqueued_at`/旧版本 job 的处理。
 - [x] 3.2 补 `prepare_sender` 数据库故障可重试路径测试（可通过可注入查询错误或集成故障构造）。
 - [x] 3.3 补无目标备用 leg、手动重试端到端（failover 混合接收人）、QQ Host 规范化保存值、`provider_request_id`、统计 fallback/成功率字段的 `delivery_it`/`admin_it` 断言。
-- [ ] 3.4 补 retention 清空 `content_markdown`、短会话/stale token 批次让出、完整报告日志的 `retention_it` 用例；补 stale token 边界与前端状态文案测试。
+- [x] 3.4 补 retention 清空 `content_markdown`、短会话/stale token 批次让出、完整报告日志的 `retention_it` 用例；补 stale token 边界与前端状态文案测试。
 - [x] 3.5 补解绑 `replaying` outbox、解绑历史去标识化字段清理、`delivery_it` 去标识化残留边界的用例。
 - [x] 3.6 补 QQ 回调未知/停用 AppID 搭配非 0/13 `op` 返回 404、QQ 绑定码生成→私聊/好友添加端到端、分享链接失败无残留会话的 `qqbot_it`/`admin_it`。
 

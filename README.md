@@ -63,7 +63,7 @@
 | 队列 | apalis + apalis-mysql；进程内 worker，无额外中间件 |
 | 前端 | Next.js 16（App Router、静态导出）、React 19、Tailwind CSS v4、shadcn/ui；Bun 构建 |
 | 部署 | 多阶段构建：Bun 构建前端 → Rust musl 静态二进制 → Alpine 运行时单进程 |
-| 测试 | `cargo test`（单元 + 八个 MySQL 集成测试套件，含真实 ES256 签名的 Passkey 全路径）、`bun run typecheck` / `bun run build` |
+| 测试 | `cargo test`（单元 + 八个 MySQL 集成测试套件，含真实 ES256 签名的 Passkey 全路径）、`bun run test` / `bun run typecheck` / `bun run build` |
 
 ## 系统架构
 
@@ -401,6 +401,7 @@ cargo test --all-features
 
 ```bash
 cd web
+bun run test
 bun run typecheck
 bun run build
 ```

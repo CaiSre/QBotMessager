@@ -4,13 +4,14 @@ Next.js 16 App Router 静态导出，构建产物输出到 `web/out`，由 Rust 
 
 ```bash
 bun install
+bun run test
 bun run typecheck
 bun run build
 ```
 
 静态导出不支持 headers、rewrites、Server Actions 或依赖请求的服务端 API。控制台页面均为客户端组件，浏览器直接请求 `/api/*`；推送调试页直接请求 `/webhook/*`。
 
-前端当前没有组件测试框架，不引入额外测试依赖；改动以 `bun run typecheck`（修改构建配置或路由时再加 `bun run build`）验证类型与构建，交互行为回归由后端集成测试与人工验证覆盖。
+前端没有组件/DOM 测试框架，不引入额外依赖；纯函数（状态文案等）由内置 `bun run test` 覆盖，类型与构建由 `bun run typecheck` / `bun run build` 验证，组件交互回归仍依赖后端集成测试与人工验证。
 
 ## 投递中心
 

@@ -108,6 +108,7 @@ cargo run
 
 ```bash
 bun install
+bun run test
 bun run typecheck
 bun run build     # 静态导出到 web/out
 bun run dev       # 仅调试 UI；不代理 /api 与 /webhook
@@ -200,7 +201,7 @@ docker compose up -d --build
 - 纯文档改动：无需跑代码检查，人工通读 diff。
 - 后端逻辑：先跑相关单元测试；涉及数据库、迁移、鉴权或队列时再跑对应集成套件。
 - 后端公共改动：`cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
-- 前端：`bun run typecheck`；改构建或路由时再 `bun run build`。
+- 前端：`bun run test`、`bun run typecheck`；改构建或路由时再 `bun run build`。
 - 无法运行验证时，说明原因、未覆盖范围与剩余风险；静态检查不替代真实运行。
 
 ## CI 与发布

@@ -337,6 +337,10 @@ jobs:
         working-directory: web
         run: bun run typecheck
 
+      - name: Frontend test
+        working-directory: web
+        run: bun run test
+
       - name: Frontend build
         working-directory: web
         run: bun run build
