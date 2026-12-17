@@ -31,7 +31,7 @@
 ## 4. 测试矩阵补齐：认证 / 设置 / 运行时
 
 - [ ] 4.1 补审计写入失败故障注入测试（业务仍成功、仅告警）；补分页边界（`/api/deliveries`、`/api/admin/audit`、默认 50、`since>=until`）、修改邮箱同值、`password-code` IP 限速/冷却、邀请码重复撤销与 `created_at` 排序、停用账号边界。
-- [ ] 4.2 补 OAuth 失败分类（缺 code、token/userinfo 失败、不可信邮箱、停用、绑定他人、secret 解密失败、空 `?`/`#`、link Cookie 会话失效）与 Passkey flow 缺失/非法/失败 Cookie 清理测试。
+- [x] 4.2 补 OAuth 失败分类（缺 code、token/userinfo 失败、不可信邮箱、停用、绑定他人、secret 解密失败、空 `?`/`#`、link Cookie 会话失效）与 Passkey flow 缺失/非法/失败 Cookie 清理测试。
 - [ ] 4.3 补运行期设置测试：34 项目录数量与微信 3 项默认值/范围/跨字段、PATCH 非对象 400、非法布尔、数据库非法值来源、`qq_host` 环境/库白名单、并发 PATCH、敏感项解密失败、60 秒 worker 重载失败保留旧值。
 - [ ] 4.4 补健康探针测试（数据库失败中文 detail、workers 心跳过期、all/web 全部分片、worker 自身分片）与 `AppError` sqlx 映射/`Retry-After` 测试。
 - [x] 4.5 补静态资源真实 HTTP 测试：六个安全头、`/api/*` no-store、HTML CSP 哈希、缓存头、SPA 回退、API JSON 404、路径穿越变体；补 `web.rs` 相关单测。

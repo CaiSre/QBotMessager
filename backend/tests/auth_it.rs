@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration as StdDuration;
 
@@ -123,6 +123,17 @@ impl Fixture {
         self.apply_settings(json!({
             "smtp_host": "smtp.example.com",
             "smtp_from": "noreply@example.com",
+        }));
+    }
+
+    /// 指向测试进程内假 SMTP 服务，避免真实外发并统计投递次数。
+    fn configure_fake_mail(&self, port: u16) {
+        self.apply_settings(json!({
+            "smtp_host": "127.0.0.1",
+            "smtp_port": port,
+            "smtp_from": "noreply@example.com",
+            "smtp_security": "none",
+            "smtp_timeout": 5,
         }));
     }
 
@@ -465,6 +476,154 @@ async fn insert_email_code(
     .execute(&fixture.pool)
     .await
     .expect("插入邮箱验证码失败");
+}
+
+/// 进程内假 SMTP 服务：只统计成功接收的邮件数，不解析正文。
+struct FakeSmtp {
+    port: u16,
+    delivered: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeSmtp {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定假 SMTP 端口失败");
+        listener
+            .set_nonblocking(true)
+            .expect("设置假 SMTP 非阻塞失败");
+        let port = listener.local_addr().expect("读取假 SMTP 端口失败").port();
+        let delivered = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let delivered_thread = delivered.clone();
+        let stop_thread = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(StdDuration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(StdDuration::from_secs(5)));
+                        let _ = serve_fake_smtp(stream, &delivered_thread);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            delivered,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FakeSmtp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve_fake_smtp(mut stream: std::net::TcpStream, delivered: &AtomicU64) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+
+    stream.write_all(b"220 localhost ESMTP\r\n")?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let command = line.trim_end();
+        if command.starts_with("EHLO") || command.starts_with("HELO") {
+            stream.write_all(b"250-localhost\r\n250 OK\r\n")?;
+        } else if command.starts_with("DATA") {
+            stream.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")?;
+            stream.flush()?;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    return Ok(());
+                }
+                if line == ".\r\n" || line == ".\n" {
+                    break;
+                }
+            }
+            delivered.fetch_add(1, Ordering::SeqCst);
+            stream.write_all(b"250 OK\r\n")?;
+        } else if command.starts_with("QUIT") {
+            stream.write_all(b"221 Bye\r\n")?;
+            stream.flush()?;
+            break;
+        } else {
+            stream.write_all(b"250 OK\r\n")?;
+        }
+        stream.flush()?;
+    }
+    Ok(())
+}
+
+/// 通过触发器阻断审计写入；显式 `remove().await`，panic 时尽量异步清理。
+struct AuditFailureTrigger {
+    pool: MySqlPool,
+    active: bool,
+}
+
+impl AuditFailureTrigger {
+    async fn install(pool: &MySqlPool) -> Self {
+        sqlx::raw_sql("DROP TRIGGER IF EXISTS fail_audit_insert_auth")
+            .execute(pool)
+            .await
+            .expect("清理旧认证审计失败触发器失败");
+        sqlx::raw_sql(
+            "CREATE TRIGGER fail_audit_insert_auth BEFORE INSERT ON admin_audit_logs \
+             FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit write blocked'",
+        )
+        .execute(pool)
+        .await
+        .expect("创建认证审计失败触发器失败");
+        Self {
+            pool: pool.clone(),
+            active: true,
+        }
+    }
+
+    async fn remove(mut self) {
+        let result = sqlx::raw_sql("DROP TRIGGER IF EXISTS fail_audit_insert_auth")
+            .execute(&self.pool)
+            .await;
+        self.active = false;
+        result.expect("删除认证审计失败触发器失败");
+    }
+}
+
+impl Drop for AuditFailureTrigger {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let pool = self.pool.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = sqlx::raw_sql("DROP TRIGGER IF EXISTS fail_audit_insert_auth")
+                    .execute(&pool)
+                    .await;
+            });
+        }
+    }
 }
 
 fn find_setting<'a>(payload: &'a Value, key: &str) -> &'a Value {
@@ -1454,6 +1613,16 @@ async fn profile_email_change_rejects_same_address_without_verification_side_eff
     let auth = [("sid", token.as_str())];
     expire_step_up(&fixture, &token).await;
     let token_hash = sessions::hash_token(&token);
+    // 预置正确验证码：同值校验必须在验证码校验之前拒绝，不得消耗验证码。
+    insert_email_code(
+        &fixture,
+        &account.email,
+        "change_email",
+        "246813",
+        Utc::now().naive_utc(),
+        false,
+    )
+    .await;
     let before_verified: NaiveDateTime =
         sqlx::query_scalar("SELECT verified_at FROM sessions WHERE token_hash = ?")
             .bind(&token_hash)
@@ -1469,20 +1638,27 @@ async fn profile_email_change_rejects_same_address_without_verification_side_eff
     .await
     .expect("统计审计日志失败");
 
-    let same = send!(
-        app,
-        patch_json_with(
-            "/api/auth/me/email",
-            &json!({
-                "email": account.email,
-                "current_password": PASSWORD,
-                "email_code": "000000",
-            }),
-            &auth
-        )
-    );
-    let same = assert_status!(same, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(same.detail(), "新邮箱不能与当前邮箱相同");
+    for variant in [
+        account.email.clone(),
+        account.email.to_uppercase(),
+        format!("  {}  ", account.email),
+        format!("\t{}\n", account.email.to_uppercase()),
+    ] {
+        let same = send!(
+            app,
+            patch_json_with(
+                "/api/auth/me/email",
+                &json!({
+                    "email": variant,
+                    "current_password": PASSWORD,
+                    "email_code": "246813",
+                }),
+                &auth
+            )
+        );
+        let same = assert_status!(same, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(same.detail(), "新邮箱不能与当前邮箱相同");
+    }
 
     let after_verified: NaiveDateTime =
         sqlx::query_scalar("SELECT verified_at FROM sessions WHERE token_hash = ?")
@@ -1500,6 +1676,16 @@ async fn profile_email_change_rejects_same_address_without_verification_side_eff
     .await
     .expect("统计审计日志失败");
     assert_eq!(after_audit, before_audit);
+    let (consumed_at, attempts): (Option<NaiveDateTime>, i32) = sqlx::query_as(
+        "SELECT consumed_at, attempts FROM email_verification_codes \
+         WHERE email = ? AND purpose = 'change_email' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询邮箱验证码状态失败");
+    assert!(consumed_at.is_none(), "同值请求不得消耗验证码");
+    assert_eq!(attempts, 0);
 }
 
 #[actix_web::test]
@@ -1507,7 +1693,10 @@ async fn email_change_code_requires_password_and_new_address() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    fixture.configure_mail();
+    let smtp = FakeSmtp::start();
+    fixture.configure_fake_mail(smtp.port);
+    // 用单 IP 额度验证同值拒绝不消耗发码额度。
+    fixture.apply_settings(json!({"email_code_ip_hourly_limit": 1}));
     let account = make_account(
         &fixture,
         "mailcode",
@@ -1550,19 +1739,26 @@ async fn email_change_code_requires_password_and_new_address() {
     let no_password = assert_status!(no_password, StatusCode::BAD_REQUEST);
     assert_eq!(no_password.detail(), "当前密码错误");
 
-    let same = send!(
-        app,
-        post_json_with(
-            "/api/auth/me/email-code",
-            &json!({
-                "email": account.email,
-                "current_password": PASSWORD,
-            }),
-            &auth
-        )
-    );
-    let same = assert_status!(same, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(same.detail(), "新邮箱不能与当前邮箱相同");
+    for variant in [
+        account.email.clone(),
+        account.email.to_uppercase(),
+        format!("  {}  ", account.email),
+        format!("\t{}\n", account.email.to_uppercase()),
+    ] {
+        let same = send!(
+            app,
+            post_json_with(
+                "/api/auth/me/email-code",
+                &json!({
+                    "email": variant,
+                    "current_password": PASSWORD,
+                }),
+                &auth
+            )
+        );
+        let same = assert_status!(same, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(same.detail(), "新邮箱不能与当前邮箱相同");
+    }
 
     let taken = send!(
         app,
@@ -1577,6 +1773,43 @@ async fn email_change_code_requires_password_and_new_address() {
     );
     let taken = assert_status!(taken, StatusCode::CONFLICT);
     assert_eq!(taken.detail(), "该邮箱已被使用");
+
+    let codes_before: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes \
+         WHERE email = ? AND purpose = 'change_email'",
+    )
+    .bind(&account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计邮箱验证码失败");
+    assert_eq!(codes_before, 0, "同值/冲突请求不得写入验证码");
+    assert_eq!(smtp.delivered(), 0, "同值/冲突请求不得发信");
+
+    // 同值拒绝未消耗来源额度：首个合法新邮箱请求仍可成功发码。
+    let fresh_email = format!("{}-fresh@example.com", fixture.prefix);
+    let fresh = send!(
+        app,
+        post_json_with(
+            "/api/auth/me/email-code",
+            &json!({
+                "email": fresh_email,
+                "current_password": PASSWORD,
+            }),
+            &auth
+        )
+    );
+    let fresh = assert_status!(fresh, StatusCode::OK);
+    assert_eq!(fresh.json()["ok"], json!(true));
+    assert_eq!(smtp.delivered(), 1);
+    let fresh_codes: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes \
+         WHERE email = ? AND purpose = 'change_email'",
+    )
+    .bind(&fresh_email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计邮箱验证码失败");
+    assert_eq!(fresh_codes, 1);
 }
 
 #[actix_web::test]
@@ -2115,7 +2348,8 @@ async fn password_code_rate_limited_by_source_ip() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    fixture.configure_mail();
+    let smtp = FakeSmtp::start();
+    fixture.configure_fake_mail(smtp.port);
     fixture.apply_settings(json!({"email_code_ip_hourly_limit": 1}));
     let account = make_account(&fixture, "pwcodelimit", None, ROLE_USER, STATUS_ACTIVE).await;
     let token = token_for(&fixture, account.id).await;
@@ -2144,6 +2378,18 @@ async fn password_code_rate_limited_by_source_ip() {
         "{}",
         first.detail()
     );
+    let first_retry_after = first
+        .headers
+        .get(header::RETRY_AFTER)
+        .expect("冷却 429 必须带 Retry-After")
+        .to_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert!(
+        first_retry_after > 0 && first_retry_after <= 60,
+        "{first_retry_after}"
+    );
 
     let blocked = request(
         Method::POST,
@@ -2159,6 +2405,190 @@ async fn password_code_rate_limited_by_source_ip() {
         "{}",
         blocked.detail()
     );
+    let blocked_retry_after = blocked
+        .headers
+        .get(header::RETRY_AFTER)
+        .expect("IP 限速 429 必须带 Retry-After")
+        .to_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert!(
+        blocked_retry_after > 0 && blocked_retry_after <= 3600,
+        "{blocked_retry_after}"
+    );
+
+    // 失败路径不写新验证码、不发信。
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes WHERE email = ?",
+    )
+    .bind(&account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计验证码失败");
+    assert_eq!(stored, 1, "限速/冷却失败不得写入新验证码");
+    assert_eq!(smtp.delivered(), 0, "限速/冷却失败不得发信");
+
+    // 其他来源 IP 不受该 IP 限速影响，可正常发码。
+    let other_account =
+        make_account(&fixture, "pwcodeotherip", None, ROLE_USER, STATUS_ACTIVE).await;
+    let other_token = token_for(&fixture, other_account.id).await;
+    let other = request(
+        Method::POST,
+        "/api/auth/me/password-code",
+        Some(&json!({})),
+        &[("sid", other_token.as_str())],
+    )
+    .peer_addr("203.0.113.10:12345".parse().unwrap());
+    let other = send!(app, other);
+    let other = assert_status!(other, StatusCode::OK);
+    assert_eq!(other.json()["ok"], json!(true));
+    assert_eq!(smtp.delivered(), 1);
+    let other_codes: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes WHERE email = ?",
+    )
+    .bind(&other_account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计验证码失败");
+    assert_eq!(other_codes, 1);
+}
+
+/// 无密码账号的密码验证码在冷却过期后可以重试，失败路径不写码、不发信。
+#[actix_web::test]
+async fn password_code_cooldown_expires_and_retry_succeeds() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let account = make_account(&fixture, "pwcooldown", None, ROLE_USER, STATUS_ACTIVE).await;
+    let token = token_for(&fixture, account.id).await;
+
+    // 邮件未配置时直接拒绝，不写验证码、不发信。
+    let unconfigured = send!(
+        app,
+        post_json_with(
+            "/api/auth/me/password-code",
+            &json!({}),
+            &[("sid", token.as_str())]
+        )
+    );
+    let unconfigured = assert_status!(unconfigured, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unconfigured.detail(),
+        "邮件服务未配置，请先在系统设置中配置 SMTP"
+    );
+    let stored_before: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes WHERE email = ?",
+    )
+    .bind(&account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计验证码失败");
+    assert_eq!(stored_before, 0);
+
+    let smtp = FakeSmtp::start();
+    fixture.configure_fake_mail(smtp.port);
+    insert_email_code(
+        &fixture,
+        &account.email,
+        "set_password",
+        "333333",
+        Utc::now().naive_utc(),
+        false,
+    )
+    .await;
+
+    // 冷却期内拒绝且不发信、不写新码。
+    let cooled = send!(
+        app,
+        post_json_with(
+            "/api/auth/me/password-code",
+            &json!({}),
+            &[("sid", token.as_str())]
+        )
+    );
+    let cooled = assert_status!(cooled, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        cooled.detail().contains("发送过于频繁"),
+        "{}",
+        cooled.detail()
+    );
+    assert_eq!(smtp.delivered(), 0);
+    let stored_cooled: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes WHERE email = ?",
+    )
+    .bind(&account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计验证码失败");
+    assert_eq!(stored_cooled, 1);
+
+    // 把记录时间拨到冷却窗口外，模拟冷却过期。
+    sqlx::query(
+        "UPDATE email_verification_codes SET created_at = ? \
+         WHERE email = ? AND purpose = 'set_password'",
+    )
+    .bind(Utc::now().naive_utc() - Duration::seconds(61))
+    .bind(&account.email)
+    .execute(&fixture.pool)
+    .await
+    .expect("调整验证码创建时间失败");
+
+    // 冷却过期后重试成功：签发新码、旧未消费码作废并发送邮件。
+    let retried = send!(
+        app,
+        post_json_with(
+            "/api/auth/me/password-code",
+            &json!({}),
+            &[("sid", token.as_str())]
+        )
+    );
+    let retried = assert_status!(retried, StatusCode::OK);
+    assert_eq!(retried.json()["ok"], json!(true));
+    assert_eq!(smtp.delivered(), 1);
+    let rows: Vec<(Option<NaiveDateTime>,)> = sqlx::query_as(
+        "SELECT consumed_at FROM email_verification_codes \
+         WHERE email = ? AND purpose = 'set_password' ORDER BY id",
+    )
+    .bind(&account.email)
+    .fetch_all(&fixture.pool)
+    .await
+    .expect("查询验证码记录失败");
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].0.is_some(), "旧未消费验证码应在重发时作废");
+    assert!(rows[1].0.is_none(), "新验证码应处于未消费状态");
+
+    // 已有密码账号的失败请求同样不写码、不发信。
+    let password_account = make_account(
+        &fixture,
+        "pwcooldownhp",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let password_token = token_for(&fixture, password_account.id).await;
+    let has_password = send!(
+        app,
+        post_json_with(
+            "/api/auth/me/password-code",
+            &json!({}),
+            &[("sid", password_token.as_str())]
+        )
+    );
+    let has_password = assert_status!(has_password, StatusCode::BAD_REQUEST);
+    assert_eq!(has_password.detail(), "账号已有密码，请直接修改密码");
+    let anonymous = send!(app, post_json("/api/auth/me/password-code", &json!({})));
+    assert_status!(anonymous, StatusCode::UNAUTHORIZED);
+    assert_eq!(smtp.delivered(), 1);
+    let password_codes: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes WHERE email = ?",
+    )
+    .bind(&password_account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计验证码失败");
+    assert_eq!(password_codes, 0);
 }
 
 /// 发码接口按来源地址限速：额度用尽后同一来源被拒，其他来源不受影响。
@@ -2514,6 +2944,41 @@ async fn mock_token_failure() -> HttpResponse {
     HttpResponse::InternalServerError().json(json!({"error": "mock failure"}))
 }
 
+async fn mock_token_raw() -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/plain")
+        .body("not-json")
+}
+
+async fn mock_token_array() -> HttpResponse {
+    HttpResponse::Ok().json(json!(["not", "object"]))
+}
+
+async fn mock_token_missing() -> HttpResponse {
+    HttpResponse::Ok().json(json!({"token_type": "bearer"}))
+}
+
+async fn mock_token_empty() -> HttpResponse {
+    HttpResponse::Ok().json(json!({"access_token": "", "token_type": "bearer"}))
+}
+
+async fn mock_token_error_description() -> HttpResponse {
+    HttpResponse::Ok().json(json!({
+        "error": "invalid_grant",
+        "error_description": "授权码已被使用",
+    }))
+}
+
+async fn mock_userinfo_failure() -> HttpResponse {
+    HttpResponse::InternalServerError().json(json!({"error": "mock failure"}))
+}
+
+async fn mock_userinfo_raw() -> HttpResponse {
+    HttpResponse::Ok()
+        .content_type("text/plain")
+        .body("<html>not-json</html>")
+}
+
 async fn start_oauth_mock(profile: Value) -> (String, OAuthMock, actix_web::dev::ServerHandle) {
     let mock = OAuthMock {
         token_form: Arc::new(StdMutex::new(None)),
@@ -2526,7 +2991,17 @@ async fn start_oauth_mock(profile: Value) -> (String, OAuthMock, actix_web::dev:
             .app_data(data.clone())
             .route("/token", web::post().to(mock_token))
             .route("/token-fail", web::post().to(mock_token_failure))
+            .route("/token-raw", web::post().to(mock_token_raw))
+            .route("/token-array", web::post().to(mock_token_array))
+            .route("/token-missing", web::post().to(mock_token_missing))
+            .route("/token-empty", web::post().to(mock_token_empty))
+            .route(
+                "/token-error-description",
+                web::post().to(mock_token_error_description),
+            )
             .route("/userinfo", web::get().to(mock_userinfo))
+            .route("/userinfo-fail", web::get().to(mock_userinfo_failure))
+            .route("/userinfo-raw", web::get().to(mock_userinfo_raw))
     })
     .workers(1);
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定 mock OAuth 端口失败");
@@ -2667,6 +3142,102 @@ fn assert_oauth_error(reply: Reply, status: StatusCode, detail_contains: &str) -
     reply
 }
 
+struct StartedOAuth {
+    state: String,
+    flow: String,
+    state_cookie: String,
+    provider_cookie: String,
+    link_cookie: Option<String>,
+    invite_cookie: Option<String>,
+}
+
+/// 解析 start 的 302 响应，提取 flow 与当前流程 Cookie。
+fn begin_oauth_flow(start: Reply) -> StartedOAuth {
+    let start = assert_status!(start, StatusCode::FOUND);
+    let location = start
+        .headers
+        .get(header::LOCATION)
+        .expect("start 必须返回 Location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let state = query_param(&location, "state").expect("Location 缺少 state");
+    let flow = state_flow(&location);
+    let state_cookie = start
+        .cookie(&flow_cookie_name("oauth_state", &flow))
+        .expect("缺少 oauth_state Cookie");
+    let provider_cookie = start
+        .cookie(&flow_cookie_name("oauth_provider", &flow))
+        .expect("缺少 oauth_provider Cookie");
+    let link_cookie = start.cookie(&flow_cookie_name("oauth_link", &flow));
+    let invite_cookie = start.cookie(&flow_cookie_name("oauth_invite", &flow));
+    StartedOAuth {
+        state,
+        flow,
+        state_cookie,
+        provider_cookie,
+        link_cookie,
+        invite_cookie,
+    }
+}
+
+fn oauth_callback_request(
+    key: &str,
+    code: &str,
+    started: &StartedOAuth,
+    extra_cookies: &[(&str, &str)],
+) -> TestRequest {
+    let mut cookies = vec![
+        (
+            flow_cookie_name("oauth_state", &started.flow),
+            started.state_cookie.clone(),
+        ),
+        (
+            flow_cookie_name("oauth_provider", &started.flow),
+            started.provider_cookie.clone(),
+        ),
+    ];
+    if let Some(link) = &started.link_cookie {
+        cookies.push((flow_cookie_name("oauth_link", &started.flow), link.clone()));
+    }
+    if let Some(invite) = &started.invite_cookie {
+        cookies.push((
+            flow_cookie_name("oauth_invite", &started.flow),
+            invite.clone(),
+        ));
+    }
+    for (name, value) in extra_cookies {
+        cookies.push(((*name).to_string(), (*value).to_string()));
+    }
+    let joined = cookies
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    TestRequest::default()
+        .method(Method::GET)
+        .uri(&format!(
+            "/api/auth/oauth/{key}/callback?code={code}&state={}",
+            started.state
+        ))
+        .insert_header((header::COOKIE, joined))
+}
+
+fn assert_oauth_flow_cleared(reply: &Reply, flow: &str) {
+    for base in [
+        "oauth_state",
+        "oauth_provider",
+        "oauth_link",
+        "oauth_invite",
+    ] {
+        let name = flow_cookie_name(base, flow);
+        let line = reply
+            .raw_cookie(&name)
+            .unwrap_or_else(|| panic!("缺少 {name} Cookie 清理指令"));
+        assert!(line.contains("Max-Age=0"), "Cookie 未清理：{line}");
+    }
+}
+
 #[actix_web::test]
 async fn disabled_account_logout_and_oauth_start_return_forbidden() {
     let _guard = TEST_LOCK.lock().await;
@@ -2715,6 +3286,195 @@ async fn disabled_account_logout_and_oauth_start_return_forbidden() {
     );
     let start = assert_status!(start, StatusCode::FORBIDDEN);
     assert_eq!(start.detail(), "账号已停用");
+}
+
+#[actix_web::test]
+async fn disabled_account_login_rejects_correct_password_without_session() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let account = make_account(
+        &fixture,
+        "disabledlogin",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_DISABLED,
+    )
+    .await;
+
+    // 错误密码保持通用 401，不暴露停用状态。
+    let wrong = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": OTHER_PASSWORD})
+        )
+    );
+    let wrong = assert_status!(wrong, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.detail(), "用户名或密码错误");
+    assert!(wrong.cookie("sid").is_none());
+
+    // 正确密码才暴露停用状态，且不得创建会话。
+    let disabled = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": PASSWORD})
+        )
+    );
+    let disabled = assert_status!(disabled, StatusCode::FORBIDDEN);
+    assert_eq!(disabled.detail(), "账号已停用");
+    assert!(disabled.cookie("sid").is_none());
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sessions WHERE user_id = ?")
+            .bind(account.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计会话失败");
+    assert_eq!(sessions, 0, "停用账号登录失败不得创建会话");
+}
+
+#[actix_web::test]
+async fn disabled_account_public_email_code_and_password_reset_semantics() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    fixture.enable_register();
+    let smtp = FakeSmtp::start();
+    fixture.configure_fake_mail(smtp.port);
+    let account = make_account(
+        &fixture,
+        "disabledmail",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_DISABLED,
+    )
+    .await;
+    let password_hash_before: String =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+            .bind(account.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询密码哈希失败");
+
+    // 停用账号请求重置验证码：与不存在邮箱一致静默成功，不发码、不发信。
+    let disabled_code = send!(
+        app,
+        post_json(
+            "/api/auth/email-code",
+            &json!({"email": account.email, "purpose": "reset_password"})
+        )
+    );
+    let disabled_code = assert_status!(disabled_code, StatusCode::OK);
+    let missing_code = send!(
+        app,
+        post_json(
+            "/api/auth/email-code",
+            &json!({
+                "email": format!("{}-missing@example.com", fixture.prefix),
+                "purpose": "reset_password",
+            })
+        )
+    );
+    let missing_code = assert_status!(missing_code, StatusCode::OK);
+    assert_eq!(disabled_code.json(), missing_code.json());
+    assert_eq!(smtp.delivered(), 0);
+
+    // 停用账号请求注册验证码：同样静默成功且不发码。
+    let invite = create_invite(
+        &fixture,
+        "disabledreg",
+        1,
+        None,
+        Some(Utc::now().naive_utc() + Duration::days(1)),
+        None,
+    )
+    .await;
+    let register_code = send!(
+        app,
+        post_json(
+            "/api/auth/email-code",
+            &json!({
+                "email": account.email,
+                "purpose": "register",
+                "invite_code": &invite,
+            })
+        )
+    );
+    let register_code = assert_status!(register_code, StatusCode::OK);
+    assert_eq!(register_code.json()["ok"], json!(true));
+    let stored_codes: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM email_verification_codes WHERE email = ?",
+    )
+    .bind(&account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计验证码失败");
+    assert_eq!(stored_codes, 0, "停用账号不得签发验证码");
+    assert_eq!(invite_used_count(&fixture, &invite).await, 0);
+    assert_eq!(smtp.delivered(), 0);
+
+    // 即使库内已有正确重置验证码，停用账号也按验证码错误处理且不消费验证码。
+    insert_email_code(
+        &fixture,
+        &account.email,
+        "reset_password",
+        "654321",
+        Utc::now().naive_utc(),
+        false,
+    )
+    .await;
+    let reset = send!(
+        app,
+        post_json(
+            "/api/auth/password/reset",
+            &json!({
+                "email": account.email,
+                "code": "654321",
+                "new_password": OTHER_PASSWORD,
+            })
+        )
+    );
+    let reset = assert_status!(reset, StatusCode::BAD_REQUEST);
+    assert_eq!(reset.detail(), "验证码错误或已过期");
+    let password_hash_after: String =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+            .bind(account.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询密码哈希失败");
+    assert_eq!(password_hash_after, password_hash_before);
+    let (consumed_at, attempts): (Option<NaiveDateTime>, i32) = sqlx::query_as(
+        "SELECT consumed_at, attempts FROM email_verification_codes \
+         WHERE email = ? AND purpose = 'reset_password' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&account.email)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询验证码状态失败");
+    assert!(consumed_at.is_none());
+    assert_eq!(attempts, 0);
+    assert_eq!(smtp.delivered(), 0);
+}
+
+#[actix_web::test]
+async fn disabled_super_admin_cannot_access_admin_routes() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (admin, token) = make_admin(&fixture, "disabledadmin").await;
+    sqlx::query("UPDATE users SET status = ? WHERE id = ?")
+        .bind(STATUS_DISABLED)
+        .bind(admin.id)
+        .execute(&fixture.pool)
+        .await
+        .expect("停用超管失败");
+
+    for uri in ["/api/admin/audit", "/api/admin/settings"] {
+        let reply = send!(app, get_with(uri, &[("sid", token.as_str())]));
+        let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+        assert_eq!(reply.detail(), "账号已停用");
+    }
 }
 
 #[actix_web::test]
@@ -3529,6 +4289,73 @@ async fn oauth_github_preset_defaults_email_unverified() {
 }
 
 #[actix_web::test]
+async fn oauth_github_emails_failure_does_not_block_login() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "adminghemail").await;
+    // key 固定为 github 才会触发 /user/emails 兜底；先清理历史残留。
+    sqlx::query("DELETE FROM oauth_providers WHERE `key` = 'github'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理旧 github 提供方失败");
+    let account = make_account(
+        &fixture,
+        "ghemail",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let (base, mock, handle) = start_oauth_mock(json!({
+        "id": format!("gh-email-{}", fixture.prefix),
+        "login": "ghemail",
+        "email": account.email,
+        "email_verified": true,
+    }))
+    .await;
+    assert_status!(
+        create_provider!(app, admin_token, "github", base, Value::Bool(true), false),
+        StatusCode::CREATED
+    );
+
+    let start = oauth_start!(app, "github");
+    let started = begin_oauth_flow(start);
+    let callback = send!(
+        app,
+        oauth_callback_request("github", "mock-code", &started, &[])
+    );
+    let callback = assert_status!(callback, StatusCode::FOUND);
+    assert_eq!(
+        callback
+            .headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/")
+    );
+    let sid = callback.cookie("sid").expect("OAuth 登录必须下发会话");
+    assert_eq!(mock.userinfo_hits.load(Ordering::SeqCst), 1);
+    // /user/emails 失败不阻断：回退到 /user 邮箱并完成本地账号自动关联。
+    let identities: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM auth_identities \
+         WHERE user_id = ? AND provider = 'github'",
+    )
+    .bind(account.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计身份失败");
+    assert_eq!(identities, 1);
+    let me = send!(app, get_with("/api/auth/me", &[("sid", sid.as_str())]));
+    let me = assert_status!(me, StatusCode::OK);
+    assert_eq!(me.json()["email"], json!(account.email));
+    let _ = handle.stop(true).await;
+    sqlx::query("DELETE FROM oauth_providers WHERE `key` = 'github'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理 github 提供方失败");
+}
+
+#[actix_web::test]
 async fn oauth_login_does_not_break_password_login() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
@@ -3882,6 +4709,462 @@ async fn oauth_token_exchange_failure_returns_bad_gateway() {
 }
 
 #[actix_web::test]
+async fn oauth_token_response_format_failures_return_bad_gateway_and_clear_flow_cookies() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "admintokfmt").await;
+    let profile_email = format!("tokfmt-{}@example.com", fixture.prefix);
+    let (base, mock, handle) = start_oauth_mock(json!({
+        "id": "tokfmt-1",
+        "login": "tokfmt",
+        "email": profile_email,
+        "email_verified": true,
+    }))
+    .await;
+    let key = format!("{}-tokfmt", fixture.prefix);
+    assert_status!(
+        create_provider!(
+            app,
+            admin_token,
+            key.clone(),
+            base.clone(),
+            Value::Bool(true),
+            false
+        ),
+        StatusCode::CREATED
+    );
+    fixture.enable_register();
+
+    for (path, expected) in [
+        ("/token-raw", "OAuth 登录失败"),
+        ("/token-array", "token 响应格式非法"),
+        ("/token-missing", "token 响应缺少 access_token"),
+        ("/token-empty", "token 响应缺少 access_token"),
+        ("/token-error-description", "授权码已被使用"),
+    ] {
+        sqlx::query("UPDATE oauth_providers SET token_url = ? WHERE `key` = ?")
+            .bind(format!("{base}{path}"))
+            .bind(&key)
+            .execute(&fixture.pool)
+            .await
+            .expect("切换 mock token 响应失败");
+        let start = oauth_start!(app, key);
+        let started = begin_oauth_flow(start);
+        let callback = send!(
+            app,
+            oauth_callback_request(&key, "mock-code", &started, &[])
+        );
+        let callback = assert_oauth_error(callback, StatusCode::BAD_GATEWAY, expected);
+        assert_oauth_flow_cleared(&callback, &started.flow);
+    }
+    assert_eq!(mock.userinfo_hits.load(Ordering::SeqCst), 0);
+    let identities: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM auth_identities WHERE provider = ?",
+    )
+    .bind(&key)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计身份失败");
+    assert_eq!(identities, 0);
+    let users: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM users WHERE email = ?")
+            .bind(&profile_email)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计账号失败");
+    assert_eq!(users, 0);
+    let _ = handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn oauth_userinfo_failures_return_bad_gateway_and_clear_flow_cookies() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "adminuifail").await;
+    let profile_email = format!("uifail-{}@example.com", fixture.prefix);
+    let (base, mock, handle) = start_oauth_mock(json!({
+        "id": "uifail-1",
+        "login": "uifail",
+        "email": profile_email,
+        "email_verified": true,
+    }))
+    .await;
+    let key = format!("{}-uifail", fixture.prefix);
+    assert_status!(
+        create_provider!(
+            app,
+            admin_token,
+            key.clone(),
+            base.clone(),
+            Value::Bool(true),
+            false
+        ),
+        StatusCode::CREATED
+    );
+    fixture.enable_register();
+
+    let closed_port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定临时端口失败");
+        let port = listener.local_addr().expect("读取临时端口失败").port();
+        drop(listener);
+        port
+    };
+    let cases = [
+        ("http", format!("{base}/userinfo-fail"), None, "HTTP 500"),
+        (
+            "connect",
+            format!("http://127.0.0.1:{closed_port}/userinfo"),
+            None,
+            "OAuth 登录失败",
+        ),
+        (
+            "raw",
+            format!("{base}/userinfo-raw"),
+            None,
+            "OAuth 登录失败",
+        ),
+        (
+            "array",
+            format!("{base}/userinfo"),
+            Some(json!(["not", "object"])),
+            "userinfo 响应格式非法",
+        ),
+        (
+            "missing",
+            format!("{base}/userinfo"),
+            Some(json!({"login": "uifail", "email": profile_email})),
+            "userinfo 缺少字段 id",
+        ),
+        (
+            "null",
+            format!("{base}/userinfo"),
+            Some(json!({"id": null, "login": "uifail"})),
+            "userinfo 字段 id 类型非法",
+        ),
+        (
+            "bool",
+            format!("{base}/userinfo"),
+            Some(json!({"id": true, "login": "uifail"})),
+            "userinfo 字段 id 类型非法",
+        ),
+        (
+            "object",
+            format!("{base}/userinfo"),
+            Some(json!({"id": {"nested": 1}, "login": "uifail"})),
+            "userinfo 字段 id 类型非法",
+        ),
+        (
+            "array_id",
+            format!("{base}/userinfo"),
+            Some(json!({"id": ["x"], "login": "uifail"})),
+            "userinfo 字段 id 类型非法",
+        ),
+    ];
+    for (label, url, profile, expected) in cases {
+        if let Some(profile) = profile {
+            *mock.profile.lock().unwrap() = profile;
+        }
+        sqlx::query("UPDATE oauth_providers SET userinfo_url = ? WHERE `key` = ?")
+            .bind(&url)
+            .bind(&key)
+            .execute(&fixture.pool)
+            .await
+            .unwrap_or_else(|err| panic!("切换 userinfo 地址失败（{label}）：{err}"));
+        let start = oauth_start!(app, key);
+        let started = begin_oauth_flow(start);
+        let callback = send!(
+            app,
+            oauth_callback_request(&key, "mock-code", &started, &[])
+        );
+        let callback = assert_oauth_error(callback, StatusCode::BAD_GATEWAY, expected);
+        assert_oauth_flow_cleared(&callback, &started.flow);
+    }
+    let identities: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM auth_identities WHERE provider = ?",
+    )
+    .bind(&key)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计身份失败");
+    assert_eq!(identities, 0);
+    let _ = handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn oauth_callback_secret_decrypt_failure_returns_service_unavailable_and_clears_cookies() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "admincbsecret").await;
+    let profile_email = format!("cbsecret-{}@example.com", fixture.prefix);
+    let (base, _mock, handle) = start_oauth_mock(json!({
+        "id": "cbsecret-1",
+        "login": "cbsecret",
+        "email": profile_email,
+        "email_verified": true,
+    }))
+    .await;
+    let key = format!("{}-cbsecret", fixture.prefix);
+    assert_status!(
+        create_provider!(
+            app,
+            admin_token,
+            key.clone(),
+            base,
+            Value::Bool(true),
+            false
+        ),
+        StatusCode::CREATED
+    );
+    fixture.enable_register();
+    let invite = create_invite(
+        &fixture,
+        "cbsecret",
+        1,
+        None,
+        Some(Utc::now().naive_utc() + Duration::days(1)),
+        None,
+    )
+    .await;
+    let prepared = send!(
+        app,
+        post_json(
+            &format!("/api/auth/oauth/{key}/prepare"),
+            &json!({"invite_code": &invite})
+        )
+    );
+    let prepared = assert_status!(prepared, StatusCode::OK);
+    let pending = prepared
+        .cookie("oauth_invite_pending")
+        .expect("prepare 必须写入邀请码 Cookie");
+    let start = send!(
+        app,
+        get_with(
+            &format!("/api/auth/oauth/{key}/start"),
+            &[("oauth_invite_pending", pending.as_str())]
+        )
+    );
+    let started = begin_oauth_flow(start);
+    assert!(
+        started.invite_cookie.is_some(),
+        "start 应携带 flow 邀请码 Cookie"
+    );
+
+    sqlx::query("UPDATE oauth_providers SET client_secret = ? WHERE `key` = ?")
+        .bind("enc1:not-a-valid-fernet-token")
+        .bind(&key)
+        .execute(&fixture.pool)
+        .await
+        .expect("篡改提供方密钥失败");
+    let sessions_before: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sessions")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("统计会话失败");
+
+    let callback = send!(
+        app,
+        oauth_callback_request(&key, "mock-code", &started, &[])
+    );
+    let callback = assert_oauth_error(
+        callback,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "提供方密钥无法解密",
+    );
+    assert_oauth_flow_cleared(&callback, &started.flow);
+    assert_eq!(invite_used_count(&fixture, &invite).await, 0);
+    let sessions_after: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sessions")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("统计会话失败");
+    assert_eq!(sessions_after, sessions_before, "密钥解密失败不得创建会话");
+    let identities: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM auth_identities WHERE provider = ?",
+    )
+    .bind(&key)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计身份失败");
+    assert_eq!(identities, 0);
+    let users: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM users WHERE email = ?")
+            .bind(&profile_email)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计账号失败");
+    assert_eq!(users, 0);
+    let _ = handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn oauth_callback_rejects_disabled_accounts() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "admindisoauth").await;
+    let (base, mock, handle) = start_oauth_mock(json!({})).await;
+    let key = format!("{}-disoauth", fixture.prefix);
+    assert_status!(
+        create_provider!(
+            app,
+            admin_token,
+            key.clone(),
+            base,
+            Value::Bool(true),
+            false
+        ),
+        StatusCode::CREATED
+    );
+    fixture.enable_register();
+
+    // 1. 已有身份绑定指向停用账号。
+    let existing = make_account(
+        &fixture,
+        "oauthdisident",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_DISABLED,
+    )
+    .await;
+    let existing_provider_id = format!("dis-ident-{}", fixture.prefix);
+    sqlx::query(
+        "INSERT INTO auth_identities (user_id, provider, provider_user_id, provider_login, \
+         created_at) VALUES (?, ?, ?, 'disident', ?)",
+    )
+    .bind(existing.id)
+    .bind(&key)
+    .bind(&existing_provider_id)
+    .bind(Utc::now().naive_utc())
+    .execute(&fixture.pool)
+    .await
+    .expect("插入停用账号身份失败");
+    *mock.profile.lock().unwrap() = json!({
+        "id": &existing_provider_id,
+        "login": "disident",
+        "email": existing.email,
+        "email_verified": true,
+    });
+    let start = oauth_start!(app, key);
+    let started = begin_oauth_flow(start);
+    let callback = send!(
+        app,
+        oauth_callback_request(&key, "mock-code", &started, &[])
+    );
+    let callback = assert_oauth_error(callback, StatusCode::FORBIDDEN, "账号不可用");
+    assert_eq!(callback.detail(), "账号不可用");
+    assert_oauth_flow_cleared(&callback, &started.flow);
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sessions WHERE user_id = ?")
+            .bind(existing.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计会话失败");
+    assert_eq!(sessions, 0);
+
+    // 2. 可信邮箱自动关联命中停用账号：拒绝且不写身份。
+    let by_email = make_account(
+        &fixture,
+        "oauthdisemail",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_DISABLED,
+    )
+    .await;
+    let email_provider_id = format!("dis-email-{}", fixture.prefix);
+    *mock.profile.lock().unwrap() = json!({
+        "id": &email_provider_id,
+        "login": "disemail",
+        "email": by_email.email,
+        "email_verified": true,
+    });
+    let start = oauth_start!(app, key);
+    let started = begin_oauth_flow(start);
+    let callback = send!(
+        app,
+        oauth_callback_request(&key, "mock-code", &started, &[])
+    );
+    let callback = assert_oauth_error(callback, StatusCode::FORBIDDEN, "账号不可用");
+    assert_eq!(callback.detail(), "账号不可用");
+    assert_oauth_flow_cleared(&callback, &started.flow);
+    let identities: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM auth_identities \
+         WHERE provider = ? AND provider_user_id = ?",
+    )
+    .bind(&key)
+    .bind(&email_provider_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计身份失败");
+    assert_eq!(identities, 0);
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sessions WHERE user_id = ?")
+            .bind(by_email.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计会话失败");
+    assert_eq!(sessions, 0);
+
+    // 3. 绑定会话用户在回调前被停用：拒绝且不写身份、不建新会话。
+    let link_user = make_account(
+        &fixture,
+        "oauthdislink",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let link_token = token_for(&fixture, link_user.id).await;
+    let link_provider_id = format!("dis-link-{}", fixture.prefix);
+    *mock.profile.lock().unwrap() = json!({
+        "id": &link_provider_id,
+        "login": "dislink",
+        "email": format!("link-{}@example.com", fixture.prefix),
+        "email_verified": true,
+    });
+    let start = send!(
+        app,
+        get_with(
+            &format!("/api/auth/oauth/{key}/start"),
+            &[("sid", link_token.as_str())]
+        )
+    );
+    let started = begin_oauth_flow(start);
+    assert!(started.link_cookie.is_some(), "登录态应签发绑定标记");
+    sqlx::query("UPDATE users SET status = ? WHERE id = ?")
+        .bind(STATUS_DISABLED)
+        .bind(link_user.id)
+        .execute(&fixture.pool)
+        .await
+        .expect("停用绑定用户失败");
+    let callback = send!(
+        app,
+        oauth_callback_request(&key, "mock-code", &started, &[("sid", link_token.as_str())])
+    );
+    let callback = assert_oauth_error(callback, StatusCode::FORBIDDEN, "账号不可用");
+    assert_eq!(callback.detail(), "账号不可用");
+    assert_oauth_flow_cleared(&callback, &started.flow);
+    let identities: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM auth_identities \
+         WHERE provider = ? AND provider_user_id = ?",
+    )
+    .bind(&key)
+    .bind(&link_provider_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计身份失败");
+    assert_eq!(identities, 0);
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM sessions WHERE user_id = ?")
+            .bind(link_user.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计会话失败");
+    assert_eq!(sessions, 1, "回调失败不得创建新会话");
+    let _ = handle.stop(true).await;
+}
+
+#[actix_web::test]
 async fn oauth_start_secret_decrypt_failure_returns_configuration_error() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
@@ -4012,42 +5295,82 @@ async fn oauth_provider_urls_reject_empty_query_and_fragment() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
     let (_admin, admin_token) = make_admin(&fixture, "adminurl").await;
-    for (field, bad_url) in [
-        ("authorization_url", "https://example.com/authorize?"),
-        ("token_url", "https://example.com/token#"),
-    ] {
-        let key = format!("{}-badurl-{field}", fixture.prefix);
-        let mut body = json!({
-            "key": key,
-            "display_name": "Bad URL Provider",
-            "client_id": "mock-client-id",
-            "client_secret": "oauth-plain-secret",
-            "authorization_url": "https://example.com/authorize",
-            "token_url": "https://example.com/token",
-            "userinfo_url": "https://example.com/userinfo",
-            "scopes": "read",
-            "email_field": "email",
-            "id_field": "id",
-            "name_field": "name",
-            "enabled": true,
-            "email_verified": false,
-            "use_github_preset": false,
-        });
-        body[field] = json!(bad_url);
-        let reply = send!(
-            app,
-            post_json_with(
-                "/api/admin/oauth-providers",
-                &body,
-                &[("sid", admin_token.as_str())]
-            )
-        );
-        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
-        assert!(
-            reply.detail().contains("查询参数或锚点"),
-            "{}",
-            reply.detail()
-        );
+    for field in ["authorization_url", "token_url", "userinfo_url"] {
+        for (suffix, tag) in [("?", "q"), ("#", "f")] {
+            let key = format!("{}-badurl-{field}-{tag}", fixture.prefix);
+            let mut body = json!({
+                "key": key,
+                "display_name": "Bad URL Provider",
+                "client_id": "mock-client-id",
+                "client_secret": "oauth-plain-secret",
+                "authorization_url": "https://example.com/authorize",
+                "token_url": "https://example.com/token",
+                "userinfo_url": "https://example.com/userinfo",
+                "scopes": "read",
+                "email_field": "email",
+                "id_field": "id",
+                "name_field": "name",
+                "enabled": true,
+                "email_verified": false,
+                "use_github_preset": false,
+            });
+            body[field] = json!(format!("https://example.com/{field}{suffix}"));
+            let reply = send!(
+                app,
+                post_json_with(
+                    "/api/admin/oauth-providers",
+                    &body,
+                    &[("sid", admin_token.as_str())]
+                )
+            );
+            let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+            assert!(
+                reply.detail().contains("查询参数或锚点"),
+                "{}",
+                reply.detail()
+            );
+        }
+    }
+
+    // PATCH 路径同样拒绝三个 URL 字段的空 ?/# 变体。
+    let patch_key = format!("{}-badurl-patch", fixture.prefix);
+    let created = send!(
+        app,
+        post_json_with(
+            "/api/admin/oauth-providers",
+            &json!({
+                "key": patch_key,
+                "display_name": "Patch URL Provider",
+                "client_id": "mock-client-id",
+                "client_secret": "oauth-plain-secret",
+                "authorization_url": "https://example.com/authorize",
+                "token_url": "https://example.com/token",
+                "userinfo_url": "https://example.com/userinfo",
+            }),
+            &[("sid", admin_token.as_str())]
+        )
+    );
+    let created = assert_status!(created, StatusCode::CREATED);
+    let id = created.json()["id"].as_i64().expect("响应缺少 id");
+    for field in ["authorization_url", "token_url", "userinfo_url"] {
+        for (suffix, tag) in [("?", "query"), ("#", "fragment")] {
+            let mut body = json!({});
+            body[field] = json!(format!("https://example.com/{field}{suffix}"));
+            let reply = send!(
+                app,
+                patch_json_with(
+                    &format!("/api/admin/oauth-providers/{id}"),
+                    &body,
+                    &[("sid", admin_token.as_str())]
+                )
+            );
+            let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+            assert!(
+                reply.detail().contains("查询参数或锚点"),
+                "{field}/{tag}: {}",
+                reply.detail()
+            );
+        }
     }
 }
 
@@ -4473,6 +5796,33 @@ fn passkey_cookie_name(base: &str, flow: &str) -> String {
     format!("__Host-{}", passkey::cookie_name(base, flow))
 }
 
+/// 断言失败响应清理当前 flow 的 ceremony Cookie，且不触碰并行 flow。
+fn assert_passkey_flow_cookies_cleared(reply: &Reply, flow: &str, other_flow: &str) {
+    for base in [
+        passkey::CHALLENGE_COOKIE,
+        passkey::USER_COOKIE,
+        passkey::STATE_COOKIE,
+    ] {
+        let name = passkey_cookie_name(base, flow);
+        let line = reply
+            .raw_cookie(&name)
+            .unwrap_or_else(|| panic!("缺少 {name} Cookie 清理指令"));
+        assert!(line.contains("Max-Age=0"), "Cookie 未清理：{line}");
+        assert!(
+            reply
+                .raw_cookie(&passkey_cookie_name(base, other_flow))
+                .is_none(),
+            "不应清理并行 flow 的 {base} Cookie"
+        );
+        assert!(
+            reply
+                .raw_cookie(&passkey::cookie_name(base, other_flow))
+                .is_none(),
+            "不应清理并行 flow 的旧名 {base} Cookie"
+        );
+    }
+}
+
 // 用宏避免为 actix 的私有 Request 类型写泛型约束。
 // 返回 (reply, challenge, flow)；flow 来自 begin 响应外层，finish 用它拼
 // `webauthn_*_{flow}` 临时 Cookie 名，并发流程互不覆盖。
@@ -4494,6 +5844,35 @@ macro_rules! passkey_begin_macro {
             "flow 必须是 16 个小写 hex 字符：{flow}"
         );
         (reply, challenge, flow)
+    }};
+}
+
+/// 并行发起两个登录 flow，返回第一个 flow 及其 challenge/state Cookie 与第二个 flow 标识。
+macro_rules! passkey_login_begin_pair {
+    ($app:expr) => {{
+        let (begin_a, challenge_a, flow_a) =
+            passkey_begin_macro!($app, "/api/auth/passkey/login/begin", &[]);
+        let (begin_b, _challenge_b, flow_b) =
+            passkey_begin_macro!($app, "/api/auth/passkey/login/begin", &[]);
+        let challenge_cookie_a = begin_a
+            .cookie(&passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow_a))
+            .expect("缺少 challenge Cookie");
+        let state_cookie_a = begin_a
+            .cookie(&passkey_cookie_name(passkey::STATE_COOKIE, &flow_a))
+            .expect("缺少 state Cookie");
+        assert!(
+            begin_b
+                .cookie(&passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow_b))
+                .is_some(),
+            "并行 begin 应签发独立 flow Cookie"
+        );
+        (
+            flow_a,
+            flow_b,
+            challenge_a,
+            challenge_cookie_a,
+            state_cookie_a,
+        )
     }};
 }
 
@@ -4798,6 +6177,144 @@ async fn passkey_register_duplicate_and_delete() {
     .await
     .expect("查询 Passkey 删除审计失败");
     assert_eq!(audited, 1);
+}
+
+#[actix_web::test]
+async fn passkey_register_finish_failure_clears_only_current_flow_cookies() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let account = make_account(
+        &fixture,
+        "pkregfail",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let token = token_for(&fixture, account.id).await;
+    fixture.configure_webauthn();
+
+    let (first_begin, _first_challenge, first_flow) = passkey_begin_macro!(
+        app,
+        "/api/auth/passkey/register/begin",
+        &[("__Host-sid", token.as_str())]
+    );
+    let (second_begin, _second_challenge, second_flow) = passkey_begin_macro!(
+        app,
+        "/api/auth/passkey/register/begin",
+        &[("__Host-sid", token.as_str())]
+    );
+    let first_challenge_cookie = first_begin
+        .cookie(&passkey_cookie_name(passkey::CHALLENGE_COOKIE, &first_flow))
+        .expect("缺少 challenge Cookie");
+    let first_user_cookie = first_begin
+        .cookie(&passkey_cookie_name(passkey::USER_COOKIE, &first_flow))
+        .expect("缺少 user Cookie");
+    let first_state_cookie = first_begin
+        .cookie(&passkey_cookie_name(passkey::STATE_COOKIE, &first_flow))
+        .expect("缺少 state Cookie");
+    assert!(
+        second_begin
+            .cookie(&passkey_cookie_name(
+                passkey::CHALLENGE_COOKIE,
+                &second_flow
+            ))
+            .is_some(),
+        "并行 begin 应签发独立 flow Cookie"
+    );
+
+    // 缺少 state Cookie。
+    let missing_state = send!(
+        app,
+        post_json_with(
+            "/api/auth/passkey/register/finish",
+            &json!({"credential": {"id": "x"}, "flow": first_flow}),
+            &[
+                ("__Host-sid", token.as_str()),
+                (
+                    &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &first_flow),
+                    first_challenge_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::USER_COOKIE, &first_flow),
+                    first_user_cookie.as_str()
+                ),
+            ]
+        )
+    );
+    let missing_state = assert_status!(missing_state, StatusCode::BAD_REQUEST);
+    assert_eq!(missing_state.detail(), "注册会话已过期，请重试");
+    assert_passkey_flow_cookies_cleared(&missing_state, &first_flow, &second_flow);
+
+    // challenge 不匹配。
+    let bad_credential = registration_credential(
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "passkey.example",
+        "https://passkey.example",
+        &format!("regbad-{}", fixture.prefix).into_bytes(),
+    );
+    let mismatch = send!(
+        app,
+        post_json_with(
+            "/api/auth/passkey/register/finish",
+            &json!({"credential": bad_credential, "flow": first_flow}),
+            &[
+                ("__Host-sid", token.as_str()),
+                (
+                    &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &first_flow),
+                    first_challenge_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::USER_COOKIE, &first_flow),
+                    first_user_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::STATE_COOKIE, &first_flow),
+                    first_state_cookie.as_str()
+                ),
+            ]
+        )
+    );
+    let mismatch = assert_status!(mismatch, StatusCode::BAD_REQUEST);
+    assert_eq!(mismatch.detail(), "Passkey 校验失败：challenge 不匹配");
+    assert_passkey_flow_cookies_cleared(&mismatch, &first_flow, &second_flow);
+
+    // credential 非对象同样是失败出口并清理 Cookie。
+    let invalid = send!(
+        app,
+        post_json_with(
+            "/api/auth/passkey/register/finish",
+            &json!({"credential": "not-an-object", "flow": first_flow}),
+            &[
+                ("__Host-sid", token.as_str()),
+                (
+                    &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &first_flow),
+                    first_challenge_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::USER_COOKIE, &first_flow),
+                    first_user_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::STATE_COOKIE, &first_flow),
+                    first_state_cookie.as_str()
+                ),
+            ]
+        )
+    );
+    let invalid = assert_status!(invalid, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.detail(), "credential 必须是 JSON 对象");
+    assert_passkey_flow_cookies_cleared(&invalid, &first_flow, &second_flow);
+
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM webauthn_credentials WHERE user_id = ?",
+    )
+    .bind(account.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计凭据失败");
+    assert_eq!(stored, 0);
 }
 
 #[actix_web::test]
@@ -5192,6 +6709,184 @@ async fn passkey_login_rejects_unknown_and_rollback() {
     }
 }
 
+/// Passkey 登录各失败分支清理当前 flow 的 ceremony Cookie，不触碰并行 flow。
+#[actix_web::test]
+async fn passkey_login_finish_failures_clear_only_current_flow_cookies() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    fixture.configure_webauthn();
+    let account = make_account(
+        &fixture,
+        "pkloginfail",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let stored_id = format!("pkfail-cred-{}", fixture.prefix).into_bytes();
+    insert_passkey(&fixture, account.id, &stored_id, 5).await;
+
+    // 签名计数回退。
+    let (flow, other_flow, challenge, challenge_cookie, state_cookie) =
+        passkey_login_begin_pair!(app);
+    let rollback = assertion_credential(
+        &challenge,
+        "passkey.example",
+        "https://passkey.example",
+        &stored_id,
+        1,
+    );
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/auth/passkey/login/finish",
+            &json!({"credential": rollback, "flow": &flow}),
+            &[
+                (
+                    &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow),
+                    challenge_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::STATE_COOKIE, &flow),
+                    state_cookie.as_str()
+                ),
+            ]
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        reply.detail(),
+        "Passkey 校验失败：签名计数回退，凭据可能已被复制"
+    );
+    assert!(reply.cookie("__Host-sid").is_none());
+    assert_passkey_flow_cookies_cleared(&reply, &flow, &other_flow);
+
+    // challenge 不匹配。
+    let (flow, other_flow, _challenge, challenge_cookie, state_cookie) =
+        passkey_login_begin_pair!(app);
+    let mismatch = assertion_credential(
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "passkey.example",
+        "https://passkey.example",
+        &stored_id,
+        6,
+    );
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/auth/passkey/login/finish",
+            &json!({"credential": mismatch, "flow": &flow}),
+            &[
+                (
+                    &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow),
+                    challenge_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::STATE_COOKIE, &flow),
+                    state_cookie.as_str()
+                ),
+            ]
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.detail(), "Passkey 校验失败：challenge 不匹配");
+    assert!(reply.cookie("__Host-sid").is_none());
+    assert_passkey_flow_cookies_cleared(&reply, &flow, &other_flow);
+
+    // 缺少 flow 对应的 state Cookie。
+    let (flow, other_flow, _challenge, challenge_cookie, _state_cookie) =
+        passkey_login_begin_pair!(app);
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/auth/passkey/login/finish",
+            &json!({"credential": {"id": "x"}, "flow": &flow}),
+            &[(
+                &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow),
+                challenge_cookie.as_str()
+            )]
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "登录会话已过期，请重试");
+    assert!(reply.cookie("__Host-sid").is_none());
+    assert_passkey_flow_cookies_cleared(&reply, &flow, &other_flow);
+
+    // 停用账号：校验通过后拒绝并清理 Cookie，不回写签名计数。
+    let disabled = make_account(
+        &fixture,
+        "pkdisabled",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let signing_key =
+        p256::ecdsa::SigningKey::from_slice(&sha256(format!("seed-{}", fixture.prefix).as_bytes()))
+            .expect("构造 P-256 私钥失败");
+    let public_key = cose_from_signing_key(&signing_key);
+    let disabled_cred_id = format!("disabled-cred-{}", fixture.prefix).into_bytes();
+    sqlx::query(
+        "INSERT INTO webauthn_credentials \
+         (user_id, credential_id, public_key, sign_count, aaguid, transports, device_type, \
+          backed_up, user_verified, registration_policy, label, last_used_at, created_at) \
+         VALUES (?, ?, ?, 0, '11111111-1111-1111-1111-111111111111', NULL, 'single_device', \
+          FALSE, TRUE, 'required', '测试凭据', NULL, ?)",
+    )
+    .bind(disabled.id)
+    .bind(&disabled_cred_id)
+    .bind(&public_key)
+    .bind(Utc::now().naive_utc())
+    .execute(&fixture.pool)
+    .await
+    .expect("插入停用账号凭据失败");
+    let (flow, other_flow, challenge, challenge_cookie, state_cookie) =
+        passkey_login_begin_pair!(app);
+    let (_, credential) = signed_assertion_credential(
+        &challenge,
+        "passkey.example",
+        "https://passkey.example",
+        &disabled_cred_id,
+        1,
+        &signing_key,
+    );
+    sqlx::query("UPDATE users SET status = ? WHERE id = ?")
+        .bind(STATUS_DISABLED)
+        .bind(disabled.id)
+        .execute(&fixture.pool)
+        .await
+        .expect("停用账号失败");
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/auth/passkey/login/finish",
+            &json!({"credential": credential, "flow": &flow}),
+            &[
+                (
+                    &passkey_cookie_name(passkey::CHALLENGE_COOKIE, &flow),
+                    challenge_cookie.as_str()
+                ),
+                (
+                    &passkey_cookie_name(passkey::STATE_COOKIE, &flow),
+                    state_cookie.as_str()
+                ),
+            ]
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "账号不可用");
+    assert!(reply.cookie("__Host-sid").is_none());
+    assert_passkey_flow_cookies_cleared(&reply, &flow, &other_flow);
+    let stored_count: i64 =
+        sqlx::query_scalar("SELECT sign_count FROM webauthn_credentials WHERE user_id = ?")
+            .bind(disabled.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询签名计数失败");
+    assert_eq!(stored_count, 0, "停用账号登录失败不得回写签名计数");
+}
+
 /// Passkey 登录成功全路径：真实 P-256 签名 → 下发会话 → 回写签名计数。
 #[tokio::test]
 async fn passkey_login_succeeds_with_real_signature() {
@@ -5358,6 +7053,151 @@ async fn auth_events_are_audited() {
     );
     let oversized = assert_status!(oversized, StatusCode::BAD_REQUEST);
     assert_eq!(oversized.detail(), "请求体过大");
+}
+
+#[actix_web::test]
+async fn auth_audit_write_failure_does_not_block_authentication() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let account = make_account(
+        &fixture,
+        "auditfailauth",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let audit_before: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计审计日志失败");
+    let trigger = AuditFailureTrigger::install(&fixture.pool).await;
+
+    // 失败登录审计写入失败，不影响 401 响应。
+    let failed = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": OTHER_PASSWORD})
+        )
+    );
+    let failed = assert_status!(failed, StatusCode::UNAUTHORIZED);
+    assert_eq!(failed.detail(), "用户名或密码错误");
+
+    // 成功登录、会话查询、登出均不受审计失败影响。
+    let login = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": PASSWORD})
+        )
+    );
+    let login = assert_status!(login, StatusCode::OK);
+    let sid = login.cookie("sid").expect("登录必须下发 sid");
+    let me = send!(app, get_with("/api/auth/me", &[("sid", sid.as_str())]));
+    assert_status!(me, StatusCode::OK);
+    let logout = send!(
+        app,
+        post_json_with("/api/auth/logout", &json!({}), &[("sid", sid.as_str())])
+    );
+    assert_status!(logout, StatusCode::OK);
+    let after_logout = send!(app, get_with("/api/auth/me", &[("sid", sid.as_str())]));
+    assert_status!(after_logout, StatusCode::UNAUTHORIZED);
+
+    // 注册审计写入失败，不影响注册与会话创建。
+    fixture.enable_register();
+    let invite = create_invite(
+        &fixture,
+        "auditfailreg",
+        1,
+        None,
+        Some(Utc::now().naive_utc() + Duration::days(1)),
+        None,
+    )
+    .await;
+    let register_email = format!("{}-auditfailreg@example.com", fixture.prefix);
+    let register = send!(
+        app,
+        post_json(
+            "/api/auth/register",
+            &json!({
+                "invite_code": &invite,
+                "email": &register_email,
+                "password": OTHER_PASSWORD,
+                "name": format!("{}-auditfailreg", fixture.prefix),
+            })
+        )
+    );
+    let register = assert_status!(register, StatusCode::OK);
+    let new_sid = register.cookie("sid").expect("注册必须下发 sid");
+    let new_me = send!(app, get_with("/api/auth/me", &[("sid", new_sid.as_str())]));
+    let new_me = assert_status!(new_me, StatusCode::OK);
+    assert_eq!(new_me.json()["email"], json!(register_email));
+
+    // 邮箱变更审计写入失败，业务更新仍提交成功。
+    let login = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": PASSWORD})
+        )
+    );
+    let login = assert_status!(login, StatusCode::OK);
+    let sid = login.cookie("sid").expect("登录必须下发 sid");
+    let changed_email = format!("{}-auditfailchanged@example.com", fixture.prefix);
+    insert_email_code(
+        &fixture,
+        &changed_email,
+        "change_email",
+        "135790",
+        Utc::now().naive_utc(),
+        false,
+    )
+    .await;
+    let changed = send!(
+        app,
+        patch_json_with(
+            "/api/auth/me/email",
+            &json!({
+                "email": &changed_email,
+                "current_password": PASSWORD,
+                "email_code": "135790",
+            }),
+            &[("sid", sid.as_str())]
+        )
+    );
+    let changed = assert_status!(changed, StatusCode::OK);
+    assert_eq!(changed.json()["email"], json!(changed_email));
+    let me_after = send!(app, get_with("/api/auth/me", &[("sid", sid.as_str())]));
+    assert_status!(me_after, StatusCode::OK);
+
+    let audit_during: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计审计日志失败");
+    assert_eq!(
+        audit_during, audit_before,
+        "触发器期间认证审计写入应全部失败且不阻断业务"
+    );
+
+    trigger.remove().await;
+    let after_login = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": changed_email, "password": PASSWORD})
+        )
+    );
+    assert_status!(after_login, StatusCode::OK);
+    let audit_after: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计审计日志失败");
+    assert!(audit_after > audit_before, "移除触发器后认证审计应恢复写入");
 }
 
 #[actix_web::test]
