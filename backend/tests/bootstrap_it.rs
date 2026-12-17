@@ -1569,31 +1569,43 @@ async fn reset_queue_runtime_state(pool: &MySqlPool) {
 async fn process_rejects_invalid_app_mode_and_worker_health_bind() {
     let _guard = TEST_LOCK.lock().await;
     let cwd = TempCwd::new();
-    let cases: [(&str, &[(&str, &str)], &str); 3] = [
-        ("server", &[], "APP_MODE"),
-        (
-            "all",
-            &[("WORKER_HEALTH_BIND", "127.0.0.1:3100")],
-            "WORKER_HEALTH_BIND",
-        ),
-        (
-            "worker",
-            &[("WORKER_HEALTH_BIND", "0.0.0.0:3100")],
-            "WORKER_HEALTH_BIND",
-        ),
+    struct Case {
+        mode: &'static str,
+        extra: &'static [(&'static str, &'static str)],
+        needle: &'static str,
+    }
+    let cases = [
+        Case {
+            mode: "server",
+            extra: &[],
+            needle: "APP_MODE",
+        },
+        Case {
+            mode: "all",
+            extra: &[("WORKER_HEALTH_BIND", "127.0.0.1:3100")],
+            needle: "WORKER_HEALTH_BIND",
+        },
+        Case {
+            mode: "worker",
+            extra: &[("WORKER_HEALTH_BIND", "0.0.0.0:3100")],
+            needle: "WORKER_HEALTH_BIND",
+        },
     ];
-    for (mode, extra, needle) in cases {
-        let mut process = SpawnedProcess::spawn(mode, extra, &cwd.path);
+    for case in cases {
+        let mut process = SpawnedProcess::spawn(case.mode, case.extra, &cwd.path);
         let status = process.wait_exit(StdDuration::from_secs(10)).await;
         let output = process.plain_output();
         assert_eq!(
             status.code(),
             Some(1),
-            "APP_MODE={mode} 应以配置错误退出；输出：\n{output}"
+            "APP_MODE={} 应以配置错误退出；输出：\n{output}",
+            case.mode
         );
         assert!(
-            output.contains(needle),
-            "APP_MODE={mode} 错误输出缺少 {needle}：\n{output}"
+            output.contains(case.needle),
+            "APP_MODE={} 错误输出缺少 {}：\n{output}",
+            case.mode,
+            case.needle
         );
     }
 }
