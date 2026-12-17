@@ -479,18 +479,17 @@ async fn validate_channel_configuration_input(
             "微信待补发窗口需在 0 到 {MAX_PENDING_TTL} 秒之间"
         )));
     }
+    if mode_raw.trim() == "parallel" {
+        return Err(AppError::validation(
+            "并行模式已移除，请将通道显式迁移为 single 或 failover",
+        ));
+    }
     let mode = mode_raw
         .parse::<ChannelMode>()
         .map_err(AppError::validation)?;
-    if mode == ChannelMode::Parallel {
-        return Err(AppError::validation(
-            "并行模式已移除，请选择 single 或 failover",
-        ));
-    }
     let expected_destinations = match mode {
         ChannelMode::Single => 1,
         ChannelMode::Failover => 2,
-        ChannelMode::Parallel => unreachable!("并行模式已在入口拒绝"),
     };
     if destinations.len() != expected_destinations {
         return Err(AppError::validation(format!(
@@ -691,6 +690,7 @@ async fn validate_channel_configuration_input(
         channel_id: 0,
         owner_user_id,
         mode,
+        legacy_parallel: false,
         primary_provider,
         accounts,
         recipients: recipient_map.into_values().collect(),

@@ -71,10 +71,16 @@ pub async fn load_channel(
     let config = queries::channels::find_delivery_config(pool, channel_id)
         .await?
         .ok_or(SnapshotError::Unavailable)?;
-    let mode = config
-        .mode
-        .parse::<ChannelMode>()
-        .map_err(|err| SnapshotError::Invalid(err.to_string()))?;
+    let legacy_parallel = config.mode == "parallel";
+    let mode = if legacy_parallel {
+        // 历史并行快照只用于边界拒绝；mode 占位为 Single，不会进入规划。
+        ChannelMode::Single
+    } else {
+        config
+            .mode
+            .parse::<ChannelMode>()
+            .map_err(|err| SnapshotError::Invalid(err.to_string()))?
+    };
     let primary_provider = config
         .primary_provider
         .as_deref()
@@ -202,6 +208,7 @@ pub async fn load_channel(
         channel_id,
         owner_user_id,
         mode,
+        legacy_parallel,
         primary_provider,
         accounts: account_snapshots,
         recipients: recipients

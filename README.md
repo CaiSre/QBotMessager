@@ -42,7 +42,7 @@
   - 飞书：text / post / image / file / share_chat / interactive
   - GitHub：全部事件类型；ping / push / pull_request / issues / release / workflow_run / workflow_job 使用专门格式，其余事件使用通用格式
   - RustFS：桶事件通知（上传 / 删除 / 读取 / 生命周期等），统一转换为 Markdown
-- **多通道投递**：支持 QQ 机器人与实验性微信 iLink。通道可选择单通道、主备（按接收人切换）或并行双发；主备只对失败且具备另一侧绑定的接收人生成备用 leg，并行会向共用接收人同时投递两侧。
+- **多通道投递**：支持 QQ 机器人与实验性微信 iLink。通道可选择单通道或主备（按接收人切换）；主备只对失败且具备另一侧绑定的接收人生成备用 leg。旧 `parallel` 通道已停止新投递，仅保留历史记录只读展示并要求显式迁移为 `single` 或 `failover`。
 - **QQ 推送**：支持 `msg_type=0` 纯文本与 `msg_type=2` Markdown，支持用户与群目标、账号级频控、401 自动刷新、5xx 与超频退避重试。
 - **投递队列**：队列与业务库内嵌在同一 MySQL（apalis），Webhook 入队即确认，worker 按 provider 账号频控节奏发送，推送方不会因等待 QQ / 微信响应而超时重投；重复投递按插件、通道与投递 ID 去重。
 - **轻量单进程**：后端全 Rust 原生实现，单二进制同时托管 API、Webhook 与 Next.js 静态产物；默认 `APP_MODE=all` 单副本运行，也可拆分为仅 HTTP 与仅消费队列的进程；无需 Node、Redis 或 supervisord，Alpine 运行时内存占用低，启动即就绪。
@@ -256,7 +256,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 ### 升级与回滚
 
-微信 iLink 是首版实验性投递能力。协议字段、`ret=0` 的确认语义与 `context_token` 有效期都依赖真实账号验证；当前没有全站功能开关，止损方式是停用对应微信账号或通道。正式放开前应先备份、在 staging 演练，并用一个真实微信账号完成扫码、绑定、测试发送、`single` / `failover` / `parallel`、上下文失效与恢复补发验证。
+微信 iLink 是首版实验性投递能力。协议字段、`ret=0` 的确认语义与 `context_token` 有效期都依赖真实账号验证；当前没有全站功能开关，止损方式是停用对应微信账号或通道。正式放开前应先备份、在 staging 演练，并用一个真实微信账号完成扫码、绑定、测试发送、`single` / `failover`、上下文失效与恢复补发验证。
 
 `wechat_ilink_channel_version` 默认 `2.4.10`，可在「系统设置 → 微信 iLink」修改；`WECHAT_ILINK_CHANNEL_VERSION` 只在库中尚无该设置时作为初始值导入。版本号必须包含三段数字，可带 `v` 前缀，非法值会被拒绝。
 
@@ -282,7 +282,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 1. 在「插件管理」页确认目标插件已启用；停用只阻止该类型的新请求，重新启用后立即恢复。自定义插件由超级管理员在此页创建，创建后同样需要保持启用。
 2. 在「投递中心 → 投递账号」新增 QQ 账号，填写 AppID 与 AppSecret；同一账号下 AppID 不可重复，QQ 频控按 `host + AppID` 共享。新增微信 iLink 账号后需扫码完成登录；登录失效或待登录的账号不会参与投递。
 3. 在「投递中心 → 接收人」创建逻辑接收人，并分别绑定 QQ 或微信账号。QQ 可扫码或在单聊中发送绑定码；微信必须由目标用户私聊机器人发送绑定码，绑定与后续上下文恢复都依赖这次私聊产生的 `context_token`。
-4. 在「投递中心 → Webhook 通道」选择插件（钩子类型）、投递模式、投递账号与目标后创建通道。目标完全由通道配置决定；主备与并行共用目标要求同一逻辑接收人具备 QQ 与微信双边绑定，QQ 群只能用于单通道或并行 QQ 侧，不能参与主备。微信待补发窗口在此按通道配置。
+4. 在「投递中心 → Webhook 通道」选择插件（钩子类型）、投递模式、投递账号与目标后创建通道。目标完全由通道配置决定；主备共用目标要求同一逻辑接收人具备 QQ 与微信双边绑定，QQ 群只能用于单通道，不能参与主备。旧 `parallel` 通道需显式迁移为 `single` 或 `failover`，迁移前停止新投递并保留历史记录只读展示。微信待补发窗口在此按通道配置。
 5. 通道创建后即生成 Webhook Token、签名密钥与完整 Webhook 地址，**只展示这一次**，请立即复制保存。GitHub 的 Webhook 设置中没有单独的 token 字段：token 已包含在 `/webhook/github/{token}` 地址中，填入 Payload URL 即可；自定义插件使用 `/webhook/custom-{slug}`，默认需配置 `X-Webhook-Token` 与 HMAC 签名头，也可在创建时选择「仅 Token」跳过签名。GitHub 与签名模式的自定义插件创建时还会生成 Secret，需同步填到提供方。RustFS 没有独立的 token 字段：把通道的 Webhook Token 填到 RustFS 的 `RUSTFS_NOTIFY_WEBHOOK_AUTH_TOKEN_PRIMARY`，RustFS 会以 `Authorization` 头发出。
 6. 通道可在「轮换」后立即失效旧 token，也可停用而不删除；GitHub 通道轮换会同时更换签名密钥，需要同步更新 GitHub 配置；RustFS 通道轮换后需同步更新 RustFS 的 auth token。
 
@@ -303,7 +303,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 - **RustFS**：token 通过 `Authorization: Bearer` 传递，成功返回 `{"ok": true}`；事件类型与对象筛选在 RustFS 桶通知侧配置，插件不做二次过滤，投递按原始请求体哈希去重。
 - **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`。创建通道时 `auth_mode=signature`（默认）强制 HMAC 签名；`auth_mode=token` 只校验 Webhook Token，不校验请求体签名，兼容无法设置 `X-QBot-Timestamp` 等请求头的外部来源。两种模式均启用防重放：投递 ID 按 `delivery_headers` 顺序取第一个非空请求头，缺失时回退 `X-QBot-Nonce`；两者都缺失时返回 400「缺少投递 ID，无法防重放」。无显式 `auth_mode` 的旧通道按签名模式处理；签名模式缺少存储密钥时一律返回 401「旧版通道请先轮换凭据以启用签名」，需在控制台轮换凭据生成新的签名密钥后按 HMAC 规则发送。
 - 自定义插件签名模式请求头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。签名模式必须携带完整签名与 nonce。
-- **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失、请求体目标字段或消息不支持返回 400。队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件仅在 `APP_MODE=all` 且通道为 `single` 时同步发送；拆分模式与 `failover` / `parallel` 通道队列不可用或已满时返回 503。QQ / 微信侧的异步失败记录在投递记录中，不一定改变 Webhook 响应。
+- **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失、请求体目标字段或消息不支持返回 400。队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件仅在 `APP_MODE=all` 且通道为 `single` 时同步发送；拆分模式与 `failover` 通道队列不可用或已满时返回 503；历史 `parallel` 通道在规划阶段返回需要迁移的错误，不创建新 delivery。QQ / 微信侧的异步失败记录在投递记录中，不一定改变 Webhook 响应。
 
 ### 用户与权限
 
@@ -440,7 +440,7 @@ bun run build
 - RustFS 通知没有签名能力，仅以 `Authorization` 头中的通道 token 鉴权；私网部署需在 `RUSTFS_OUTBOUND_ALLOW_ORIGINS` 放行本服务源，RustFS 对端点源根路径的健康检查（`HEAD /`）依赖已构建的静态产物。
 - GitHub 与 RustFS 通道仅接受 `application/json` 投递，且不支持在「推送调试」页构造事件；GitHub 调试请直接用其 Webhook 测试投递，RustFS 调试请由桶通知触发真实事件。
 - 真实 QQ / 微信推送与 OAuth2 第三方登录需要有效凭据，自动化测试仅覆盖到打桩或 mock 层。
-- 微信 iLink 为实验性能力：协议版本、`ret=0` 确认语义与 `context_token` 有效期依赖真实账号验证；并行模式会让共用接收人收到两条消息，主备只对失败且具备另一侧绑定的接收人补投。
+- 微信 iLink 为实验性能力：协议版本、`ret=0` 确认语义与 `context_token` 有效期依赖真实账号验证；主备只对失败且具备另一侧绑定的接收人补投。
 - QQ 频控、QQ token 缓存、微信账号状态、限流器与投递防重放均为进程内状态；`all` 模式只能单副本，水平扩容前必须重新设计。
 
 ## 社区支持

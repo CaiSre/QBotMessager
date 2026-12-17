@@ -44,7 +44,7 @@ import {
 } from "@/lib/types";
 import type { ChannelResultState } from "./channel-result-dialog";
 
-type EditableChannelMode = Exclude<ChannelMode, "parallel">;
+type EditableChannelMode = ChannelMode;
 type ModeSelection = EditableChannelMode | "";
 
 const MODE_OPTIONS: SelectOption<ModeSelection>[] = [

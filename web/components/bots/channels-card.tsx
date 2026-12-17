@@ -143,6 +143,8 @@ export function ChannelsCard({
                 const mode = channel.mode ?? "single";
                 const migrationRequired =
                   channel.migration_required === true || mode === "parallel";
+                const modeLabel =
+                  mode === "parallel" ? "历史并行" : CHANNEL_MODE_LABELS[mode];
                 const includesWechat = (channel.destinations ?? []).some(
                   (destination) => destination.provider === "wechat_ilink",
                 );
@@ -170,7 +172,7 @@ export function ChannelsCard({
                         {migrationRequired ? (
                           <Badge variant="destructive">旧并行模式，需迁移</Badge>
                         ) : (
-                          <Badge variant="secondary">{CHANNEL_MODE_LABELS[mode]}</Badge>
+                          <Badge variant="secondary">{modeLabel}</Badge>
                         )}
                         {mode === "failover" && channel.primary_provider ? (
                           <span className="text-sm text-muted-foreground">
