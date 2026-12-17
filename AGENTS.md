@@ -164,7 +164,7 @@ docker compose up -d --build
 - `sqlx::migrate!` 编译期内嵌，启动自动执行；记录表是 `_qbot_migrations`，不要与 apalis 的 `_sqlx_migrations` 合并。
 - legacy 回填位于 `backend/src/db/backfill.rs`，只在升级窗口把 `bot_profiles` / `channels` 映射到投递账号、接收人、绑定、destination 与 target；回填失败必须中止启动。`push_logs` 兼容投影已删除，由 cleanup 后的独立迁移删表。
 - MySQL 与 MariaDB 差异集中在初始迁移的用户名唯一索引；`db/mod.rs` 在 MariaDB 下改写为生成列 + 唯一索引，并用断言防止文本漂移。**不要重排/改格式初始迁移 SQL**。
-- 查询集中在 `db/queries.rs`：`?` 绑定、动态过滤用 `QueryBuilder`、对 `Executor` 泛型以支持事务。
+- 查询集中在 `db/queries/` 目录（`mod.rs` 放公共分页/匹配 helper 与 `pub mod` 声明，各领域在同目录独立文件）：`?` 绑定、动态过滤用 `QueryBuilder`、对 `Executor` 泛型以支持事务。
 - 分页统一用 `normalize_pagination`（默认 20，上限 200）。
 
 ### 认证、权限与错误
@@ -191,7 +191,7 @@ docker compose up -d --build
 - 沿用现有架构与抽象；不要为当前需求之外的场景预抽象，不要恢复已删除的占位类型或重复常量。
 - 代码注释、提交说明、面向用户的文案用中文；标识符、日志字段保留原语言。注释只解释意图、约束与取舍。
 - 改动模块前读文件头部 `//!` 注释；新增结构放所属模块，复用现有常量。
-- 列表响应与查询参数遵循 `db/queries.rs` 的分页约定，不另造格式。
+- 列表响应与查询参数遵循 `db/queries/` 的分页约定，不另造格式。
 - 不引入 Node/Redis 等额外运行时依赖；设计目标是单进程、单二进制、队列表与业务表同库。
 - 不弱化测试、不忽略异常、不关闭检查来让验证通过；不顺手改格式、命名、依赖、CI 或文档。
 
