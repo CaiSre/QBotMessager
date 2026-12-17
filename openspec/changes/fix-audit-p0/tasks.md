@@ -22,9 +22,9 @@
 
 ## 4. 审计写入不阻断业务
 
-- [ ] 4.1 审查 `backend/src/api/admin/*`、`backend/src/services/users.rs`、`backend/src/api/delivery.rs`、`backend/src/services/delivery/identity.rs` 中所有 `audit_tx(...).await?` 与 `record_audit(...).await?` 调用点，改为业务提交后 best-effort 写审计（失败仅 `tracing::warn!`）；保持审计内容字段完整。
-- [ ] 4.2 为依赖业务事务结果的审计详情先在提交前计算，提交后写入；确保数据库写入审计失败的场景下邀请码、用户、通道、插件、OAuth 提供方、投递账号/接收人/绑定与重试请求仍成功。
-- [ ] 4.3 增加审计写入失败的集成/单元验证路径（故障注入或 mock 连接），并运行 `admin_it`、`auth_it`、`delivery_it` 相关测试。
+- [x] 4.1 审查 `backend/src/api/admin/*`、`backend/src/services/users.rs`、`backend/src/api/delivery.rs`、`backend/src/services/delivery/identity.rs` 中所有 `audit_tx(...).await?` 与 `record_audit(...).await?` 调用点，改为业务提交后 best-effort 写审计（失败仅 `tracing::warn!`）；保持审计内容字段完整。
+- [x] 4.2 为依赖业务事务结果的审计详情先在提交前计算，提交后写入；确保数据库写入审计失败的场景下邀请码、用户、通道、插件、OAuth 提供方、投递账号/接收人/绑定与重试请求仍成功。
+- [x] 4.3 增加审计写入失败的集成/单元验证路径（故障注入或 mock 连接），并运行 `admin_it`、`auth_it`、`delivery_it` 相关测试。
 
 ## 5. 主备备用 leg 快照
 

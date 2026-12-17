@@ -5545,3 +5545,240 @@ async fn settings_patch_qq_host_is_stored_canonical() {
         .await
         .expect("清理 qq_host 设置失败");
 }
+
+#[actix_web::test]
+async fn audit_insert_failure_does_not_block_business_writes() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (admin, admin_token) = make_admin(&fixture, "auditfail").await;
+    let admin_auth = cookies(&admin_token);
+    let (user, user_token) = make_user(&fixture, "auditfail-user").await;
+    let user_auth = cookies(&user_token);
+    let target = make_account(
+        &fixture,
+        "auditfail-target",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let audit_count_before: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs WHERE actor_user_id IN (?, ?)",
+    )
+    .bind(admin.id)
+    .bind(user.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计审计日志数量失败");
+
+    sqlx::raw_sql("DROP TRIGGER IF EXISTS fail_audit_insert")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理旧审计失败触发器失败");
+    sqlx::raw_sql(
+        "CREATE TRIGGER fail_audit_insert BEFORE INSERT ON admin_audit_logs \
+         FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'audit write blocked'",
+    )
+    .execute(&fixture.pool)
+    .await
+    .expect("创建审计失败触发器失败");
+
+    let invite = send!(
+        app,
+        post_json_with("/api/admin/invites", &json!({"max_uses": 1}), &admin_auth)
+    );
+    let renamed = format!("{}-renamed", fixture.prefix);
+    let user_patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", target.id),
+            &json!({"name": renamed}),
+            &admin_auth
+        )
+    );
+    let account = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": "审计故障账号",
+                "provider": "qq",
+                "qq_appid": format!("auditfail-{}", fixture.prefix),
+                "qq_app_secret": "auditfail-secret",
+                "qq_host": "https://api.bot.qq.com",
+            }),
+            &user_auth
+        )
+    );
+    let account = assert_status!(account, StatusCode::CREATED).json();
+    let account_id = account["id"].as_i64().expect("账号响应缺少 id");
+    let recipient = send!(
+        app,
+        post_json_with(
+            "/api/recipients",
+            &json!({"name": "审计故障接收人"}),
+            &user_auth
+        )
+    );
+    let recipient = assert_status!(recipient, StatusCode::CREATED).json();
+    let recipient_id = recipient["id"].as_i64().expect("接收人响应缺少 id");
+    let _binding_id = create_binding_row(
+        &fixture,
+        recipient_id,
+        account_id,
+        "qq",
+        &format!("auditfail-openid-{}", fixture.prefix),
+    )
+    .await;
+    let channel = send!(
+        app,
+        post_json_with(
+            "/api/channels",
+            &single_qq_channel_body("dingtalk", "审计故障", account_id, recipient_id),
+            &user_auth
+        )
+    );
+    let binding_delete = send!(
+        app,
+        delete_with(
+            &format!("/api/recipients/{recipient_id}/bindings/qq/{account_id}"),
+            &user_auth
+        )
+    );
+    let slug = format!("{}-audit", fixture.prefix);
+    let plugin_create = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": slug, "name": "审计故障插件"}),
+            &admin_auth
+        )
+    );
+    let plugin_delete = send!(
+        app,
+        delete_with(&format!("/api/admin/custom-plugins/{slug}"), &admin_auth)
+    );
+    let oauth_key = format!("audit{}", fixture.prefix);
+    let oauth = send!(
+        app,
+        post_json_with(
+            "/api/admin/oauth-providers",
+            &json!({
+                "key": oauth_key,
+                "display_name": "审计故障提供方",
+                "client_id": "auditfail-client",
+                "client_secret": "auditfail-secret",
+                "authorization_url": "https://auditfail.example.com/authorize",
+                "token_url": "https://auditfail.example.com/token",
+                "userinfo_url": "https://auditfail.example.com/userinfo",
+            }),
+            &admin_auth
+        )
+    );
+    let source_delivery = create_delivery_row(&fixture, user.id, None, "partial", 1).await;
+    let source_leg = create_leg_row(
+        &fixture,
+        source_delivery,
+        user.id,
+        account_id,
+        "primary",
+        "failed",
+        1,
+    )
+    .await;
+    create_target_row(
+        &fixture,
+        source_delivery,
+        source_leg,
+        "failed",
+        &format!("auditfail-target-{}", fixture.prefix),
+    )
+    .await;
+    let retry = send!(
+        app,
+        post_json_with(
+            &format!("/api/deliveries/{source_delivery}/retry"),
+            &json!({"retry_idempotency_key": format!("auditfail-retry-{}", fixture.prefix)}),
+            &user_auth
+        )
+    );
+
+    sqlx::raw_sql("DROP TRIGGER IF EXISTS fail_audit_insert")
+        .execute(&fixture.pool)
+        .await
+        .expect("删除审计失败触发器失败");
+
+    assert_status!(invite, StatusCode::CREATED);
+    assert_status!(user_patch, StatusCode::OK);
+    assert_status!(channel, StatusCode::CREATED);
+    assert_status!(binding_delete, StatusCode::OK);
+    assert_status!(plugin_create, StatusCode::CREATED);
+    assert_status!(plugin_delete, StatusCode::OK);
+    assert_status!(oauth, StatusCode::CREATED);
+    let retry = assert_status!(retry, StatusCode::CREATED).json();
+    let retry_id = retry["id"].as_i64().expect("重试响应缺少 id");
+
+    let stored_name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
+        .bind(target.id)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("查询用户名称失败");
+    assert_eq!(stored_name, renamed);
+    let invite_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM invite_codes WHERE created_by = ?",
+    )
+    .bind(admin.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询邀请码数量失败");
+    assert_eq!(invite_count, 1);
+    let channel_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM channels WHERE owner_user_id = ?")
+            .bind(user.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询通道数量失败");
+    assert_eq!(channel_count, 1);
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings WHERE recipient_id = ?",
+    )
+    .bind(recipient_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询绑定数量失败");
+    assert_eq!(binding_count, 0);
+    let plugin_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM custom_plugins WHERE slug = ?")
+            .bind(&slug)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询自定义插件数量失败");
+    assert_eq!(plugin_count, 0);
+    let oauth_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM oauth_providers WHERE `key` = ?")
+            .bind(&oauth_key)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 OAuth 提供方数量失败");
+    assert_eq!(oauth_count, 1);
+    let retry_source: Option<i64> =
+        sqlx::query_scalar("SELECT retry_of_delivery_id FROM deliveries WHERE id = ?")
+            .bind(retry_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询重试来源失败");
+    assert_eq!(retry_source, Some(source_delivery));
+    let audit_count_after: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs WHERE actor_user_id IN (?, ?)",
+    )
+    .bind(admin.id)
+    .bind(user.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计审计日志数量失败");
+    assert_eq!(
+        audit_count_after, audit_count_before,
+        "触发器应阻断所有审计写入"
+    );
+}
