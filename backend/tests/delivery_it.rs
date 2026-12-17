@@ -3329,6 +3329,306 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
 }
 
 #[tokio::test]
+async fn delete_account_via_identity_deidentifies_history_and_keeps_delivery_readable() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([12u8; 32]);
+    let owner = insert_user(&pool, &suffix, now).await;
+    let owner_user = queries::users::find_by_id(&pool, owner)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者不存在");
+    let state = make_app_state(&pool, &key).await;
+    let ctx = IdentityActor {
+        user: &owner_user,
+        ip: Some("127.0.0.1"),
+    };
+    let account = seed_provider_account(&pool, owner, "wechat_ilink", &suffix, now).await;
+    let recipient = insert_recipient(&pool, owner, &format!("recipient-{suffix}"), now).await;
+    let binding = insert_binding(&pool, recipient, account, "wechat_ilink", &suffix, now).await;
+    let seed = seed_delivery(
+        &pool,
+        owner,
+        account,
+        recipient,
+        binding,
+        "wechat_ilink",
+        &format!("delete-account-{suffix}"),
+        &suffix,
+        now,
+    )
+    .await;
+    let login_session_id = sqlx::query(
+        "INSERT INTO wechat_login_sessions \
+         (owner_user_id, delivery_account_id, qrcode, qrcode_url, status, ilink_bot_id, \
+          ilink_user_id, bot_token, last_error_message, created_at, updated_at, expires_at) \
+         VALUES (?, ?, ?, 'https://example.invalid/qr', 'confirmed', ?, 'enc1:owner-secret', \
+                 'enc1:bot-token-secret', 'old error with owner', ?, ?, ?)",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(format!("qrcode-{suffix}"))
+    .bind(format!("bot-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .bind(now + Duration::minutes(5))
+    .execute(&pool)
+    .await
+    .expect("插入登录会话失败")
+    .last_insert_id() as i64;
+
+    identity::delete_account(&state, ctx, account)
+        .await
+        .expect("通过身份领域删除投递账号失败");
+
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM delivery_accounts WHERE id = ?",
+            account,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM wechat_ilink_accounts WHERE delivery_account_id = ?",
+            account,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipient_bindings WHERE delivery_account_id = ?",
+            account,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipients WHERE id = ?",
+            recipient,
+        )
+        .await,
+        1,
+        "删除投递账号应保留逻辑接收人"
+    );
+
+    let target = delivery_leg_targets::find_by_id(&pool, seed.target_id)
+        .await
+        .expect("读取 target 失败")
+        .expect("删除账号后历史 target 应保留");
+    assert_eq!(target.recipient_id, Some(recipient));
+    assert_eq!(target.recipient_binding_id, None);
+    assert_eq!(target.platform_target, None);
+    assert_eq!(target.error_message, None);
+    assert_eq!(target.target_label, REDACTED_RECIPIENT_LABEL);
+    assert_eq!(target.status, "delivered");
+    assert_eq!(target.sent_at, Some(seed.sent_at));
+    assert_eq!(target.completed_at, Some(seed.completed_at));
+
+    let delivery = queries::deliveries::find_by_id(&pool, seed.delivery_id)
+        .await
+        .expect("查询 delivery 失败")
+        .expect("删除账号后历史 delivery 仍应可读");
+    assert_eq!(delivery.status, "delivered");
+    assert_eq!(delivery.delivered_targets, 1);
+    assert_eq!(delivery.created_at, seed.created_at);
+    assert_eq!(delivery.completed_at, Some(seed.completed_at));
+    assert_eq!(delivery.content_text.as_deref(), Some("保留的消息正文"));
+    let timeline = delivery_leg_targets::list_for_delivery(&pool, seed.delivery_id)
+        .await
+        .expect("读取 delivery 时间线失败");
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].id, seed.target_id);
+    assert_eq!(timeline[0].status, "delivered");
+    assert_eq!(timeline[0].platform_target, None);
+    assert_eq!(timeline[0].target_label, REDACTED_RECIPIENT_LABEL);
+    assert_eq!(timeline[0].sent_at, Some(seed.sent_at));
+    assert_eq!(timeline[0].completed_at, Some(seed.completed_at));
+
+    let push: (String, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT target, error_message, delivery_account_id FROM push_logs WHERE id = ?",
+    )
+    .bind(seed.push_log_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取兼容日志失败");
+    assert_eq!(push, (REDACTED_PUSH_TARGET.to_string(), None, None));
+
+    let pending: (String, String, Option<String>, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT content, status, cancel_reason, completed_at FROM wechat_pending_outbox \
+         WHERE delivery_leg_target_id = ?",
+    )
+    .bind(seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取待补发记录失败");
+    assert_eq!(pending.0, "");
+    assert_eq!(pending.1, "cancelled");
+    assert_eq!(pending.2.as_deref(), Some("delivery_unavailable"));
+    assert!(pending.3.is_some());
+
+    let login: (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT qrcode, ilink_bot_id, ilink_user_id, bot_token, delivery_account_id \
+             FROM wechat_login_sessions WHERE id = ?",
+    )
+    .bind(login_session_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取登录会话失败");
+    assert_eq!(login, (String::new(), None, None, None, None));
+}
+
+#[tokio::test]
+async fn delete_recipient_via_identity_deidentifies_history_and_keeps_delivery_readable() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([13u8; 32]);
+    let owner = insert_user(&pool, &suffix, now).await;
+    let owner_user = queries::users::find_by_id(&pool, owner)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者不存在");
+    let state = make_app_state(&pool, &key).await;
+    let ctx = IdentityActor {
+        user: &owner_user,
+        ip: Some("127.0.0.1"),
+    };
+    let account = seed_provider_account(&pool, owner, "qq", &format!("{suffix}-qq"), now).await;
+    let recipient = insert_recipient(&pool, owner, &format!("qq-recipient-{suffix}"), now).await;
+    let binding = insert_binding(&pool, recipient, account, "qq", &suffix, now).await;
+    let seed = seed_delivery(
+        &pool,
+        owner,
+        account,
+        recipient,
+        binding,
+        "qq",
+        &format!("delete-recipient-{suffix}"),
+        &suffix,
+        now,
+    )
+    .await;
+
+    identity::delete_recipient(&state, ctx, recipient)
+        .await
+        .expect("通过身份领域删除接收人失败");
+
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipients WHERE id = ?",
+            recipient,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipient_bindings WHERE recipient_id = ?",
+            recipient,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM delivery_accounts WHERE id = ?",
+            account,
+        )
+        .await,
+        1,
+        "删除接收人不应删除投递账号"
+    );
+
+    let target = delivery_leg_targets::find_by_id(&pool, seed.target_id)
+        .await
+        .expect("读取 target 失败")
+        .expect("删除接收人后历史 target 应保留");
+    assert_eq!(target.recipient_id, None);
+    assert_eq!(target.recipient_binding_id, None);
+    assert_eq!(target.platform_target, None);
+    assert_eq!(target.error_message, None);
+    assert_eq!(target.target_label, REDACTED_RECIPIENT_LABEL);
+    assert_eq!(target.status, "delivered");
+    assert_eq!(target.sent_at, Some(seed.sent_at));
+    assert_eq!(target.completed_at, Some(seed.completed_at));
+
+    let delivery = queries::deliveries::find_by_id(&pool, seed.delivery_id)
+        .await
+        .expect("查询 delivery 失败")
+        .expect("删除接收人后历史 delivery 仍应可读");
+    assert_eq!(delivery.status, "delivered");
+    assert_eq!(delivery.delivered_targets, 1);
+    assert_eq!(delivery.created_at, seed.created_at);
+    assert_eq!(delivery.completed_at, Some(seed.completed_at));
+    assert_eq!(delivery.content_text.as_deref(), Some("保留的消息正文"));
+    let timeline = delivery_leg_targets::list_for_delivery(&pool, seed.delivery_id)
+        .await
+        .expect("读取 delivery 时间线失败");
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].id, seed.target_id);
+    assert_eq!(timeline[0].status, "delivered");
+    assert_eq!(timeline[0].platform_target, None);
+    assert_eq!(timeline[0].target_label, REDACTED_RECIPIENT_LABEL);
+    assert_eq!(timeline[0].sent_at, Some(seed.sent_at));
+    assert_eq!(timeline[0].completed_at, Some(seed.completed_at));
+
+    let push: (String, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT target, error_message, delivery_account_id FROM push_logs WHERE id = ?",
+    )
+    .bind(seed.push_log_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取兼容日志失败");
+    assert_eq!(
+        push,
+        (REDACTED_PUSH_TARGET.to_string(), None, Some(account))
+    );
+
+    let pending: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT content, status, cancel_reason FROM wechat_pending_outbox \
+         WHERE delivery_leg_target_id = ?",
+    )
+    .bind(seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取待补发记录失败");
+    assert_eq!(
+        pending,
+        (
+            String::new(),
+            "cancelled".to_string(),
+            Some("binding_removed".to_string())
+        )
+    );
+}
+
+#[tokio::test]
 async fn alert_state_changes_send_once_and_p2_stays_in_app() {
     let _delivery_guard = DELIVERY_TEST_MUTEX.lock().await;
     let _guard = ALERT_TEST_MUTEX.lock().await;
