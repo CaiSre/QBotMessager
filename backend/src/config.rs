@@ -591,7 +591,7 @@ fn parse_static_dir(mode: AppMode) -> PathBuf {
 /// 解析 worker-only 本地健康探针地址。
 ///
 /// 缺省绑定 `127.0.0.1:$PORT`，让镜像内建 `HEALTHCHECK` 继续生效；
-/// host network 多进程部署可用 `WORKER_HEALTH_BIND` 指定独立地址。
+/// host network 多进程部署可用 `WORKER_HEALTH_BIND` 在回环地址上指定独立端口。
 fn parse_worker_health_addr(
     mode: AppMode,
     http_port: u16,
@@ -617,9 +617,16 @@ fn worker_health_addr_from_raw(
                     "仅在 APP_MODE=worker 时允许配置".to_string(),
                 ));
             }
-            value.trim().parse::<SocketAddr>().map(Some).map_err(|err| {
+            let address = value.trim().parse::<SocketAddr>().map_err(|err| {
                 ConfigError::Invalid("WORKER_HEALTH_BIND", format!("{value}（{err}）"))
-            })
+            })?;
+            if !address.ip().is_loopback() {
+                return Err(ConfigError::Invalid(
+                    "WORKER_HEALTH_BIND",
+                    format!("{value}（只能绑定回环地址）"),
+                ));
+            }
+            Ok(Some(address))
         }
         _ if mode == AppMode::Worker => Ok(Some(([127, 0, 0, 1], http_port).into())),
         _ => Ok(None),
@@ -811,7 +818,21 @@ mod tests {
             Some("127.0.0.1:3100".parse::<SocketAddr>().unwrap())
         );
 
+        assert_eq!(
+            worker_health_addr_from_raw(AppMode::Worker, 3000, Some("[::1]:3001"))
+                .expect("IPv6 回环地址应解析成功"),
+            Some("[::1]:3001".parse::<SocketAddr>().unwrap())
+        );
         assert!(worker_health_addr_from_raw(AppMode::Worker, 3000, Some("bad")).is_err());
+        for non_loopback in ["0.0.0.0:3001", "[::]:3001", "192.168.1.10:3001"] {
+            assert!(
+                matches!(
+                    worker_health_addr_from_raw(AppMode::Worker, 3000, Some(non_loopback)),
+                    Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))
+                ),
+                "非回环地址必须拒绝: {non_loopback}"
+            );
+        }
         assert!(matches!(
             worker_health_addr_from_raw(AppMode::All, 3000, Some("127.0.0.1:3001")),
             Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))

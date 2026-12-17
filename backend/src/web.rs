@@ -191,10 +191,11 @@ pub async fn serve_static(req: HttpRequest, state: web::Data<AppState>) -> HttpR
 
 /// 按 SPA 回退顺序查找文件。
 fn resolve_file(root: &Path, requested: &str) -> Option<PathBuf> {
-    // 拒绝路径穿越与 Windows 分隔符；静态导出不会产生这类路径
+    // 拒绝路径穿越、Windows 分隔符与 NUL；任一请求段包含 `..` 即拒绝，
+    // 比文件系统规范化更严格，静态导出不会产生这类路径。
     if requested
         .split('/')
-        .any(|segment| segment == ".." || segment.contains('\\') || segment.contains('\0'))
+        .any(|segment| segment.contains("..") || segment.contains('\\') || segment.contains('\0'))
     {
         return None;
     }
@@ -375,6 +376,7 @@ mod tests {
             Some(root.join("dashboard.html"))
         );
         assert_eq!(resolve_file(&root, "../etc/passwd"), None);
+        assert_eq!(resolve_file(&root, "notes..txt"), None);
         assert_eq!(resolve_file(&root, "a\\b"), None);
 
         // 没有扁平 HTML 时回退到目录下的 index.html

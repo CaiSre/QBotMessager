@@ -83,7 +83,7 @@ pub enum SubmitError {
     #[error("{0}")]
     Unavailable(String),
     /// 数据库不可用，映射 503。
-    #[error("投递服务暂不可用，请稍后重试")]
+    #[error("数据库繁忙，请稍后重试")]
     Database,
 }
 
@@ -410,6 +410,12 @@ fn target_snapshot(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| SubmitError::Invalid("QQ 群目标为空".to_string()))?;
+            if !crate::services::qq::is_valid_target(group_id) {
+                return Err(SubmitError::Invalid(
+                    "QQ 群 group_openid 只能包含字母、数字、下划线与连字符，且不超过 128 字符"
+                        .to_string(),
+                ));
+            }
             Ok(TargetSnapshot {
                 binding_id: None,
                 platform_target: Some(

@@ -141,7 +141,9 @@ where
     .await
 }
 
-/// 列出仍因 `ret=-2` 等待恢复的微信 target 逻辑键，用于 QQ 转投提醒匹配。
+/// 列出因 `ret=-2` 失败（含待补发已过期或已被 QQ 接管）的微信 target 逻辑键，
+/// 用于 QQ 转投提醒匹配。判据基于 target 终态与原始错误码，不依赖执行期
+/// pending 状态，避免待补发窗口结束后重试丢失提醒。
 pub async fn list_pending_context_expired_for_delivery<'e, E>(
     executor: E,
     delivery_id: i64,
@@ -154,8 +156,10 @@ where
          FROM delivery_leg_targets wt \
          JOIN delivery_legs wl ON wl.id = wt.delivery_leg_id \
          WHERE wt.delivery_id = ? AND wl.provider = 'wechat_ilink' \
-           AND wl.leg_role = 'primary' \
-           AND wt.status = 'pending' AND wt.error_code = '-2'",
+           AND wl.leg_role = 'primary' AND wt.error_code = '-2' \
+           AND (wt.status IN ('pending', 'expired') \
+                OR (wt.status = 'cancelled' \
+                    AND wt.cancel_reason = 'superseded_by_provider'))",
     )
     .bind(delivery_id)
     .fetch_all(executor)

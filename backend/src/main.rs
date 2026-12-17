@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut runtime = RuntimeSettings::new(config.app_secret_key.clone());
-    runtime.load(&pool).await?;
+    runtime.load(&pool, &config.qq_allowed_hosts).await?;
 
     // 首次启动引导：初始超级管理员（幂等）。
     // 只在 HTTP 模式执行，避免多个 worker 进程重复引导。
@@ -191,6 +191,10 @@ fn build_worker_health_server(state: Arc<AppState>) -> std::io::Result<actix_web
 }
 
 /// `all` 模式：同进程提供 HTTP 并按分片消费推送队列（默认，行为与旧版一致）。
+///
+/// 该模式只能单副本运行：QQ 频控、QQ token 缓存、微信账号状态、限流器与
+/// 投递防重放都保存在进程内，多副本会各自放行并向同一平台重复发送；
+/// 需要水平扩容时必须改用 `web` + `worker` 拆分并结合分片配置。
 async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
     // 任何绑定之前拉起 worker；它自行监听关停信号并等待在跑任务完成。
     let worker_handle = tokio::spawn(qbotmessager::worker::run(state.clone()));

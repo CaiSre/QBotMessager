@@ -241,27 +241,29 @@ pub(super) async fn create_custom_plugin(
 
     let slug = data.slug.trim();
     if !plugins::custom::valid_slug(slug) {
-        return Err(AppError::validation(
+        return Err(AppError::bad_request(
             "slug 只能包含小写字母、数字与连字符，且长度不超过 64",
         ));
     }
     let name = data.name.trim();
-    ensure_min_length("插件名称", name, 1)?;
-    ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)?;
+    ensure_min_length("插件名称", name, 1).map_err(custom_bad_request)?;
+    ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)
+        .map_err(custom_bad_request)?;
     let description = data.description.trim();
     ensure_max_length(
         "插件说明",
         description,
         plugins::custom::DESCRIPTION_MAX_LEN,
-    )?;
+    )
+    .map_err(custom_bad_request)?;
     let delivery_headers = plugins::custom::normalize_delivery_headers(&data.delivery_headers)
-        .map_err(AppError::validation)?;
+        .map_err(AppError::bad_request)?;
     let message_rules = if data.message_rules.is_null() {
         json!({})
     } else {
         data.message_rules
     };
-    plugins::custom::validate_message_rules(&message_rules).map_err(AppError::validation)?;
+    plugins::custom::validate_message_rules(&message_rules).map_err(AppError::bad_request)?;
     let body_limit = validate_custom_body_limit(data.body_limit)?;
 
     if queries::custom_plugins::find_by_slug(&state.pool, slug)
@@ -348,8 +350,9 @@ pub(super) async fn patch_custom_plugin(
 
     let name = data.name.as_deref().map(str::trim);
     if let Some(name) = name {
-        ensure_min_length("插件名称", name, 1)?;
-        ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)?;
+        ensure_min_length("插件名称", name, 1).map_err(custom_bad_request)?;
+        ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)
+            .map_err(custom_bad_request)?;
     }
     let description = data.description.as_deref().map(str::trim);
     if let Some(description) = description {
@@ -357,14 +360,15 @@ pub(super) async fn patch_custom_plugin(
             "插件说明",
             description,
             plugins::custom::DESCRIPTION_MAX_LEN,
-        )?;
+        )
+        .map_err(custom_bad_request)?;
     }
     let delivery_headers = data
         .delivery_headers
         .as_deref()
         .map(plugins::custom::normalize_delivery_headers)
         .transpose()
-        .map_err(AppError::validation)?;
+        .map_err(AppError::bad_request)?;
     let headers_json = delivery_headers.as_ref().map(|headers| {
         Value::Array(
             headers
@@ -374,7 +378,7 @@ pub(super) async fn patch_custom_plugin(
         )
     });
     if let Some(rules) = data.message_rules.as_ref() {
-        plugins::custom::validate_message_rules(rules).map_err(AppError::validation)?;
+        plugins::custom::validate_message_rules(rules).map_err(AppError::bad_request)?;
     }
     let body_limit = match data.body_limit {
         None => None,
@@ -501,14 +505,22 @@ fn custom_plugin_view(row: &CustomPluginRow, base: &str) -> Value {
     })
 }
 
-/// 校验自定义请求体上限；`None` 表示使用全局值。
+/// 自定义插件字段校验错误统一映射为 400。
+fn custom_bad_request(err: AppError) -> AppError {
+    AppError::bad_request(err.detail().to_string())
+}
+
+/// 校验自定义请求体上限；`None` 表示使用全局值，`0` 表示清除覆盖。
 fn validate_custom_body_limit(value: Option<i64>) -> Result<Option<i32>, AppError> {
     let Some(value) = value else {
         return Ok(None);
     };
+    if value == 0 {
+        return Ok(None);
+    }
     if !(plugins::custom::BODY_LIMIT_MIN..=plugins::custom::BODY_LIMIT_MAX).contains(&value) {
-        return Err(AppError::validation(format!(
-            "请求体上限需在 {} 到 {} 字节之间",
+        return Err(AppError::bad_request(format!(
+            "请求体上限需在 {} 到 {} 字节之间；0 表示清除覆盖",
             plugins::custom::BODY_LIMIT_MIN,
             plugins::custom::BODY_LIMIT_MAX
         )));

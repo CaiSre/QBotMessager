@@ -190,6 +190,18 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 
 > 构建阶段依次使用 `oven/bun` 与 `rust:alpine` 镜像；国内网络可先把基础镜像同步到本地仓库，再通过 `ALPINE_VERSION` / `BUN_VERSION` / `RUST_VERSION` 构建参数锁定版本。
 
+#### 镜像运行自检
+
+构建镜像时通过 `readelf` 断言产物为 musl 静态二进制（无 `INTERP` 段）；`image-pr` 工作流会加载镜像并检查运行用户与 `HEALTHCHECK` 配置。真实运行后可用以下命令复核：
+
+```bash
+APP_ID=$(docker compose ps -q app)
+docker exec "$APP_ID" id -u                                  # 期望 10001
+docker inspect --format '{{.State.Health.Status}}' "$APP_ID" # 期望 healthy
+docker inspect --format '{{json .Config.Healthcheck.Test}}' "$APP_ID"
+docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo static'
+```
+
 ### 3. 首次登录
 
 访问 `http://localhost:3000`，使用 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 登录。首次启动会：
@@ -265,7 +277,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 1. 完成全库冷备份，并在 staging 用生产备份演练升级。冷备份仅作为运维安全手段，应用不提供旧 schema 或旧二进制的原地回滚路径。
 2. 由部署层停止外部 HTTP/写流量，保留旧 worker 消费旧 `PushJob` 队列，最多等待 20 分钟；未排空则重启旧版本并中止升级。
 3. 停止旧 worker，确认旧队列为空，再做一次最终冷备份。
-4. 保持对外入口停止，启动新二进制；迁移窗口的停写由部署层停止入口或停止 `all`/`web` 实例完成，应用不提供维护开关。启动先执行清理边界之前的迁移，再运行一次性、fail-closed 的旧投递身份迁移：把剩余旧机器人、默认目标、旧通道映射到投递账号、逻辑接收人、绑定与通道目标，丢弃未完成的旧绑定会话，并核对映射数量与唯一性。只有该阶段成功提交后，才执行删除旧表、旧身份列与已退役 `push_logs` 表的 destructive DDL；任何映射缺失、冲突或校验不一致都会中止启动，不执行 destructive DDL，也不开始提供写服务。启动成功后微信 poller 按 `APP_MODE` 运行，入口流量仍应保持停止。
+4. 保持对外入口停止，启动新二进制；迁移窗口的停写由部署层停止入口或停止 `all`/`web` 实例完成，应用不提供维护开关。启动先执行清理边界之前的迁移，再运行一次性、fail-closed 的旧投递身份迁移：把剩余旧机器人、默认目标、旧通道映射到投递账号、逻辑接收人、绑定与通道目标，丢弃未完成的旧绑定会话，并核对映射数量与唯一性。只有该阶段成功提交后，才执行删除旧表、旧身份列与已退役 `push_logs` 表的 destructive DDL；任何映射缺失、冲突或校验不一致都会中止启动，不执行 destructive DDL，也不开始提供写服务。三段迁移由数据库会话级命名锁串行化：同一数据库上的多个实例同时启动时，后到实例等待先到实例完成全部迁移。启动成功后微信 poller 按 `APP_MODE` 运行，入口流量仍应保持停止。
 5. 启动失败时不要跳过校验：按日志修正旧数据后，从同一版本重新启动。迁移成功后核对投递账号数、QQ 账号数、通道 destination 数、用户/群目标数，并确认 `push_logs` 表已删除；检查 `/healthz`、`/readyz` 与迁移记录，不一致立即停止。
 6. 核对无误后恢复入口流量，先启用一个测试微信账号/通道，验证后再逐步放开用户。此前依赖环境变量导入的用户，需要登录后在「投递中心」创建投递账号与逻辑接收人。
 

@@ -81,7 +81,7 @@ where
 {
     let rows = sqlx::query_as::<_, InviteCode>(
         "SELECT id, code, email, max_uses, used_count, expires_at, revoked_at, created_by, \
-         created_at FROM invite_codes ORDER BY id DESC LIMIT ?",
+         created_at FROM invite_codes ORDER BY created_at DESC, id DESC LIMIT ?",
     )
     .bind(NON_PAGINATED_LIST_LIMIT)
     .fetch_all(executor)

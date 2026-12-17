@@ -10,6 +10,7 @@ pub mod deidentify;
 pub mod domain;
 pub mod execution;
 pub mod identity;
+/// 历史测试入口（非生产路径）；生产投递只走 `submit::submit_delivery`。
 pub mod ingest;
 pub mod job;
 pub mod provider;

@@ -19,8 +19,7 @@ use crate::services::audit::{self, AuditEntry};
 use crate::services::users;
 use crate::services::wechat::binding::{BIND_CODE_TTL_SECONDS, BindCode, MAX_UNUSED_BIND_CODES};
 use crate::services::wechat::client::{
-    ApiBase, ChannelVersion, ClientSettings, DEFAULT_API_BASE, LoginQrStatus, WechatClient,
-    WechatErrorKind,
+    ApiBase, ClientSettings, DEFAULT_API_BASE, LoginQrStatus, UserId, WechatClient, WechatErrorKind,
 };
 use crate::services::wechat::login::LOGIN_SESSION_TTL_SECONDS;
 use crate::state::AppState;
@@ -625,7 +624,7 @@ pub async fn start_wechat_login(
     if !account.enabled {
         return Err(AppError::conflict("请先启用该投递账号"));
     }
-    let client = wechat_client()?;
+    let client = wechat_client(state)?;
     let api = ApiBase::parse(DEFAULT_API_BASE)
         .map_err(|err| AppError::configuration(format!("微信 API 地址不可用：{err}")))?;
     let now = Utc::now();
@@ -694,16 +693,13 @@ pub async fn submit_wechat_verify_code(
     wechat_login_details(state, session).await
 }
 
-fn wechat_client() -> Result<WechatClient, AppError> {
+fn wechat_client(state: &AppState) -> Result<WechatClient, AppError> {
     let long = crate::services::http::wechat_long_poll_client()
         .map_err(|err| AppError::Internal(format!("构造微信长轮询客户端失败：{err}")))?;
     let normal = crate::services::http::client()
         .map_err(|err| AppError::Internal(format!("构造微信客户端失败：{err}")))?;
-    Ok(WechatClient::new(
-        normal,
-        long,
-        ClientSettings::new(ChannelVersion::default()),
-    ))
+    let settings = ClientSettings::from_setting(state.settings().wechat_ilink_channel_version());
+    Ok(WechatClient::new(normal, long, settings))
 }
 
 async fn wechat_login_details(
@@ -759,7 +755,7 @@ async fn poll_login_session(
             .await;
         }
     };
-    let client = wechat_client()?;
+    let client = wechat_client(state)?;
     let poll = match client
         .poll_login_status(&api, &session.qrcode, verify_code)
         .await
@@ -882,7 +878,7 @@ async fn refresh_wechat_qrcode(
     session: &WechatLoginSession,
     now: NaiveDateTime,
 ) -> Result<(), AppError> {
-    let client = wechat_client()?;
+    let client = wechat_client(state)?;
     let api = ApiBase::parse(DEFAULT_API_BASE)
         .map_err(|err| AppError::configuration(format!("微信 API 地址不可用：{err}")))?;
     let qr = client
@@ -1196,11 +1192,22 @@ pub async fn delete_recipient(
     recipient_id: i64,
 ) -> Result<(), AppError> {
     let recipient = owned_recipient(state, ctx.user, recipient_id).await?;
-    let references =
-        queries::channel_targets::recipient_reference_count(&state.pool, recipient.id).await?;
-    if references > 0 {
+    let channels =
+        queries::channel_targets::channel_refs_for_recipient(&state.pool, recipient.id).await?;
+    if !channels.is_empty() {
+        let references = channels
+            .iter()
+            .map(|(id, hook_type, push_source)| {
+                if push_source.is_empty() {
+                    format!("#{id} {hook_type}")
+                } else {
+                    format!("#{id} {hook_type}（{push_source}）")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("、");
         return Err(AppError::conflict(format!(
-            "接收人仍被 {references} 个通道目标引用，请先调整通道配置"
+            "接收人仍被通道引用：{references}。请先调整通道配置"
         )));
     }
     let now = Utc::now().naive_utc();
@@ -1286,10 +1293,10 @@ async fn load_binding_details(
             Some(account) => account.context_token_ttl_seconds,
             None => 86_400,
         };
-        token_state = Some(if binding.context_token_stale_at.is_some() {
-            "stale"
-        } else if binding.context_token.is_none() {
+        token_state = Some(if binding.context_token.is_none() {
             "missing"
+        } else if binding.context_token_stale_at.is_some() {
+            "stale"
         } else {
             "active"
         });
@@ -1393,9 +1400,10 @@ pub async fn create_binding_session(
     let mut url = None;
     if let Some((host, appid, secret)) = qq_link_material {
         let key = crate::services::qq::account_key(&host, &appid);
+        let limiter = state.limiters.get(&key);
         match state
             .qq
-            .generate_url_link(&key, &host, &appid, &secret, code.expose())
+            .generate_url_link(&key, &host, &appid, &secret, code.expose(), &limiter)
             .await
         {
             Ok(link) => url = Some(link),
@@ -1498,6 +1506,25 @@ pub async fn delete_binding(
     }
     let now = Utc::now().naive_utc();
     let mut tx = state.pool.begin().await?;
+    let Some(binding) = queries::recipient_bindings::find_for_recipient_account_provider(
+        &mut *tx,
+        recipient.id,
+        account.id,
+        provider,
+    )
+    .await?
+    else {
+        return Err(AppError::not_found("绑定不存在"));
+    };
+    super::deidentify::deidentify_binding_history(
+        &mut tx,
+        binding.id,
+        recipient.id,
+        account.id,
+        provider,
+        now,
+    )
+    .await?;
     let deleted = queries::recipient_bindings::delete_for_recipient_account_provider(
         &mut *tx,
         recipient.id,
@@ -1606,6 +1633,16 @@ pub async fn consume_recipient_bind_code(
     secret_key: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<RecipientBindOutcome, sqlx::Error> {
+    // 平台身份在落库前按 provider 校验，避免非法 ID 到发送阶段才被拒绝。
+    let platform_identity = platform_identity.trim();
+    let valid_identity = match provider {
+        ACCOUNT_PROVIDER_QQ => crate::services::qq::is_valid_target(platform_identity),
+        ACCOUNT_PROVIDER_WECHAT_ILINK => UserId::new(platform_identity).is_ok(),
+        _ => false,
+    };
+    if !valid_identity {
+        return Ok(RecipientBindOutcome::Unavailable);
+    }
     let code_hash = hash_token(code);
     let platform_hash = hash_token(platform_identity);
     let mut tx = pool.begin().await?;
@@ -1769,23 +1806,11 @@ fn ensure_max(label: &str, value: &str, max: usize) -> Result<(), AppError> {
 }
 
 fn validate_qq_host(value: &str, allowed_hosts: &[String]) -> Result<String, AppError> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(crate::services::qq::DEFAULT_HOST.to_string());
-    }
-    crate::services::qq::validate_host(value).map_err(AppError::validation)?;
-    let host = url::Url::parse(value)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .ok_or_else(|| AppError::validation("QQ 接口地址格式非法"))?;
-    let allowed = allowed_hosts
-        .iter()
-        .map(|item| item.trim().trim_end_matches('.').to_ascii_lowercase())
-        .any(|item| item == host);
-    if !allowed {
+    let canonical = crate::services::qq::canonical_host(value).map_err(AppError::validation)?;
+    if !crate::services::qq::host_allowed(&canonical, allowed_hosts) {
         return Err(AppError::validation("QQ 接口地址不在允许的主机列表中"));
     }
-    Ok(value.trim_end_matches('/').to_string())
+    Ok(canonical)
 }
 
 async fn owner_labels(state: &AppState, user_id: i64) -> Result<(String, String), AppError> {

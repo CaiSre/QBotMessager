@@ -33,8 +33,8 @@ use qbotmessager::db::{
 use qbotmessager::services::queue::{QueueError, ensure_no_legacy_active_jobs};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use serde_json::json;
-use sqlx::AssertSqlSafe;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 /// 测试管理员密码。
 const ADMIN_PASSWORD: &str = "BootstrapPassw0rd!";
@@ -548,6 +548,7 @@ async fn promotes_existing_user_without_active_super_admin() {
         .expect("查询账号失败")
         .expect("账号丢失");
     assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.status, STATUS_ACTIVE);
     assert_eq!(user.password_hash.as_deref(), Some(original_hash.as_str()));
     assert!(verify_password_async(OLD_PASSWORD, &original_hash).await);
     assert!(!verify_password_async(ADMIN_PASSWORD, &original_hash).await);
@@ -619,6 +620,121 @@ async fn promotes_when_existing_super_admin_is_disabled() {
         .expect("查询账号失败")
         .expect("账号丢失");
     assert_eq!(user.role, ROLE_SUPER_ADMIN);
+}
+
+/// 引导邮箱本身是被停用的超管：没有其他启用超管时恢复启用，而不是提前跳过。
+#[tokio::test]
+async fn reactivates_same_email_disabled_super_admin() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let email = format!("root{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+
+    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
+    assert!(summary.admin_created.is_none());
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.status, STATUS_ACTIVE);
+}
+
+/// 停用的普通账号被提升时必须同时恢复启用，否则仍没有可用超管。
+#[tokio::test]
+async fn promotes_disabled_ordinary_user_and_reactivates_it() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let email = format!("boot{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+
+    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.status, STATUS_ACTIVE);
+}
+
+/// 同邮箱被停用超管在已有其他启用超管时保持原样；密码不匹配时也不恢复。
+#[tokio::test]
+async fn disabled_super_admin_stays_disabled_when_not_eligible() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let other_email = format!("active{}@example.com", suffix());
+    insert_user(&pool, &other_email, ROLE_SUPER_ADMIN, STATUS_ACTIVE).await;
+    let email = format!("root{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+    assert!(summary.admin_promoted.is_none());
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.status, STATUS_DISABLED);
+
+    reset(&pool).await;
+    let email = format!("root{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+    assert!(summary.admin_promoted.is_none());
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.status, STATUS_DISABLED);
 }
 
 /// 引导密码必须满足登录密码策略，弱口令直接拒绝启动引导。
@@ -1168,4 +1284,48 @@ async fn migrated_database_has_delivery_schema_and_unique_versions() {
     ] {
         assert!(table_exists(&pool, table).await, "迁移后缺少 {table}");
     }
+}
+
+/// 多实例同时启动时，迁移锁让后到者等待先到者完成全部三段迁移。
+#[tokio::test]
+async fn migration_lock_serializes_concurrent_startup() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    let mut lock_conn = pool
+        .connect_options()
+        .connect()
+        .await
+        .expect("连接迁移锁测试连接失败");
+    let database: String = sqlx::query_scalar("SELECT COALESCE(DATABASE(), '')")
+        .fetch_one(&mut lock_conn)
+        .await
+        .expect("读取当前测试库名失败");
+    let lock_name = qbotmessager::db::migration_lock_name(&database);
+    let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 5)")
+        .bind(&lock_name)
+        .fetch_one(&mut lock_conn)
+        .await
+        .expect("获取测试迁移锁失败");
+    assert_eq!(acquired, Some(1));
+
+    let waiter = {
+        let pool = pool.clone();
+        tokio::spawn(async move { qbotmessager::db::run_migrations(&pool).await })
+    };
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    assert!(!waiter.is_finished(), "迁移锁被占用时后到者必须等待");
+
+    let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
+        .bind(&lock_name)
+        .fetch_one(&mut lock_conn)
+        .await
+        .expect("释放测试迁移锁失败");
+    assert_eq!(released, Some(1));
+    lock_conn.close().await.expect("关闭测试迁移锁连接失败");
+
+    tokio::time::timeout(StdDuration::from_secs(10), waiter)
+        .await
+        .expect("锁释放后迁移应完成")
+        .expect("迁移任务不应 panic")
+        .expect("重复迁移应成功");
 }

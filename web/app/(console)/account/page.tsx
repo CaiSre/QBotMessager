@@ -3,6 +3,8 @@
 import { useState } from "react";
 
 import { EmailCodeField, useEmailCode } from "@/components/email-code-field";
+import { StepUpDialog } from "@/components/security/step-up-dialog";
+import { useStepUp } from "@/hooks/use-step-up";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -33,6 +35,7 @@ export default function AccountPage() {
   const me = useMe();
   const refreshMe = useRefreshMe();
   const meta = useApi<AuthMeta>("/api/auth/providers");
+  const stepUp = useStepUp();
   const emailCodeSender = useEmailCode();
   const changeEmailCodeSender = useEmailCode();
   const needsEmailCode =
@@ -92,11 +95,15 @@ export default function AccountPage() {
       setEmailError("邮箱格式不正确");
       return;
     }
+    if (value === me.email) {
+      setEmailError("新邮箱不能与当前邮箱相同");
+      return;
+    }
     if (!emailPassword) {
       setEmailError("请输入当前密码");
       return;
     }
-    if (value !== me.email && !emailCode.trim()) {
+    if (!emailCode.trim()) {
       setEmailError("请输入新邮箱验证码");
       return;
     }
@@ -148,14 +155,16 @@ export default function AccountPage() {
     setNotice(null);
     setBusy("password");
     try {
-      await api("/api/auth/me/password", {
-        method: "PATCH",
-        body: {
-          current_password: currentPassword,
-          new_password: newPassword,
-          email_code: passwordCode.trim(),
-        },
-      });
+      await stepUp.withStepUp(() =>
+        api("/api/auth/me/password", {
+          method: "PATCH",
+          body: {
+            current_password: currentPassword,
+            new_password: newPassword,
+            email_code: passwordCode.trim(),
+          },
+        }),
+      );
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
@@ -438,6 +447,7 @@ export default function AccountPage() {
           </form>
         </CardContent>
       </Card>
+      <StepUpDialog {...stepUp.dialogProps} />
     </div>
   );
 }

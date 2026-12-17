@@ -105,7 +105,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 fn json_config() -> web::JsonConfig {
     web::JsonConfig::default()
-        .limit(1024 * 1024)
+        // 投递中心与管理端统一上限 128 KiB，避免单个 JSON 请求占用过量内存。
+        .limit(128 * 1024)
         .error_handler(|err, _| json_payload_error(err).into())
 }
 
@@ -715,15 +716,7 @@ async fn list_deliveries(
     let params = query_params(&req);
     let page = query_i64(&params, "page", 1)?;
     let page_size = query_i64(&params, "page_size", 20)?;
-    if !(1..=queries::MAX_PAGE).contains(&page) {
-        return Err(AppError::validation(format!(
-            "page 需在 1 到 {} 之间",
-            queries::MAX_PAGE
-        )));
-    }
-    if !(1..=queries::MAX_PAGE_SIZE).contains(&page_size) {
-        return Err(AppError::validation("page_size 需在 1 到 200 之间"));
-    }
+    let page = page.clamp(1, queries::MAX_PAGE);
     let (page_size, offset) = queries::normalize_pagination(page, page_size);
     let owner = if users::is_super_admin(&actor) {
         None
@@ -785,9 +778,11 @@ async fn get_delivery(
     let legs = queries::delivery_legs::list_detail_for_delivery(&state.pool, delivery.id).await?;
     let targets =
         queries::delivery_leg_targets::list_detail_for_delivery(&state.pool, delivery.id).await?;
+    let now = Utc::now().naive_utc();
     let target_items: Vec<Value> = targets
         .into_iter()
         .map(|(target, provider, recipient_name, pending_expires_at)| {
+            let pending_expires_at = pending_expires_at.filter(|expires_at| *expires_at > now);
             json!({
                 "id": target.id,
                 "delivery_leg_id": target.delivery_leg_id,
@@ -1008,6 +1003,28 @@ async fn retry_delivery(
     )
     .await?;
     tx.commit().await?;
+    let rendered = crate::services::delivery::job::RenderedLegContent {
+        msg_type: source.content_msg_type,
+        content: source_content.to_string(),
+        markdown: source.content_markdown.clone(),
+    };
+    for leg_id in legs.values() {
+        if let Err(error) = crate::services::delivery::queue_ops::dispatch_leg(
+            &state,
+            delivery_id,
+            *leg_id,
+            rendered.clone(),
+        )
+        .await
+        {
+            tracing::warn!(
+                error = %error,
+                delivery_id,
+                leg_id = *leg_id,
+                "重试 delivery 首次入队失败，等待维护补派"
+            );
+        }
+    }
     Ok(HttpResponse::Created().json(json!({
         "id": delivery_id,
         "request_id": request_id,

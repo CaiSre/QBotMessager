@@ -10,8 +10,11 @@ use crate::services::queue::SentGuard;
 /// 单个 target 的执行结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegTargetResult {
-    /// 已送达。
-    Delivered,
+    /// 已送达，携带平台请求标识（可能缺失）。
+    Delivered {
+        /// QQ 响应 `id` 或微信 `message_id`。
+        provider_request_id: Option<String>,
+    },
     /// provider 返回成功但没有消息 ID。
     DeliveredUnconfirmed,
     /// 失败及错误明细。
@@ -32,7 +35,7 @@ impl LegTargetResult {
     /// 当前应落库的 target 状态；`None` 表示由调用方围绕待补发策略决定。
     pub const fn status(&self) -> Option<TargetStatus> {
         match self {
-            Self::Delivered | Self::SkippedByGuard => Some(TargetStatus::Delivered),
+            Self::Delivered { .. } | Self::SkippedByGuard => Some(TargetStatus::Delivered),
             Self::DeliveredUnconfirmed => Some(TargetStatus::DeliveredUnconfirmed),
             Self::Failed(_) | Self::ContextMissing(_) | Self::LoginExpired(_) => {
                 Some(TargetStatus::Failed)
@@ -86,7 +89,7 @@ impl LegExecutionReport {
             .filter(|target| {
                 matches!(
                     target.result,
-                    LegTargetResult::Delivered
+                    LegTargetResult::Delivered { .. }
                         | LegTargetResult::DeliveredUnconfirmed
                         | LegTargetResult::SkippedByGuard
                 )
@@ -151,7 +154,11 @@ where
 
         let outcome = send(*target_id).await;
         let result = match outcome {
-            ProviderSendOutcome::Delivered => LegTargetResult::Delivered,
+            ProviderSendOutcome::Delivered {
+                provider_request_id,
+            } => LegTargetResult::Delivered {
+                provider_request_id,
+            },
             ProviderSendOutcome::DeliveredUnconfirmed => LegTargetResult::DeliveredUnconfirmed,
             ProviderSendOutcome::Failed(failure) => match failure.kind {
                 crate::services::delivery::provider::ProviderFailureKind::ContextExpired => {
@@ -173,7 +180,7 @@ where
 
         if matches!(
             result,
-            LegTargetResult::Delivered | LegTargetResult::DeliveredUnconfirmed
+            LegTargetResult::Delivered { .. } | LegTargetResult::DeliveredUnconfirmed
         ) && let Some(sent) = sent
             && let Err(err) = sent.mark_leg_target(delivery_id, leg_id, *target_id).await
         {
@@ -214,7 +221,9 @@ mod tests {
     #[tokio::test]
     async fn reports_each_target_and_retryability_independently() {
         let (report, calls) = run(vec![
-            ProviderSendOutcome::Delivered,
+            ProviderSendOutcome::Delivered {
+                provider_request_id: None,
+            },
             ProviderSendOutcome::retryable("network", "暂时失败"),
             ProviderSendOutcome::terminal("invalid", "目标非法"),
         ])
@@ -236,8 +245,12 @@ mod tests {
     async fn unconfirmed_is_counted_as_delivered() {
         let (report, _) = run(vec![
             ProviderSendOutcome::DeliveredUnconfirmed,
-            ProviderSendOutcome::Delivered,
-            ProviderSendOutcome::Delivered,
+            ProviderSendOutcome::Delivered {
+                provider_request_id: None,
+            },
+            ProviderSendOutcome::Delivered {
+                provider_request_id: None,
+            },
         ])
         .await;
         assert_eq!(report.delivered(), 3);
@@ -248,8 +261,12 @@ mod tests {
     async fn login_expired_stops_remaining_targets() {
         let (report, calls) = run(vec![
             ProviderSendOutcome::login_expired("-14", "登录失效"),
-            ProviderSendOutcome::Delivered,
-            ProviderSendOutcome::Delivered,
+            ProviderSendOutcome::Delivered {
+                provider_request_id: None,
+            },
+            ProviderSendOutcome::Delivered {
+                provider_request_id: None,
+            },
         ])
         .await;
         assert_eq!(calls, vec![10]);
@@ -294,8 +311,12 @@ mod tests {
     async fn context_expired_waits_without_retrying() {
         let (report, _) = run(vec![
             ProviderSendOutcome::context_expired("-2", "context 已过期"),
-            ProviderSendOutcome::Delivered,
-            ProviderSendOutcome::Delivered,
+            ProviderSendOutcome::Delivered {
+                provider_request_id: None,
+            },
+            ProviderSendOutcome::Delivered {
+                provider_request_id: None,
+            },
         ])
         .await;
         assert!(!report.any_retryable());

@@ -158,21 +158,32 @@ async fn cleanup_respects_retention_days_and_clears_delivery_payloads() {
     .await
     .expect("插入审计日志失败");
 
-    for (request_id, created_at, content_text) in [
-        (&request_old, now - Duration::days(100), "old-secret"),
-        (&request_recent, now - Duration::days(10), "recent-secret"),
-        (&request_fresh, now - Duration::days(1), "fresh-secret"),
+    for (request_id, created_at, content_text, content_markdown) in [
+        (&request_old, now - Duration::days(100), "old-secret", None),
+        (
+            &request_recent,
+            now - Duration::days(10),
+            "recent-secret",
+            Some("recent-markdown-secret"),
+        ),
+        (
+            &request_fresh,
+            now - Duration::days(1),
+            "fresh-secret",
+            Some("fresh-markdown-secret"),
+        ),
     ] {
         sqlx::query(
             "INSERT INTO deliveries \
              (owner_user_id, channel_id, request_id, mode, hook_type, push_source, \
-              source_msgtype, content_text, content_len, status, total_targets, created_at, \
-              updated_at) \
-             VALUES (?, NULL, ?, 'single', 'github', 'test', 'push', ?, ?, 'delivered', 0, ?, ?)",
+              source_msgtype, content_text, content_markdown, content_len, status, total_targets, \
+              created_at, updated_at) \
+             VALUES (?, NULL, ?, 'single', 'github', 'test', 'push', ?, ?, ?, 'delivered', 0, ?, ?)",
         )
         .bind(user_id)
         .bind(request_id)
         .bind(content_text)
+        .bind(content_markdown)
         .bind(content_text.len() as i32)
         .bind(created_at)
         .bind(created_at)
@@ -249,17 +260,19 @@ async fn cleanup_respects_retention_days_and_clears_delivery_payloads() {
     assert_eq!(
         count(
             &pool,
-            "SELECT COUNT(*) FROM deliveries WHERE request_id = ? AND content_text IS NULL",
+            "SELECT COUNT(*) FROM deliveries WHERE request_id = ? \
+             AND content_text IS NULL AND content_markdown IS NULL",
             &request_recent
         )
         .await,
         1,
-        "保留期内但超过正文保留期的投递应清空正文"
+        "保留期内但超过正文保留期的投递应清空纯文本与 Markdown 正文"
     );
     assert_eq!(
         count(
             &pool,
-            "SELECT COUNT(*) FROM deliveries WHERE request_id = ? AND content_text = 'fresh-secret'",
+            "SELECT COUNT(*) FROM deliveries WHERE request_id = ? \
+             AND content_text = 'fresh-secret' AND content_markdown = 'fresh-markdown-secret'",
             &request_fresh
         )
         .await,

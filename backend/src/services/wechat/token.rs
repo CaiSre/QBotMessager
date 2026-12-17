@@ -238,13 +238,9 @@ impl StoredContextToken {
         self.is_usable() && now >= policy.warning_at(self.captured_at) && now < expires_at
     }
 
-    /// stale 或超过 30 天未刷新时清空。
+    /// 超过 30 天未刷新时清空；从上次捕获时间起算，不被 stale_at 延迟。
     pub fn should_clear(&self, now: DateTime<Utc>) -> bool {
-        !self.is_cleared()
-            && (self.captured_at + Duration::seconds(STALE_TOKEN_CLEAR_SECONDS) <= now
-                || self
-                    .stale_at
-                    .is_some_and(|at| at + Duration::seconds(STALE_TOKEN_CLEAR_SECONDS) <= now))
+        !self.is_cleared() && self.captured_at + Duration::seconds(STALE_TOKEN_CLEAR_SECONDS) <= now
     }
 }
 
@@ -832,6 +828,12 @@ mod tests {
         stored.mark_stale(at(100));
         assert!(!stored.should_clear(at(100 + STALE_TOKEN_CLEAR_SECONDS - 1)));
         assert!(stored.should_clear(at(100 + STALE_TOKEN_CLEAR_SECONDS)));
+
+        // stale_at 晚于捕获时间时，仍按最后捕获/刷新时间计算清理窗口。
+        let mut delayed =
+            StoredContextToken::capture(&ContextToken::new("token"), None, at(100)).unwrap();
+        delayed.mark_stale(at(100 + STALE_TOKEN_CLEAR_SECONDS - 1));
+        assert!(delayed.should_clear(at(100 + STALE_TOKEN_CLEAR_SECONDS)));
     }
 
     #[test]

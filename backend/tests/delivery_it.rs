@@ -76,6 +76,7 @@ type DeidentifiedTargetRow = (
     String,
     Option<NaiveDateTime>,
     Option<NaiveDateTime>,
+    String,
 );
 
 fn database_url() -> String {
@@ -337,6 +338,36 @@ async fn seed_delivery(
     }
 }
 
+async fn insert_redaction_notice(
+    pool: &MySqlPool,
+    owner: i64,
+    recipient: i64,
+    binding: i64,
+    delivery_id: i64,
+    suffix: &str,
+    now: NaiveDateTime,
+) -> i64 {
+    sqlx::query(
+        "INSERT INTO delivery_notices \
+         (owner_user_id, recipient_id, delivery_id, recipient_binding_id, notice_type, \
+          dedupe_key, token_hash, status, title, body, error_message, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'pre_expiry', ?, ?, 'failed', '微信上下文即将失效', \
+                 '请尽快回复以刷新上下文', '平台用户错误详情', ?, ?)",
+    )
+    .bind(owner)
+    .bind(recipient)
+    .bind(delivery_id)
+    .bind(binding)
+    .bind(format!("pre_expiry:{binding}:token-hash-{suffix}"))
+    .bind(format!("token-hash-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("插入交付通知失败")
+    .last_insert_id() as i64
+}
+
 async fn make_app_state(pool: &MySqlPool, fernet_key: &str) -> Arc<AppState> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = Config {
@@ -422,6 +453,10 @@ impl MockQq {
             App::new()
                 .app_data(web::Data::from(factory_state.clone()))
                 .route("/app/getAppAccessToken", web::post().to(mock_qq_token))
+                .route(
+                    "/v2/generate_url_link",
+                    web::post().to(mock_qq_generate_link),
+                )
                 .route("/v2/{kind}/{id}/messages", web::post().to(mock_qq_message))
         })
         .workers(1)
@@ -462,6 +497,19 @@ async fn mock_qq_token() -> actix_web::HttpResponse {
     actix_web::HttpResponse::Ok().json(serde_json::json!({
         "access_token": "mock-token",
         "expires_in": 7200,
+    }))
+}
+
+async fn mock_qq_generate_link(
+    body: web::Json<serde_json::Value>,
+    state: web::Data<MockQqState>,
+) -> actix_web::HttpResponse {
+    state.calls.lock().unwrap().push(MockQqCall {
+        target: "generate_url_link".to_string(),
+        body: body.into_inner(),
+    });
+    actix_web::HttpResponse::Ok().json(serde_json::json!({
+        "data": {"url": "https://q.qq.com/qqbot/bind/test"},
     }))
 }
 
@@ -1508,6 +1556,24 @@ async fn qq_failover_reminder_is_target_scoped_budgeted_and_idempotent() {
         .expect("查询转投 delivery 状态失败");
     assert_eq!(delivery_status, "delivered");
 
+    let request_ids: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, provider_request_id FROM delivery_leg_targets \
+         WHERE id IN (?, ?) ORDER BY id",
+    )
+    .bind(fallback_target_a)
+    .bind(fallback_target_b)
+    .fetch_all(&pool)
+    .await
+    .expect("查询 provider 请求标识失败");
+    assert_eq!(request_ids.len(), 2);
+    for (target_id, request_id) in request_ids {
+        assert_eq!(
+            request_id.as_deref(),
+            Some("msg-stub"),
+            "target {target_id} 缺少 QQ 响应请求标识"
+        );
+    }
+
     let cancelled: (String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT status, error_code, cancel_reason FROM delivery_leg_targets WHERE id = ?",
     )
@@ -2025,8 +2091,20 @@ async fn pending_window_expiry_marks_target_and_outbox_expired() {
     .await
     .expect("查询过期 target 失败");
     assert_eq!(target.0, "expired");
-    assert_eq!(target.1.as_deref(), Some("expired"));
+    assert_eq!(
+        target.1.as_deref(),
+        Some("-2"),
+        "待补发过期保留原始 -2 错误码，供 QQ 转投提醒按 target 判定"
+    );
     assert!(target.2.is_some());
+    let reminder_targets =
+        queries::delivery_leg_targets::list_pending_context_expired_for_delivery(
+            &pool,
+            delivery_id,
+        )
+        .await
+        .expect("读取过期后的转投提醒目标失败");
+    assert_eq!(reminder_targets.len(), 1);
     let pending: (String, Option<NaiveDateTime>) = sqlx::query_as(
         "SELECT status, completed_at FROM wechat_pending_outbox WHERE delivery_id = ?",
     )
@@ -2285,7 +2363,7 @@ async fn manual_retry_copies_only_failed_targets_and_is_idempotent() {
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let owner = insert_user(&pool, &suffix, now).await;
-    let account = insert_account(&pool, owner, "qq", &format!("账号-{suffix}"), now).await;
+    let account = seed_provider_account(&pool, owner, "qq", &format!("账号-{suffix}"), now).await;
     let delivery_id = sqlx::query(
         "INSERT INTO deliveries \
          (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
@@ -2387,6 +2465,16 @@ async fn manual_retry_copies_only_failed_targets_and_is_idempotent() {
     .expect("查询重试 target 失败");
     assert_eq!(retry_target.1, "pending");
     assert_ne!(retry_target.0, source_leg_id);
+    let retry_dispatch: String =
+        sqlx::query_scalar("SELECT dispatch_state FROM delivery_legs WHERE id = ?")
+            .bind(retry_target.0)
+            .fetch_one(&pool)
+            .await
+            .expect("查询重试 leg 派发状态失败");
+    assert_eq!(
+        retry_dispatch, "queued",
+        "重试创建后应立即入队，而非等待补派"
+    );
     let retry_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM delivery_leg_targets WHERE delivery_id = ?")
             .bind(retry_id)
@@ -2685,6 +2773,46 @@ async fn identity_account_recipient_and_binding_lifecycle() {
     .await
     .expect("插入 QQ 绑定会话失败");
     let openid = format!("openid-{suffix}");
+    let invalid_openid = consume_recipient_bind_code(
+        &pool,
+        qq_account.account.id,
+        "qq",
+        &qq_code,
+        "bad/openid",
+        Some(&key),
+        now,
+    )
+    .await
+    .expect("消费非法 QQ 平台身份失败");
+    assert_eq!(
+        invalid_openid,
+        RecipientBindOutcome::Unavailable,
+        "非法 QQ openid 在落库前应被拒绝"
+    );
+    let still_pending_after_invalid: String =
+        sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE id = ?")
+            .bind(qq_session)
+            .fetch_one(&pool)
+            .await
+            .expect("查询非法身份后的绑定会话状态失败");
+    assert_eq!(still_pending_after_invalid, "pending");
+
+    let invalid_wechat = consume_recipient_bind_code(
+        &pool,
+        wechat.account.id,
+        "wechat_ilink",
+        &issued.code,
+        "bad\nuser",
+        Some(&key),
+        now,
+    )
+    .await
+    .expect("消费非法微信平台身份失败");
+    assert_eq!(
+        invalid_wechat,
+        RecipientBindOutcome::Unavailable,
+        "含控制字符的微信 UserId 在落库前应被拒绝"
+    );
     let wrong_account = consume_recipient_bind_code(
         &pool,
         wechat.account.id,
@@ -2705,12 +2833,13 @@ async fn identity_account_recipient_and_binding_lifecycle() {
             .expect("查询绑定会话状态失败");
     assert_eq!(still_pending, "pending");
 
+    let padded_openid = format!("  {openid}  ");
     let bound = consume_recipient_bind_code(
         &pool,
         qq_account.account.id,
         "qq",
         &qq_code,
-        &openid,
+        &padded_openid,
         Some(&key),
         now,
     )
@@ -3200,6 +3329,16 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
         now,
     )
     .await;
+    let notice_id = insert_redaction_notice(
+        &pool,
+        owner,
+        recipient,
+        binding,
+        seed.delivery_id,
+        &suffix,
+        now,
+    )
+    .await;
 
     let mut tx = pool.begin().await.expect("开启事务失败");
     let report = deidentify_recipient_history(&mut tx, recipient, now)
@@ -3242,7 +3381,7 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
 
     let target: DeidentifiedTargetRow = sqlx::query_as(
         "SELECT recipient_id, platform_target, recipient_binding_id, target_label, status, \
-                sent_at, completed_at FROM delivery_leg_targets WHERE id = ?",
+                sent_at, completed_at, target_hash FROM delivery_leg_targets WHERE id = ?",
     )
     .bind(seed.target_id)
     .fetch_one(&pool)
@@ -3255,11 +3394,22 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
     assert_eq!(target.4, "delivered");
     assert_eq!(target.5, Some(seed.sent_at));
     assert_eq!(target.6, Some(seed.completed_at));
+    assert_eq!(target.7, format!("redacted-{}", seed.target_id));
+    let delivery = queries::deliveries::find_by_id(&pool, seed.delivery_id)
+        .await
+        .expect("查询 delivery 失败")
+        .expect("删除接收人后历史 delivery 仍应保留");
+    assert_eq!(delivery.content_text.as_deref(), Some("保留的消息正文"));
+    assert!(delivery.payload.is_some());
     let timeline = delivery_leg_targets::list_for_delivery(&pool, seed.delivery_id)
         .await
         .expect("读取 delivery 时间线失败");
     assert_eq!(timeline.len(), 1);
     assert_eq!(timeline[0].target_label, REDACTED_RECIPIENT_LABEL);
+    assert_eq!(
+        timeline[0].target_hash,
+        format!("redacted-{}", seed.target_id)
+    );
 
     let pending: (String, String, Option<String>) = sqlx::query_as(
         "SELECT content, status, cancel_reason FROM wechat_pending_outbox \
@@ -3275,6 +3425,22 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
             String::new(),
             "cancelled".to_string(),
             Some("binding_removed".to_string())
+        )
+    );
+    let notice: (Option<String>, String, Option<String>, String) = sqlx::query_as(
+        "SELECT token_hash, body, error_message, dedupe_key FROM delivery_notices WHERE id = ?",
+    )
+    .bind(notice_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取通知失败");
+    assert_eq!(
+        notice,
+        (
+            None,
+            String::new(),
+            None,
+            format!("redacted-notice-{notice_id}")
         )
     );
 }
@@ -3332,6 +3498,16 @@ async fn delete_account_via_identity_deidentifies_history_and_keeps_delivery_rea
     .await
     .expect("插入登录会话失败")
     .last_insert_id() as i64;
+    let notice_id = insert_redaction_notice(
+        &pool,
+        owner,
+        recipient,
+        binding,
+        seed.delivery_id,
+        &suffix,
+        now,
+    )
+    .await;
 
     identity::delete_account(&state, ctx, account)
         .await
@@ -3387,6 +3563,7 @@ async fn delete_account_via_identity_deidentifies_history_and_keeps_delivery_rea
     assert_eq!(target.status, "delivered");
     assert_eq!(target.sent_at, Some(seed.sent_at));
     assert_eq!(target.completed_at, Some(seed.completed_at));
+    assert_eq!(target.target_hash, format!("redacted-{}", seed.target_id));
 
     let delivery = queries::deliveries::find_by_id(&pool, seed.delivery_id)
         .await
@@ -3436,6 +3613,22 @@ async fn delete_account_via_identity_deidentifies_history_and_keeps_delivery_rea
     .await
     .expect("读取登录会话失败");
     assert_eq!(login, (String::new(), None, None, None, None));
+    let notice: (Option<String>, String, Option<String>, String) = sqlx::query_as(
+        "SELECT token_hash, body, error_message, dedupe_key FROM delivery_notices WHERE id = ?",
+    )
+    .bind(notice_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取通知失败");
+    assert_eq!(
+        notice,
+        (
+            None,
+            String::new(),
+            None,
+            format!("redacted-notice-{notice_id}")
+        )
+    );
 }
 
 #[tokio::test]
@@ -3469,6 +3662,16 @@ async fn delete_recipient_via_identity_deidentifies_history_and_keeps_delivery_r
         binding,
         "qq",
         &format!("delete-recipient-{suffix}"),
+        &suffix,
+        now,
+    )
+    .await;
+    let notice_id = insert_redaction_notice(
+        &pool,
+        owner,
+        recipient,
+        binding,
+        seed.delivery_id,
         &suffix,
         now,
     )
@@ -3519,6 +3722,7 @@ async fn delete_recipient_via_identity_deidentifies_history_and_keeps_delivery_r
     assert_eq!(target.status, "delivered");
     assert_eq!(target.sent_at, Some(seed.sent_at));
     assert_eq!(target.completed_at, Some(seed.completed_at));
+    assert_eq!(target.target_hash, format!("redacted-{}", seed.target_id));
 
     let delivery = queries::deliveries::find_by_id(&pool, seed.delivery_id)
         .await
@@ -3555,6 +3759,426 @@ async fn delete_recipient_via_identity_deidentifies_history_and_keeps_delivery_r
             "cancelled".to_string(),
             Some("binding_removed".to_string())
         )
+    );
+    let notice: (Option<String>, String, Option<String>, String) = sqlx::query_as(
+        "SELECT token_hash, body, error_message, dedupe_key FROM delivery_notices WHERE id = ?",
+    )
+    .bind(notice_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取通知失败");
+    assert_eq!(
+        notice,
+        (
+            None,
+            String::new(),
+            None,
+            format!("redacted-notice-{notice_id}")
+        )
+    );
+}
+
+#[tokio::test]
+async fn delete_binding_deidentifies_single_platform_history_and_clears_pending() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([14u8; 32]);
+    let owner = insert_user(&pool, &suffix, now).await;
+    let owner_user = queries::users::find_by_id(&pool, owner)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者不存在");
+    let state = make_app_state(&pool, &key).await;
+    let ctx = IdentityActor {
+        user: &owner_user,
+        ip: Some("127.0.0.1"),
+    };
+    let wechat_account =
+        seed_provider_account(&pool, owner, "wechat_ilink", &format!("{suffix}-wx"), now).await;
+    let qq_account = seed_provider_account(&pool, owner, "qq", &format!("{suffix}-qq"), now).await;
+    let recipient = insert_recipient(&pool, owner, &format!("recipient-{suffix}"), now).await;
+    let wechat_binding = insert_binding(
+        &pool,
+        recipient,
+        wechat_account,
+        "wechat_ilink",
+        &format!("{suffix}-wx"),
+        now,
+    )
+    .await;
+    let qq_binding = insert_binding(
+        &pool,
+        recipient,
+        qq_account,
+        "qq",
+        &format!("{suffix}-qq"),
+        now,
+    )
+    .await;
+    let wechat_seed = seed_delivery(
+        &pool,
+        owner,
+        wechat_account,
+        recipient,
+        wechat_binding,
+        "wechat_ilink",
+        &format!("unbind-wechat-{suffix}"),
+        &format!("{suffix}-wx"),
+        now,
+    )
+    .await;
+    let qq_seed = seed_delivery(
+        &pool,
+        owner,
+        qq_account,
+        recipient,
+        qq_binding,
+        "qq",
+        &format!("unbind-qq-{suffix}"),
+        &format!("{suffix}-qq"),
+        now,
+    )
+    .await;
+    let wechat_notice = insert_redaction_notice(
+        &pool,
+        owner,
+        recipient,
+        wechat_binding,
+        wechat_seed.delivery_id,
+        &format!("{suffix}-wx"),
+        now,
+    )
+    .await;
+    let qq_notice = insert_redaction_notice(
+        &pool,
+        owner,
+        recipient,
+        qq_binding,
+        qq_seed.delivery_id,
+        &format!("{suffix}-qq"),
+        now,
+    )
+    .await;
+
+    identity::delete_binding(&state, ctx, recipient, "wechat_ilink", wechat_account)
+        .await
+        .expect("解绑微信平台失败");
+
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipient_bindings WHERE recipient_id = ? AND provider = 'wechat_ilink'",
+            recipient,
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipient_bindings WHERE id = ?",
+            qq_binding,
+        )
+        .await,
+        1,
+        "解绑单个平台不应删除其他绑定"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM recipients WHERE id = ?",
+            recipient,
+        )
+        .await,
+        1
+    );
+
+    let wechat_target = delivery_leg_targets::find_by_id(&pool, wechat_seed.target_id)
+        .await
+        .expect("读取微信 target 失败")
+        .expect("解绑后历史 target 应保留");
+    assert_eq!(wechat_target.platform_target, None);
+    assert_eq!(wechat_target.recipient_binding_id, None);
+    assert_eq!(wechat_target.error_message, None);
+    assert_eq!(
+        wechat_target.target_hash,
+        format!("redacted-{}", wechat_seed.target_id)
+    );
+    assert_eq!(
+        wechat_target.target_label,
+        format!("目标-{suffix}-wx"),
+        "逻辑接收人仍存在时保留其展示名称"
+    );
+    let wechat_delivery = queries::deliveries::find_by_id(&pool, wechat_seed.delivery_id)
+        .await
+        .expect("查询微信 delivery 失败")
+        .expect("解绑后历史 delivery 应可读");
+    assert_eq!(
+        wechat_delivery.content_text.as_deref(),
+        Some("保留的消息正文")
+    );
+
+    let wechat_pending: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT content, status, cancel_reason FROM wechat_pending_outbox \
+         WHERE delivery_leg_target_id = ?",
+    )
+    .bind(wechat_seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取微信待补发失败");
+    assert_eq!(
+        wechat_pending,
+        (
+            String::new(),
+            "cancelled".to_string(),
+            Some("binding_removed".to_string())
+        )
+    );
+
+    let qq_target = delivery_leg_targets::find_by_id(&pool, qq_seed.target_id)
+        .await
+        .expect("读取 QQ target 失败")
+        .expect("其他平台 target 应保留");
+    assert_eq!(
+        qq_target.platform_target.as_deref(),
+        Some(format!("enc1:target-{suffix}-qq").as_str())
+    );
+    assert_eq!(qq_target.recipient_binding_id, Some(qq_binding));
+    assert_eq!(qq_target.target_hash, format!("target-hash-{suffix}-qq"));
+    assert_eq!(
+        qq_target.error_message.as_deref(),
+        Some(format!("old error with platform user {suffix}-qq").as_str())
+    );
+    let qq_pending: (String, String) = sqlx::query_as(
+        "SELECT content, status FROM wechat_pending_outbox WHERE delivery_leg_target_id = ?",
+    )
+    .bind(qq_seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("读取 QQ 待补发失败");
+    assert_eq!(qq_pending.0, format!("enc1:pending-{suffix}-qq"));
+    assert_eq!(qq_pending.1, "active");
+
+    let wechat_notice_row: (Option<String>, String, Option<String>, String) = sqlx::query_as(
+        "SELECT token_hash, body, error_message, dedupe_key FROM delivery_notices WHERE id = ?",
+    )
+    .bind(wechat_notice)
+    .fetch_one(&pool)
+    .await
+    .expect("读取微信通知失败");
+    assert_eq!(
+        wechat_notice_row,
+        (
+            None,
+            String::new(),
+            None,
+            format!("redacted-notice-{wechat_notice}")
+        )
+    );
+    let qq_notice_row: (Option<String>, String, String) =
+        sqlx::query_as("SELECT token_hash, body, dedupe_key FROM delivery_notices WHERE id = ?")
+            .bind(qq_notice)
+            .fetch_one(&pool)
+            .await
+            .expect("读取 QQ 通知失败");
+    assert_eq!(
+        qq_notice_row,
+        (
+            Some(format!("token-hash-{suffix}-qq")),
+            "请尽快回复以刷新上下文".to_string(),
+            format!("pre_expiry:{qq_binding}:token-hash-{suffix}-qq")
+        )
+    );
+}
+
+#[tokio::test]
+async fn expired_queue_job_marks_targets_expired_without_attempts() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = insert_user(&pool, &suffix, now).await;
+    let account = insert_account(&pool, owner, "qq", &format!("过期账号-{suffix}"), now).await;
+    let delivery_id = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_text, content_len, status, total_targets, created_at, updated_at) \
+         VALUES (?, ?, 'single', 'github', '过期测试', 'push', '过期消息', 4, 'pending', 1, ?, ?)",
+    )
+    .bind(owner)
+    .bind(format!("msg-expired-job-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入过期任务 delivery 失败")
+    .last_insert_id() as i64;
+    let leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          dispatch_state, target_count, created_at, updated_at) \
+         VALUES (?, ?, 'qq', ?, 'primary', 'pending', 'queued', 1, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(owner)
+    .bind(account)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入过期任务 leg 失败")
+    .last_insert_id() as i64;
+    let target_id = sqlx::query(
+        "INSERT INTO delivery_leg_targets \
+         (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+          created_at, updated_at) \
+         VALUES (?, ?, 'recipient', ?, '接收人', 'pending', ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(format!("expired-target-{suffix}"))
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入过期任务 target 失败")
+    .last_insert_id() as i64;
+    let state = make_app_state(&pool, "unused-key").await;
+    let job = DeliveryLegJob::new(
+        delivery_id,
+        leg_id,
+        Provider::Qq,
+        account,
+        owner,
+        vec![target_id],
+        RenderedLegContent {
+            msg_type: 0,
+            content: "过期消息".to_string(),
+            markdown: None,
+        },
+        now.and_utc().timestamp() - 1000,
+    )
+    .expect("构造过期任务失败");
+
+    let outcome = execute_leg(&state, &job, false)
+        .await
+        .expect("执行过期任务失败");
+    assert_eq!(outcome.total, 1);
+    assert_eq!(outcome.failed, 1);
+    assert_eq!(outcome.pending, 0);
+    let target: (String, Option<String>, Option<String>, i32) = sqlx::query_as(
+        "SELECT status, error_code, error_message, attempts FROM delivery_leg_targets WHERE id = ?",
+    )
+    .bind(target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询过期 target 失败");
+    assert_eq!(
+        target,
+        (
+            "expired".to_string(),
+            Some("expired".to_string()),
+            Some("任务已过期".to_string()),
+            0
+        )
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM deliveries WHERE id = ?")
+        .bind(delivery_id)
+        .fetch_one(&pool)
+        .await
+        .expect("查询过期 delivery 状态失败");
+    assert_eq!(status, "expired");
+}
+
+#[tokio::test]
+async fn failover_failed_recipient_without_fallback_binding_creates_no_fallback_leg() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = insert_user(&pool, &suffix, now).await;
+    let qq_account = seed_provider_account(&pool, owner, "qq", &format!("{suffix}-qq"), now).await;
+    let wechat_account =
+        seed_provider_account(&pool, owner, "wechat_ilink", &format!("{suffix}-wx"), now).await;
+    let recipient = insert_recipient(&pool, owner, &format!("无备用绑定-{suffix}"), now).await;
+    insert_binding(
+        &pool,
+        recipient,
+        qq_account,
+        "qq",
+        &format!("{suffix}-qq"),
+        now,
+    )
+    .await;
+    let channel_id = insert_channel(
+        &pool,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "failover",
+            primary_provider: Some("qq"),
+            destinations: &[("qq", qq_account), ("wechat_ilink", wechat_account)],
+            recipient_id: recipient,
+            suffix: &suffix,
+            now,
+        },
+    )
+    .await;
+    let state = make_app_state(&pool, &format!("unused-{suffix}")).await;
+    let delivery_id = ingest_message(
+        &state,
+        channel_id,
+        &format!("msg-no-fallback-{suffix}"),
+        now,
+    )
+    .await;
+    let (leg_id, target_id): (i64, i64) = sqlx::query_as(
+        "SELECT l.id, t.id FROM delivery_legs l \
+         JOIN delivery_leg_targets t ON t.delivery_leg_id = l.id WHERE l.delivery_id = ?",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询主 leg 失败");
+    sqlx::query("UPDATE delivery_accounts SET enabled = FALSE WHERE id = ?")
+        .bind(qq_account)
+        .execute(&pool)
+        .await
+        .expect("停用主账号失败");
+    let job = DeliveryLegJob::new(
+        delivery_id,
+        leg_id,
+        Provider::Qq,
+        qq_account,
+        owner,
+        vec![target_id],
+        RenderedLegContent {
+            msg_type: 0,
+            content: "业务消息".to_string(),
+            markdown: None,
+        },
+        now.and_utc().timestamp(),
+    )
+    .expect("构造主 leg 任务失败");
+    let outcome = execute_leg(&state, &job, true)
+        .await
+        .expect("执行主 leg 失败");
+    assert_eq!(outcome.failed, 1);
+    let fallback_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_legs \
+         WHERE delivery_id = ? AND leg_role = 'fallback'",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("统计备用 leg 失败");
+    assert_eq!(
+        fallback_count, 0,
+        "失败接收人没有备用绑定时不得创建无目标的备用 leg"
     );
 }
 
@@ -4024,4 +4648,95 @@ async fn alert_collector_reads_accounts_pending_and_delivery_messages() {
     assert!(types.contains(&TYPE_LOGIN_EXPIRED.to_string()));
     assert!(types.contains(&TYPE_POLLER_STALLED.to_string()));
     assert!(types.contains(&TYPE_PENDING_BACKLOG.to_string()));
+}
+
+/// QQ 分享链接与发消息共用账号级限流器：连续两次生成必须经过最小发送间隔。
+#[actix_web::test]
+async fn qq_binding_share_link_respects_account_rate_limiter() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([13u8; 32]);
+    let owner = insert_user(&pool, &format!("{suffix}-qqlink"), now).await;
+    let owner_user = queries::users::find_by_id(&pool, owner)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者不存在");
+    let state = make_app_state(&pool, &key).await;
+    let mock = MockQq::start();
+    let ctx = IdentityActor {
+        user: &owner_user,
+        ip: Some("127.0.0.1"),
+    };
+    let account = identity::create_account(
+        &state,
+        ctx,
+        NewAccount {
+            name: &format!("分享链接账号-{suffix}"),
+            provider: Some("qq"),
+            enabled: true,
+            qq_appid: Some(&format!("sharelink-{suffix}")),
+            qq_app_secret: Some("share-secret"),
+            qq_host: Some("https://api.bot.qq.com"),
+        },
+    )
+    .await
+    .expect("创建 QQ 投递账号失败");
+    sqlx::query("UPDATE qq_accounts SET qq_host = ? WHERE delivery_account_id = ?")
+        .bind(&mock.base_url)
+        .bind(account.account.id)
+        .execute(&pool)
+        .await
+        .expect("配置 QQ mock 地址失败");
+    let first_recipient =
+        identity::create_recipient(&state, ctx, &format!("分享链接 A-{suffix}"), true)
+            .await
+            .expect("创建接收人 A 失败");
+    let second_recipient =
+        identity::create_recipient(&state, ctx, &format!("分享链接 B-{suffix}"), true)
+            .await
+            .expect("创建接收人 B 失败");
+
+    let started = std::time::Instant::now();
+    let first = identity::create_binding_session(
+        &state,
+        ctx,
+        first_recipient.recipient.id,
+        "qq",
+        account.account.id,
+    )
+    .await
+    .expect("创建第一个 QQ 绑定会话失败");
+    assert!(
+        first
+            .url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://"))
+    );
+    let second = identity::create_binding_session(
+        &state,
+        ctx,
+        second_recipient.recipient.id,
+        "qq",
+        account.account.id,
+    )
+    .await
+    .expect("创建第二个 QQ 绑定会话失败");
+    assert!(second.url.is_some());
+    let elapsed = started.elapsed();
+    // 默认最小发送间隔 0.21s；未接入限流时两次本地请求通常远小于 150ms。
+    assert!(
+        elapsed >= StdDuration::from_millis(150),
+        "连续生成分享链接未经过账号限流：{elapsed:?}"
+    );
+    let link_calls = mock
+        .calls()
+        .into_iter()
+        .filter(|call| call.target == "generate_url_link")
+        .count();
+    assert_eq!(link_calls, 2);
 }

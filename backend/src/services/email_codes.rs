@@ -59,6 +59,8 @@ pub fn generate_code() -> String {
 /// 冷却期（`resend_seconds`）内或小时配额（`hourly_limit`）用尽时返回 429；
 /// 签发新码前把同 `(email, purpose)` 的未消费记录置为已消费。
 ///
+/// 冷却按全部签发记录（含已消费记录）计算，防止消费验证码后立即重发绕过重发间隔；
+/// 邮件发送失败会删除刚签发的未消费记录并作为显式例外允许立即重试。
 /// 同一 `(email, purpose)` 的签发在 `email_code_guards` 的行锁上串行化，
 /// 并发请求排队执行，冷却与配额判定不会因为读到同一份旧快照而互相绕过。
 pub async fn issue_code(
@@ -92,7 +94,7 @@ pub async fn issue_code(
 
     let latest: Option<(NaiveDateTime,)> = sqlx::query_as(
         "SELECT created_at FROM email_verification_codes \
-         WHERE email = ? AND purpose = ? AND consumed_at IS NULL \
+         WHERE email = ? AND purpose = ? \
          ORDER BY created_at DESC LIMIT 1",
     )
     .bind(email)
@@ -186,7 +188,7 @@ pub async fn check_issue_allowed(
     let now = Utc::now().naive_utc();
     let latest: Option<(NaiveDateTime,)> = sqlx::query_as(
         "SELECT created_at FROM email_verification_codes \
-         WHERE email = ? AND purpose = ? AND consumed_at IS NULL \
+         WHERE email = ? AND purpose = ? \
          ORDER BY created_at DESC LIMIT 1",
     )
     .bind(email)
@@ -309,13 +311,12 @@ pub async fn verify_code(
     Ok(result.rows_affected() == 1)
 }
 
-/// 邮件发送失败时作废刚签发的验证码，允许用户立即重试。
+/// 邮件发送失败时删除刚签发的验证码，作为冷却与小时配额的显式例外允许立即重试。
 pub async fn discard_latest(pool: &MySqlPool, email: &str, purpose: &str) -> Result<(), AppError> {
     sqlx::query(
-        "UPDATE email_verification_codes SET consumed_at = ? \
+        "DELETE FROM email_verification_codes \
          WHERE email = ? AND purpose = ? AND consumed_at IS NULL",
     )
-    .bind(Utc::now().naive_utc())
     .bind(email)
     .bind(purpose)
     .execute(pool)

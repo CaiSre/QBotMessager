@@ -185,7 +185,9 @@ mod tests {
             wechat_send_outcome(Ok(SendReceipt::Delivered {
                 message_id: "m1".to_string()
             })),
-            ProviderSendOutcome::Delivered
+            ProviderSendOutcome::Delivered {
+                provider_request_id: Some("m1".to_string())
+            }
         );
         assert_eq!(
             wechat_send_outcome(Ok(SendReceipt::DeliveredUnconfirmed)),

@@ -299,7 +299,7 @@ where
     let result = sqlx::query(
         "UPDATE delivery_leg_targets t \
          JOIN wechat_pending_outbox p ON p.delivery_leg_target_id = t.id \
-         SET t.status = 'expired', t.error_code = 'expired', \
+         SET t.status = 'expired', \
              t.error_message = '待补发窗口已结束', t.completed_at = ?, t.updated_at = ? \
          WHERE t.status = 'pending' AND t.error_code = '-2' \
            AND (p.status = 'expired' \

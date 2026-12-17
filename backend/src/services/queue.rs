@@ -934,25 +934,6 @@ fn guard_expiry(now: NaiveDateTime, ttl_seconds: u64) -> NaiveDateTime {
     now + ChronoDuration::seconds(ttl_seconds as i64)
 }
 
-/// 计算可放进 `jobs.idempotency_key`（`varchar(36)`）的去重键。
-///
-/// 语义为 `push:<hook_type>:<channel_id>:<delivery_id>`：键含通道维度，同钩子类型
-/// 同投递 ID 落到不同通道时各自独立去重；无 delivery_id 时以 request_id 顶替。
-/// MySQL 列只有 36 字符，这里保留完整 SHA-256 的语义，取十六进制摘要前 36 位。
-pub fn dedupe_key(
-    hook_type: &str,
-    channel_id: i64,
-    delivery_id: Option<&str>,
-    request_id: &str,
-) -> String {
-    let raw = match delivery_id {
-        Some(delivery_id) => format!("push:{hook_type}:{channel_id}:{delivery_id}"),
-        None => format!("push:{hook_type}:{channel_id}:{request_id}"),
-    };
-    let digest = Sha256::digest(raw.as_bytes());
-    hex_lower(&digest)[..DEDUPE_KEY_MAX_LEN].to_string()
-}
-
 /// delivery leg 的队列幂等键。
 ///
 /// 由 delivery 与 leg ID 稳定生成，长度压缩到 `jobs.idempotency_key` 的
@@ -994,47 +975,6 @@ mod tests {
             .and_hms_opt(0, 0, 0)
             .unwrap()
             + ChronoDuration::hours(hours)
-    }
-
-    #[test]
-    fn dedupe_key_is_stable_and_fits_column() {
-        let key = dedupe_key("github", 7, Some("delivery-1"), "request-a");
-        assert_eq!(key.len(), DEDUPE_KEY_MAX_LEN);
-        // 相同的钩子类型、通道与投递 ID 必须得到同一个键，与 request_id 无关
-        //（钩子会重投同一条消息，但 request_id 每次请求都变）。
-        assert_eq!(
-            key,
-            dedupe_key("github", 7, Some("delivery-1"), "request-b")
-        );
-        // 硬编码值锁定摘要算法：sha256("push:github:7:delivery-1") 的前 36 位。
-        assert_eq!(key, "0b0acf5805f67e583ce7eb9a1d2cdd897174");
-        // 不同通道各自独立去重：同钩子类型同投递 ID 落到不同通道时不能互相压制。
-        assert_ne!(
-            key,
-            dedupe_key("github", 8, Some("delivery-1"), "request-a")
-        );
-    }
-
-    #[test]
-    fn dedupe_key_distinguishes_hook_type_and_delivery() {
-        assert_ne!(
-            dedupe_key("github", 7, Some("same"), "r"),
-            dedupe_key("feishu", 7, Some("same"), "r")
-        );
-        assert_ne!(
-            dedupe_key("github", 7, Some("a"), "r"),
-            dedupe_key("github", 7, Some("b"), "r")
-        );
-    }
-
-    #[test]
-    fn dedupe_key_falls_back_to_request_id() {
-        let key = dedupe_key("dingtalk", 9, None, "request-1");
-        assert_eq!(key.len(), DEDUPE_KEY_MAX_LEN);
-        // 硬编码值锁定摘要算法：sha256("push:dingtalk:9:request-1") 的前 36 位。
-        assert_eq!(key, "1294d46df1a8e8653f4c44165abab585aab8");
-        assert_eq!(key, dedupe_key("dingtalk", 9, None, "request-1"));
-        assert_ne!(key, dedupe_key("dingtalk", 9, None, "request-2"));
     }
 
     #[test]

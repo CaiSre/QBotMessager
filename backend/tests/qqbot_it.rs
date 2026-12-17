@@ -534,6 +534,16 @@ async fn unknown_or_disabled_appid_is_rejected() {
     );
     assert_status!(reply, StatusCode::NOT_FOUND);
 
+    // 未知 AppID 携带非 0/13 op 时也必须 404，而不是在查账号前直接 ACK。
+    let unknown_op = send!(
+        app,
+        TestRequest::post()
+            .uri("/qqbot/callback")
+            .insert_header(("X-Bot-Appid", "not-configured"))
+            .set_json(json!({"op": 99, "d": {}}))
+    );
+    assert_status!(unknown_op, StatusCode::NOT_FOUND);
+
     let (user_id, _) = make_user(&fixture).await;
     create_qq_delivery_account_with(
         &fixture,
@@ -556,6 +566,15 @@ async fn unknown_or_disabled_appid_is_rejected() {
             .set_json(payload)
     );
     assert_status!(reply, StatusCode::NOT_FOUND);
+
+    let disabled_unknown_op = send!(
+        app,
+        TestRequest::post()
+            .uri("/qqbot/callback")
+            .insert_header(("X-Bot-Appid", fixture.appid.clone()))
+            .set_json(json!({"op": 99, "d": {}}))
+    );
+    assert_status!(disabled_unknown_op, StatusCode::NOT_FOUND);
 }
 
 #[actix_web::test]
@@ -761,4 +780,35 @@ async fn recipient_bindings_handle_success_conflict_expiry_and_duplicate_callbac
     .expect("查询过期绑定会话失败")
     .expect("绑定会话不存在");
     assert_eq!(session.status, "expired");
+}
+
+#[actix_web::test]
+async fn qq_delivery_account_host_is_canonicalized() {
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_user_id, token) = make_user(&fixture).await;
+    let appid = format!("canon-{}", fixture.prefix);
+    let reply = send!(
+        app,
+        TestRequest::post()
+            .uri("/api/delivery-accounts")
+            .insert_header(("content-type", "application/json"))
+            .insert_header(("cookie", format!("sid={token}")))
+            .set_json(json!({
+                "name": "规范化主机账号",
+                "provider": "qq",
+                "qq_appid": appid,
+                "qq_app_secret": "canon-secret",
+                "qq_host": "HTTPS://API.BOT.QQ.COM:443/"
+            }))
+    );
+    let reply = assert_status!(reply, StatusCode::CREATED).json();
+    let account_id = reply["id"].as_i64().expect("响应缺少账号 ID");
+    let stored: String =
+        sqlx::query_scalar("SELECT qq_host FROM qq_accounts WHERE delivery_account_id = ?")
+            .bind(account_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 QQ 主机失败");
+    assert_eq!(stored, "https://api.bot.qq.com");
 }

@@ -53,7 +53,7 @@ async fn readyz_for_names(state: &AppState, names: &[String]) -> HttpResponse {
             tracing::warn!(error = %err, "就绪探针：数据库不可用");
             return HttpResponse::ServiceUnavailable().json(json!({
                 "status": "error",
-                "detail": "database unavailable",
+                "detail": "数据库不可用",
             }));
         }
     }

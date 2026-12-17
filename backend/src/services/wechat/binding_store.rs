@@ -13,6 +13,7 @@ use crate::db::queries;
 use crate::services::wechat::binding::{
     BIND_CODE_TTL_SECONDS, BindCode, BindingSession, MAX_BIND_FAILURES, MAX_UNUSED_BIND_CODES,
 };
+use crate::services::wechat::client::UserId;
 
 /// 新建绑定会话。
 #[derive(Debug, Clone)]
@@ -195,7 +196,6 @@ impl WechatBindingService {
     ///
     /// 微信消息必须同时提供非空 `context_token`。`platform_user_id` 只在这里
     /// 加密后落库；调用方不得把它写入日志。
-    #[allow(clippy::too_many_arguments)]
     pub async fn consume(
         &self,
         delivery_account_id: i64,
@@ -205,6 +205,34 @@ impl WechatBindingService {
         context_token: Option<&str>,
         now: DateTime<Utc>,
     ) -> ConsumeResult<BindingConsumeOutcome> {
+        self.consume_at(
+            delivery_account_id,
+            provider,
+            code,
+            platform_user_id,
+            context_token,
+            now,
+            now,
+        )
+        .await
+    }
+
+    /// 携带入站消息原始时间完成一次绑定。
+    ///
+    /// `context_captured_at` 用于持久化 `context_token_captured_at`（提醒窗口的
+    /// 起点），`now` 用于会话过期、绑定完成时间与更新审计时间。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consume_at(
+        &self,
+        delivery_account_id: i64,
+        provider: &str,
+        code: &BindCode,
+        platform_user_id: &str,
+        context_token: Option<&str>,
+        context_captured_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> ConsumeResult<BindingConsumeOutcome> {
+        let captured_at = context_captured_at.naive_utc();
         let now = now.naive_utc();
         let mut transaction = self.pool.begin().await?;
         let Some(account) = queries::delivery_accounts::find_by_id_for_update(
@@ -263,6 +291,16 @@ impl WechatBindingService {
         if provider == "wechat_ilink" && context_token.is_none() {
             return Err(BindingStoreError::ContextTokenMissing);
         }
+        // 微信平台用户 ID 在落库前按 iLink UserId 规则校验并规范化。
+        let platform_user_id = if provider == "wechat_ilink" {
+            match UserId::new(platform_user_id) {
+                Ok(user_id) => user_id.expose().to_string(),
+                Err(_) => return Ok(BindingConsumeOutcome::Unavailable),
+            }
+        } else {
+            platform_user_id.trim().to_string()
+        };
+        let platform_user_id = platform_user_id.as_str();
         let platform_user_hash = hash_token(platform_user_id);
         if let Some(existing) = queries::recipient_bindings::find_for_account_identity(
             &mut *transaction,
@@ -291,7 +329,7 @@ impl WechatBindingService {
                     existing.id,
                     &cipher,
                     &hash_token(token),
-                    now,
+                    captured_at,
                     now,
                 )
                 .await?;
@@ -339,7 +377,7 @@ impl WechatBindingService {
             &platform_user_hash,
             context_cipher.as_deref(),
             context_hash.as_deref(),
-            context_token.map(|_| now),
+            context_token.map(|_| captured_at),
             now,
         )
         .await

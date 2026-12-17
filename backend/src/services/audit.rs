@@ -125,8 +125,8 @@ where
 
 /// 分页查询审计日志。
 pub async fn list_audits(pool: &MySqlPool, query: &AuditQuery) -> Result<AuditPage, AppError> {
-    let (page_size, offset) = normalize_pagination(query.page, query.page_size);
-    let page = query.page.max(1);
+    let page = query.page.clamp(1, queries::MAX_PAGE);
+    let (page_size, offset) = normalize_pagination(page, query.page_size);
 
     let filter = queries::audit::AuditFilter {
         action: optional_text(query.action.as_deref()),

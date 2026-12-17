@@ -67,19 +67,20 @@ where
     Ok(result.rows_affected())
 }
 
-/// 接收人被通道目标引用的数量。
-pub async fn recipient_reference_count<'e, E>(
+/// 列出引用指定接收人的通道。
+pub async fn channel_refs_for_recipient<'e, E>(
     executor: E,
     recipient_id: i64,
-) -> Result<i64, sqlx::Error>
+) -> Result<Vec<(i64, String, String)>, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
 {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_targets WHERE recipient_id = ?",
+    sqlx::query_as(
+        "SELECT DISTINCT c.id, c.hook_type, c.push_source FROM channel_targets t \
+         JOIN channels c ON c.id = t.channel_id \
+         WHERE t.recipient_id = ? ORDER BY c.id",
     )
     .bind(recipient_id)
-    .fetch_one(executor)
-    .await?;
-    Ok(count)
+    .fetch_all(executor)
+    .await
 }

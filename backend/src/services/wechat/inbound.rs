@@ -82,22 +82,56 @@ impl WechatInboundService {
         now: DateTime<Utc>,
     ) -> Result<InboundOutcome, InboundError> {
         let Some(context_token) = text.context_token.as_ref() else {
+            tracing::info!(
+                account_id = delivery_account_id,
+                message_id = %text.message_id,
+                reason = "missing_context_token",
+                "微信入站消息已忽略"
+            );
             return Ok(InboundOutcome::Ignored);
         };
-        if text.message_id.trim().is_empty() || text.text.trim().is_empty() {
+        if text.message_id.trim().is_empty() {
+            tracing::info!(
+                account_id = delivery_account_id,
+                reason = "missing_message_id",
+                "微信入站消息已忽略"
+            );
+            return Ok(InboundOutcome::Ignored);
+        }
+        if text.text.trim().is_empty() {
+            tracing::info!(
+                account_id = delivery_account_id,
+                message_id = %text.message_id,
+                reason = "empty_text",
+                "微信入站消息已忽略"
+            );
             return Ok(InboundOutcome::Ignored);
         }
         let Some(account) =
             queries::delivery_accounts::find_by_id(&self.pool, delivery_account_id).await?
         else {
+            tracing::info!(
+                account_id = delivery_account_id,
+                message_id = %text.message_id,
+                reason = "account_unavailable",
+                "微信入站消息已忽略"
+            );
             return Ok(InboundOutcome::Ignored);
         };
         if !account.enabled || account.provider != "wechat_ilink" {
+            tracing::info!(
+                account_id = delivery_account_id,
+                message_id = %text.message_id,
+                reason = "account_unavailable",
+                "微信入站消息已忽略"
+            );
             return Ok(InboundOutcome::Ignored);
         }
 
         let from_hash = hash_token(text.from_user_id.expose());
-        let now = now.naive_utc();
+        let captured_at = text.original_created_at.naive_utc();
+        let now_utc = now;
+        let now = now_utc.naive_utc();
         if let Some(binding) = queries::recipient_bindings::find_for_account_identity(
             &self.pool,
             delivery_account_id,
@@ -113,7 +147,7 @@ impl WechatInboundService {
                 binding.id,
                 &cipher,
                 &hash_token(context_token.expose()),
-                now,
+                captured_at,
                 now,
             )
             .await?;
@@ -123,21 +157,36 @@ impl WechatInboundService {
         }
 
         let Some(code) = BindCode::from_message(&text.text) else {
+            tracing::info!(
+                account_id = delivery_account_id,
+                message_id = %text.message_id,
+                reason = "unbound_message",
+                "微信入站消息已忽略"
+            );
             return Ok(InboundOutcome::Ignored);
         };
         let service = WechatBindingService::new(self.pool.clone(), self.secret_key.clone());
         match service
-            .consume(
+            .consume_at(
                 delivery_account_id,
                 "wechat_ilink",
                 &code,
                 text.from_user_id.expose(),
                 Some(context_token.expose()),
-                now.and_utc(),
+                text.original_created_at,
+                now_utc,
             )
             .await?
         {
-            BindingConsumeOutcome::Unavailable => Ok(InboundOutcome::Ignored),
+            BindingConsumeOutcome::Unavailable => {
+                tracing::info!(
+                    account_id = delivery_account_id,
+                    message_id = %text.message_id,
+                    reason = "binding_unavailable",
+                    "微信入站消息已忽略"
+                );
+                Ok(InboundOutcome::Ignored)
+            }
             BindingConsumeOutcome::Bound { binding_id, .. } => {
                 Ok(InboundOutcome::Bound { binding_id })
             }

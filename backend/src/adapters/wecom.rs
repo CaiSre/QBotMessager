@@ -241,15 +241,9 @@ fn media_message(
 ) -> UnifiedMessage {
     let node = object(payload.get(key));
     let media_id = stripped_field(node, "media_id");
-    let content = stripped_field(node, "content");
-    let body = if content.is_empty() {
-        placeholder.to_string()
-    } else {
-        content
-    };
     UnifiedMessage {
         fmt: FMT_TEXT.to_string(),
-        body,
+        body: placeholder.to_string(),
         attachments: vec![Attachment {
             kind: kind.to_string(),
             media_id: non_empty(media_id),
@@ -440,9 +434,16 @@ mod tests {
             }]
         );
 
+        let with_content = parse(json!({
+            "msgtype": "image",
+            "image": {"media_id": "MEDIA_2", "content": "不应覆盖占位"}
+        }))
+        .expect("解析成功");
+        assert_eq!(with_content.body, "[图片]");
+
         let voice =
             parse(json!({"msgtype": "voice", "voice": {"content": "语音转写"}})).expect("解析成功");
-        assert_eq!(voice.body, "语音转写");
+        assert_eq!(voice.body, "[语音]");
         assert_eq!(voice.attachments[0].media_id, None);
         assert_eq!(voice.source_msgtype, "voice");
     }

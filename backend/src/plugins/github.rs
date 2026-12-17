@@ -43,6 +43,8 @@ static META: PluginMeta = PluginMeta {
     ),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: true,
+    accepts_path_token: true,
+    body_targets: true,
     replay_guard: true,
     queue_full: QueueFullPolicy::SyncFallback,
     default_enabled: true,
@@ -132,6 +134,7 @@ impl HookPlugin for GitHubPlugin {
             .headers()
             .get(DELIVERY_HEADER)
             .and_then(|value| value.to_str().ok())
+            .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     }

@@ -416,8 +416,28 @@ jobs:
         with:
           context: .
           push: false
+          load: true
+          tags: qbotmessager:ci-smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify runtime image contract
+        run: |
+          set -euo pipefail
+          IMAGE=qbotmessager:ci-smoke
+          test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = "10001"
+          test "$(docker run --rm --entrypoint id "$IMAGE" -un)" = "qbot"
+          docker run --rm --entrypoint sh "$IMAGE" -c \
+            'test -x /app/qbotmessager && test -f /app/web/index.html && command -v wget >/dev/null'
+          HEALTHCHECK_CMD="$(docker inspect --format '{{join .Config.Healthcheck.Test " "}}' "$IMAGE")"
+          echo "HEALTHCHECK: $HEALTHCHECK_CMD"
+          case "$HEALTHCHECK_CMD" in
+            *"wget"*"/readyz"*) ;;
+            *)
+              echo "HEALTHCHECK 未请求 /readyz" >&2
+              exit 1
+              ;;
+          esac
 
   # 测试类任务的聚合门禁；未触发的组件允许 skipped。
   quality-gate:

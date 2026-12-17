@@ -1266,6 +1266,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_channel_version_drives_headers_and_hot_reloads() {
+        let mock = MockWechat::start().await;
+        mock.push_updates(json!({
+            "ret": 0,
+            "get_updates_buf": "next-cursor",
+            "msgs": [],
+        }));
+        mock.push_send(json!({"ret": 0, "message_id": "message-1"}));
+        mock.push_send(json!({"ret": 0, "message_id": "message-2"}));
+        let client = WechatClient::new(
+            http::client().unwrap(),
+            http::wechat_long_poll_client().unwrap(),
+            ClientSettings::from_setting("2.5.1"),
+        );
+        let credentials = credentials(&mock);
+        let target = UserId::new("target-user").unwrap();
+        client.get_updates(&credentials, "").await.unwrap();
+        client
+            .send_text(&credentials, &target, Some("ctx"), "cid-1", "正文")
+            .await
+            .unwrap();
+
+        let first_encoded = ChannelVersion::parse("2.5.1").unwrap().encoded();
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(
+                request
+                    .headers
+                    .get("ilink-app-clientversion")
+                    .map(String::as_str),
+                Some(first_encoded.as_str())
+            );
+            assert_eq!(request.body["base_info"]["channel_version"], "2.5.1");
+        }
+
+        client.set_channel_version(ChannelVersion::parse("v2.6.3").unwrap());
+        client
+            .send_text(&credentials, &target, Some("ctx"), "cid-2", "正文")
+            .await
+            .unwrap();
+        let requests = mock.requests();
+        let last = &requests[2];
+        assert_eq!(
+            last.headers
+                .get("ilink-app-clientversion")
+                .map(String::as_str),
+            Some(ChannelVersion::parse("2.6.3").unwrap().encoded().as_str())
+        );
+        assert_eq!(last.body["base_info"]["channel_version"], "2.6.3");
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn getupdates_accepts_success_without_business_code() {
         let mock = MockWechat::start().await;
         mock.push_updates(json!({

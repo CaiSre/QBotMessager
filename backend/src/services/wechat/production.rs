@@ -15,8 +15,8 @@ use crate::db::models::WechatIlinkAccount;
 use crate::db::queries;
 use crate::services::runtime_settings::RuntimeSettings;
 use crate::services::wechat::client::{
-    ApiBase, BotCredentials, BotToken, ClientSettings, UpdatesBatch, UserId, WechatClient,
-    WechatError, WechatErrorKind, stable_client_id,
+    ApiBase, BotCredentials, BotToken, ChannelVersion, ClientSettings, UpdatesBatch, UserId,
+    WechatClient, WechatError, WechatErrorKind, stable_client_id,
 };
 use crate::services::wechat::health_store::WechatHealthStore;
 use crate::services::wechat::inbound::WechatInboundService;
@@ -153,10 +153,17 @@ async fn run_account(
             return;
         }
     };
+    let client_settings = {
+        let runtime = state
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ClientSettings::from_setting(runtime.wechat_ilink_channel_version())
+    };
     let client = WechatClient::new(
         state.http.clone(),
         state.wechat_http.clone(),
-        ClientSettings::default(),
+        client_settings,
     );
     let backend = ProductionBackend {
         pool: state.pool.clone(),
@@ -211,6 +218,7 @@ struct ProductionBackend {
 
 impl PollerBackend for ProductionBackend {
     fn get_updates<'a>(&'a self, cursor: &'a str) -> BackendFuture<'a, UpdatesBatch> {
+        self.sync_channel_version();
         Box::pin(async move { self.client.get_updates(&self.credentials, cursor).await })
     }
 
@@ -242,7 +250,20 @@ impl PollerBackend for ProductionBackend {
 }
 
 impl ProductionBackend {
+    /// 每次发请求前同步运行期渠道版本，管理端修改后无需重建 poller。
+    fn sync_channel_version(&self) {
+        let version = {
+            let settings = self
+                .runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ChannelVersion::parse_or_default(settings.wechat_ilink_channel_version())
+        };
+        self.client.set_channel_version(version);
+    }
+
     async fn persist_inbound(&self, text: &InboundText) -> Result<(), WechatError> {
+        self.sync_channel_version();
         let outcome = self
             .inbound
             .handle(self.account_id, text, Utc::now())
@@ -457,6 +478,7 @@ mod tests {
     use crate::services::http;
     use crate::services::wechat::test_support::MockWechat;
     use serde_json::json;
+    use sqlx::mysql::MySqlPoolOptions;
 
     fn test_client() -> WechatClient {
         WechatClient::new(
@@ -464,6 +486,77 @@ mod tests {
             http::wechat_long_poll_client().unwrap(),
             ClientSettings::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn production_backend_applies_runtime_channel_version_to_requests() {
+        let mock = MockWechat::start().await;
+        mock.push_updates(json!({"ret": 0, "get_updates_buf": "cursor-1", "msgs": []}));
+        mock.push_updates(json!({"ret": 0, "get_updates_buf": "cursor-2", "msgs": []}));
+
+        let mut runtime = RuntimeSettings::new(None);
+        let values = runtime
+            .validate(
+                json!({"wechat_ilink_channel_version": "2.5.1"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        runtime.apply(&values);
+        let runtime = Arc::new(RwLock::new(runtime));
+
+        let pool = MySqlPoolOptions::new()
+            .connect_lazy("mysql://root@127.0.0.1:3306/never")
+            .unwrap();
+        let backend = ProductionBackend {
+            pool: pool.clone(),
+            account_id: 1,
+            client: test_client(),
+            credentials: BotCredentials {
+                token: BotToken::new("secret-bot-token").unwrap(),
+                api_base: mock.api_base().clone(),
+            },
+            inbound: WechatInboundService::new(pool.clone(), None),
+            pending: WechatPendingStore::new(pool.clone(), None),
+            notices: WechatNoticeService::new(pool.clone()),
+            health: WechatHealthStore::new(pool),
+            secret_key: None,
+            runtime: runtime.clone(),
+        };
+
+        backend.get_updates("cursor-0").await.unwrap();
+        {
+            let mut settings = runtime.write().unwrap();
+            let values = settings
+                .validate(
+                    json!({"wechat_ilink_channel_version": "2.6.3"})
+                        .as_object()
+                        .unwrap(),
+                )
+                .unwrap();
+            settings.apply(&values);
+        }
+        backend.get_updates("cursor-1").await.unwrap();
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body["base_info"]["channel_version"], "2.5.1");
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("ilink-app-clientversion")
+                .map(String::as_str),
+            Some(ChannelVersion::parse("2.5.1").unwrap().encoded().as_str())
+        );
+        assert_eq!(requests[1].body["base_info"]["channel_version"], "2.6.3");
+        assert_eq!(
+            requests[1]
+                .headers
+                .get("ilink-app-clientversion")
+                .map(String::as_str),
+            Some(ChannelVersion::parse("2.6.3").unwrap().encoded().as_str())
+        );
+        mock.shutdown().await;
     }
 
     #[tokio::test]

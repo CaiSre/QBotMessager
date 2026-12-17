@@ -1,8 +1,8 @@
-//! Webhook 通道快照加载与 delivery 创建。
+//! 历史测试入口：旧版通道快照加载与 delivery 创建。
 //!
-//! 本模块只持久化逻辑 delivery、leg 与 target，并把 leg 置为可派发状态。
-//! 队列任务格式与 worker 执行属于独立改造分组，这里不会把尚未发送的 target
-//! 标记为已送达。
+//! 生产 Webhook 投递已统一走 [`super::submit::submit_delivery`] 与
+//! [`super::snapshot::load_channel`]；本模块不再被 API、worker 或队列调用，
+//! 仅保留给集成测试构造早期投递场景，新代码不得依赖。
 
 use std::collections::{HashMap, HashSet};
 
@@ -82,7 +82,7 @@ impl IngestError {
     }
 }
 
-/// 加载通道运行时快照。账号或目标已删除时返回配置错误，不借用其他账号。
+/// 历史测试用快照加载。账号或目标已删除时返回配置错误，不借用其他账号。
 pub async fn load_channel_snapshot(
     state: &crate::state::AppState,
     channel: &Channel,
@@ -246,7 +246,7 @@ pub async fn load_channel_snapshot(
     })
 }
 
-/// 按通道快照创建 delivery、leg 与 target。
+/// 历史测试用 delivery 创建；生产入口为 `submit::submit_delivery`。
 pub async fn ingest_delivery(
     state: &crate::state::AppState,
     input: IngestDelivery<'_>,

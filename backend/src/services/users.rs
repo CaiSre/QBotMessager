@@ -485,7 +485,8 @@ pub async fn admin_update_user(
         if !ROLES.contains(&role) {
             return Err(AppError::bad_request("角色非法"));
         }
-        if target.id == actor.id && role != target.role.as_str() {
+        // 提交与自身相同的角色同样拒绝：请求包含角色字段即视为尝试修改。
+        if target.id == actor.id {
             return Err(AppError::bad_request("不能修改自己的角色"));
         }
     }
@@ -493,7 +494,7 @@ pub async fn admin_update_user(
         if status != STATUS_ACTIVE && status != STATUS_DISABLED {
             return Err(AppError::bad_request("状态非法"));
         }
-        if target.id == actor.id && status != target.status.as_str() {
+        if target.id == actor.id {
             return Err(AppError::bad_request("不能修改自己的账号状态"));
         }
     }
@@ -641,11 +642,11 @@ pub async fn update_profile_email(
 ) -> Result<User, AppError> {
     let email = normalize_email(email);
     validate_email(&email)?;
+    if email == user.email {
+        return Err(AppError::validation("新邮箱不能与当前邮箱相同"));
+    }
 
     verify_current_password(limiter, ip, user, current_password).await?;
-    if email == user.email {
-        return Ok(user.clone());
-    }
     if queries::users::email_taken(pool, &email, Some(user.id)).await? {
         return Err(AppError::conflict("该邮箱已被使用"));
     }

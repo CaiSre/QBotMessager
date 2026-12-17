@@ -1108,8 +1108,45 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
                 &auth
             )
         ),
-        StatusCode::UNPROCESSABLE_ENTITY
+        StatusCode::BAD_REQUEST
     );
+
+    // 名称、说明、字段映射路径、请求头数量与请求体上限在创建时校验。
+    let over_headers: Vec<String> = (0..17).map(|index| format!("X-Rule-{index}")).collect();
+    for invalid in [
+        json!({"slug": format!("{suffix}-empty-name"), "name": "   "}),
+        json!({
+            "slug": format!("{suffix}-long-desc"),
+            "name": "超长说明",
+            "description": "a".repeat(513),
+        }),
+        json!({
+            "slug": format!("{suffix}-bad-path"),
+            "name": "非法路径",
+            "message_rules": {"title": "$.a..b"},
+        }),
+        json!({
+            "slug": format!("{suffix}-blank-path"),
+            "name": "空白路径",
+            "message_rules": {"title": "   "},
+        }),
+        json!({
+            "slug": format!("{suffix}-many-headers"),
+            "name": "过多请求头",
+            "delivery_headers": over_headers,
+        }),
+        json!({
+            "slug": format!("{suffix}-small-limit"),
+            "name": "过小上限",
+            "body_limit": 500,
+        }),
+    ] {
+        let reply = send!(
+            app,
+            post_json_with("/api/admin/custom-plugins", &invalid, &auth)
+        );
+        assert_status!(reply, StatusCode::BAD_REQUEST);
+    }
 
     let created = send!(
         app,
@@ -1148,6 +1185,46 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
             )
         ),
         StatusCode::CONFLICT
+    );
+
+    // body_limit 更新生效；写入 0 清除覆盖并回落到全局上限，非法值拒绝。
+    let patched_limit = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/custom-plugins/{slug}"),
+            &json!({"body_limit": 2048}),
+            &auth
+        )
+    );
+    let patched_limit = assert_status!(patched_limit, StatusCode::OK).json();
+    assert_eq!(patched_limit["body_limit"], json!(2048));
+    let cleared_limit = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/custom-plugins/{slug}"),
+            &json!({"body_limit": 0}),
+            &auth
+        )
+    );
+    let cleared_limit = assert_status!(cleared_limit, StatusCode::OK).json();
+    assert!(cleared_limit["body_limit"].is_null());
+    let stored_limit: Option<i32> =
+        sqlx::query_scalar("SELECT body_limit FROM custom_plugins WHERE slug = ?")
+            .bind(&slug)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("读取自定义插件请求体上限失败");
+    assert_eq!(stored_limit, None);
+    assert_status!(
+        send!(
+            app,
+            patch_json_with(
+                &format!("/api/admin/custom-plugins/{slug}"),
+                &json!({"body_limit": 500}),
+                &auth
+            )
+        ),
+        StatusCode::BAD_REQUEST
     );
 
     // MariaDB/MySQL 的 JSON 列可正常解码。
@@ -1282,6 +1359,26 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
         .expect("查询通道失败");
     assert!(!channel_enabled);
 
+    // 创建时 body_limit=0 同样表示不覆盖。
+    let zero_slug = format!("{suffix}-zero-limit");
+    let zero_created = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": zero_slug, "name": "无覆盖", "body_limit": 0}),
+            &auth
+        )
+    );
+    let zero_created = assert_status!(zero_created, StatusCode::CREATED).json();
+    assert!(zero_created["body_limit"].is_null());
+    assert_status!(
+        send!(
+            app,
+            delete_with(&format!("/api/admin/custom-plugins/{zero_slug}"), &auth)
+        ),
+        StatusCode::OK
+    );
+
     // slug 边界：25/26/64 字符可创建，65 字符拒绝。
     let unique = uuid::Uuid::new_v4().simple().to_string();
     for length in [25usize, 26, 64] {
@@ -1319,7 +1416,7 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
                 &auth
             )
         ),
-        StatusCode::UNPROCESSABLE_ENTITY
+        StatusCode::BAD_REQUEST
     );
 }
 
@@ -1435,7 +1532,7 @@ async fn custom_plugin_token_only_channel_lifecycle() {
     let mut github_body = single_qq_group_channel_body("github", qq_account, &group_openid);
     github_body["auth_mode"] = json!("token");
     let github = send!(app, post_json_with("/api/channels", &github_body, &auth));
-    assert_status!(github, StatusCode::BAD_REQUEST);
+    assert_status!(github, StatusCode::UNPROCESSABLE_ENTITY);
 
     let mut invalid_body = single_qq_group_channel_body(&plugin_id, qq_account, &group_openid);
     invalid_body["auth_mode"] = json!("invalid");
@@ -1526,6 +1623,28 @@ async fn users_list_and_patch() {
     );
     let self_status = assert_status!(self_status, StatusCode::BAD_REQUEST);
     assert_eq!(self_status.detail(), "不能修改自己的账号状态");
+
+    // 提交与自身相同的角色/状态同样视为尝试修改，返回 400。
+    let self_same_role = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", admin.id),
+            &json!({"role": ROLE_SUPER_ADMIN}),
+            &auth
+        )
+    );
+    let self_same_role = assert_status!(self_same_role, StatusCode::BAD_REQUEST);
+    assert_eq!(self_same_role.detail(), "不能修改自己的角色");
+    let self_same_status = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", admin.id),
+            &json!({"status": STATUS_ACTIVE}),
+            &auth
+        )
+    );
+    let self_same_status = assert_status!(self_same_status, StatusCode::BAD_REQUEST);
+    assert_eq!(self_same_status.detail(), "不能修改自己的账号状态");
 
     // 非法角色/状态。
     let bad_role = send!(
@@ -2093,7 +2212,7 @@ async fn settings_catalog_patch_and_secret() {
     // 新建一个 RuntimeSettings 从库中重新装载，取值应即时生效。
     let mut reloaded = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
     reloaded
-        .load(&fixture.pool)
+        .load(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
         .await
         .expect("重新加载设置失败");
     assert_eq!(reloaded.get("qq_qps").unwrap().as_i64(), 9);
@@ -2115,7 +2234,9 @@ async fn settings_env_seed_imports_non_default() {
         std::env::set_var("PUBLIC_BASE_URL", "https://env-seed.example");
     }
     let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
-    let loaded = runtime.load(&fixture.pool).await;
+    let loaded = runtime
+        .load(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await;
     unsafe {
         std::env::remove_var("PUBLIC_BASE_URL");
     }
@@ -2529,6 +2650,12 @@ async fn stats_today_follows_timezone_and_trend() {
     assert_eq!(stats["today"]["total"], json!(3));
     assert_eq!(stats["today"]["success"], json!(2));
     assert_eq!(stats["success_rate"], json!(0.6667));
+    assert_eq!(stats["operations"]["legs_total"], json!(3));
+    assert_eq!(stats["operations"]["legs_succeeded"], json!(2));
+    assert_eq!(stats["operations"]["legs_success_rate"], json!(0.6667));
+    assert_eq!(stats["operations"]["targets_total"], json!(3));
+    assert_eq!(stats["operations"]["targets_success_rate"], json!(0.6667));
+    assert_eq!(stats["operations"]["fallback_succeeded"], json!(0));
 
     let sources = stats["by_source"]
         .as_array()
@@ -2595,6 +2722,60 @@ async fn stats_today_follows_timezone_and_trend() {
     let all = assert_status!(all, StatusCode::OK).json();
     assert_eq!(all["scope"], json!("all"));
     assert!(all["today"]["total"].as_i64().unwrap() >= 4);
+}
+
+#[actix_web::test]
+async fn stats_report_explicit_operation_rates_and_fallback_success() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (user, token) = make_user(&fixture, "stats-fallback-success").await;
+    let auth = cookies(&token);
+    let account = create_qq_account_row(
+        &fixture,
+        user.id,
+        "备用成功统计账号",
+        &format!("stats-fallback-{}", fixture.prefix),
+        "stats-fallback-secret",
+    )
+    .await;
+    let delivery = create_delivery_row(&fixture, user.id, None, "delivered", 2).await;
+    let primary_leg = create_leg_row(
+        &fixture,
+        delivery,
+        user.id,
+        account,
+        "primary",
+        "succeeded",
+        1,
+    )
+    .await;
+    let fallback_leg = create_leg_row(
+        &fixture,
+        delivery,
+        user.id,
+        account,
+        "fallback",
+        "succeeded",
+        1,
+    )
+    .await;
+    create_target_row(&fixture, delivery, primary_leg, "delivered", "primary-ok").await;
+    create_target_row(&fixture, delivery, fallback_leg, "delivered", "fallback-ok").await;
+
+    let stats = send!(app, get_with("/api/stats", &auth));
+    let stats = assert_status!(stats, StatusCode::OK).json();
+    assert_eq!(stats["today"]["total"], json!(1));
+    assert_eq!(stats["today"]["success"], json!(1));
+    assert_eq!(stats["success_rate"], json!(1.0));
+    assert_eq!(stats["operations"]["legs_total"], json!(2));
+    assert_eq!(stats["operations"]["legs_succeeded"], json!(2));
+    assert_eq!(stats["operations"]["legs_success_rate"], json!(1.0));
+    assert_eq!(stats["operations"]["targets_total"], json!(2));
+    assert_eq!(stats["operations"]["targets_success_rate"], json!(1.0));
+    assert_eq!(stats["operations"]["fallback_count"], json!(1));
+    assert_eq!(stats["operations"]["fallback_succeeded"], json!(1));
+    assert_eq!(stats["operations"]["fallback_rate"], json!(0.5));
 }
 
 // --------------------------------------------------------------------------- 超管保护
@@ -3437,6 +3618,20 @@ async fn delivery_accounts_crud_masking_and_reference_protection() {
         referenced.detail()
     );
 
+    let recipient_referenced = send!(
+        app,
+        delete_with(&format!("/api/recipients/{recipient_id}"), &auth)
+    );
+    let recipient_referenced = assert_status!(recipient_referenced, StatusCode::CONFLICT);
+    assert!(
+        recipient_referenced.detail().contains("接收人仍被通道引用")
+            && recipient_referenced
+                .detail()
+                .contains(&format!("#{channel_id} dingtalk（投递中心测试）")),
+        "{}",
+        recipient_referenced.detail()
+    );
+
     let deleted_channel = send!(
         app,
         delete_with(&format!("/api/channels/{channel_id}"), &auth)
@@ -3627,6 +3822,60 @@ async fn recipient_bindings_owner_scope_and_delete_protection() {
     assert_eq!(wechat_view["status"], json!("active"));
     assert!(wechat_view["user_id_masked"].as_str().is_some());
     assert_eq!(wechat_view["keepalive_enabled"], json!(false));
+
+    sqlx::query("UPDATE recipient_bindings SET context_token_stale_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(wechat_binding)
+        .execute(&fixture.pool)
+        .await
+        .expect("标记微信上下文失效失败");
+    let stale_detail = send!(app, get_with("/api/recipients", &auth));
+    let stale_detail = assert_status!(stale_detail, StatusCode::OK).json();
+    let stale_view = stale_detail
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == json!(recipient_id))
+        .and_then(|item| item["bindings"].as_array())
+        .unwrap()
+        .iter()
+        .find(|binding| binding["provider"] == json!("wechat"))
+        .expect("缺少微信绑定");
+    assert_eq!(stale_view["token_state"], json!("stale"));
+    assert_eq!(stale_view["status"], json!("stale"));
+
+    sqlx::query(
+        "UPDATE recipient_bindings SET context_token = NULL, context_token_hash = NULL \
+         WHERE id = ?",
+    )
+    .bind(wechat_binding)
+    .execute(&fixture.pool)
+    .await
+    .expect("清空微信上下文失败");
+    let cleared_detail = send!(app, get_with("/api/recipients", &auth));
+    let cleared_detail = assert_status!(cleared_detail, StatusCode::OK).json();
+    let cleared_view = cleared_detail
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == json!(recipient_id))
+        .and_then(|item| item["bindings"].as_array())
+        .unwrap()
+        .iter()
+        .find(|binding| binding["provider"] == json!("wechat"))
+        .expect("缺少微信绑定");
+    assert_eq!(cleared_view["token_state"], json!("missing"));
+    assert_eq!(cleared_view["status"], json!("missing"));
+    sqlx::query(
+        "UPDATE recipient_bindings SET context_token = ?, context_token_hash = ?, \
+         context_token_stale_at = NULL WHERE id = ?",
+    )
+    .bind(&context)
+    .bind(hash_token("context-token"))
+    .bind(wechat_binding)
+    .execute(&fixture.pool)
+    .await
+    .expect("恢复微信上下文失败");
 
     let forbidden_keepalive = send!(
         app,
@@ -3822,7 +4071,14 @@ async fn recipient_bindings_owner_scope_and_delete_protection() {
         delete_with(&format!("/api/recipients/{second_id}"), &auth)
     );
     let referenced = assert_status!(referenced, StatusCode::CONFLICT);
-    assert!(referenced.detail().contains("通道目标"));
+    assert!(
+        referenced.detail().contains("接收人仍被通道引用")
+            && referenced
+                .detail()
+                .contains(&format!("#{channel_id} dingtalk（投递中心测试）")),
+        "{}",
+        referenced.detail()
+    );
     let deleted_channel = send!(
         app,
         delete_with(&format!("/api/channels/{channel_id}"), &auth)
@@ -3983,6 +4239,33 @@ async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
     assert_eq!(failover_view["wechat_pending_ttl_seconds"], json!(3600));
     assert_eq!(failover_view["destinations"].as_array().unwrap().len(), 2);
 
+    for invalid_group in ["bad/group", "bad?group", "g".repeat(129).as_str()] {
+        let invalid_group_reply = send!(
+            app,
+            post_json_with(
+                "/api/channels",
+                &json!({
+                    "hook_type": "dingtalk",
+                    "mode": "single",
+                    "destinations": [{"provider": "qq", "delivery_account_id": qq_account}],
+                    "targets": [{
+                        "provider": "qq",
+                        "target_kind": "qq_group",
+                        "group_openid": invalid_group,
+                    }],
+                }),
+                &auth
+            )
+        );
+        let invalid_group_reply =
+            assert_status!(invalid_group_reply, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            invalid_group_reply
+                .detail()
+                .contains("QQ 群 group_openid 只能包含字母、数字、下划线与连字符")
+        );
+    }
+
     let parallel = send!(
         app,
         post_json_with(
@@ -4124,6 +4407,52 @@ async fn channel_modes_validate_accounts_targets_and_one_time_secrets() {
     );
     let parallel_missing = assert_status!(parallel_missing, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(parallel_missing.detail().contains("并行模式已移除"));
+
+    // 仅切换 enabled 不重校验既有配置；修改配置字段时才重新校验。
+    sqlx::query("UPDATE recipients SET enabled = FALSE WHERE id = ?")
+        .bind(qq_only)
+        .execute(&fixture.pool)
+        .await
+        .expect("停用接收人失败");
+    let disabled = send!(
+        app,
+        patch_json_with(
+            &format!("/api/channels/{single_id}"),
+            &json!({"enabled": false}),
+            &auth
+        )
+    );
+    let disabled = assert_status!(disabled, StatusCode::OK).json();
+    assert_eq!(disabled["enabled"], json!(false));
+    let invalid_config_patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/channels/{single_id}"),
+            &json!({
+                "targets": [{
+                    "provider": "qq",
+                    "target_kind": "recipient",
+                    "recipient_id": qq_only,
+                }],
+            }),
+            &auth
+        )
+    );
+    assert_status!(invalid_config_patch, StatusCode::UNPROCESSABLE_ENTITY);
+    sqlx::query("UPDATE recipients SET enabled = TRUE WHERE id = ?")
+        .bind(qq_only)
+        .execute(&fixture.pool)
+        .await
+        .expect("恢复接收人启用失败");
+    let reenabled = send!(
+        app,
+        patch_json_with(
+            &format!("/api/channels/{single_id}"),
+            &json!({"enabled": true}),
+            &auth
+        )
+    );
+    assert_status!(reenabled, StatusCode::OK);
 
     let foreign_account_patch = send!(
         app,
@@ -4359,7 +4688,10 @@ async fn delivery_list_detail_retry_and_stats_use_message_semantics() {
     );
     assert_eq!(stats["operations"]["targets_failed"], json!(1));
     assert_eq!(stats["operations"]["targets_expired"], json!(1));
+    assert_eq!(stats["operations"]["legs_success_rate"], json!(0.3333));
+    assert_eq!(stats["operations"]["targets_success_rate"], json!(0.2));
     assert_eq!(stats["operations"]["fallback_count"], json!(1));
+    assert_eq!(stats["operations"]["fallback_succeeded"], json!(0));
     assert_eq!(stats["operations"]["fallback_rate"], json!(0.3333));
     assert_eq!(stats["operations"]["unconfirmed_count"], json!(1));
     assert_eq!(stats["operations"]["unconfirmed_rate"], json!(1.0));
@@ -4432,6 +4764,33 @@ async fn delivery_detail_exposes_takeover_reason_and_only_active_pending_expiry(
     .execute(&fixture.pool)
     .await
     .expect("插入活跃待补发失败");
+    let expired_pending =
+        create_target_row(&fixture, delivery, leg, "pending", "takeover-expired").await;
+    sqlx::query(
+        "UPDATE delivery_leg_targets SET error_code = '-2', error_message = '微信上下文已失效' \
+         WHERE id = ?",
+    )
+    .bind(expired_pending)
+    .execute(&fixture.pool)
+    .await
+    .expect("更新已过期待补发 target 失败");
+    let past = now - chrono::Duration::hours(1);
+    sqlx::query(
+        "INSERT INTO wechat_pending_outbox \
+         (delivery_id, delivery_leg_id, delivery_leg_target_id, content, original_created_at, \
+          expires_at, status, created_at, updated_at) \
+         VALUES (?, ?, ?, 'enc1:test', ?, ?, 'pending', ?, ?)",
+    )
+    .bind(delivery)
+    .bind(leg)
+    .bind(expired_pending)
+    .bind(now)
+    .bind(past)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入已过期待补发失败");
 
     let detail = send!(app, get_with(&format!("/api/deliveries/{delivery}"), &auth));
     let detail = assert_status!(detail, StatusCode::OK).json();
@@ -4458,6 +4817,11 @@ async fn delivery_detail_exposes_takeover_reason_and_only_active_pending_expiry(
         expires_at.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
     };
     assert_eq!(active_view["pending_expires_at"], json!(expires_label));
+    let expired_view = targets
+        .iter()
+        .find(|target| target["id"] == json!(expired_pending))
+        .expect("缺少已过期待补发 target");
+    assert!(expired_view["pending_expires_at"].is_null());
 
     sqlx::query("UPDATE deliveries SET mode = 'parallel', primary_provider = NULL WHERE id = ?")
         .bind(delivery)
@@ -4468,4 +4832,678 @@ async fn delivery_detail_exposes_takeover_reason_and_only_active_pending_expiry(
     let detail = assert_status!(detail, StatusCode::OK).json();
     assert_eq!(detail["mode"], json!("parallel"));
     assert_eq!(detail["legs"][0]["role"], json!("parallel"));
+}
+
+// ------------------------------------------------------------------- 健康探针
+
+async fn insert_worker_heartbeat(pool: &MySqlPool, worker: &str, fresh: bool) {
+    sqlx::query("DELETE FROM workers WHERE id = ?")
+        .bind(worker)
+        .execute(pool)
+        .await
+        .expect("清理 worker 心跳行失败");
+    let sql = if fresh {
+        "INSERT INTO workers (id, worker_type, storage_name, layers, last_seen, started_at) \
+         VALUES (?, 'push', 'push', '', NOW(), NOW() - INTERVAL 10 MINUTE)"
+    } else {
+        "INSERT INTO workers (id, worker_type, storage_name, layers, last_seen, started_at) \
+         VALUES (?, 'push', 'push', '', NOW() - INTERVAL 10 MINUTE, NOW() - INTERVAL 10 MINUTE)"
+    };
+    sqlx::query(sql)
+        .bind(worker)
+        .execute(pool)
+        .await
+        .expect("写入 worker 心跳行失败");
+}
+
+#[actix_web::test]
+async fn health_readyz_reports_database_failure_in_chinese() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let broken_pool = MySqlPoolOptions::new()
+        .acquire_timeout(StdDuration::from_millis(50))
+        .connect_lazy(&database_url())
+        .expect("构造无效连接池失败");
+    broken_pool.close().await;
+    let state = Arc::new(AppState::new(
+        broken_pool,
+        fixture.state.config.clone(),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state))
+            .configure(qbotmessager::api::configure),
+    )
+    .await;
+    let reply = send!(app, get_with("/readyz", &[]));
+    let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["detail"], json!("数据库不可用"));
+}
+
+#[actix_web::test]
+async fn health_readyz_requires_every_shard_heartbeat_fresh() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+        .await
+        .expect("初始化队列 workers 表失败");
+    let names = qbotmessager::services::queue::all_worker_names(2);
+    assert_eq!(names, vec!["push-worker-2-0", "push-worker-2-1"]);
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+    let mut config = fixture.state.config.as_ref().clone();
+    config.worker_shards = 2;
+    config.worker_shard_indices = vec![0];
+    let state = Arc::new(AppState::new(
+        fixture.pool.clone(),
+        Arc::new(config),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state))
+            .configure(qbotmessager::api::configure),
+    )
+    .await;
+
+    insert_worker_heartbeat(&fixture.pool, &names[0], false).await;
+    let expired = send!(app, get_with("/readyz", &[]));
+    let expired = assert_status!(expired, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        expired.json()["detail"],
+        json!("推送 worker 不可用或心跳已过期")
+    );
+
+    sqlx::query("UPDATE workers SET last_seen = NOW() WHERE id = ?")
+        .bind(&names[0])
+        .execute(&fixture.pool)
+        .await
+        .expect("刷新 worker 心跳失败");
+    let missing = send!(app, get_with("/readyz", &[]));
+    assert_status!(missing, StatusCode::SERVICE_UNAVAILABLE);
+
+    insert_worker_heartbeat(&fixture.pool, &names[1], true).await;
+    let ready = send!(app, get_with("/readyz", &[]));
+    let ready = assert_status!(ready, StatusCode::OK);
+    assert_eq!(ready.json()["status"], json!("ok"));
+
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+}
+
+#[actix_web::test]
+async fn worker_readyz_only_checks_own_shards() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+        .await
+        .expect("初始化队列 workers 表失败");
+    let names = qbotmessager::services::queue::all_worker_names(2);
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+    let mut config = fixture.state.config.as_ref().clone();
+    config.worker_shards = 2;
+    config.worker_shard_indices = vec![1];
+    let state = Arc::new(AppState::new(
+        fixture.pool.clone(),
+        Arc::new(config),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state))
+            .route(
+                "/readyz",
+                actix_web::web::get().to(qbotmessager::api::health::worker_readyz),
+            ),
+    )
+    .await;
+
+    // 本进程只负责分片 1，另一分片缺失不影响 worker-only 就绪。
+    insert_worker_heartbeat(&fixture.pool, &names[1], true).await;
+    let ready = send!(app, get_with("/readyz", &[]));
+    assert_status!(ready, StatusCode::OK);
+
+    sqlx::query("UPDATE workers SET last_seen = NOW() - INTERVAL 10 MINUTE WHERE id = ?")
+        .bind(&names[1])
+        .execute(&fixture.pool)
+        .await
+        .expect("使本分片心跳过期失败");
+    let expired = send!(app, get_with("/readyz", &[]));
+    assert_status!(expired, StatusCode::SERVICE_UNAVAILABLE);
+
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+}
+
+// ------------------------------------------------------------------- P1 回归
+
+#[actix_web::test]
+async fn settings_patch_rejects_malformed_and_non_object_bodies() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setjson").await;
+    let cookie = format!("sid={admin_token}");
+
+    let malformed = TestRequest::patch()
+        .uri("/api/admin/settings")
+        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header((header::COOKIE, cookie.clone()))
+        .set_payload("{broken")
+        .to_request();
+    let reply = call(&app, malformed).await;
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "请求体必须是 JSON 对象");
+
+    let array = TestRequest::patch()
+        .uri("/api/admin/settings")
+        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header((header::COOKIE, cookie))
+        .set_payload("[1,2]")
+        .to_request();
+    let reply = call(&app, array).await;
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "请求体必须是 JSON 对象");
+}
+
+#[actix_web::test]
+async fn settings_wechat_contract_and_single_field_cross_validation() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setwx").await;
+    let auth = cookies(&admin_token);
+
+    let payload = send!(app, get_with("/api/admin/settings", &auth));
+    let payload = assert_status!(payload, StatusCode::OK).json();
+    let version = find_setting(&payload, "wechat_ilink_channel_version");
+    assert_eq!(version["kind"], json!("str"));
+    assert_eq!(version["value"], json!("2.4.10"));
+    assert_eq!(version["default"], json!("2.4.10"));
+    assert_eq!(version["maximum"], json!(null));
+    let limit = find_setting(&payload, "wechat_context_token_send_limit");
+    assert_eq!(limit["value"], json!(10));
+    assert_eq!(limit["default"], json!(10));
+    assert_eq!(limit["minimum"].as_f64(), Some(1.0));
+    assert_eq!(limit["maximum"].as_f64(), Some(100.0));
+    assert!(
+        limit["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("非官方承诺")
+    );
+    let reminder = find_setting(&payload, "wechat_context_token_reminder_at");
+    assert_eq!(reminder["value"], json!(9));
+    let base_url = find_setting(&payload, "public_base_url");
+    assert!(
+        base_url["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("相对路径")
+    );
+    assert!(
+        !base_url["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Host 推导")
+    );
+
+    // 仅改一项时也要基于当前缓存值做跨字段校验。
+    let only_limit = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"wechat_context_token_send_limit": 9}),
+            &auth
+        )
+    );
+    let only_limit = assert_status!(only_limit, StatusCode::BAD_REQUEST);
+    assert!(only_limit.detail().contains("必须小于"));
+    let only_reminder = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"wechat_context_token_reminder_at": 10}),
+            &auth
+        )
+    );
+    let only_reminder = assert_status!(only_reminder, StatusCode::BAD_REQUEST);
+    assert!(only_reminder.detail().contains("必须小于"));
+
+    for invalid in [
+        json!({"wechat_ilink_channel_version": "2.4"}),
+        json!({"wechat_ilink_channel_version": "3.0.1/hermes-1.2.0"}),
+        json!({"register_enabled": "maybe"}),
+    ] {
+        let reply = send!(app, patch_json_with("/api/admin/settings", &invalid, &auth));
+        assert_status!(reply, StatusCode::BAD_REQUEST);
+    }
+    let valid = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({
+                "wechat_ilink_channel_version": "v2.5.1",
+                "wechat_context_token_send_limit": 12,
+                "wechat_context_token_reminder_at": 11
+            }),
+            &auth
+        )
+    );
+    let valid = assert_status!(valid, StatusCode::OK).json();
+    assert_eq!(
+        find_setting(&valid, "wechat_ilink_channel_version")["value"],
+        json!("v2.5.1")
+    );
+    assert_eq!(
+        find_setting(&valid, "wechat_context_token_send_limit")["value"],
+        json!(12)
+    );
+    sqlx::query(
+        "DELETE FROM system_settings WHERE `key` IN \
+         ('wechat_ilink_channel_version', 'wechat_context_token_send_limit', \
+          'wechat_context_token_reminder_at')",
+    )
+    .execute(&fixture.pool)
+    .await
+    .expect("清理微信设置失败");
+}
+
+#[actix_web::test]
+async fn settings_concurrent_patch_cannot_commit_invalid_cross_field_pair() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let (_admin, admin_token) = make_admin(&fixture, "setrace").await;
+    fixture.apply_settings(json!({
+        "wechat_context_token_send_limit": 20,
+        "wechat_context_token_reminder_at": 9
+    }));
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口失败");
+    let addr = listener.local_addr().expect("读取测试端口失败");
+    let server_state = fixture.state.clone();
+    let server = actix_web::HttpServer::new(move || {
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(server_state.clone()))
+            .configure(qbotmessager::api::configure)
+    })
+    .workers(2)
+    .listen(listener)
+    .expect("监听测试端口失败")
+    .run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/api/admin/settings");
+    let cookie = format!("sid={admin_token}");
+    let first = json!({
+        "wechat_context_token_send_limit": 10,
+        "qq_qps": 6
+    });
+    let second = json!({
+        "wechat_context_token_reminder_at": 15,
+        "qq_qpm": 31
+    });
+    let (first_resp, second_resp) = tokio::join!(
+        client
+            .patch(&url)
+            .header("Cookie", cookie.clone())
+            .json(&first)
+            .send(),
+        client
+            .patch(&url)
+            .header("Cookie", cookie)
+            .json(&second)
+            .send()
+    );
+    let first_status = first_resp.expect("发送第一个 PATCH 失败").status().as_u16();
+    let second_status = second_resp
+        .expect("发送第二个 PATCH 失败")
+        .status()
+        .as_u16();
+    let mut statuses = [first_status, second_status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 400]);
+    {
+        let runtime = fixture.state.settings();
+        assert!(
+            runtime.wechat_context_token_reminder_at() < runtime.wechat_context_token_send_limit()
+        );
+    }
+    handle.stop(true).await;
+
+    sqlx::query(
+        "DELETE FROM system_settings WHERE `key` IN \
+         ('wechat_context_token_send_limit', 'wechat_context_token_reminder_at', \
+          'qq_qps', 'qq_qpm')",
+    )
+    .execute(&fixture.pool)
+    .await
+    .expect("清理并发设置测试数据失败");
+}
+
+#[actix_web::test]
+async fn settings_load_validates_qq_host_whitelist_and_invalid_values() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    for key in ["qq_host", "passkey_require_uv", "qq_qps"] {
+        sqlx::query("DELETE FROM system_settings WHERE `key` = ?")
+            .bind(key)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理设置失败");
+    }
+
+    // 环境变量导入也必须过白名单；语法合法但不在白名单的值直接忽略。
+    unsafe {
+        std::env::set_var("QQ_HOST", "https://other.bot.qq.com");
+    }
+    let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    let loaded = runtime
+        .load(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await;
+    unsafe {
+        std::env::remove_var("QQ_HOST");
+    }
+    loaded.expect("环境变量导入校验失败");
+    assert_eq!(runtime.qq_host(), "https://api.bot.qq.com");
+    assert_eq!(runtime.source_of("qq_host").as_str(), "default");
+    let stored_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM system_settings WHERE `key` = 'qq_host'",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_count, 0);
+
+    // 白名单配置允许的主机可以导入并写回规范形式。
+    unsafe {
+        std::env::set_var("QQ_HOST", "https://Other.Bot.QQ.Com:443/");
+    }
+    let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    let loaded = runtime
+        .load(&fixture.pool, &["other.bot.qq.com".to_string()])
+        .await;
+    unsafe {
+        std::env::remove_var("QQ_HOST");
+    }
+    loaded.expect("合法环境变量导入失败");
+    assert_eq!(runtime.qq_host(), "https://other.bot.qq.com");
+    assert_eq!(runtime.source_of("qq_host").as_str(), "environment");
+    let stored: String =
+        sqlx::query_scalar("SELECT `value` FROM system_settings WHERE `key` = 'qq_host'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, "https://other.bot.qq.com");
+
+    // 数据库非法值与白名单外主机：告警保留默认，但来源仍标记为 database。
+    let now = Utc::now().naive_utc();
+    for (key, value) in [
+        ("qq_host", "https://evil.example.com"),
+        ("passkey_require_uv", "maybe"),
+        ("qq_qps", "abc"),
+    ] {
+        sqlx::query(
+            "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("写入非法设置失败");
+    }
+    let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    runtime
+        .load(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await
+        .expect("加载非法设置失败");
+    assert_eq!(runtime.qq_host(), "https://api.bot.qq.com");
+    assert_eq!(runtime.source_of("qq_host").as_str(), "database");
+    assert!(runtime.passkey_require_uv());
+    assert_eq!(runtime.source_of("passkey_require_uv").as_str(), "database");
+    assert_eq!(runtime.qq_qps(), 5);
+    assert_eq!(runtime.source_of("qq_qps").as_str(), "database");
+
+    for key in ["qq_host", "passkey_require_uv", "qq_qps"] {
+        sqlx::query("DELETE FROM system_settings WHERE `key` = ?")
+            .bind(key)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理设置失败");
+    }
+}
+
+#[actix_web::test]
+async fn settings_env_default_parses_register_enabled_strictly() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setenv").await;
+    let auth = cookies(&admin_token);
+
+    for (raw, expected) in [("yes", true), ("maybe", false)] {
+        unsafe {
+            std::env::set_var("REGISTER_ENABLED", raw);
+        }
+        let payload = send!(app, get_with("/api/admin/settings", &auth));
+        let payload = assert_status!(payload, StatusCode::OK).json();
+        unsafe {
+            std::env::remove_var("REGISTER_ENABLED");
+        }
+        assert_eq!(payload["env_default"], json!(expected), "{raw}");
+    }
+}
+
+#[actix_web::test]
+async fn pagination_bounds_are_clamped_not_rejected() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_user, token) = make_user(&fixture, "pageuser").await;
+    let user_auth = cookies(&token);
+    let (_admin, admin_token) = make_admin(&fixture, "pageadmin").await;
+    let admin_auth = cookies(&admin_token);
+
+    let deliveries = send!(
+        app,
+        get_with("/api/deliveries?page=1&page_size=1000", &user_auth)
+    );
+    let deliveries = assert_status!(deliveries, StatusCode::OK).json();
+    assert_eq!(deliveries["page_size"], json!(200));
+    let deliveries = send!(
+        app,
+        get_with("/api/deliveries?page=0&page_size=0", &user_auth)
+    );
+    let deliveries = assert_status!(deliveries, StatusCode::OK).json();
+    assert_eq!(deliveries["page"], json!(1));
+    assert_eq!(deliveries["page_size"], json!(20));
+    let deliveries = send!(
+        app,
+        get_with("/api/deliveries?page=10001&page_size=20", &user_auth)
+    );
+    let deliveries = assert_status!(deliveries, StatusCode::OK).json();
+    assert_eq!(deliveries["page"], json!(10000));
+
+    let audits = send!(app, get_with("/api/admin/audit", &admin_auth));
+    let audits = assert_status!(audits, StatusCode::OK).json();
+    assert_eq!(audits["page_size"], json!(50));
+    let audits = send!(
+        app,
+        get_with("/api/admin/audit?page=1&page_size=1000", &admin_auth)
+    );
+    let audits = assert_status!(audits, StatusCode::OK).json();
+    assert_eq!(audits["page_size"], json!(200));
+    let audits = send!(
+        app,
+        get_with("/api/admin/audit?page=10001&page_size=0", &admin_auth)
+    );
+    let audits = assert_status!(audits, StatusCode::OK).json();
+    assert_eq!(audits["page"], json!(10000));
+    assert_eq!(audits["page_size"], json!(20));
+    let invalid_range = send!(
+        app,
+        get_with(
+            "/api/admin/audit?since=2026-01-02T00:00:00Z&until=2026-01-01T00:00:00Z",
+            &admin_auth
+        )
+    );
+    let invalid_range = assert_status!(invalid_range, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(invalid_range.detail().contains("since"));
+}
+
+#[actix_web::test]
+async fn delivery_center_json_bodies_are_capped_at_128_kib() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_user, token) = make_user(&fixture, "bodylimit").await;
+    let auth = cookies(&token);
+    let huge = "x".repeat(140 * 1024);
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/delivery-accounts",
+            json!({"name": huge, "provider": "qq", "qq_appid": "a", "qq_app_secret": "b"}),
+        ),
+        (
+            Method::POST,
+            "/api/wechat-login-sessions/1/verify-code",
+            json!({"verify_code": huge}),
+        ),
+        (Method::POST, "/api/recipients", json!({"name": huge})),
+    ] {
+        let reply = send!(app, request(method, uri, Some(&body), &auth));
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), "请求体过大", "{uri}");
+    }
+}
+
+#[actix_web::test]
+async fn delivery_account_qq_host_is_canonicalized_on_write() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_user, token) = make_user(&fixture, "canonhost").await;
+    let auth = cookies(&token);
+    let appid = format!("canon-{}", fixture.prefix);
+
+    let created = send!(
+        app,
+        post_json_with(
+            "/api/delivery-accounts",
+            &json!({
+                "name": "规范化账号",
+                "provider": "qq",
+                "qq_appid": appid,
+                "qq_app_secret": "secret",
+                "qq_host": "HTTPS://API.BOT.QQ.COM:443/"
+            }),
+            &auth
+        )
+    );
+    let created = assert_status!(created, StatusCode::CREATED).json();
+    let account_id = created["id"].as_i64().expect("缺少账号 ID");
+    let stored: String =
+        sqlx::query_scalar("SELECT qq_host FROM qq_accounts WHERE delivery_account_id = ?")
+            .bind(account_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 QQ 主机失败");
+    assert_eq!(stored, "https://api.bot.qq.com");
+
+    let patched = send!(
+        app,
+        patch_json_with(
+            &format!("/api/delivery-accounts/{account_id}"),
+            &json!({"qq_host": "https://API.BOT.QQ.COM"}),
+            &auth
+        )
+    );
+    assert_status!(patched, StatusCode::OK);
+    let stored: String =
+        sqlx::query_scalar("SELECT qq_host FROM qq_accounts WHERE delivery_account_id = ?")
+            .bind(account_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 QQ 主机失败");
+    assert_eq!(stored, "https://api.bot.qq.com");
+
+    for invalid in ["https://api.bot.qq.com?", "https://api.bot.qq.com#"] {
+        let reply = send!(
+            app,
+            patch_json_with(
+                &format!("/api/delivery-accounts/{account_id}"),
+                &json!({"qq_host": invalid}),
+                &auth
+            )
+        );
+        assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
+
+#[actix_web::test]
+async fn settings_patch_qq_host_is_stored_canonical() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setsethost").await;
+    let auth = cookies(&admin_token);
+
+    let patched = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"qq_host": "HTTPS://API.BOT.QQ.COM:443/"}),
+            &auth
+        )
+    );
+    let patched = assert_status!(patched, StatusCode::OK).json();
+    assert_eq!(
+        find_setting(&patched, "qq_host")["value"],
+        json!("https://api.bot.qq.com")
+    );
+    let stored: String =
+        sqlx::query_scalar("SELECT `value` FROM system_settings WHERE `key` = 'qq_host'")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询 qq_host 设置失败");
+    assert_eq!(stored, "https://api.bot.qq.com");
+    sqlx::query("DELETE FROM system_settings WHERE `key` = 'qq_host'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理 qq_host 设置失败");
 }

@@ -84,6 +84,10 @@ impl CustomPlugin {
             description: Cow::Owned(row.description),
             version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
             token_in_path: false,
+            // 兼容旧地址的路径凭据形态；新地址只通过请求头传递 token。
+            accepts_path_token: true,
+            // 第三方回调里的 openid 不代表 QQ 目标。
+            body_targets: false,
             // nonce 与投递请求头都会进入 HMAC；任一项都能承担防重放键。
             replay_guard: true,
             queue_full: QueueFullPolicy::Reject503,
@@ -133,12 +137,15 @@ impl HookPlugin for CustomPlugin {
     }
 
     fn parse(&self, payload: &Value, _event: &str) -> Result<UnifiedMessage, AdapterError> {
-        let Some(rules) = self.message_rules.as_object() else {
-            return Ok(UnifiedMessage::text(payload.to_string()));
+        let Some(rules) = self
+            .message_rules
+            .as_object()
+            .filter(|rules| !rules.is_empty())
+        else {
+            let mut message = UnifiedMessage::text(payload.to_string());
+            message.source_msgtype = "custom".to_string();
+            return Ok(message);
         };
-        if rules.is_empty() {
-            return Ok(UnifiedMessage::text(payload.to_string()));
-        }
 
         let title = rule_text(payload, rules, "title");
         let content = rule_text(payload, rules, "content");
@@ -175,19 +182,10 @@ impl HookPlugin for CustomPlugin {
         true
     }
 
-    /// 第三方回调里的 openid 不代表 QQ 目标，一律使用机器人默认目标。
-    fn body_targets(&self) -> bool {
-        false
-    }
-
     /// 自定义插件凭据位于路径第二段，必须覆盖默认实现（默认实现不含 token）。
     fn webhook_url(&self, base: &str, token: &str) -> String {
         let _ = token;
         format!("{base}/webhook/{}", self.meta.id)
-    }
-
-    fn accepts_path_token(&self) -> bool {
-        true
     }
 
     fn supports_token_only(&self) -> bool {
@@ -343,9 +341,6 @@ pub fn valid_header_name(name: &str) -> bool {
 
 /// 规范化投递请求头数组：去空白、校验名称、忽略大小写去重、限制数量。
 pub fn normalize_delivery_headers(headers: &[String]) -> Result<Vec<String>, String> {
-    if headers.len() > DELIVERY_HEADERS_MAX {
-        return Err(format!("识别请求头最多 {DELIVERY_HEADERS_MAX} 个"));
-    }
     let mut result: Vec<String> = Vec::with_capacity(headers.len());
     let mut seen = std::collections::HashSet::new();
     for header in headers {
@@ -359,6 +354,10 @@ pub fn normalize_delivery_headers(headers: &[String]) -> Result<Vec<String>, Str
         if seen.insert(header.to_ascii_lowercase()) {
             result.push(header.to_string());
         }
+    }
+    // 数量上限按规范化后的有效请求头计数，空项与大小写重复不占名额。
+    if result.len() > DELIVERY_HEADERS_MAX {
+        return Err(format!("识别请求头最多 {DELIVERY_HEADERS_MAX} 个"));
     }
     Ok(result)
 }
@@ -378,7 +377,7 @@ pub fn validate_message_rules(rules: &Value) -> Result<(), String> {
         let Some(path) = value.as_str() else {
             return Err(format!("字段映射 {key} 的值必须是字符串"));
         };
-        if !path.trim().is_empty() && json_pointer(path.trim()).is_none() {
+        if json_pointer(path.trim()).is_none() {
             return Err(format!("字段映射 {key} 的路径不合法，应形如 $.a.b"));
         }
     }
@@ -589,6 +588,20 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(headers, ["X-Delivery", "X-Request-Id"]);
+        let mut normalized = vec!["X-Dup".to_string(), "x-dup".to_string(), " ".to_string()];
+        for index in 0..14 {
+            normalized.push(format!("X-Header-{index}"));
+        }
+        assert_eq!(
+            normalize_delivery_headers(&normalized).unwrap().len(),
+            15,
+            "空项与重复项不应计入口径"
+        );
+        let mut overflow: Vec<String> = (0..=DELIVERY_HEADERS_MAX)
+            .map(|index| format!("X-Header-{index}"))
+            .collect();
+        overflow.truncate(DELIVERY_HEADERS_MAX + 1);
+        assert!(normalize_delivery_headers(&overflow).is_err());
     }
 
     #[test]
@@ -626,6 +639,8 @@ mod tests {
         assert!(validate_message_rules(&json!([])).is_err());
         assert!(validate_message_rules(&json!({"title": 1})).is_err());
         assert!(validate_message_rules(&json!({"title": "a.b"})).is_err());
+        assert!(validate_message_rules(&json!({"title": ""})).is_err());
+        assert!(validate_message_rules(&json!({"title": "   "})).is_err());
 
         let plugin = CustomPlugin::new(CustomPluginRow {
             id: 1,
@@ -642,6 +657,8 @@ mod tests {
         });
         assert_eq!(plugin.meta().id, "custom-demo");
         assert!(!plugin.meta().token_in_path);
+        assert!(plugin.meta().accepts_path_token);
+        assert!(!plugin.meta().body_targets);
         assert!(plugin.meta().replay_guard);
         // 新地址不含凭据；token 通过请求头传递，避免进入访问日志。
         assert_eq!(
@@ -666,6 +683,7 @@ mod tests {
         let payload = json!({"hello": "world"});
         let message = plugin.parse(&payload, "").unwrap();
         assert_eq!(message.body, payload.to_string());
+        assert_eq!(message.source_msgtype, "custom");
         assert!(message.title.is_none());
         // 缺失字段留空，不报错。
         let empty = CustomPlugin::new(CustomPluginRow {
@@ -733,7 +751,7 @@ mod tests {
         });
         assert!(plugin.meta().replay_guard);
         // 自定义插件不按请求体字段路由，避免第三方回调里的 openid 把消息发错目标。
-        assert!(!plugin.body_targets());
+        assert!(!plugin.meta().body_targets);
         let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
         assert_eq!(plugin.body_limit(&settings), 4096);
     }

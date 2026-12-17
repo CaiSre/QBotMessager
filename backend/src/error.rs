@@ -189,20 +189,25 @@ impl ResponseError for AppError {
     }
 }
 
+/// 数据库错误是否属于可重试的繁忙类别。
+///
+/// 死锁由 SQLSTATE `40001` 标识；MySQL `1205`（锁等待超时）/ `1213`（死锁）
+/// 是错误号，需从驱动错误下转型后读取 `number()`。
+fn is_busy_database_error(sqlstate: &str, mysql_number: Option<u16>) -> bool {
+    sqlstate == "40001" || matches!(mysql_number, Some(1205 | 1213))
+}
+
 impl From<sqlx::Error> for AppError {
     fn from(err: sqlx::Error) -> Self {
         match &err {
             // 连接池等待超时：交给调用方重试，而不是暴露成 500。
             sqlx::Error::PoolTimedOut => Self::database_busy("数据库繁忙，请稍后重试"),
-            // 死锁由 SQLSTATE 40001 标识；MySQL 1205（锁等待超时）/ 1213（死锁）
-            // 是错误号，需下转型后读取 `number()`。
             sqlx::Error::Database(db_err) => {
                 let sqlstate = db_err.code().unwrap_or_default();
                 let mysql_number = db_err
                     .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
                     .map(sqlx::mysql::MySqlDatabaseError::number);
-                let busy = sqlstate == "40001" || matches!(mysql_number, Some(1205 | 1213));
-                if busy {
+                if is_busy_database_error(&sqlstate, mysql_number) {
                     Self::database_busy("数据库繁忙，请稍后重试")
                 } else {
                     tracing::error!(error = %db_err, "数据库操作失败");
@@ -270,6 +275,32 @@ mod tests {
         assert_eq!(AppError::not_found("通道不存在").detail(), "通道不存在");
         assert_eq!(AppError::rate_limited("慢一点", 5).retry_after(), Some(5));
         assert_eq!(AppError::not_found("x").retry_after(), None);
+    }
+
+    #[test]
+    fn sqlx_errors_map_to_retryable_busy_or_internal() {
+        assert!(is_busy_database_error("40001", None));
+        assert!(is_busy_database_error("HY000", Some(1205)));
+        assert!(is_busy_database_error("HY000", Some(1213)));
+        assert!(!is_busy_database_error("HY000", Some(1062)));
+        assert!(!is_busy_database_error("42S02", None));
+
+        let timeout = AppError::from(sqlx::Error::PoolTimedOut);
+        assert_eq!(timeout.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(timeout.detail(), "数据库繁忙，请稍后重试");
+
+        let internal = AppError::from(sqlx::Error::RowNotFound);
+        assert_eq!(internal.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(internal.detail(), "数据库操作失败");
+    }
+
+    #[test]
+    fn rate_limited_response_carries_retry_after_header() {
+        use actix_web::ResponseError;
+
+        let response = AppError::rate_limited("操作过于频繁", 30).error_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "30");
     }
 
     #[test]

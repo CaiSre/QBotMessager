@@ -76,7 +76,13 @@ export default function DashboardPage() {
       : operations.targets_delivered +
         (operations.targets_delivered_unconfirmed ?? 0);
   const targetRate =
-    targetsTotal && targetsDelivered != null ? targetsDelivered / targetsTotal : null;
+    operations?.targets_success_rate ??
+    (targetsTotal && targetsDelivered != null
+      ? targetsDelivered / targetsTotal
+      : null);
+  const legsRate =
+    operations?.legs_success_rate ??
+    (legsTotal ? (legsSucceeded ?? 0) / legsTotal : null);
   const unconfirmed = operations?.targets_delivered_unconfirmed ?? undefined;
   const fallbackRate = legsTotal ? operations?.fallback_rate : null;
 
@@ -142,7 +148,11 @@ export default function DashboardPage() {
             </div>
             <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
               <Metric
-                hint="成功 / 总数"
+                hint={
+                  legsTotal == null
+                    ? "成功 / 总数"
+                    : `成功率 ${formatPercent(legsRate ?? 0)} · 成功 ${legsSucceeded ?? 0}/${legsTotal}`
+                }
                 label="Provider legs"
                 value={
                   legsTotal == null
@@ -158,7 +168,7 @@ export default function DashboardPage() {
               <Metric
                 hint={
                   operations?.fallback_count != null
-                    ? `fallback ${operations.fallback_count} 次`
+                    ? `fallback ${operations.fallback_count} 次 · 成功 ${operations.fallback_succeeded ?? 0} 次`
                     : "主备切换使用率"
                 }
                 label="Fallback 使用率"

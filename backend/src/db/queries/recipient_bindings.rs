@@ -352,52 +352,6 @@ where
     Ok(result.rows_affected())
 }
 
-/// 列出超过 30 天未刷新或 stale 超过 30 天的微信 context token。
-pub async fn list_context_tokens_to_clear<'e, E>(
-    executor: E,
-    cutoff: NaiveDateTime,
-    limit: i64,
-) -> Result<Vec<i64>, sqlx::Error>
-where
-    E: Executor<'e, Database = MySql>,
-{
-    sqlx::query_scalar(
-        "SELECT id FROM recipient_bindings \
-         WHERE provider = 'wechat_ilink' \
-         AND (context_token IS NOT NULL OR context_token_hash IS NOT NULL) \
-         AND ((context_token_captured_at IS NOT NULL AND context_token_captured_at <= ?) \
-           OR (context_token_stale_at IS NOT NULL AND context_token_stale_at <= ?)) \
-         ORDER BY id LIMIT ?",
-    )
-    .bind(cutoff)
-    .bind(cutoff)
-    .bind(limit)
-    .fetch_all(executor)
-    .await
-}
-
-/// 清空 context token 密文与哈希，保留绑定本身。
-pub async fn clear_context_token<'e, E>(
-    executor: E,
-    id: i64,
-    now: NaiveDateTime,
-) -> Result<u64, sqlx::Error>
-where
-    E: Executor<'e, Database = MySql>,
-{
-    let result = sqlx::query(
-        "UPDATE recipient_bindings SET context_token = NULL, context_token_hash = NULL, \
-         context_token_stale_at = COALESCE(context_token_stale_at, ?), updated_at = ? \
-         WHERE id = ?",
-    )
-    .bind(now)
-    .bind(now)
-    .bind(id)
-    .execute(executor)
-    .await?;
-    Ok(result.rows_affected())
-}
-
 /// 账号被通道、绑定或待完成绑定会话引用的数量。
 pub async fn reference_counts<'e, E>(
     executor: E,

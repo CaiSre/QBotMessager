@@ -41,6 +41,45 @@ jobs:
             exit 1
           fi
 
+      - name: Tag version must match project version files
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          ref = os.environ["REF_NAME"]
+          version = ref[1:] if ref.startswith("v") else ref
+          cargo = tomllib.loads(Path("backend/Cargo.toml").read_text())
+          package_name = cargo["package"]["name"]
+          cargo_version = cargo["package"]["version"]
+          lock = tomllib.loads(Path("backend/Cargo.lock").read_text())
+          lock_versions = [
+              item["version"]
+              for item in lock.get("package", [])
+              if item.get("name") == package_name
+          ]
+          web_version = json.loads(Path("web/package.json").read_text()).get("version")
+          errors = []
+          if cargo_version != version:
+              errors.append(f"backend/Cargo.toml version={cargo_version!r}")
+          if lock_versions != [version]:
+              errors.append(f"backend/Cargo.lock versions={lock_versions!r}")
+          if web_version != version:
+              errors.append(f"web/package.json version={web_version!r}")
+          if errors:
+              print(f"Tag {ref} does not match project versions:", file=sys.stderr)
+              for error in errors:
+                  print(f"  - {error}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Tag {ref} matches backend/Cargo.toml, backend/Cargo.lock and web/package.json")
+          PY
+
       - name: Main CI must be green for this commit
         id: ci
         env:

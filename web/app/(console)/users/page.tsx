@@ -103,10 +103,14 @@ export default function UsersPage() {
     setSaving(true);
     setError(null);
     try {
+      const self = editing.id === me.id;
       await stepUp.withStepUp(() =>
         api(`/api/admin/users/${editing.id}`, {
           method: "PATCH",
-          body: { name: editName.trim(), role: editRole, status: editStatus },
+          // 超级管理员不能修改自己的角色或状态，表单已禁用，请求也不携带这两个字段。
+          body: self
+            ? { name: editName.trim() }
+            : { name: editName.trim(), role: editRole, status: editStatus },
         }),
       );
       setEditing(null);

@@ -470,9 +470,7 @@ fn require_https(value: &str) -> Result<(), AppError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AppError::bad_request("提供方 URL 不能包含用户信息"));
     }
-    if parsed.query().is_some_and(|value| !value.is_empty())
-        || parsed.fragment().is_some_and(|value| !value.is_empty())
-    {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(AppError::bad_request("提供方 URL 不能包含查询参数或锚点"));
     }
     let local = parsed

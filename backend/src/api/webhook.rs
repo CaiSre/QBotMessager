@@ -78,9 +78,9 @@ async fn receive_with_token(
 /// 内部错误统一映射为插件响应形状；固定文案，不泄露数据库等内部细节。
 fn internal_error(plugin: &dyn HookPlugin) -> HttpResponse {
     plugin.respond(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        500,
-        "服务内部错误，请稍后重试",
+        StatusCode::SERVICE_UNAVAILABLE,
+        503,
+        "数据库繁忙，请稍后重试",
     )
 }
 
@@ -108,7 +108,7 @@ async fn receive(
                 meta.path_hint.as_deref().unwrap_or("缺少 webhook token"),
             ));
         }
-    } else if path_token.is_some() && !plugin.accepts_path_token() {
+    } else if path_token.is_some() && !meta.accepts_path_token {
         return Ok(plugin.respond(StatusCode::NOT_FOUND, 404, "该插件不接受路径凭据"));
     }
 
@@ -323,7 +323,7 @@ async fn receive(
         Err(SubmitError::Database) => Ok(plugin.respond(
             StatusCode::SERVICE_UNAVAILABLE,
             503,
-            "服务内部错误，请稍后重试",
+            "数据库繁忙，请稍后重试",
         )),
     }
 }
@@ -376,6 +376,7 @@ fn extract_token(req: &HttpRequest, path_token: Option<&str>, allow_query: bool)
         .headers()
         .get(WEBHOOK_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok())
+        .map(str::trim)
         .unwrap_or("");
     if !header_token.is_empty() {
         return header_token.to_string();

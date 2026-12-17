@@ -373,9 +373,13 @@ pub async fn push_delivery_leg(job: DeliveryLegJob, state: WorkerData) -> Result
             delivery_id = job.delivery_id,
             leg_id = job.leg_id,
             job_version = job.job_version,
-            "忽略非当前版本的投递任务"
+            "拒绝执行非当前版本的投递任务，避免静默吞掉"
         );
-        return Ok(());
+        return Err(format!(
+            "投递任务版本不兼容：delivery={} leg={} job_version={}",
+            job.delivery_id, job.leg_id, job.job_version
+        )
+        .into());
     }
     let state = state.0.clone();
     let outcome = execute_leg(&state, &job, false)
@@ -450,7 +454,7 @@ pub async fn refresh_runtime_settings(state: WorkerData) -> Result<(), WorkerErr
     let state = state.0.clone();
     // 先读出副本再在锁外做数据库 IO，避免长时间占用共享写锁。
     let mut next = state.settings().clone();
-    if let Err(err) = next.load(&state.pool).await {
+    if let Err(err) = next.load(&state.pool, &state.config.qq_allowed_hosts).await {
         return Err(format!("同步系统设置失败：{err}").into());
     }
     next.apply_side_effects(&state.limiters, &state.login_limiter, &state.issue_limiter);
@@ -619,6 +623,7 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
         send_limit: settings.wechat_context_token_send_limit(),
         reminder_at: settings.wechat_context_token_reminder_at(),
     };
+    let client_settings = ClientSettings::from_setting(settings.wechat_ilink_channel_version());
     let notices = WechatNoticeService::new(state.pool.clone());
     let pool = state.pool.clone();
     let secret_key = state.config.app_secret_key.clone();
@@ -632,7 +637,10 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
                 let pool = pool.clone();
                 let secret_key = secret_key.clone();
                 let http = http.clone();
-                async move { send_keepalive_message(pool, secret_key, http, claim).await }
+                let client_settings = client_settings.clone();
+                async move {
+                    send_keepalive_message(pool, secret_key, http, client_settings, claim).await
+                }
             },
         )
         .await;
@@ -654,6 +662,7 @@ async fn send_keepalive_message(
     pool: MySqlPool,
     secret_key: Option<String>,
     http: reqwest::Client,
+    client_settings: ClientSettings,
     claim: KeepaliveClaim,
 ) -> NoticeSendOutcome {
     let Some(binding) = queries::recipient_bindings::find_by_id(&pool, claim.recipient_binding_id)
@@ -703,7 +712,7 @@ async fn send_keepalive_message(
         Ok(base) => base,
         Err(_) => return NoticeSendOutcome::Failed,
     };
-    let client = WechatClient::new(http.clone(), http, ClientSettings::default());
+    let client = WechatClient::new(http.clone(), http, client_settings);
     let client_id = stable_client_id(
         &format!("keepalive-{}", claim.recipient_binding_id),
         &claim.notice_id.to_string(),

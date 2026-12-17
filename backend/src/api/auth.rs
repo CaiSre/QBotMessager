@@ -168,12 +168,14 @@ struct VerifyIn {
 
 /// Passkey 注册 / 登录完成：浏览器返回的凭据对象与本次流程的 flow。
 ///
-/// `flow` 必填（缺失由 serde 拒绝），值来自 begin 响应外层的 `flow` 键，
-/// 用于定位 `webauthn_*_{flow}` 临时 Cookie，隔离同浏览器并行的流程。
+/// `flow` 值来自 begin 响应外层的 `flow` 键，用于定位 `webauthn_*_{flow}`
+/// 临时 Cookie，隔离同浏览器并行的流程；缺失、非字符串或格式非法由各
+/// finish 处理器按会话过期 400 处理，而不是落成通用反序列化 422。
 #[derive(Debug, Deserialize)]
 struct PasskeyFinishIn {
     credential: Value,
-    flow: String,
+    #[serde(default)]
+    flow: Option<Value>,
 }
 
 /// OAuth prepare 请求体：短时保存邀请码，避免拼进跳转 URL。
@@ -431,6 +433,11 @@ async fn request_password_code(
         return Err(AppError::bad_request("账号已有密码，请直接修改密码"));
     }
     let ip = state.client_ip(&req);
+    // 与其它发码入口一致按来源限速，避免单账号会话被用来高频触发邮件。
+    state
+        .issue_limiter
+        .try_acquire(ip.as_deref())
+        .map_err(issue_limiter_error)?;
     let response = send_code(
         &state,
         &settings,
@@ -518,8 +525,7 @@ async fn reset_password(
 ) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
     let email = validate_email_input(&body.email)?;
-    validate_code_field(&body.code)?;
-
+    // 验证码格式非法与码值错误走同一出口，不泄露验证码长度规则。
     users::reset_password(
         &state.pool,
         &settings,
@@ -594,6 +600,12 @@ async fn login(
 async fn logout(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let token = session_token(&state, &req);
     let actor = sessions::resolve_session(&state.pool, &token).await?;
+    if actor
+        .as_ref()
+        .is_some_and(|user| user.status != STATUS_ACTIVE)
+    {
+        return Err(AppError::forbidden("账号已停用"));
+    }
     sessions::revoke_session(&state.pool, &token).await?;
     let ip = state.client_ip(&req);
     audit_auth(
@@ -749,6 +761,12 @@ async fn oauth_start(
     // 已登录用户发起的流程按「绑定」处理：回调据此把第三方账号挂到当前用户，
     // 而不是走登录/自动注册分支。
     let session_user = sessions::resolve_session(&state.pool, &session_token(&state, &req)).await?;
+    if session_user
+        .as_ref()
+        .is_some_and(|user| user.status != STATUS_ACTIVE)
+    {
+        return Err(AppError::forbidden("账号已停用"));
+    }
     if session_user.is_some() && require_step_up(&state, &req).await.is_err() {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("oauth", "fail")
@@ -786,8 +804,8 @@ async fn oauth_start(
 
 /// `GET /api/auth/oauth/{key}/callback`
 ///
-/// 浏览器直达端点：任何流程错误都不再返回 JSON，而是 302 到前端提示页
-/// `/oauth/failure`，由页面渲染中文提示与后续操作。
+/// 浏览器直达端点：失败时返回真实状态码与 `{"detail": ...}`，并清理当前 flow
+/// 的临时 Cookie；成功登录或绑定仍 302 跳转。
 async fn oauth_callback(
     req: HttpRequest,
     state: web::Data<AppState>,
@@ -796,16 +814,16 @@ async fn oauth_callback(
 ) -> HttpResponse {
     let provider_key_path = path.into_inner();
     // 失败路径的 Cookie 清理以 query.state 解析出的 flow 为准；
-    // 能解析则清对应流程的三个 Cookie，解析不出则不清。
+    // 能解析则清对应流程的临时 Cookie，解析不出则不清。
     let (failure_flow, _) = oauth::split_state_param(&query.state);
     let result = oauth_callback_inner(&req, &state, &provider_key_path, &query).await;
     match result {
         Ok(response) => response,
-        Err(err) => oauth_failure_redirect(state.cookie_secure(&req), &failure_flow, &err),
+        Err(err) => oauth_failure_response(state.cookie_secure(&req), &failure_flow, &err),
     }
 }
 
-/// 回调主逻辑；错误统一交给外层转提示页。
+/// 回调主逻辑；错误统一交给外层按状态码返回。
 async fn oauth_callback_inner(
     req: &HttpRequest,
     state: &web::Data<AppState>,
@@ -855,11 +873,20 @@ async fn oauth_callback_inner(
     // 邮箱信任必须同时满足：管理端确认该提供方会验证邮箱，且本次响应明确标记已验证。
     let email_verified = provider.email_verified && profile.email_verified;
 
-    // 绑定分支：start 时带会话、且回调时仍能解析出有效会话。
-    let link_user = if oauth::read_cookie(req, oauth::LINK_COOKIE, &flow, secure).is_empty() {
-        None
+    // 绑定分支：start 时带会话；回调时 link Cookie 仍在但会话失效必须失败，
+    // 不能降级登录或注册，否则会绕过 step-up 绑定语义。
+    let link_requested = !oauth::read_cookie(req, oauth::LINK_COOKIE, &flow, secure).is_empty();
+    let link_user = if link_requested {
+        match sessions::resolve_session(&state.pool, &session_token(state, req)).await? {
+            Some(user) => Some(user),
+            None => {
+                return Err(AppError::unauthorized(
+                    "登录状态已失效，请重新登录后再绑定第三方账号",
+                ));
+            }
+        }
     } else {
-        sessions::resolve_session(&state.pool, &session_token(state, req)).await?
+        None
     };
     if let Some(current) = link_user {
         if current.status != STATUS_ACTIVE {
@@ -1098,27 +1125,23 @@ fn oauth_done_redirect(secure: bool, flow: &str, ok: bool, message: &str) -> Htt
     response
 }
 
-/// 回调失败后的跳转：中文提示交给前端提示页展示。
+/// 回调失败响应：保留真实错误状态码与 `{"detail": ...}` 响应体，并清理当前 flow 的临时 Cookie。
 ///
 /// flow 为空（state 无法解析出 flow）时不下发任何清除指令，
 /// 避免误清其它并行流程仍在使用的 Cookie。
-fn oauth_failure_redirect(secure: bool, flow: &str, err: &AppError) -> HttpResponse {
-    // 内部错误串可能包含 token_url、提供方响应等细节，只写日志；
-    // 跳转 URL 仅携带固定的中文提示，避免把内部信息带进浏览器历史/日志。
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("message", "第三方登录失败，请稍后重试")
-        .finish();
-    let location = format!("/oauth/failure?{query}");
-    tracing::warn!(error = %err, detail = %err.detail(), "OAuth 回调失败，重定向到提示页");
-    // 无法解析 flow 时不下发任何清除指令，避免误删其它并行流程仍在使用的 Cookie。
-    let mut builder = HttpResponse::Found();
-    let mut response = builder.append_header((LOCATION, location));
+fn oauth_failure_response(secure: bool, flow: &str, err: &AppError) -> HttpResponse {
+    tracing::warn!(
+        status = %actix_web::ResponseError::status_code(err),
+        error = %err,
+        "OAuth 回调失败"
+    );
+    let mut response = actix_web::ResponseError::error_response(err);
     if !flow.is_empty() {
         for cookie in oauth::clear_flow_cookies(secure, flow) {
-            response = response.cookie(cookie);
+            let _ = response.add_cookie(&cookie);
         }
     }
-    response.finish()
+    response
 }
 
 /// `GET /api/auth/oauth/identities`
@@ -1265,7 +1288,7 @@ async fn passkey_register_finish(
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
     let secure = state.cookie_secure(&req);
-    let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
+    let flow = finish_flow(&body.flow).map(str::to_string);
     match passkey_register_finish_inner(&req, &state, &body).await {
         Ok(response) => Ok(response),
         Err(err) => Ok(passkey_finish_error(secure, flow.as_deref(), err)),
@@ -1281,7 +1304,8 @@ async fn passkey_register_finish_inner(
     require_step_up(state, req).await?;
     let settings = (*state.settings()).clone();
     let secure = state.cookie_secure(req);
-    let flow = finish_flow(&body.flow)?;
+    let flow =
+        finish_flow(&body.flow).ok_or_else(|| AppError::bad_request("注册会话已过期，请重试"))?;
     let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, secure);
     let cookie_user = passkey::read_cookie(req, passkey::USER_COOKIE, flow, secure);
     if raw_challenge.is_empty() || cookie_user != user.id.to_string() {
@@ -1447,7 +1471,7 @@ async fn passkey_login_finish(
     body: web::Json<PasskeyFinishIn>,
 ) -> Result<HttpResponse, AppError> {
     let secure = state.cookie_secure(&req);
-    let flow = finish_flow(&body.flow).ok().map(|flow| flow.to_string());
+    let flow = finish_flow(&body.flow).map(str::to_string);
     match passkey_login_finish_inner(&req, &state, &body).await {
         Ok(response) => Ok(response),
         Err(err) => Ok(passkey_finish_error(secure, flow.as_deref(), err)),
@@ -1461,7 +1485,8 @@ async fn passkey_login_finish_inner(
 ) -> Result<HttpResponse, AppError> {
     let settings = (*state.settings()).clone();
     let secure = state.cookie_secure(req);
-    let flow = finish_flow(&body.flow)?;
+    let flow =
+        finish_flow(&body.flow).ok_or_else(|| AppError::bad_request("登录会话已过期，请重试"))?;
     let raw_challenge = passkey::read_cookie(req, passkey::CHALLENGE_COOKIE, flow, secure);
     if raw_challenge.is_empty() {
         return Err(AppError::bad_request("登录会话已过期，请重试"));
@@ -1587,13 +1612,11 @@ fn passkey_finish_error(secure: bool, flow: Option<&str>, err: AppError) -> Http
 /// 校验 finish 请求体里的 flow，通过则原样返回。
 ///
 /// flow 会被拼进 Cookie 名，必须先收紧为 `new_flow` 的输出格式，
-/// 防止任意字符串进入 Set-Cookie 头。
-fn finish_flow(flow: &str) -> Result<&str, AppError> {
-    if passkey::is_valid_flow(flow) {
-        Ok(flow)
-    } else {
-        Err(AppError::validation("flow 格式非法"))
-    }
+/// 防止任意字符串进入 Set-Cookie 头。缺失、非字符串与格式非法统一视为无效。
+fn finish_flow(flow: &Option<Value>) -> Option<&str> {
+    flow.as_ref()
+        .and_then(Value::as_str)
+        .filter(|value| passkey::is_valid_flow(value))
 }
 
 // ----------------------------------------------------------------------- 辅助
@@ -1680,7 +1703,7 @@ fn issue_limiter_error(wait: std::time::Duration) -> AppError {
     AppError::rate_limited(format!("发码请求过于频繁，请 {seconds} 秒后再试"), seconds)
 }
 
-/// 签发并发送验证码；邮件失败时作废刚签发的验证码，允许立即重试。
+/// 签发并发送验证码；邮件失败时删除刚签发的验证码，允许立即重试。
 async fn send_code(
     state: &AppState,
     settings: &RuntimeSettings,
@@ -1707,7 +1730,7 @@ async fn send_code(
     if let Err(err) = mail::send_mail(settings, email, &subject, &text, Some(&html)).await {
         tracing::warn!(error = %err, purpose, "验证码邮件发送失败");
         if let Err(discard_err) = email_codes::discard_latest(&state.pool, email, purpose).await {
-            // 作废失败不阻断报错返回；残留记录由冷却期抑制下次签发。
+            // 删除失败不阻断报错返回；残留记录由冷却期抑制下次签发。
             tracing::warn!(error = %discard_err, "作废验证码失败");
         }
         return Err(match err {

@@ -6,13 +6,16 @@
 mod common;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Once;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
-use chrono::{FixedOffset, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use qbotmessager::config::RetentionPolicy;
 use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_USER, STATUS_ACTIVE};
@@ -28,7 +31,9 @@ use qbotmessager::services::wechat::binding::{
 use qbotmessager::services::wechat::binding_store::{
     BindingConsumeOutcome, BindingStoreError, WechatBindingService,
 };
-use qbotmessager::services::wechat::client::{ApiBase, BotToken, UserId};
+use qbotmessager::services::wechat::client::{
+    ApiBase, BotToken, InboundMessage, UpdatesBatch, UserId, WechatError, WechatErrorKind,
+};
 use qbotmessager::services::wechat::health_store::{
     WechatHealthStore, login_alert_key, poller_alert_key,
 };
@@ -40,7 +45,10 @@ use qbotmessager::services::wechat::notice_store::{
 use qbotmessager::services::wechat::pending_store::{
     PendingReplayOutcome, PendingStageResult, WechatPendingStore,
 };
-use qbotmessager::services::wechat::poller::{InboundText, PollerHealth, PollerHealthUpdate};
+use qbotmessager::services::wechat::poller::{
+    InboundText, Poller, PollerBackend, PollerConfig, PollerExit, PollerHealth, PollerHealthUpdate,
+};
+use qbotmessager::services::wechat::runtime::CancellationToken;
 use qbotmessager::services::wechat::token::{
     ContextToken, KEEPALIVE_NOTICE, PendingCancelReason, RECOVERY_CONFIRMATION,
     WECHAT_PRE_EXPIRY_NOTICE, append_reminder,
@@ -789,11 +797,13 @@ async fn context_token_expiry_clears_cipher_and_recipient_delete_cascades() {
     assert!(stale_at.is_some());
 
     let old = now.naive_utc() - chrono::Duration::days(31);
+    let recent_stale = now.naive_utc() - chrono::Duration::days(1);
     sqlx::query(
         "UPDATE recipient_bindings SET context_token_captured_at = ?, \
-         context_token_stale_at = NULL WHERE id = ?",
+         context_token_stale_at = ? WHERE id = ?",
     )
     .bind(old)
+    .bind(recent_stale)
     .bind(binding_id)
     .execute(&fixture.pool)
     .await
@@ -1103,6 +1113,289 @@ async fn inbound_private_message_binds_then_refreshes_only_with_token() {
 }
 
 #[tokio::test]
+async fn inbound_message_uses_original_time_and_logs_ignored_reasons() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-inbound-original").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "inbound-original").await;
+    let issued = fixture
+        .binding_service()
+        .issue(owner, recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .unwrap();
+    let identity = format!("wx-independent-{}", fixture.prefix);
+    let service = fixture.inbound_service();
+    let now = Utc::now();
+    let first_time = Utc
+        .timestamp_opt(now.timestamp() - 900, 0)
+        .single()
+        .unwrap();
+    let first = InboundText {
+        message_id: "message-original-bind".to_string(),
+        from_user_id: UserId::new(&identity).unwrap(),
+        original_created_at: first_time,
+        context_token: Some(ContextToken::new("context-original-bind")),
+        text: format!("绑定码 {}", issued.code.expose()),
+    };
+    assert!(matches!(
+        service.handle(account, &first, now).await.unwrap(),
+        InboundOutcome::Bound { .. }
+    ));
+    let (binding_id, captured): (i64, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT id, context_token_captured_at FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND platform_user_hash = ?",
+    )
+    .bind(account)
+    .bind(hash_token(&identity))
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        captured,
+        Some(first_time.naive_utc()),
+        "新绑定应以入站消息原始时间作为上下文捕获时间"
+    );
+
+    let second_time = Utc
+        .timestamp_opt(first_time.timestamp() + 600, 0)
+        .single()
+        .unwrap();
+    let refresh = InboundText {
+        message_id: "message-original-refresh".to_string(),
+        from_user_id: UserId::new(&identity).unwrap(),
+        original_created_at: second_time,
+        context_token: Some(ContextToken::new("context-original-refresh")),
+        text: "普通私聊消息".to_string(),
+    };
+    assert_eq!(
+        service.handle(account, &refresh, now).await.unwrap(),
+        InboundOutcome::TokenRefreshed { binding_id }
+    );
+    let captured: Option<NaiveDateTime> =
+        sqlx::query_scalar("SELECT context_token_captured_at FROM recipient_bindings WHERE id = ?")
+            .bind(binding_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        captured,
+        Some(second_time.naive_utc()),
+        "刷新上下文应持久化最新入站消息的原始时间"
+    );
+
+    let (logs, _log_guard) = capture_logs();
+    for message in [
+        InboundText {
+            message_id: "message-missing-context".to_string(),
+            from_user_id: UserId::new(&identity).unwrap(),
+            original_created_at: second_time,
+            context_token: None,
+            text: "普通私聊秘密正文".to_string(),
+        },
+        InboundText {
+            message_id: "   ".to_string(),
+            from_user_id: UserId::new(&identity).unwrap(),
+            original_created_at: second_time,
+            context_token: Some(ContextToken::new("context-ignored-secret")),
+            text: "普通私聊消息".to_string(),
+        },
+    ] {
+        assert_eq!(
+            service.handle(account, &message, now).await.unwrap(),
+            InboundOutcome::Ignored
+        );
+    }
+    let captured_logs = logs.text();
+    assert!(
+        captured_logs.contains("missing_context_token"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("missing_message_id"),
+        "{captured_logs}"
+    );
+    for sensitive in [
+        identity.as_str(),
+        "普通私聊秘密正文",
+        "context-ignored-secret",
+        "context-original-refresh",
+    ] {
+        assert!(!captured_logs.contains(sensitive), "{captured_logs}");
+    }
+    let stored: String =
+        sqlx::query_scalar("SELECT context_token FROM recipient_bindings WHERE id = ?")
+            .bind(binding_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        decrypt_secret(&stored, Some(&fixture.key)).unwrap(),
+        "context-original-refresh"
+    );
+}
+
+type PollerTestFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, WechatError>> + Send + 'a>>;
+
+struct ScriptedPollerBackend {
+    inbound: WechatInboundService,
+    account_id: i64,
+    updates: Mutex<VecDeque<Result<UpdatesBatch, WechatError>>>,
+    persisted: Mutex<Vec<String>>,
+}
+
+impl PollerBackend for ScriptedPollerBackend {
+    fn get_updates<'a>(&'a self, _cursor: &'a str) -> PollerTestFuture<'a, UpdatesBatch> {
+        Box::pin(async move {
+            self.updates.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Err(WechatError {
+                    kind: WechatErrorKind::LoginExpired,
+                    code: Some(-14),
+                    retryable: false,
+                    http_status: None,
+                    message: "login expired".to_string(),
+                })
+            })
+        })
+    }
+
+    fn handle_private_text<'a>(&'a self, text: &'a InboundText) -> PollerTestFuture<'a, ()> {
+        Box::pin(async move {
+            self.inbound
+                .handle(self.account_id, text, Utc::now())
+                .await
+                .map_err(|_| WechatError {
+                    kind: WechatErrorKind::Server,
+                    code: None,
+                    retryable: true,
+                    http_status: None,
+                    message: "inbound storage error".to_string(),
+                })?;
+            Ok(())
+        })
+    }
+
+    fn persist_cursor<'a>(
+        &'a self,
+        cursor: &'a str,
+        _polled_at: DateTime<Utc>,
+    ) -> PollerTestFuture<'a, ()> {
+        Box::pin(async move {
+            self.persisted.lock().unwrap().push(cursor.to_string());
+            Ok(())
+        })
+    }
+
+    fn report_health<'a>(&'a self, _update: PollerHealthUpdate) -> PollerTestFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn poller_dedupes_message_id_and_logs_missing_context_token() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-inbound-poller").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "inbound-poller").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-poller-original")
+        .await;
+    let identity = format!("{}-user", fixture.prefix);
+    let now = Utc::now();
+    let first_time = Utc
+        .timestamp_opt(now.timestamp() - 600, 0)
+        .single()
+        .unwrap();
+    let duplicate_time = Utc
+        .timestamp_opt(now.timestamp() - 300, 0)
+        .single()
+        .unwrap();
+    let message = |id: &str, token: Option<&str>, time: DateTime<Utc>, text: &str| InboundMessage {
+        message_id: Some(id.to_string()),
+        from_user_id: Some(UserId::new(&identity).unwrap()),
+        group_id: None,
+        message_type: Some(1),
+        create_time_ms: Some(time.timestamp_millis()),
+        context_token: token.map(ContextToken::new),
+        text: Some(text.to_string()),
+    };
+    let backend = ScriptedPollerBackend {
+        inbound: fixture.inbound_service(),
+        account_id: account,
+        updates: Mutex::new(VecDeque::from([
+            Ok(UpdatesBatch {
+                cursor: Some("cursor-1".to_string()),
+                messages: vec![message(
+                    "message-dedupe",
+                    Some("context-poller-first"),
+                    first_time,
+                    "普通私聊消息",
+                )],
+                longpolling_timeout_ms: None,
+            }),
+            Ok(UpdatesBatch {
+                cursor: Some("cursor-2".to_string()),
+                messages: vec![message(
+                    "message-dedupe",
+                    Some("context-poller-duplicate"),
+                    duplicate_time,
+                    "普通私聊消息",
+                )],
+                longpolling_timeout_ms: None,
+            }),
+            Ok(UpdatesBatch {
+                cursor: Some("cursor-3".to_string()),
+                messages: vec![message(
+                    "message-missing-context",
+                    None,
+                    duplicate_time,
+                    "普通私聊消息",
+                )],
+                longpolling_timeout_ms: None,
+            }),
+        ])),
+        persisted: Mutex::new(Vec::new()),
+    };
+    let poller = Poller::new(
+        account,
+        String::new(),
+        PollerConfig {
+            initial_backoff: StdDuration::from_millis(1),
+            max_backoff: StdDuration::from_millis(2),
+            stall_seconds: 300,
+            dedupe_capacity: 16,
+        },
+    );
+    let (logs, _log_guard) = capture_logs();
+    let exit = poller.run(&backend, CancellationToken::new()).await;
+    assert_eq!(exit, PollerExit::LoginExpired);
+    assert_eq!(
+        backend.persisted.lock().unwrap().as_slice(),
+        ["cursor-1", "cursor-2", "cursor-3"]
+    );
+    let captured_logs = logs.text();
+    assert!(
+        captured_logs.contains("missing_context_token"),
+        "{captured_logs}"
+    );
+    assert!(!captured_logs.contains(&identity), "{captured_logs}");
+    let (cipher, captured): (String, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT context_token, context_token_captured_at FROM recipient_bindings WHERE id = ?",
+    )
+    .bind(binding)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        decrypt_secret(&cipher, Some(&fixture.key)).unwrap(),
+        "context-poller-first",
+        "重复消息 ID 不得再次刷新 context_token"
+    );
+    assert_eq!(captured, Some(first_time.naive_utc()));
+}
+
+#[tokio::test]
 async fn binding_sessions_store_hashes_and_enforce_unused_quota() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = Fixture::new().await;
@@ -1144,6 +1437,82 @@ async fn binding_sessions_store_hashes_and_enforce_unused_quota() {
             .unwrap();
     assert_eq!(stored_hash, first.code.hash());
     assert_ne!(stored_hash, first.code.expose());
+}
+
+#[tokio::test]
+async fn consume_rejects_invalid_wechat_user_id_and_trims_valid_one() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-bind-userid").await;
+    let recipient = fixture.add_recipient(owner).await;
+    let account = fixture.add_wechat_account(owner, "bind-userid").await;
+    let service = fixture.binding_service();
+    let issued = service
+        .issue(owner, recipient, account, "wechat_ilink", Utc::now())
+        .await
+        .expect("创建绑定码失败");
+    let overlong = "x".repeat(257);
+    for invalid in ["", "   ", "bad\nuser", overlong.as_str()] {
+        let outcome = service
+            .consume(
+                account,
+                "wechat_ilink",
+                &issued.code,
+                invalid,
+                Some("context-token"),
+                Utc::now(),
+            )
+            .await
+            .expect("消费非法微信用户 ID 失败");
+        assert_eq!(
+            outcome,
+            BindingConsumeOutcome::Unavailable,
+            "非法 UserId 应统一返回不可用：{invalid:?}"
+        );
+    }
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bindings \
+         WHERE delivery_account_id = ? AND provider = 'wechat_ilink'",
+    )
+    .bind(account)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(binding_count, 0, "非法 UserId 不得落库");
+    let session_status: String =
+        sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE id = ?")
+            .bind(issued.session.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(session_status, "pending");
+
+    let identity = format!("wx-userid-{}", fixture.prefix);
+    let outcome = service
+        .consume(
+            account,
+            "wechat_ilink",
+            &issued.code,
+            &format!("  {identity}  "),
+            Some("context-token"),
+            Utc::now(),
+        )
+        .await
+        .expect("消费合法微信用户 ID 失败");
+    let BindingConsumeOutcome::Bound { binding_id, .. } = outcome else {
+        panic!("合法 UserId 应完成绑定");
+    };
+    let cipher: String =
+        sqlx::query_scalar("SELECT platform_user_id FROM recipient_bindings WHERE id = ?")
+            .bind(binding_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        decrypt_secret(&cipher, Some(&fixture.key)).unwrap(),
+        identity,
+        "保存前应去除首尾空白"
+    );
 }
 
 #[tokio::test]
@@ -3097,4 +3466,43 @@ async fn poller_stall_triggers_p0_and_recovery_resolves() {
             .unwrap()
             .unwrap();
     assert_eq!(login.status, "resolved");
+}
+
+#[tokio::test]
+async fn channel_version_setting_reaches_client_settings() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+         VALUES ('wechat_ilink_channel_version', '2.5.1', ?, ?) \
+         ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("写入渠道版本设置失败");
+
+    let mut runtime =
+        qbotmessager::services::runtime_settings::RuntimeSettings::new(Some(fixture.key.clone()));
+    runtime
+        .load(&fixture.pool, &[])
+        .await
+        .expect("加载运行期设置失败");
+    assert_eq!(runtime.wechat_ilink_channel_version(), "2.5.1");
+    let client_settings = qbotmessager::services::wechat::ClientSettings::from_setting(
+        runtime.wechat_ilink_channel_version(),
+    );
+    let version = client_settings.channel_version();
+    assert_eq!(
+        version,
+        qbotmessager::services::wechat::ChannelVersion::parse("2.5.1").unwrap()
+    );
+    assert_eq!(version.encoded(), "132353");
+
+    sqlx::query("DELETE FROM system_settings WHERE `key` = 'wechat_ilink_channel_version'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理渠道版本设置失败");
 }

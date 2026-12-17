@@ -152,14 +152,14 @@ pub fn validate_state(
     Ok(())
 }
 
-/// 解密提供方 client_secret；解密失败统一按 500 处理。
+/// 解密提供方 client_secret；解密失败按服务配置错误返回 503。
 pub fn client_secret(
     provider: &OAuthProvider,
     app_secret_key: Option<&str>,
 ) -> Result<String, AppError> {
     decrypt_secret(&provider.client_secret, app_secret_key).map_err(|err| {
         tracing::error!(provider = %provider.key, error = %err, "OAuth 提供方密钥无法解密");
-        AppError::internal("提供方密钥无法解密")
+        AppError::configuration("提供方密钥无法解密")
     })
 }
 

@@ -243,6 +243,16 @@ fn channel_target_snapshot(target: ChannelTarget) -> Result<ChannelTargetSnapsho
             return Err(SnapshotError::Invalid(format!("未知通道目标类型：{other}")));
         }
     };
+    if kind == TargetKind::QqGroup
+        && !target
+            .qq_group_openid
+            .as_deref()
+            .is_some_and(crate::services::qq::is_valid_target)
+    {
+        return Err(SnapshotError::Invalid(
+            "QQ 群 group_openid 只能包含字母、数字、下划线与连字符，且不超过 128 字符".to_string(),
+        ));
+    }
     Ok(ChannelTargetSnapshot {
         id: target.id,
         kind,

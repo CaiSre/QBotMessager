@@ -126,6 +126,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             )
             .service(
                 web::resource("/settings")
+                    .app_data(settings_json_config())
                     .route(web::get().to(settings::get_settings))
                     .route(web::patch().to(settings::patch_settings)),
             )
@@ -143,6 +144,13 @@ fn json_config() -> web::JsonConfig {
         // 管理端配置有明确字段上限，128 KiB 足够覆盖批量填写（与认证端 64 KiB 不同）。
         .limit(128 * 1024)
         .error_handler(|err, _req| crate::error::json_payload_error(err).into())
+}
+
+/// 系统设置 PATCH 的解析错误统一为 400：设置接口把请求体格式问题视为业务校验失败。
+fn settings_json_config() -> web::JsonConfig {
+    web::JsonConfig::default()
+        .limit(128 * 1024)
+        .error_handler(|_err, _req| AppError::bad_request("请求体必须是 JSON 对象").into())
 }
 
 // ----------------------------------------------------------------------- 通用

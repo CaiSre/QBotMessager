@@ -500,7 +500,7 @@ fn release_message(payload: &Map<String, Value>) -> UnifiedMessage {
     if !notes.is_empty() {
         let chars: Vec<char> = notes.chars().collect();
         let notes = if chars.len() > RELEASE_NOTES_LIMIT {
-            let head: String = chars[..RELEASE_NOTES_LIMIT].iter().collect();
+            let head: String = chars[..RELEASE_NOTES_LIMIT - 1].iter().collect();
             format!("{}…", head.trim_end())
         } else {
             notes.to_string()
@@ -992,7 +992,7 @@ mod tests {
             message.body,
             format!(
                 "**alice** 发布：[v1.0.0](https://github.com/o/r/releases/tag/v1.0.0)\n\n{}…",
-                "a".repeat(500)
+                "a".repeat(499)
             )
         );
         assert_eq!(message.source_msgtype, "release.published");

@@ -34,14 +34,9 @@ pub(super) async fn list_audit_logs(
     let params = query_params(&req);
     let page = parse_query_int(&params, "page", 1)?;
     let page_size = parse_query_int(&params, "page_size", 50)?;
-    // 统一走共享分页规范化：页码 1..=queries::MAX_PAGE，页大小上限 200；
+    // 统一走共享分页规范化：越界页码/页大小截断而不是拒绝；
     // 前端传 page_size=50 时保持原值不变。
-    if !(1..=queries::MAX_PAGE).contains(&page) {
-        return Err(AppError::validation(format!(
-            "page 需在 1 到 {} 之间",
-            queries::MAX_PAGE
-        )));
-    }
+    let page = page.clamp(1, queries::MAX_PAGE);
     let (page_size, _offset) = queries::normalize_pagination(page, page_size);
     let actor_user_id = match params.get("actor_user_id").filter(|v| !v.is_empty()) {
         Some(raw) => Some(
