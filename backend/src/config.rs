@@ -267,8 +267,6 @@ pub struct Config {
     pub push_queue_max_per_user: usize,
     /// 进程运行模式。
     pub app_mode: AppMode,
-    /// 维护模式：只提供健康检查与只读诊断，不启动微信长轮询。
-    pub maintenance_mode: bool,
     /// 推送 worker 分片总数（1..=64）。
     pub worker_shards: u32,
     /// 本进程负责的分片序号；每项必须小于 [`Config::worker_shards`]。
@@ -309,7 +307,6 @@ impl Config {
             resolve_app_secret_key(env::var("APP_SECRET_KEY").ok().as_deref(), allow_plaintext)?;
 
         let app_mode = parse_app_mode("APP_MODE", AppMode::All)?;
-        let maintenance_mode = parse_bool_env("MAINTENANCE_MODE", false)?;
         let trust_proxy = parse_bool_env("TRUST_PROXY", false)?;
         let trusted_proxies = parse_trusted_proxies(trust_proxy)?;
         let worker_shards = parse_worker_shards("WORKER_SHARDS")?;
@@ -335,7 +332,6 @@ impl Config {
                 crate::services::queue::DEFAULT_MAX_PENDING_PER_USER,
             )?,
             app_mode,
-            maintenance_mode,
             worker_shards,
             worker_shard_indices,
             retention: RetentionPolicy::from_env()?,

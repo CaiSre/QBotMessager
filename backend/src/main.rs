@@ -49,7 +49,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app = %config.app_name,
         version = env!("CARGO_PKG_VERSION"),
         mode = ?config.app_mode,
-        maintenance = config.maintenance_mode,
         shards = config.worker_shards,
         "QBotMessager 后端启动中"
     );
@@ -150,7 +149,6 @@ fn build_server(state: Arc<AppState>) -> std::io::Result<actix_web::dev::Server>
         let shared = shared.clone();
         App::new()
             .wrap(site::SecurityHeaders)
-            .wrap(actix_web::middleware::from_fn(api::maintenance_mw))
             .app_data(shared)
             .configure(api::configure)
             .configure(site::configure)

@@ -49,7 +49,7 @@ pub struct AppState {
     pub queue: Option<Arc<PushQueue>>,
     /// 推送幂等守卫
     pub sent_guard: SentGuard,
-    /// 微信 iLink poller 注册表；`worker` 与维护模式不启动任务。
+    /// 微信 iLink poller 注册表；`worker` 模式不启动任务。
     pub wechat: Arc<WechatRuntime>,
     /// 版本号，用于 `/healthz` 与 `/readyz`。
     pub version: String,
@@ -83,10 +83,7 @@ impl AppState {
             tracing::warn!(error = %err, "构建微信长轮询客户端失败，回退普通出站客户端");
             http.clone()
         });
-        let wechat = Arc::new(WechatRuntime::with_maintenance(
-            config.app_mode,
-            config.maintenance_mode,
-        ));
+        let wechat = Arc::new(WechatRuntime::new(config.app_mode));
 
         Self {
             qq: QqClient::new(http.clone()),

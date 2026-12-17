@@ -1,6 +1,6 @@
 //! 微信 poller 的生产后端与进程级监督任务。
 //!
-//! 只有 `all`/`web` 且运行时允许 poller 时才启动。监督任务每 60 秒同步一次
+//! 只有 `all`/`web` 模式才启动。监督任务每 60 秒同步一次
 //! active 账号；账号停用、删除、登录失效或重新登录后，runtime 会取消旧任务。
 
 use std::sync::{Arc, RwLock};
@@ -40,12 +40,11 @@ const MAX_POLLER_ACCOUNTS: i64 = 10_000;
 type BackendFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, WechatError>> + Send + 'a>>;
 
-/// 启动 poller 监督任务；`worker` 或维护模式不启动。
+/// 启动 poller 监督任务；`worker` 模式不启动。
 pub fn spawn_poller_supervisor(state: Arc<AppState>) -> Option<JoinHandle<()>> {
     if !state.wechat.pollers_enabled() {
         tracing::info!(
             mode = ?state.config.app_mode,
-            maintenance = state.wechat.maintenance_mode(),
             "当前模式不启动微信 poller"
         );
         return None;

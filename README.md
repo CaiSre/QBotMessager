@@ -218,7 +218,6 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
-| `MAINTENANCE_MODE` | 启动时禁止微信 iLink poller，并将 Webhook 与 `/api` 写请求改为 503；健康检查与 GET/HEAD 诊断保留；修改后需重启 | `false` |
 | `WORKER_SHARDS` / `WORKER_SHARD_INDEX` | 消费分片数与本进程分片索引（1~64，索引可逗号分隔多个）；拆分部署时各 worker 分片数需一致，索引需全覆盖且不重叠 | `1` / `0` |
 | `WORKER_HEALTH_BIND` | worker-only 模式本地健康探针地址；缺省绑定 `127.0.0.1:$PORT` | `127.0.0.1:3000` |
 | `WORKERS` | Actix worker 线程数；留空按 CPU 核数但最多 2，降低容器常驻内存 | 最多 2 |
@@ -266,9 +265,9 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 1. 完成全库冷备份，并在 staging 用生产备份演练升级。冷备份仅作为运维安全手段，应用不提供旧 schema 或旧二进制的原地回滚路径。
 2. 由部署层停止外部 HTTP/写流量，保留旧 worker 消费旧 `PushJob` 队列，最多等待 20 分钟；未排空则重启旧版本并中止升级。
 3. 停止旧 worker，确认旧队列为空，再做一次最终冷备份。
-4. 以 `MAINTENANCE_MODE=true` 启动新二进制。启动先执行清理边界之前的迁移，再运行一次性、fail-closed 的旧投递身份迁移：把剩余旧机器人、默认目标、旧通道与 `push_logs` 关联映射到投递账号、逻辑接收人、绑定与通道目标，丢弃未完成的旧绑定会话，并核对映射数量与唯一性。只有该阶段成功提交后，才执行删除旧表与旧身份列的 destructive DDL；任何映射缺失、冲突或校验不一致都会中止启动，不执行 destructive DDL，也不开始提供写服务。维护模式同时禁止新的微信 poller，并让 Webhook 与 `/api` 写请求返回 503；入口流量仍应保持停止。
+4. 保持对外入口停止，启动新二进制；迁移窗口的停写由部署层停止入口或停止 `all`/`web` 实例完成，应用不提供维护开关。启动先执行清理边界之前的迁移，再运行一次性、fail-closed 的旧投递身份迁移：把剩余旧机器人、默认目标、旧通道与 `push_logs` 关联映射到投递账号、逻辑接收人、绑定与通道目标，丢弃未完成的旧绑定会话，并核对映射数量与唯一性。只有该阶段成功提交后，才执行删除旧表与旧身份列的 destructive DDL；任何映射缺失、冲突或校验不一致都会中止启动，不执行 destructive DDL，也不开始提供写服务。启动成功后微信 poller 按 `APP_MODE` 运行，入口流量仍应保持停止。
 5. 启动失败时不要跳过校验：按日志修正旧数据后，从同一版本重新启动。迁移成功后核对投递账号数、QQ 账号数、通道 destination 数、用户/群目标数与 `push_logs` 关联数，并检查 `/healthz`、`/readyz` 与迁移记录；不一致立即停止。
-6. 关闭维护模式并重启，先启用一个测试微信账号/通道，验证后再逐步放开用户。此前依赖环境变量导入的用户，需要登录后在「投递中心」创建投递账号与逻辑接收人。
+6. 核对无误后恢复入口流量，先启用一个测试微信账号/通道，验证后再逐步放开用户。此前依赖环境变量导入的用户，需要登录后在「投递中心」创建投递账号与逻辑接收人。
 
 回滚边界：
 
@@ -304,7 +303,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 - **RustFS**：token 通过 `Authorization: Bearer` 传递，成功返回 `{"ok": true}`；事件类型与对象筛选在 RustFS 桶通知侧配置，插件不做二次过滤，投递按原始请求体哈希去重。
 - **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。创建通道时 `auth_mode=signature`（默认）强制 HMAC 签名；`auth_mode=token` 只校验 Webhook Token，不校验请求体签名，兼容无法设置 `X-QBot-Timestamp` 等请求头的外部来源。token-only 模式若未配置投递头则无法防重放，建议配置来源会发送的唯一事件 ID 请求头。未轮换的旧通道仍可使用路径 token；若未配置投递头，保持旧版可重放行为，请在升级后尽快轮换。
 - 自定义插件签名模式请求头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。轮换后必须携带完整签名与 nonce。
-- **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失、请求体目标字段或消息不支持返回 400；维护模式返回 503。队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件仅在 `APP_MODE=all` 且通道为 `single` 时同步发送；拆分模式与 `failover` / `parallel` 通道队列不可用或已满时返回 503。QQ / 微信侧的异步失败记录在投递记录中，不一定改变 Webhook 响应。
+- **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失、请求体目标字段或消息不支持返回 400。队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件仅在 `APP_MODE=all` 且通道为 `single` 时同步发送；拆分模式与 `failover` / `parallel` 通道队列不可用或已满时返回 503。QQ / 微信侧的异步失败记录在投递记录中，不一定改变 Webhook 响应。
 
 ### 用户与权限
 
