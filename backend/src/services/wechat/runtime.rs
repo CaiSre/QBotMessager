@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, watch};
@@ -107,27 +106,14 @@ pub struct RuntimeReport {
 /// 微信 poller 注册表。
 pub struct WechatRuntime {
     mode: AppMode,
-    maintenance_mode: AtomicBool,
     pollers: Mutex<HashMap<i64, RunningPoller>>,
 }
 
 impl WechatRuntime {
-    /// 按进程模式创建非维护模式运行时。
-    ///
-    /// 启动时若配置层已解析 `MAINTENANCE_MODE`，必须改用
-    /// [`Self::with_maintenance`] 传入该值。
+    /// 按进程模式创建运行时。
     pub fn new(mode: AppMode) -> Self {
-        Self::with_maintenance(mode, false)
-    }
-
-    /// 按进程模式与维护模式创建。
-    ///
-    /// 维护模式只允许健康检查和只读诊断，因此即使 `APP_MODE=all/web` 也不启动
-    /// 长轮询；`worker` 模式无论维护开关如何都不启动。
-    pub fn with_maintenance(mode: AppMode, maintenance_mode: bool) -> Self {
         Self {
             mode,
-            maintenance_mode: AtomicBool::new(maintenance_mode),
             pollers: Mutex::new(HashMap::new()),
         }
     }
@@ -135,24 +121,6 @@ impl WechatRuntime {
     /// 当前模式是否允许 poller。
     pub fn pollers_enabled(&self) -> bool {
         matches!(self.mode, AppMode::All | AppMode::Web)
-            && !self.maintenance_mode.load(Ordering::Acquire)
-    }
-
-    /// 是否处于维护模式。
-    pub fn maintenance_mode(&self) -> bool {
-        self.maintenance_mode.load(Ordering::Acquire)
-    }
-
-    /// 切换维护模式；开启时立即取消所有 poller。
-    ///
-    /// 返回是否发生状态变化。配置层新增 `MAINTENANCE_MODE` 后，启动时应使用
-    /// [`Self::with_maintenance`]；若运行中切换，则调用本方法。
-    pub async fn set_maintenance_mode(&self, enabled: bool) -> bool {
-        let previous = self.maintenance_mode.swap(enabled, Ordering::AcqRel);
-        if enabled {
-            self.stop_all().await;
-        }
-        previous != enabled
     }
 
     /// 将运行集合同步到期望集合。
@@ -308,14 +276,6 @@ mod tests {
         assert!(!WechatRuntime::new(AppMode::Worker).pollers_enabled());
         assert!(WechatRuntime::new(AppMode::Web).pollers_enabled());
         assert!(WechatRuntime::new(AppMode::All).pollers_enabled());
-    }
-
-    #[test]
-    fn maintenance_mode_disables_http_pollers() {
-        assert!(!WechatRuntime::with_maintenance(AppMode::All, true).pollers_enabled());
-        assert!(!WechatRuntime::with_maintenance(AppMode::Web, true).pollers_enabled());
-        assert!(!WechatRuntime::with_maintenance(AppMode::Worker, false).pollers_enabled());
-        assert!(WechatRuntime::with_maintenance(AppMode::All, false).pollers_enabled());
     }
 
     #[test]
@@ -483,40 +443,6 @@ mod tests {
         assert_eq!(report.unchanged, 1);
         assert!(!runtime.contains(1).await);
         assert!(runtime.stop_account(2).await);
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn enabling_maintenance_cancels_running_pollers() {
-        let runtime = WechatRuntime::new(AppMode::Web);
-        let active = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
-        let run = {
-            let active = active.clone();
-            let started = started.clone();
-            move |_, token: CancellationToken| {
-                let active = active.clone();
-                let started = started.clone();
-                async move {
-                    started.fetch_add(1, Ordering::SeqCst);
-                    active.fetch_add(1, Ordering::SeqCst);
-                    token.cancelled().await;
-                    active.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-        };
-        runtime.sync_accounts(vec![account(1, 1)], run).await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while started.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(runtime.set_maintenance_mode(true).await);
-        assert!(runtime.maintenance_mode());
-        assert!(!runtime.pollers_enabled());
-        assert_eq!(runtime.running_accounts().await, 0);
         assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 }

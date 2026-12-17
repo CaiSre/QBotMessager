@@ -125,7 +125,6 @@ async fn setup() -> Fixture {
         push_queue_max: 20,
         push_queue_max_per_user: 20,
         app_mode: Default::default(),
-        maintenance_mode: false,
         worker_shards: 1,
         worker_shard_indices: vec![0],
         retention: Default::default(),

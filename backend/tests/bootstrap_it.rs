@@ -13,12 +13,8 @@
 mod common;
 
 use std::ffi::OsString;
-use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use actix_web::http::StatusCode;
-use actix_web::test::TestRequest;
-use actix_web::{App, web};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use chrono::{NaiveDateTime, Utc};
@@ -35,7 +31,6 @@ use qbotmessager::db::{
 };
 use qbotmessager::services::queue::{QueueError, ensure_no_legacy_active_jobs};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
-use qbotmessager::state::AppState;
 use serde_json::json;
 use sqlx::AssertSqlSafe;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
@@ -107,15 +102,10 @@ fn config_from_env(pairs: &[(&str, &str)]) -> Config {
     config
 }
 
-fn test_config_with_env(
-    fernet_key: Option<String>,
-    maintenance_mode: bool,
-    extra: &[(&str, &str)],
-) -> Config {
+fn test_config_with_env(fernet_key: Option<String>, extra: &[(&str, &str)]) -> Config {
     let mut pairs: Vec<(&str, String)> = vec![
         ("MYSQL_URL", database_url()),
         ("APP_MODE", "all".to_string()),
-        ("MAINTENANCE_MODE", maintenance_mode.to_string()),
         ("TRUST_PROXY", "false".to_string()),
         ("TRUSTED_PROXIES", String::new()),
         ("WORKER_SHARDS", "1".to_string()),
@@ -141,10 +131,6 @@ fn test_config_with_env(
     }
     let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     config_from_env(&borrowed)
-}
-
-fn test_config_with_maintenance(fernet_key: Option<String>, maintenance_mode: bool) -> Config {
-    test_config_with_env(fernet_key, maintenance_mode, &[])
 }
 
 fn suffix() -> String {
@@ -433,7 +419,6 @@ async fn creates_admin_and_ignores_legacy_delivery_env() {
     let key = URL_SAFE.encode([7u8; 32]);
     let config = test_config_with_env(
         Some(key),
-        false,
         &[
             ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
             ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
@@ -491,7 +476,6 @@ async fn rerun_is_idempotent() {
     let key = URL_SAFE.encode([8u8; 32]);
     let config = test_config_with_env(
         Some(key),
-        false,
         &[
             ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
             ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
@@ -527,7 +511,6 @@ async fn skips_without_admin_credentials() {
 
     let config = test_config_with_env(
         None,
-        false,
         &[
             ("QQ_APPID", "102000003"),
             ("QQ_APP_SECRET", "bootstrap-app-secret"),
@@ -560,7 +543,6 @@ async fn promotes_existing_user_without_active_super_admin() {
     let uppercase = email.to_uppercase();
     let config = test_config_with_env(
         Some(key),
-        false,
         &[
             ("BOOTSTRAP_ADMIN_EMAIL", uppercase.as_str()),
             ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
@@ -602,7 +584,6 @@ async fn keeps_role_when_another_active_super_admin_exists() {
 
     let config = test_config_with_env(
         None,
-        false,
         &[
             ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
             ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
@@ -637,7 +618,6 @@ async fn promotes_when_existing_super_admin_is_disabled() {
 
     let config = test_config_with_env(
         None,
-        false,
         &[
             ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
             ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
@@ -667,7 +647,6 @@ async fn rejects_weak_bootstrap_password() {
     let email = format!("boot{}@example.com", suffix());
     let config = test_config_with_env(
         None,
-        false,
         &[
             ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
             ("BOOTSTRAP_ADMIN_PASSWORD", "short"),
@@ -698,7 +677,6 @@ async fn does_not_promote_without_matching_password() {
 
     let config = test_config_with_env(
         None,
-        false,
         &[
             ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
             ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
@@ -783,50 +761,6 @@ async fn legacy_push_queue_must_drain_before_new_worker() {
         .execute(&pool)
         .await
         .expect("清理新版任务失败");
-}
-
-/// 维护模式保留健康与只读诊断，阻断 Webhook 和 API 写入。
-#[tokio::test]
-async fn maintenance_mode_blocks_writes_and_pollers() {
-    let _guard = TEST_LOCK.lock().await;
-    let pool = test_pool().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = Arc::new(test_config_with_maintenance(None, true));
-    let http = reqwest::Client::new();
-    let state = Arc::new(AppState::new(
-        pool,
-        config,
-        RuntimeSettings::new(None),
-        http,
-        None,
-    ));
-    assert!(!state.wechat.pollers_enabled());
-    assert!(state.wechat.maintenance_mode());
-
-    let app = actix_web::test::init_service(
-        App::new()
-            .wrap(actix_web::middleware::from_fn(
-                qbotmessager::api::maintenance_mw,
-            ))
-            .app_data(web::Data::from(state))
-            .configure(qbotmessager::api::configure),
-    )
-    .await;
-
-    let health = TestRequest::get().uri("/healthz").send_request(&app).await;
-    assert_eq!(health.status(), StatusCode::OK);
-    let read = TestRequest::get()
-        .uri("/api/deliveries")
-        .send_request(&app)
-        .await;
-    assert_eq!(read.status(), StatusCode::UNAUTHORIZED);
-
-    for uri in ["/api/auth/logout", "/webhook/github"] {
-        let blocked = TestRequest::post().uri(uri).send_request(&app).await;
-        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
-        let body: serde_json::Value = actix_web::test::read_body_json(blocked).await;
-        assert_eq!(body, json!({"detail": "系统维护中，请稍后重试"}));
-    }
 }
 
 // --------------------------------------------------------------------------- 迁移
