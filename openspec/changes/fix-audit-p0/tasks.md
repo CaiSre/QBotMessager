@@ -15,10 +15,10 @@
 
 ## 3. Webhook 归属、凭据与错误映射
 
-- [ ] 3.1 在 `backend/src/services/delivery/snapshot.rs` 与 `load_channel` 校验 `channels.owner_user_id` 与全部投递账号、接收人、绑定 owner 一致；不一致返回 502「投递配置不可用」，不创建 delivery，用 `webhook_it` 覆盖通道 owner 与账号 owner 不一致和接收人/绑定归属不一致。
-- [ ] 3.2 在 Webhook 提交快照阶段对 QQ/微信账号凭据做解密预检；凭据无法解密返回 502「投递配置不可用」，不再先返回 200 后由 worker 异步失败；同步更新相关现有测试。
-- [ ] 3.3 统一 Webhook 入口插件/通道查询与快照加载的数据库错误映射：数据库异常返回 503，不被包装成 500 或“无目标”；补 `webhook_it` 数据库错误场景。
-- [ ] 3.4 评估并收口 `backend/src/services/delivery/ingest.rs` 旧校验路径与新快照路径的分歧：至少确保生产路径与测试均覆盖同一归属/凭据规则，避免旧路径假阳性测试。
+- [x] 3.1 在 `backend/src/services/delivery/snapshot.rs` 与 `load_channel` 校验 `channels.owner_user_id` 与全部投递账号、接收人、绑定 owner 一致；不一致返回 502「投递配置不可用」，不创建 delivery，用 `webhook_it` 覆盖通道 owner 与账号 owner 不一致和接收人/绑定归属不一致。
+- [x] 3.2 在 Webhook 提交快照阶段对 QQ/微信账号凭据做解密预检；凭据无法解密返回 502「投递配置不可用」，不再先返回 200 后由 worker 异步失败；同步更新相关现有测试。
+- [x] 3.3 统一 Webhook 入口插件/通道查询与快照加载的数据库错误映射：数据库异常返回 503，不被包装成 500 或“无目标”；补 `webhook_it` 数据库错误场景。
+- [x] 3.4 评估并收口 `backend/src/services/delivery/ingest.rs` 旧校验路径与新快照路径的分歧：至少确保生产路径与测试均覆盖同一归属/凭据规则，避免旧路径假阳性测试。
 
 ## 4. 审计写入不阻断业务
 

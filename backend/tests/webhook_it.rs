@@ -831,6 +831,16 @@ async fn make_snapshot_channel(
     account_id: i64,
     recipient_id: Option<i64>,
 ) -> (i64, String) {
+    make_snapshot_channel_for_provider(fixture, owner_user_id, "qq", account_id, recipient_id).await
+}
+
+async fn make_snapshot_channel_for_provider(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    provider: &str,
+    account_id: i64,
+    recipient_id: Option<i64>,
+) -> (i64, String) {
     let now = Utc::now().naive_utc();
     let token = format!(
         "{}-snapshot-{}",
@@ -859,7 +869,7 @@ async fn make_snapshot_channel(
         &fixture.pool,
         &queries::channel_destinations::NewChannelDestination {
             channel_id,
-            provider: "qq",
+            provider,
             delivery_account_id: account_id,
             created_at: now,
             updated_at: now,
@@ -868,11 +878,16 @@ async fn make_snapshot_channel(
     .await
     .expect("插入通道 destination 失败");
     if let Some(recipient_id) = recipient_id {
+        let target_provider = if provider == "wechat_ilink" {
+            "wechat"
+        } else {
+            provider
+        };
         queries::channel_targets::insert(
             &fixture.pool,
             &queries::channel_targets::NewChannelTarget {
                 channel_id,
-                provider: "qq",
+                provider: target_provider,
                 target_kind: "recipient",
                 recipient_id: Some(recipient_id),
                 qq_group_openid: None,
@@ -883,6 +898,67 @@ async fn make_snapshot_channel(
         .expect("插入通道目标失败");
     }
     (channel_id, token)
+}
+
+async fn make_snapshot_wechat_account(
+    fixture: &Fixture,
+    owner_user_id: i64,
+    bot_id: &str,
+    enabled: bool,
+    bot_token_cipher: &str,
+) -> i64 {
+    let now = Utc::now().naive_utc();
+    let account_id = queries::delivery_accounts::insert(
+        &fixture.pool,
+        &queries::delivery_accounts::NewDeliveryAccount {
+            owner_user_id,
+            name: &format!("{bot_id}-account"),
+            provider: "wechat_ilink",
+            enabled,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入微信投递账号失败");
+    sqlx::query(
+        "INSERT INTO wechat_ilink_accounts \
+         (delivery_account_id, ilink_bot_id, bot_token, poller_state, login_state, \
+          created_at, updated_at) \
+         VALUES (?, ?, ?, 'stopped', 'active', ?, ?)",
+    )
+    .bind(account_id)
+    .bind(bot_id)
+    .bind(bot_token_cipher)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入微信账号配置失败");
+    account_id
+}
+
+async fn make_snapshot_wechat_binding(
+    fixture: &Fixture,
+    recipient_id: i64,
+    account_id: i64,
+    identity: &str,
+) {
+    let now = Utc::now().naive_utc();
+    queries::recipient_bindings::insert(
+        &fixture.pool,
+        &queries::recipient_bindings::NewRecipientBinding {
+            recipient_id,
+            delivery_account_id: account_id,
+            provider: "wechat_ilink",
+            platform_user_id: &encrypt_secret(identity, Some(&fixture.fernet_key)),
+            platform_user_hash: &hash_token(identity),
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("插入微信接收人绑定失败");
 }
 
 async fn delivery_count(fixture: &Fixture, channel_id: i64) -> i64 {
@@ -3993,4 +4069,233 @@ async fn webhook_token_header_and_github_delivery_are_trimmed() {
             .expect("查询飞书投递计数失败");
     assert_eq!(count, 1);
     execute_and_clear_pending_legs(&fixture).await;
+}
+
+#[actix_web::test]
+async fn webhook_snapshot_rejects_owner_mismatch_without_creating_delivery() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let other = sqlx::query(
+        "INSERT INTO users (email, name, password_hash, role, status, created_at) \
+         VALUES (?, ?, NULL, 'user', 'active', ?)",
+    )
+    .bind(format!("{}-other@example.com", fixture.prefix))
+    .bind(format!("{}-other", fixture.prefix))
+    .bind(Utc::now().naive_utc())
+    .execute(&fixture.pool)
+    .await
+    .expect("插入第二测试账号失败")
+    .last_insert_id() as i64;
+    let payload = json!({"msgtype": "text", "text": {"content": "归属不一致"}});
+
+    let other_account = make_snapshot_qq_account(
+        &fixture,
+        other,
+        &format!("mismatch-account-{}", fixture.prefix),
+        true,
+    )
+    .await;
+    let owner_recipient = make_snapshot_recipient(&fixture, owner, "通道所有者接收人").await;
+    make_snapshot_binding(
+        &fixture,
+        owner_recipient,
+        other_account,
+        &format!("mismatch-account-openid-{}", fixture.prefix),
+    )
+    .await;
+    let (account_channel, account_token) =
+        make_snapshot_channel(&fixture, owner, other_account, Some(owner_recipient)).await;
+    let reply = send!(
+        app,
+        webhook_request("/webhook/dingtalk", &payload, &account_token)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert!(reply.text().contains("投递配置不可用"), "{}", reply.text());
+    assert!(
+        reply.text().contains("不属于通道所有者"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(delivery_count(&fixture, account_channel).await, 0);
+
+    let owner_account = make_snapshot_qq_account(
+        &fixture,
+        owner,
+        &format!("mismatch-recipient-{}", fixture.prefix),
+        true,
+    )
+    .await;
+    let other_recipient = make_snapshot_recipient(&fixture, other, "他人接收人").await;
+    make_snapshot_binding(
+        &fixture,
+        other_recipient,
+        owner_account,
+        &format!("mismatch-recipient-openid-{}", fixture.prefix),
+    )
+    .await;
+    let (recipient_channel, recipient_token) =
+        make_snapshot_channel(&fixture, owner, owner_account, Some(other_recipient)).await;
+    let reply = send!(
+        app,
+        webhook_request("/webhook/dingtalk", &payload, &recipient_token)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert!(reply.text().contains("投递配置不可用"), "{}", reply.text());
+    assert!(
+        reply.text().contains("接收人不属于通道所有者"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(delivery_count(&fixture, recipient_channel).await, 0);
+
+    let missing_account = make_snapshot_qq_account(
+        &fixture,
+        owner,
+        &format!("mismatch-missing-{}", fixture.prefix),
+        true,
+    )
+    .await;
+    let missing_recipient = make_snapshot_recipient(&fixture, owner, "已删除接收人").await;
+    make_snapshot_binding(
+        &fixture,
+        missing_recipient,
+        missing_account,
+        &format!("mismatch-missing-openid-{}", fixture.prefix),
+    )
+    .await;
+    let (missing_channel, missing_token) =
+        make_snapshot_channel(&fixture, owner, missing_account, Some(missing_recipient)).await;
+    let mut connection = fixture.pool.acquire().await.expect("获取测试连接失败");
+    sqlx::query("SET SESSION FOREIGN_KEY_CHECKS = 0")
+        .execute(&mut *connection)
+        .await
+        .expect("关闭外键检查失败");
+    sqlx::query("DELETE FROM recipients WHERE id = ?")
+        .bind(missing_recipient)
+        .execute(&mut *connection)
+        .await
+        .expect("删除目标接收人失败");
+    sqlx::query("SET SESSION FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut *connection)
+        .await
+        .expect("恢复外键检查失败");
+    drop(connection);
+    let reply = send!(
+        app,
+        webhook_request("/webhook/dingtalk", &payload, &missing_token)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert!(reply.text().contains("投递配置不可用"), "{}", reply.text());
+    assert!(
+        reply.text().contains("通道目标的接收人不存在"),
+        "{}",
+        reply.text()
+    );
+    assert_eq!(delivery_count(&fixture, missing_channel).await, 0);
+}
+
+#[actix_web::test]
+async fn webhook_snapshot_rejects_unreadable_qq_and_wechat_credentials() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let payload = json!({"msgtype": "text", "text": {"content": "凭据损坏"}});
+
+    let qq_account = make_snapshot_qq_account(
+        &fixture,
+        owner,
+        &format!("broken-credential-{}", fixture.prefix),
+        true,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE qq_accounts SET qq_app_secret = 'enc1:broken' WHERE delivery_account_id = ?",
+    )
+    .bind(qq_account)
+    .execute(&fixture.pool)
+    .await
+    .expect("写入损坏 QQ 凭据失败");
+    let qq_recipient = make_snapshot_recipient(&fixture, owner, "QQ 凭据接收人").await;
+    make_snapshot_binding(
+        &fixture,
+        qq_recipient,
+        qq_account,
+        &format!("broken-credential-openid-{}", fixture.prefix),
+    )
+    .await;
+    let (qq_channel, qq_token) =
+        make_snapshot_channel(&fixture, owner, qq_account, Some(qq_recipient)).await;
+    let reply = send!(
+        app,
+        webhook_request("/webhook/dingtalk", &payload, &qq_token)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert!(reply.text().contains("投递配置不可用"), "{}", reply.text());
+    assert_eq!(delivery_count(&fixture, qq_channel).await, 0);
+
+    let wechat_account = make_snapshot_wechat_account(
+        &fixture,
+        owner,
+        &format!("broken-wechat-{}", fixture.prefix),
+        true,
+        "enc1:broken",
+    )
+    .await;
+    let wechat_recipient = make_snapshot_recipient(&fixture, owner, "微信凭据接收人").await;
+    make_snapshot_wechat_binding(
+        &fixture,
+        wechat_recipient,
+        wechat_account,
+        &format!("broken-wechat-openid-{}", fixture.prefix),
+    )
+    .await;
+    let (wechat_channel, wechat_token) = make_snapshot_channel_for_provider(
+        &fixture,
+        owner,
+        "wechat_ilink",
+        wechat_account,
+        Some(wechat_recipient),
+    )
+    .await;
+    let reply = send!(
+        app,
+        webhook_request("/webhook/dingtalk", &payload, &wechat_token)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert!(reply.text().contains("投递配置不可用"), "{}", reply.text());
+    assert_eq!(delivery_count(&fixture, wechat_channel).await, 0);
+}
+
+#[actix_web::test]
+async fn webhook_plugin_state_database_error_returns_503() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup_with_queue(None).await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
+    let (channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+
+    sqlx::query("RENAME TABLE plugins TO plugins_p0_webhook_error_backup")
+        .execute(&fixture.pool)
+        .await
+        .expect("临时重命名 plugins 表失败");
+    let reply = send!(
+        app,
+        webhook_request(
+            "/webhook/dingtalk",
+            &json!({"msgtype": "text", "text": {"content": "插件查询失败"}}),
+            &token,
+        )
+    );
+    sqlx::query("RENAME TABLE plugins_p0_webhook_error_backup TO plugins")
+        .execute(&fixture.pool)
+        .await
+        .expect("恢复 plugins 表失败");
+    let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["errcode"], json!(503));
+    assert_eq!(reply.json()["errmsg"], json!("数据库繁忙，请稍后重试"));
+    assert_eq!(delivery_count(&fixture, channel_id).await, 0);
 }

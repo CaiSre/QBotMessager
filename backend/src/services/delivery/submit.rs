@@ -94,7 +94,9 @@ impl From<SnapshotError> for SubmitError {
         match error {
             SnapshotError::Unavailable => Self::Unavailable("投递配置不可用".to_string()),
             SnapshotError::NoAccounts => Self::Invalid("通道没有可用的投递目标".to_string()),
-            SnapshotError::Invalid(message) => Self::Unavailable(message),
+            SnapshotError::Invalid(message) => {
+                Self::Unavailable(format!("投递配置不可用：{message}"))
+            }
             SnapshotError::Database(err) => {
                 tracing::error!(error = %err, "加载投递通道快照失败");
                 Self::Database
