@@ -18,8 +18,8 @@ pub mod snapshot;
 pub mod submit;
 
 pub use deidentify::{
-    DeidentifyReport, REDACTED_GROUP_LABEL, REDACTED_PUSH_TARGET, REDACTED_RECIPIENT_LABEL,
-    deidentify_account_history, deidentify_recipient_history,
+    DeidentifyReport, REDACTED_GROUP_LABEL, REDACTED_RECIPIENT_LABEL, deidentify_account_history,
+    deidentify_recipient_history,
 };
 pub use domain::{
     AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,

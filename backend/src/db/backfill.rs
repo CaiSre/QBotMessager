@@ -2,7 +2,7 @@
 //!
 //! cleanup 迁移会删除 `bot_profiles`、`qq_bind_sessions` 与旧身份列，因此本 adapter
 //! 在 cleanup 边界之前运行：读取仍存在的旧表/旧列，把剩余数据映射到投递账号、
-//! 逻辑接收人、绑定、通道 destination/target 与 `push_logs` 关联，并丢弃旧绑定会话。
+//! 逻辑接收人、绑定与通道 destination/target，并丢弃旧绑定会话。
 //!
 //! adapter 只用于升级窗口的迁移步骤，不提供运行期兼容。它检测当前 schema 而不是
 //! 信任旧的 `delivery_legacy_backfill_v1` 完成标记；映射与核对在单个事务内完成，
@@ -50,10 +50,6 @@ pub struct LegacyIdentityMigrationReport {
     pub group_targets: i64,
     /// 新建的 QQ 群目标数。
     pub group_targets_created: i64,
-    /// 新关联到投递账号的历史推送日志数。
-    pub push_logs_linked: u64,
-    /// 核对过 `delivery_account_id` 的 legacy 推送日志数。
-    pub push_logs_verified: i64,
     /// 随旧表删除而被丢弃的旧 QQ 绑定会话总数。
     pub qq_bind_sessions_discarded: i64,
     /// 其中未完成（`pending`）的旧 QQ 绑定会话数。
@@ -97,7 +93,6 @@ struct LegacySchema {
     channels_bot_profile_id_column: bool,
     delivery_accounts_legacy_bot_profile_id_column: bool,
     recipients_legacy_identity_hash_column: bool,
-    push_logs_bot_profile_id_column: bool,
 }
 
 impl LegacySchema {
@@ -106,7 +101,7 @@ impl LegacySchema {
     }
 
     fn complete(self) -> bool {
-        self.present_count() == 6
+        self.present_count() == 5
     }
 
     fn present_count(self) -> usize {
@@ -116,7 +111,6 @@ impl LegacySchema {
             self.channels_bot_profile_id_column,
             self.delivery_accounts_legacy_bot_profile_id_column,
             self.recipients_legacy_identity_hash_column,
-            self.push_logs_bot_profile_id_column,
         ]
         .into_iter()
         .filter(|present| *present)
@@ -139,9 +133,6 @@ impl LegacySchema {
         }
         if !self.recipients_legacy_identity_hash_column {
             missing.push("column recipients.legacy_identity_hash");
-        }
-        if !self.push_logs_bot_profile_id_column {
-            missing.push("column push_logs.bot_profile_id");
         }
         missing
     }
@@ -355,40 +346,6 @@ pub async fn run_legacy_identity_migration(
         }
     }
 
-    let push_logs: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, bot_profile_id, delivery_account_id FROM push_logs \
-         WHERE bot_profile_id IS NOT NULL ORDER BY id",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    for (log_id, bot_id, existing_account_id) in &push_logs {
-        let mapped_account_id = account_by_bot.get(bot_id).copied().ok_or_else(|| {
-            LegacyIdentityMigrationError::Verification(format!(
-                "push_logs {log_id} 引用的 legacy 机器人 {bot_id} 没有投递账号映射"
-            ))
-        })?;
-        match existing_account_id {
-            Some(account_id) if *account_id == mapped_account_id => {}
-            Some(account_id) => {
-                return Err(LegacyIdentityMigrationError::Verification(format!(
-                    "push_logs {log_id} 的投递账号 {account_id} 与机器人 {bot_id} 的映射账号 {mapped_account_id} 冲突"
-                )));
-            }
-            None => {
-                let result = sqlx::query(
-                    "UPDATE push_logs SET delivery_account_id = ? \
-                     WHERE id = ? AND delivery_account_id IS NULL",
-                )
-                .bind(mapped_account_id)
-                .bind(log_id)
-                .execute(&mut *tx)
-                .await?;
-                report.push_logs_linked += result.rows_affected();
-            }
-        }
-    }
-    report.push_logs_verified = push_logs.len() as i64;
-
     let sessions: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT status, bound_openid FROM qq_bind_sessions")
             .fetch_all(&mut *tx)
@@ -448,7 +405,6 @@ async fn detect_legacy_schema(conn: &mut MySqlConnection) -> Result<LegacySchema
             "legacy_identity_hash",
         )
         .await?,
-        push_logs_bot_profile_id_column: column_exists(conn, "push_logs", "bot_profile_id").await?,
     })
 }
 
@@ -981,18 +937,6 @@ async fn verify_mapping(
     report.recipient_targets = verified_recipient_targets;
     report.group_targets = verified_group_targets;
 
-    let unlinked_push_logs: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs p \
-         LEFT JOIN delivery_accounts a ON a.id = p.delivery_account_id \
-         WHERE p.bot_profile_id IS NOT NULL \
-           AND (p.delivery_account_id IS NULL \
-                OR a.legacy_bot_profile_id IS NULL \
-                OR a.legacy_bot_profile_id <> p.bot_profile_id)",
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    expect_equal("push_logs 关联缺失/冲突数", 0, unlinked_push_logs)?;
-
     Ok(())
 }
 
@@ -1129,7 +1073,7 @@ mod tests {
         let empty = LegacySchema::default();
         assert!(!empty.any());
         assert!(!empty.complete());
-        assert_eq!(empty.missing().len(), 6);
+        assert_eq!(empty.missing().len(), 5);
 
         let complete = LegacySchema {
             bot_profiles_table: true,
@@ -1137,7 +1081,6 @@ mod tests {
             channels_bot_profile_id_column: true,
             delivery_accounts_legacy_bot_profile_id_column: true,
             recipients_legacy_identity_hash_column: true,
-            push_logs_bot_profile_id_column: true,
         };
         assert!(complete.any());
         assert!(complete.complete());

@@ -3,8 +3,8 @@
 //! 根路径探针（`/healthz`、`/readyz`）与业务子模块（`auth`、`admin`、`webhook`）
 //! 由本模块的 [`configure`] 统一注册，调用方（`main`）无需改动。
 //!
-//! 鉴权分层：`/api/admin` 下的超管资源与仅需登录的用户级资源（机器人、通道、
-//! 日志、统计）都在路由层通过 [`require_user_mw`] / [`require_super_admin_mw`]
+//! 鉴权分层：`/api/admin` 下的超管资源与仅需登录的用户级资源（投递账号、接收人、
+//! 通道、投递记录、统计）都在路由层通过 [`require_user_mw`] / [`require_super_admin_mw`]
 //! 完成会话解析，处理器只从 [`AuthUser`] 读取已认证用户，避免每个 handler
 //! 重复查会话。
 

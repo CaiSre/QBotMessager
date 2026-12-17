@@ -1,7 +1,7 @@
 //! Webhook / Markdown 渲染 / 消息体转换集成测试。
 //!
 //! 覆盖范围：通道鉴权与投递去重、四类钩子适配器解析、Markdown 清洗与
-//! 渲染降级、推送日志写入与频控。
+//! 渲染降级、投递结果写入与频控。
 //!
 //! 驱动方式：`actix_web::test::init_service` + `TestRequest`，数据库为真实 MySQL。
 //! 出站 QQ 请求改为本进程内的 Actix mock（`127.0.0.1:0`），机器人 `qq_host`
@@ -1295,16 +1295,21 @@ async fn debug_header_marks_push_source() {
         json!("「消息来源」推送调试\n调试消息")
     );
 
-    let (source, preview): (String, String) = sqlx::query_as(
-        "SELECT push_source, content_preview FROM push_logs WHERE owner_user_id = ? \
-         ORDER BY id DESC LIMIT 1",
+    let (source, content_text): (String, String) = sqlx::query_as(
+        "SELECT d.push_source, COALESCE(d.content_text, '') FROM deliveries d \
+         JOIN delivery_leg_targets t ON t.delivery_id = d.id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询推送日志失败");
+    .expect("查询投递记录失败");
     assert_eq!(source, "推送调试");
-    assert!(preview.starts_with("「消息来源」推送调试"), "{preview}");
+    assert!(
+        content_text.starts_with("「消息来源」推送调试"),
+        "{content_text}"
+    );
+    assert!(content_text.contains("调试消息"), "{content_text}");
 }
 
 #[actix_web::test]
@@ -1416,7 +1421,7 @@ async fn unsafe_request_target_field_does_not_redirect_delivery() {
 }
 
 #[actix_web::test]
-async fn push_logs_recorded() {
+async fn delivery_target_result_recorded() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup_with_queue(Some(20)).await;
     clear_push_jobs(&fixture.pool).await;
@@ -1441,20 +1446,22 @@ async fn push_logs_recorded() {
     execute_and_clear_pending_legs(&fixture).await;
 
     let row: (String, String, String, String, String, i64) = sqlx::query_as(
-        "SELECT hook_type, push_source, status, target, content_preview, owner_user_id \
-         FROM push_logs WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT d.hook_type, d.push_source, t.status, t.target_label, \
+         COALESCE(d.content_text, ''), d.owner_user_id \
+         FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询推送日志失败");
+    .expect("查询投递结果失败");
     assert_eq!(row.0, "feishu");
     assert_eq!(row.1, "集成测试");
-    assert_eq!(row.2, "success");
+    assert_eq!(row.2, "delivered");
     assert_eq!(
         row.3,
         format!("{}-recipient-{}-0", fixture.prefix, bot_id.account_id),
-        "推送日志应记录脱敏后的接收人标签"
+        "投递结果应保留脱敏后的接收人标签"
     );
     assert!(
         row.4.starts_with("「消息来源」集成测试\n"),
@@ -1466,7 +1473,7 @@ async fn push_logs_recorded() {
 }
 
 #[actix_web::test]
-async fn failure_returns_502_and_logs_error() {
+async fn failure_returns_502_and_records_target_error() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1486,18 +1493,19 @@ async fn failure_returns_502_and_logs_error() {
         github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
     );
     let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
-    // 对外文案固定为通用失败提示，钩子细节只进日志。
+    // 对外文案固定为通用失败提示，钩子细节只记录在投递结果。
     assert_eq!(reply.json()["ok"], json!(false));
     assert_eq!(reply.json()["error"], json!("推送失败，请稍后重试"));
 
     let (status, error_code): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, error_code FROM push_logs WHERE owner_user_id = ? \
-         ORDER BY id DESC LIMIT 1",
+        "SELECT t.status, t.error_code FROM delivery_leg_targets t \
+         JOIN deliveries d ON d.id = t.delivery_id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询失败日志失败");
+    .expect("查询失败投递结果失败");
     assert_eq!(status, "failed");
     assert_eq!(error_code.as_deref(), Some("50012"));
 }
@@ -1711,7 +1719,7 @@ fn ping_payload() -> Value {
 }
 
 #[actix_web::test]
-async fn github_signed_ping_pushes_and_logs() {
+async fn github_signed_ping_pushes_and_records_result() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1743,13 +1751,14 @@ async fn github_signed_ping_pushes_and_logs() {
     );
 
     let source: String = sqlx::query_scalar(
-        "SELECT source_msgtype FROM push_logs WHERE owner_user_id = ? \
-         ORDER BY id DESC LIMIT 1",
+        "SELECT d.source_msgtype FROM deliveries d \
+         JOIN delivery_leg_targets t ON t.delivery_id = d.id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询推送日志失败");
+    .expect("查询投递来源消息类型失败");
     assert_eq!(source, "ping");
 }
 
@@ -1825,7 +1834,7 @@ async fn github_missing_delivery_header_is_rejected() {
 }
 
 #[actix_web::test]
-async fn github_arbitrary_event_pushes_and_logs() {
+async fn github_arbitrary_event_pushes_and_records_result() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1851,13 +1860,14 @@ async fn github_arbitrary_event_pushes_and_logs() {
     assert_eq!(fixture.mock.calls().len(), 1);
 
     let source: String = sqlx::query_scalar(
-        "SELECT source_msgtype FROM push_logs WHERE owner_user_id = ? \
-         ORDER BY id DESC LIMIT 1",
+        "SELECT d.source_msgtype FROM deliveries d \
+         JOIN delivery_leg_targets t ON t.delivery_id = d.id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询推送日志失败");
+    .expect("查询投递来源消息类型失败");
     assert_eq!(source, "deployment.created");
 }
 
@@ -2120,13 +2130,14 @@ async fn queued_push_rechecks_account_and_channel_state() {
     assert!(!outcome.any_retryable, "停用后不应重试");
     assert!(fixture.mock.calls().is_empty(), "停用后不应请求 QQ");
     let (status, code, channel_ref): (String, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT status, error_code, channel_id FROM push_logs \
-         WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT t.status, t.error_code, d.channel_id FROM delivery_leg_targets t \
+         JOIN deliveries d ON d.id = t.delivery_id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询推送日志失败");
+    .expect("查询账号停用投递结果失败");
     assert_eq!(status, "failed");
     assert_eq!(code.as_deref(), Some("account_disabled"));
     assert_eq!(channel_ref, Some(channel_id));
@@ -2148,13 +2159,14 @@ async fn queued_push_rechecks_account_and_channel_state() {
     assert_eq!(outcome.failed, 1);
     assert!(!outcome.any_retryable);
     let (code, channel_ref): (Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT error_code, channel_id FROM push_logs \
-         WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT t.error_code, d.channel_id FROM delivery_leg_targets t \
+         JOIN deliveries d ON d.id = t.delivery_id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询通道停用日志失败");
+    .expect("查询通道停用投递结果失败");
     assert_eq!(code.as_deref(), Some("channel_disabled"));
     assert_eq!(channel_ref, Some(channel_id));
 
@@ -2170,13 +2182,14 @@ async fn queued_push_rechecks_account_and_channel_state() {
     assert_eq!(outcome.failed, 1);
     assert!(!outcome.any_retryable);
     let (code, channel_ref): (Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT error_code, channel_id FROM push_logs \
-         WHERE owner_user_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT t.error_code, d.channel_id FROM delivery_leg_targets t \
+         JOIN deliveries d ON d.id = t.delivery_id \
+         WHERE d.owner_user_id = ? ORDER BY t.id DESC LIMIT 1",
     )
     .bind(owner)
     .fetch_one(&fixture.pool)
     .await
-    .expect("查询通道删除日志失败");
+    .expect("查询通道删除投递结果失败");
     assert_eq!(code.as_deref(), Some("channel_missing"));
     assert_eq!(channel_ref, None);
     assert!(fixture.mock.calls().is_empty(), "上下文失效时不应请求 QQ");

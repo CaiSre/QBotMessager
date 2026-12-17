@@ -1,6 +1,6 @@
 //! 投递历史去标识化集成测试。
 //!
-//! 删除账号或接收人前必须在同一事务中清理平台标识、token 与兼容日志；
+//! 删除账号或接收人前必须在同一事务中清理平台标识、token 与可识别文本；
 //! delivery/leg/target 的状态、统计数字和时间线保持不变。
 
 mod common;
@@ -33,8 +33,7 @@ use qbotmessager::services::delivery::binding::{
     RecipientBindOutcome, consume_recipient_bind_code,
 };
 use qbotmessager::services::delivery::deidentify::{
-    REDACTED_PUSH_TARGET, REDACTED_RECIPIENT_LABEL, deidentify_account_history,
-    deidentify_recipient_history,
+    REDACTED_RECIPIENT_LABEL, deidentify_account_history, deidentify_recipient_history,
 };
 use qbotmessager::services::delivery::domain::Provider;
 use qbotmessager::services::delivery::identity::{self, IdentityActor, NewAccount};
@@ -224,7 +223,6 @@ struct Seed {
     delivery_id: i64,
     leg_id: i64,
     target_id: i64,
-    push_log_id: i64,
     created_at: NaiveDateTime,
     sent_at: NaiveDateTime,
     completed_at: NaiveDateTime,
@@ -329,33 +327,10 @@ async fn seed_delivery(
     .await
     .expect("插入微信待补发失败");
 
-    let push_log_id = sqlx::query(
-        "INSERT INTO push_logs \
-         (owner_user_id, delivery_id, delivery_leg_id, delivery_leg_target_id, delivery_account_id, \
-          hook_type, push_source, source_msgtype, target, content_preview, content_len, status, \
-          error_message, duration_ms, request_id, created_at) \
-         VALUES (?, ?, ?, ?, ?, 'github', 'deidentify', 'push', ?, '正文', 2, 'success', ?, \
-                 25, ?, ?)",
-    )
-    .bind(owner_user_id)
-    .bind(delivery_id)
-    .bind(leg_id)
-    .bind(target_id)
-    .bind(account_id)
-    .bind(format!("platform-user-{suffix}"))
-    .bind(format!("old log error with platform user {suffix}"))
-    .bind(request_id)
-    .bind(created_at)
-    .execute(pool)
-    .await
-    .expect("插入兼容推送日志失败")
-    .last_insert_id() as i64;
-
     Seed {
         delivery_id,
         leg_id,
         target_id,
-        push_log_id,
         created_at,
         sent_at: started_at,
         completed_at,
@@ -3058,7 +3033,6 @@ async fn account_deidentify_clears_identifiers_and_keeps_timeline() {
         report,
         qbotmessager::services::delivery::deidentify::DeidentifyReport {
             targets: 1,
-            push_logs: 1,
             pending: 1,
             login_sessions: 1,
         }
@@ -3158,15 +3132,6 @@ async fn account_deidentify_clears_identifiers_and_keeps_timeline() {
     assert_eq!(timeline[0].status, "delivered");
     assert_eq!(timeline[0].target_label, REDACTED_RECIPIENT_LABEL);
 
-    let push: (String, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT target, error_message, delivery_account_id FROM push_logs WHERE id = ?",
-    )
-    .bind(seed.push_log_id)
-    .fetch_one(&pool)
-    .await
-    .expect("读取兼容日志失败");
-    assert_eq!(push, (REDACTED_PUSH_TARGET.to_string(), None, None));
-
     let pending: (
         String,
         String,
@@ -3244,7 +3209,6 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
         report,
         qbotmessager::services::delivery::deidentify::DeidentifyReport {
             targets: 1,
-            push_logs: 1,
             pending: 1,
             login_sessions: 0,
         }
@@ -3296,18 +3260,6 @@ async fn recipient_deidentify_clears_bindings_and_keeps_delivery_readable() {
         .expect("读取 delivery 时间线失败");
     assert_eq!(timeline.len(), 1);
     assert_eq!(timeline[0].target_label, REDACTED_RECIPIENT_LABEL);
-
-    let push: (String, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT target, error_message, delivery_account_id FROM push_logs WHERE id = ?",
-    )
-    .bind(seed.push_log_id)
-    .fetch_one(&pool)
-    .await
-    .expect("读取兼容日志失败");
-    assert_eq!(
-        push,
-        (REDACTED_PUSH_TARGET.to_string(), None, Some(account))
-    );
 
     let pending: (String, String, Option<String>) = sqlx::query_as(
         "SELECT content, status, cancel_reason FROM wechat_pending_outbox \
@@ -3456,15 +3408,6 @@ async fn delete_account_via_identity_deidentifies_history_and_keeps_delivery_rea
     assert_eq!(timeline[0].sent_at, Some(seed.sent_at));
     assert_eq!(timeline[0].completed_at, Some(seed.completed_at));
 
-    let push: (String, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT target, error_message, delivery_account_id FROM push_logs WHERE id = ?",
-    )
-    .bind(seed.push_log_id)
-    .fetch_one(&pool)
-    .await
-    .expect("读取兼容日志失败");
-    assert_eq!(push, (REDACTED_PUSH_TARGET.to_string(), None, None));
-
     let pending: (String, String, Option<String>, Option<NaiveDateTime>) = sqlx::query_as(
         "SELECT content, status, cancel_reason, completed_at FROM wechat_pending_outbox \
          WHERE delivery_leg_target_id = ?",
@@ -3596,18 +3539,6 @@ async fn delete_recipient_via_identity_deidentifies_history_and_keeps_delivery_r
     assert_eq!(timeline[0].target_label, REDACTED_RECIPIENT_LABEL);
     assert_eq!(timeline[0].sent_at, Some(seed.sent_at));
     assert_eq!(timeline[0].completed_at, Some(seed.completed_at));
-
-    let push: (String, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT target, error_message, delivery_account_id FROM push_logs WHERE id = ?",
-    )
-    .bind(seed.push_log_id)
-    .fetch_one(&pool)
-    .await
-    .expect("读取兼容日志失败");
-    assert_eq!(
-        push,
-        (REDACTED_PUSH_TARGET.to_string(), None, Some(account))
-    );
 
     let pending: (String, String, Option<String>) = sqlx::query_as(
         "SELECT content, status, cancel_reason FROM wechat_pending_outbox \

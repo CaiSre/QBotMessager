@@ -169,7 +169,7 @@ impl QqTarget {
         }
     }
 
-    /// 写入推送日志的目标表示。
+    /// 目标的稳定字符串表示。
     pub fn to_db_value(&self) -> String {
         self.label()
     }

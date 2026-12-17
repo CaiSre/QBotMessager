@@ -283,36 +283,6 @@ export interface CustomPlugin {
   updated_at: string;
 }
 
-export interface PushLog {
-  id: number;
-  owner_user_id: number | null;
-  owner_email: string | null;
-  delivery_id?: number | null;
-  delivery_leg_id?: number | null;
-  delivery_leg_target_id?: number | null;
-  delivery_account_id?: number | null;
-  hook_type: HookType;
-  push_source: string;
-  source_msgtype: string | null;
-  target: string | null;
-  qq_msg_type: number | null;
-  content_preview: string | null;
-  content_len: number | null;
-  status: string;
-  error_code: string | null;
-  error_message: string | null;
-  duration_ms: number | null;
-  request_id: string | null;
-  created_at: string | null;
-}
-
-export interface LogPage {
-  total: number;
-  page: number;
-  page_size: number;
-  items: PushLog[];
-}
-
 export type DeliveryStatus =
   | "pending"
   | "running"
@@ -410,21 +380,6 @@ export interface DeliveryPage {
   items: DeliverySummary[];
 }
 
-export type SystemAlertLevel = "P0" | "P1" | "P2";
-
-export interface SystemAlert {
-  id: number;
-  level: SystemAlertLevel | string;
-  kind: string;
-  title: string;
-  message?: string | null;
-  status: "active" | "recovered" | string;
-  count?: number;
-  created_at: string;
-  updated_at?: string | null;
-  recovered_at?: string | null;
-}
-
 export interface UserRow {
   id: number;
   email: string;
@@ -512,6 +467,7 @@ export interface Passkey {
 
 export interface Stats {
   scope: "mine" | "all";
+  /** 保留用于响应形状兼容；概览页业务指标只读取 business/operations。 */
   today: { total: number; success: number };
   success_rate: number;
   by_source: { source: string; count: number }[];
@@ -525,7 +481,7 @@ export interface Stats {
     error_message: string | null;
     created_at: string | null;
   }[];
-  /** 升级后的消息投递统计；旧后端未返回时前端回退到 today/success_rate。 */
+  /** 消息投递统计；概览页业务指标的权威来源。 */
   business?: {
     total?: number;
     today_total?: number;
@@ -538,7 +494,7 @@ export interface Stats {
     cancelled?: number;
     success_rate?: number;
   };
-  /** 运维统计按 leg/target 分层，不混入业务成功率。 */
+  /** 运维统计按 leg/target 分层，不混入业务成功率；概览页运维指标的权威来源。 */
   operations?: {
     legs_total?: number;
     legs_succeeded?: number;

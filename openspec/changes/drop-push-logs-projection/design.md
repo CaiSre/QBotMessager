@@ -24,9 +24,9 @@
    - 统计窗口以 `COALESCE(t.completed_at, t.updated_at)` 落在 `[start, end)` 且 `t.attempts > 0` 的 target 行为准；
    - `total` 为这些 target 数，`success` 为 `t.status IN ('delivered','delivered_unconfirmed')`；
    - `by_source` 按 `d.push_source` 分组计数；
-   - `recent_failures` 取 `t.status = 'failed'` 按 `CHAR_LENGTH(COALESCE(t.completed_at, t.updated_at)) DESC, t.id DESC LIMIT 5`，返回 target id、`d.hook_type`、`d.push_source`、`t.target_label`、错误字段与完成时间（无完成时间时用创建时间）。
+   - `recent_failures` 取 `t.status = 'failed'` 按 `COALESCE(t.completed_at, t.updated_at) DESC, t.id DESC LIMIT 5`，返回 target id、`d.hook_type`、`d.push_source`、`t.target_label`、错误字段与完成时间（无完成时间时用创建时间）。
    - 旧 `push_logs` 每次重试尝试写一行的语义不再保留：统计按 target 最终结果计数一次。
-2. **删除而非保留视图**：`/api/logs`、`PushLogView`、`PushLogPage`、`queries::push_logs`、`PushLog` 模型全部删除；迁移 `DROP TABLE IF EXISTS push_logs`。`bootstrap_it` 中验证回填 push_logs 关联的用例随表移除，C1 迁移 adapter 需在表不存在时安全跳过 push_logs 关联清理。
+2. **删除而非保留视图**：`/api/logs`、`PushLogView`、`PushLogPage`、`queries::push_logs`、`PushLog` 模型全部删除；迁移 `DROP TABLE IF EXISTS push_logs`。`bootstrap_it` 中验证回填 push_logs 关联的用例随表移除，C1 迁移 adapter 不再读取或清理 `push_logs` 关联，表已删除时安全跳过。
 3. **retention 简化**：删除 `RetentionReport.push_logs` 与 `push_previews_cleared`；`push_logs_days` 继续控制 `deliveries` 删除，`push_preview_days` 继续控制 `delivery_payloads_cleared`。`clear_previews` 只保留 `clear_delivery_payloads`。
 4. **deidentify 简化**：删除 `DeidentifyReport.push_logs` 与所有 `UPDATE push_logs` SQL；target 去标识化继续更新 `delivery_leg_targets`。
 5. **前端清理**：删除 `PushLog`、`LogPage`、`SystemAlert`、`SystemAlertLevel`、`STATUS_LABELS`、`STATUS_VARIANTS`；概览页 `business`/`operations` 为唯一数据源，不再 `?? today.total` 等旧字段回退（`today` 等响应字段仍保留用于返回形状兼容）。
@@ -36,14 +36,14 @@
 
 - [统计数字与旧 push_logs 口径不同] → 旧口径按每次重试尝试计数；新口径按 target 最终结果计数。规格 delta 明确以 target 为权威来源，UI 错误提示与接口文档说明。
 - [删除 `/api/logs` 影响外部调用方] → 兼容日志已声明为投影且前端不再使用；作为 BREAKING 在 proposal/spec 记录，投递详情改走 `/api/deliveries`。
-- [C1 迁移 adapter 读取已删除的 `push_logs` 列/表] → 适配器在检测旧列/表前检查存在性，表已删除时跳过关联迁移；更新 `bootstrap_it` 用例覆盖新库直接迁移。
+- [C1 迁移 adapter 读取已删除的 `push_logs` 列/表] → 适配器不再处理 `push_logs` 关联；表已删除时不会查询或误判 schema，更新 `bootstrap_it` 用例覆盖新库直接迁移与升级后删表。
 
 ## Migration Plan
 
 1. 新增 `delivery_stats` 查询并改造 `get_stats`，同步更新 `admin_it` 统计测试。
 2. 删除 runner 写入、push_logs 查询/模型/view/路由、retention/deidentify/backfill 中 push_logs 分支，新增 drop table 迁移。
 3. 更新前端类型与概览页，运行 `bun run typecheck`。
-4. 运行后端 fmt/clippy/单测与 `admin_it`、`webhook_it`、`delivery_it`、`retention_it`、`bootstrap_it`。
+4. 运行后端 fmt/clippy/单测与 `admin_it`、`webhook_it`、`delivery_it`、`retention_it`、`bootstrap_it`、`wechat_it`。
 
 ## Open Questions
 

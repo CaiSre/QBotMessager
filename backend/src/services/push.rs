@@ -23,7 +23,7 @@ use crate::services::wechat::{
 pub const QQ_CONTEXT_EXPIRED_REMINDER: &str =
     "微信推送上下文已过期，本条消息已改由 QQ 送达；请回复微信机器人以恢复微信推送。";
 
-/// 兼容日志使用的正文预览。
+/// 渲染正文及其截断预览。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentPreview {
     /// 完整正文。
