@@ -2,7 +2,7 @@
 
 ## Context
 
-`admin.rs` 的职责已经按注释区块聚集（通道、插件、日志、审计、告警、用户/邀请、OAuth、设置、统计与时区工具），但全部位于同一文件，共享大量私有结构体与 helper。`validate_channel_configuration_input` 与 `insert_channel_configuration` 包含完整的快照构建、owner 校验、模式/目标校验与多表事务写入，却被 HTTP handler 直接拥有。
+`admin.rs` 的职责已经按注释区块聚集（通道、插件、自定义插件、审计、告警、用户/邀请、OAuth、设置、统计与时区工具），但全部位于同一文件，共享大量私有结构体与 helper。`validate_channel_configuration_input` 与 `insert_channel_configuration` 包含完整的快照构建、owner 校验、模式/目标校验与多表事务写入，却被 HTTP handler 直接拥有。
 
 ## Goals / Non-Goals
 
@@ -20,7 +20,7 @@
 
 ## Decisions
 
-1. **目录 module 而非继续单文件**：将 `backend/src/api/admin.rs` 改为 `backend/src/api/admin/mod.rs`，新增 `channels.rs`、`plugins.rs`、`logs.rs`、`users.rs`、`oauth.rs`、`settings.rs`、`stats.rs`（按实际 handler 归属调整命名）；`configure` 在 `mod.rs` 中注册各 module 的 handler。
+1. **目录 module 而非继续单文件**：将 `backend/src/api/admin.rs` 改为 `backend/src/api/admin/mod.rs`，新增 `channels.rs`、`plugins.rs`、`audit.rs`、`users.rs`、`oauth.rs`、`settings.rs`、`stats.rs`（告警等按实际 handler 归属放入 `users.rs` 或独立子 module；不再有 `/api/logs` 处理器）；`configure` 在 `mod.rs` 中注册各 module 的 handler。
 2. **通道规则下沉到深 module**：`services/delivery/channel_admin.rs` 暴露 `validate_channel_configuration_input` 与 `insert_channel_configuration`（或等价命名），handler 只做 JSON 解析、owner 上下文获取与响应映射；错误 `PlanError -> AppError` 映射随 module 一起移动。
 3. **共享辅助保持可见性最小**：`audit_tx`、`owned_channel`、`isoformat`、参数解析、`json_config` 等放入合适的共享子 module 或 `mod.rs`，仅 `pub(crate)` 暴露给同目录子 module。
 4. **时区解析独立**：新增 `services/timezone.rs`，暴露 `local_date`、`local_midnight_utc` 等函数；`stats.rs` 只依赖该 interface。TZif 解析测试随 module 移动，确保不依赖宿主机 tzdata 的测试策略不变。

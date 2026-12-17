@@ -2,7 +2,7 @@
 
 ## Context
 
-`queries.rs` 的 26 个内联 module（users、invites、channels、delivery_accounts、qq_accounts、wechat_ilink_accounts、recipients、recipient_bindings、channel_destinations、channel_targets、plugins、custom_plugins、oauth、audit、deliveries、delivery_legs、delivery_leg_targets、delivery_notices、wechat_notices、wechat_pending、recipient_bind_sessions、wechat_login_sessions、system_alerts、push_logs 等）都以 `pub mod X { use super::*; ... }` 形式写在同一个文件中，彼此通过 `super::*` 共享顶层 helper、模型与 sqlx 导入。
+`queries.rs` 的 24 个内联 module（users、invites、channels、delivery_accounts、qq_accounts、wechat_ilink_accounts、recipients、recipient_bindings、channel_destinations、channel_targets、plugins、custom_plugins、oauth、audit、deliveries、delivery_legs、delivery_leg_targets、delivery_stats、delivery_notices、wechat_notices、wechat_pending、recipient_bind_sessions、wechat_login_sessions、system_alerts）都以 `pub mod X { use super::*; ... }` 形式写在同一个文件中，彼此通过 `super::*` 共享顶层 helper、模型与 sqlx 导入。
 
 ## Goals / Non-Goals
 

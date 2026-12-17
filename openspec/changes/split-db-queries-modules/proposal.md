@@ -2,7 +2,7 @@
 
 ## Why
 
-`backend/src/db/queries.rs` 约 5900 行，容纳 26 个以 `pub mod` 内联声明的领域查询模块与公共分页 helper。所有领域共用同一个大文件，review、搜索与局部修改成本高，查询规则与对应测试难以就近演进。
+`backend/src/db/queries.rs` 约 5700 行，容纳 24 个以 `pub mod` 内联声明的领域查询模块与公共分页 helper。所有领域共用同一个大文件，review、搜索与局部修改成本高，查询规则与对应测试难以就近演进。
 
 ## What Changes
 

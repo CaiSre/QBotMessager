@@ -12,7 +12,7 @@
 
 ## 3. 拆分 admin module
 
-- [ ] 3.1 将 `backend/src/api/admin.rs` 改为 `backend/src/api/admin/mod.rs`，按领域拆出 `channels.rs`、`plugins.rs`、`logs.rs`、`users.rs`、`oauth.rs`、`settings.rs`、`stats.rs`，共享辅助集中到 `mod.rs` 或小型共享 module。
+- [ ] 3.1 将 `backend/src/api/admin.rs` 改为 `backend/src/api/admin/mod.rs`，按领域拆出 `channels.rs`、`plugins.rs`、`audit.rs`、`users.rs`（含告警或独立告警子 module）、`oauth.rs`、`settings.rs`、`stats.rs`，共享辅助集中到 `mod.rs` 或小型共享 module。
 - [ ] 3.2 `mod.rs` 的 `configure` 保持既有路由注册顺序与鉴权 middleware，确认所有 handler 路径不变。
 - [ ] 3.3 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
 - [ ] 3.4 运行 `admin_it` 集成套件并确认文档/注释无残留对旧单文件的错误描述。

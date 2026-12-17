@@ -21,5 +21,5 @@
 ## 4. 验证
 
 - [x] 4.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
-- [ ] 4.2 运行 `admin_it`、`webhook_it`、`delivery_it`、`retention_it`、`bootstrap_it`、`wechat_it`。
+- [x] 4.2 运行 `admin_it`、`webhook_it`、`delivery_it`、`retention_it`、`bootstrap_it`、`wechat_it`。
 - [x] 4.3 在 `web/` 运行 `bun run typecheck`（必要时 `bun run build`）。
