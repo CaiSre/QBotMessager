@@ -2253,6 +2253,44 @@ async fn settings_env_seed_imports_non_default() {
 }
 
 #[actix_web::test]
+async fn settings_readonly_load_never_imports_env_or_writes_db() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+
+    sqlx::query("DELETE FROM system_settings WHERE `key` = 'public_base_url'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理旧设置失败");
+    // 持 TEST_LOCK 串行执行，避免与其它环境变量用例并发。
+    unsafe {
+        std::env::set_var(
+            "PUBLIC_BASE_URL",
+            "https://readonly-should-not-import.example",
+        );
+    }
+    let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    let loaded = runtime
+        .load_readonly(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await;
+    unsafe {
+        std::env::remove_var("PUBLIC_BASE_URL");
+    }
+    loaded.expect("只读加载设置失败");
+
+    assert_ne!(
+        runtime.public_base_url(),
+        "https://readonly-should-not-import.example"
+    );
+    assert_ne!(runtime.source_of("public_base_url").as_str(), "environment");
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM system_settings WHERE `key` = 'public_base_url'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "worker 只读加载不得导入环境默认值写库");
+}
+
+#[actix_web::test]
 async fn settings_invalid_values_are_rejected() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;

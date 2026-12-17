@@ -36,7 +36,8 @@ where
     sqlx::query_as::<_, WechatPendingOutbox>(
         "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, channel_id, \
          recipient_id, recipient_binding_id, content, original_created_at, expires_at, \
-         status, cancel_reason, completed_at, created_at, updated_at \
+         next_retry_at, replay_attempts, status, cancel_reason, completed_at, created_at, \
+         updated_at \
          FROM wechat_pending_outbox WHERE id = ?",
     )
     .bind(id)
@@ -55,7 +56,8 @@ where
     sqlx::query_as::<_, WechatPendingOutbox>(
         "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, channel_id, \
          recipient_id, recipient_binding_id, content, original_created_at, expires_at, \
-         status, cancel_reason, completed_at, created_at, updated_at \
+         next_retry_at, replay_attempts, status, cancel_reason, completed_at, created_at, \
+         updated_at \
          FROM wechat_pending_outbox WHERE delivery_leg_target_id = ?",
     )
     .bind(delivery_leg_target_id)
@@ -173,7 +175,8 @@ where
     sqlx::query_as::<_, WechatPendingOutbox>(
         "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, channel_id, \
          recipient_id, recipient_binding_id, content, original_created_at, expires_at, \
-         status, cancel_reason, completed_at, created_at, updated_at \
+         next_retry_at, replay_attempts, status, cancel_reason, completed_at, created_at, \
+         updated_at \
          FROM wechat_pending_outbox \
          WHERE recipient_binding_id = ? AND status = 'pending' AND expires_at > ? \
          ORDER BY original_created_at, id",
@@ -284,7 +287,7 @@ where
          JOIN delivery_leg_targets t ON t.id = p.delivery_leg_target_id \
          WHERE t.status = 'pending' AND t.error_code = '-2' \
            AND (p.status = 'expired' \
-             OR (p.status = 'pending' AND p.expires_at <= ?))",
+             OR (p.status IN ('pending', 'replaying') AND p.expires_at <= ?))",
     )
     .bind(now)
     .fetch_all(executor)
@@ -303,7 +306,7 @@ where
              t.error_message = '待补发窗口已结束', t.completed_at = ?, t.updated_at = ? \
          WHERE t.status = 'pending' AND t.error_code = '-2' \
            AND (p.status = 'expired' \
-             OR (p.status = 'pending' AND p.expires_at <= ?))",
+             OR (p.status IN ('pending', 'replaying') AND p.expires_at <= ?))",
     )
     .bind(now)
     .bind(now)
@@ -320,7 +323,7 @@ where
 {
     let result = sqlx::query(
         "UPDATE wechat_pending_outbox SET status = 'expired', completed_at = ?, \
-         updated_at = ? WHERE status = 'pending' AND expires_at <= ?",
+         updated_at = ? WHERE status IN ('pending', 'replaying') AND expires_at <= ?",
     )
     .bind(now)
     .bind(now)
@@ -342,7 +345,8 @@ where
     let result = sqlx::query(
         "UPDATE wechat_pending_outbox SET status = 'expired', completed_at = ?, \
          updated_at = ? \
-         WHERE recipient_binding_id = ? AND status = 'pending' AND expires_at <= ?",
+         WHERE recipient_binding_id = ? AND status IN ('pending', 'replaying') \
+           AND expires_at <= ?",
     )
     .bind(now)
     .bind(now)
@@ -364,7 +368,8 @@ where
     E: Executor<'e, Database = MySql>,
 {
     let result = sqlx::query(
-        "UPDATE wechat_pending_outbox SET status = 'pending', updated_at = ? \
+        "UPDATE wechat_pending_outbox SET status = 'pending', next_retry_at = NULL, \
+         updated_at = ? \
          WHERE recipient_binding_id = ? AND status = 'replaying' AND updated_at <= ?",
     )
     .bind(now)
@@ -387,12 +392,15 @@ where
     sqlx::query_as::<_, WechatPendingOutbox>(
         "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, channel_id, \
          recipient_id, recipient_binding_id, content, original_created_at, expires_at, \
-         status, cancel_reason, completed_at, created_at, updated_at \
+         next_retry_at, replay_attempts, status, cancel_reason, completed_at, created_at, \
+         updated_at \
          FROM wechat_pending_outbox \
          WHERE recipient_binding_id = ? AND status = 'pending' AND expires_at > ? \
+           AND (next_retry_at IS NULL OR next_retry_at <= ?) \
          ORDER BY original_created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
     )
     .bind(recipient_binding_id)
+    .bind(now)
     .bind(now)
     .fetch_optional(executor)
     .await
@@ -408,11 +416,14 @@ where
     E: Executor<'e, Database = MySql>,
 {
     let result = sqlx::query(
-        "UPDATE wechat_pending_outbox SET status = 'replaying', updated_at = ? \
-         WHERE id = ? AND status = 'pending' AND expires_at > ?",
+        "UPDATE wechat_pending_outbox SET status = 'replaying', \
+         replay_attempts = replay_attempts + 1, next_retry_at = NULL, updated_at = ? \
+         WHERE id = ? AND status = 'pending' AND expires_at > ? \
+           AND (next_retry_at IS NULL OR next_retry_at <= ?)",
     )
     .bind(now)
     .bind(id)
+    .bind(now)
     .bind(now)
     .execute(executor)
     .await?;
@@ -450,7 +461,8 @@ where
     E: Executor<'e, Database = MySql>,
 {
     let result = sqlx::query(
-        "UPDATE wechat_pending_outbox SET status = 'pending', updated_at = ? \
+        "UPDATE wechat_pending_outbox SET status = 'pending', next_retry_at = NULL, \
+         updated_at = ? \
          WHERE id = ? AND status = 'replaying'",
     )
     .bind(now)
@@ -482,4 +494,96 @@ where
     .execute(executor)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// 可重试补发失败后按退避时间释放为 `pending`；调用方在次数耗尽时写入窗口截止时间。
+pub async fn schedule_replay_retry<'e, E>(
+    executor: E,
+    id: i64,
+    next_retry_at: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        "UPDATE wechat_pending_outbox SET status = 'pending', next_retry_at = ?, \
+         updated_at = ? WHERE id = ? AND status = 'replaying'",
+    )
+    .bind(next_retry_at)
+    .bind(now)
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// 回收所有超过租约的 `replaying` 记录，避免进程崩溃后永久停在补发中。
+pub async fn release_stale_replaying<'e, E>(
+    executor: E,
+    stale_before: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        "UPDATE wechat_pending_outbox SET status = 'pending', next_retry_at = NULL, \
+         updated_at = ? WHERE status = 'replaying' AND updated_at <= ?",
+    )
+    .bind(now)
+    .bind(stale_before)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// 新的入站 token 刷新后重置待补发自动重试计数与退避时间。
+pub async fn reset_replay_retry_for_binding<'e, E>(
+    executor: E,
+    recipient_binding_id: i64,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        "UPDATE wechat_pending_outbox SET next_retry_at = NULL, replay_attempts = 0, \
+         updated_at = ? WHERE recipient_binding_id = ? AND status = 'pending'",
+    )
+    .bind(now)
+    .bind(recipient_binding_id)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// 列出有到期待重试补发的微信绑定；仅调度至少失败过一次的记录。
+pub async fn list_due_retry_binding_ids<'e, E>(
+    executor: E,
+    now: NaiveDateTime,
+    limit: i64,
+) -> Result<Vec<i64>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar(
+        "SELECT DISTINCT p.recipient_binding_id \
+         FROM wechat_pending_outbox p \
+         JOIN recipient_bindings rb ON rb.id = p.recipient_binding_id \
+         JOIN recipients r ON r.id = rb.recipient_id \
+         JOIN delivery_accounts a ON a.id = rb.delivery_account_id \
+         JOIN wechat_ilink_accounts w ON w.delivery_account_id = rb.delivery_account_id \
+         WHERE p.recipient_binding_id IS NOT NULL AND p.status = 'pending' \
+           AND p.expires_at > ? AND p.next_retry_at IS NOT NULL AND p.next_retry_at <= ? \
+           AND rb.provider = 'wechat_ilink' AND rb.context_token IS NOT NULL \
+           AND rb.context_token_hash IS NOT NULL AND rb.context_token_stale_at IS NULL \
+           AND r.enabled = TRUE AND a.enabled = TRUE AND w.login_state = 'active' \
+         ORDER BY p.recipient_binding_id LIMIT ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(limit)
+    .fetch_all(executor)
+    .await
 }

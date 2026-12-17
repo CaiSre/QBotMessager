@@ -143,7 +143,8 @@ where
 {
     let result = sqlx::query(
         "UPDATE wechat_ilink_accounts SET ilink_user_id = ?, bot_token = ?, base_url = ?, \
-         poller_state = 'stopped', login_state = ?, last_error_code = NULL, last_error_message = NULL, \
+         poller_state = 'stopped', login_state = ?, get_updates_buf = NULL, \
+         last_success_poll_at = NULL, last_error_code = NULL, last_error_message = NULL, \
          updated_at = ? WHERE delivery_account_id = ?",
     )
     .bind(ilink_user_id)

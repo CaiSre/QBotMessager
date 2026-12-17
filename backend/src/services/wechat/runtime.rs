@@ -26,7 +26,11 @@ impl CancellationSource {
     /// 创建一对 source/token。
     pub fn new() -> (Self, CancellationToken) {
         let (tx, rx) = watch::channel(false);
-        (Self { tx }, CancellationToken { rx: Some(rx) })
+        let token = CancellationToken {
+            tx: Some(tx.clone()),
+            rx: Some(rx),
+        };
+        (Self { tx }, token)
     }
 
     /// 幂等取消。
@@ -35,16 +39,24 @@ impl CancellationSource {
     }
 }
 
-/// 只读取消令牌，可克隆给轮询任务。
+/// 取消令牌，可克隆给轮询任务，也允许辅助发送路径在登录失效时主动取消。
 #[derive(Clone)]
 pub struct CancellationToken {
+    tx: Option<watch::Sender<bool>>,
     rx: Option<watch::Receiver<bool>>,
 }
 
 impl CancellationToken {
     /// 创建一个永不取消的令牌，供不关心生命周期的单元测试使用。
     pub fn new() -> Self {
-        Self { rx: None }
+        Self { tx: None, rx: None }
+    }
+
+    /// 幂等取消；无发送端的测试令牌为空操作。
+    pub fn cancel(&self) {
+        if let Some(tx) = &self.tx {
+            tx.send_replace(true);
+        }
     }
 
     /// 是否已经取消。
@@ -207,11 +219,40 @@ impl WechatRuntime {
         }
     }
 
-    /// 停止全部任务。
+    /// 停止全部任务（最多等待 [`POLLER_STOP_TIMEOUT`]）。
     pub async fn stop_all(&self) {
+        let deadline = tokio::time::Instant::now() + POLLER_STOP_TIMEOUT;
+        self.stop_all_until(deadline).await;
+    }
+
+    /// 在统一关停截止时间前尽量停止全部任务，到期立即中止剩余任务。
+    pub async fn stop_all_until(&self, deadline: tokio::time::Instant) {
         let running: Vec<_> = self.pollers.lock().await.drain().collect();
-        for (_, running) in running {
-            stop_poller(running).await;
+        if running.is_empty() {
+            return;
+        }
+        let mut running = running;
+        for (_, poller) in &running {
+            poller.source.cancel();
+        }
+        let all_finished = tokio::time::timeout_at(deadline, async {
+            for (_, poller) in &mut running {
+                let _ = (&mut poller.handle).await;
+            }
+        })
+        .await
+        .is_ok();
+        if !all_finished {
+            let mut aborted = 0usize;
+            for (_, poller) in &running {
+                if !poller.handle.is_finished() {
+                    poller.handle.abort();
+                    aborted += 1;
+                }
+            }
+            if aborted > 0 {
+                tracing::warn!(aborted, "微信 poller 未在关停预算内退出，主动中止任务");
+            }
         }
     }
 
@@ -444,5 +485,49 @@ mod tests {
         assert!(!runtime.contains(1).await);
         assert!(runtime.stop_account(2).await);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_all_until_aborts_poller_that_ignores_cancel() {
+        let runtime = WechatRuntime::new(AppMode::All);
+        let started = Arc::new(Notify::new());
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let run = {
+            let started = started.clone();
+            let aborted = aborted.clone();
+            move |_, _token: CancellationToken| {
+                let started = started.clone();
+                let aborted = aborted.clone();
+                async move {
+                    let _guard = DropFlag(aborted);
+                    started.notify_waiters();
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        runtime.sync_accounts(vec![account(1, 1)], run).await;
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .unwrap();
+        let begin = tokio::time::Instant::now();
+        runtime
+            .stop_all_until(begin + Duration::from_millis(50))
+            .await;
+        assert!(begin.elapsed() < Duration::from_millis(800));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !aborted.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!runtime.contains(1).await);
     }
 }

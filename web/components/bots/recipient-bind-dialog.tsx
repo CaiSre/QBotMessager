@@ -48,7 +48,7 @@ import {
 const BIND_POLL_MS = 2000;
 
 function bindingTerminal(status: string): boolean {
-  return ["bound", "expired", "conflict", "blocked", "error"].includes(status);
+  return ["bound", "expired", "conflict", "blocked", "invalidated", "error"].includes(status);
 }
 
 function bindingStatusText(session: RecipientBindingSession): string {
@@ -65,6 +65,8 @@ function bindingStatusText(session: RecipientBindingSession): string {
       return session.message || "该平台账号已绑定其他接收人，请先解除原绑定。";
     case "blocked":
       return session.message || "绑定错误次数过多，会话已失效，请重新生成。";
+    case "invalidated":
+      return session.message || "绑定失败次数过多，绑定码已失效，请重新生成。";
     default:
       return session.message || `绑定状态：${session.status}`;
   }

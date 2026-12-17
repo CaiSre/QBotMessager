@@ -13,7 +13,7 @@ use crate::error::AppError;
 use crate::services::users::{self, AdminUserPatch};
 use crate::state::AppState;
 
-use super::{audit_tx, ensure_max_length, isoformat, isoformat_opt};
+use super::{audit_best_effort, ensure_max_length, isoformat, isoformat_opt};
 
 /// 用户名上限。
 const USER_NAME_MAX: usize = 128;
@@ -172,8 +172,9 @@ pub(super) async fn create_invite(
         },
     )
     .await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "invite.create",
         "invite",
@@ -181,8 +182,7 @@ pub(super) async fn create_invite(
         Some(json!({"max_uses": data.max_uses, "email": email.as_deref()})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     Ok(HttpResponse::Created().json(json!({
         "id": invite_id,
@@ -216,8 +216,9 @@ pub(super) async fn revoke_invite(
         // 已撤销的邀请码保留原始撤销时间，也不再写一条重复审计。
         return Ok(HttpResponse::Ok().json(json!({"ok": true, "already_revoked": true})));
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "invite.revoke",
         "invite",
@@ -225,8 +226,7 @@ pub(super) async fn revoke_invite(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
 }

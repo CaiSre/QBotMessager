@@ -61,6 +61,20 @@ pub async fn list_due_keepalive<'e, E>(
 where
     E: Executor<'e, Database = MySql>,
 {
+    list_due_keepalive_with_quota(executor, now, limit, 10, 9).await
+}
+
+/// 按当前额度策略列出保活候选：额度提醒条件已达到或待重试退避中的绑定跳过。
+pub async fn list_due_keepalive_with_quota<'e, E>(
+    executor: E,
+    now: NaiveDateTime,
+    limit: i64,
+    send_limit: i32,
+    reminder_at: i32,
+) -> Result<Vec<WechatKeepaliveCandidate>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
     sqlx::query_as::<_, WechatKeepaliveCandidate>(
         "SELECT r.owner_user_id, r.id AS recipient_id, rb.id AS recipient_binding_id, \
          rb.delivery_account_id, rb.context_token_hash \
@@ -70,6 +84,7 @@ where
          JOIN wechat_ilink_accounts w ON w.delivery_account_id = rb.delivery_account_id \
          WHERE r.enabled = TRUE AND rb.provider = 'wechat_ilink' \
            AND rb.keepalive_enabled = TRUE \
+           AND rb.context_recovery_pending = FALSE \
            AND rb.context_token IS NOT NULL AND rb.context_token_hash IS NOT NULL \
            AND rb.context_token_captured_at IS NOT NULL \
            AND rb.context_token_stale_at IS NULL \
@@ -77,6 +92,7 @@ where
            AND w.context_token_ttl_seconds > 0 \
            AND w.context_token_remind_before_seconds >= 0 \
            AND w.context_token_remind_before_seconds < w.context_token_ttl_seconds \
+           AND (? <= 1 OR ? <= 0 OR rb.context_token_send_count < ?) \
            AND TIMESTAMPADD( \
                  SECOND, \
                  w.context_token_ttl_seconds - w.context_token_remind_before_seconds, \
@@ -91,11 +107,17 @@ where
                AND n.notice_type = 'pre_expiry' \
                AND n.token_hash = rb.context_token_hash \
                AND (n.status IN ('sent', 'failed') \
+                 OR (n.status = 'pending' \
+                   AND n.next_retry_at IS NOT NULL AND n.next_retry_at > ?) \
                  OR (n.status = 'claimed' \
                    AND (n.lease_until IS NULL OR n.lease_until > ?))) \
            ) \
          ORDER BY rb.id LIMIT ?",
     )
+    .bind(send_limit)
+    .bind(reminder_at)
+    .bind(reminder_at)
+    .bind(now)
     .bind(now)
     .bind(now)
     .bind(now)

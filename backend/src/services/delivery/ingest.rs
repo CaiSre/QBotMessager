@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::NaiveDateTime;
 use serde_json::Value;
 
-use crate::crypto::{encrypt_secret, hash_token};
+use crate::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use crate::db::models::{
     Channel, TARGET_PROVIDER_BOTH, TARGET_PROVIDER_QQ, TARGET_PROVIDER_WECHAT,
 };
@@ -19,6 +19,7 @@ use crate::services::delivery::domain::{
     AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
     PlanError, Provider, RecipientSnapshot, TargetKind, TargetProvider, plan_delivery,
 };
+use crate::services::delivery::snapshot::build_fallback_snapshot;
 
 /// 一次 Webhook 创建 delivery 的输入。
 pub struct IngestDelivery<'a> {
@@ -86,6 +87,7 @@ impl IngestError {
 pub async fn load_channel_snapshot(
     state: &crate::state::AppState,
     channel: &Channel,
+    secret_key: Option<&str>,
 ) -> Result<ChannelSnapshot, IngestError> {
     let accounts = queries::channel_destinations::list_for_channel(&state.pool, channel.id).await?;
     let mut account_snapshots = Vec::with_capacity(accounts.len());
@@ -106,9 +108,16 @@ pub async fn load_channel_snapshot(
         }
         let identity = match provider {
             Provider::Qq => {
-                queries::qq_accounts::find_by_delivery_account_id(&state.pool, account.id)
-                    .await?
-                    .map(|qq| qq.qq_appid)
+                let qq = queries::qq_accounts::find_by_delivery_account_id(&state.pool, account.id)
+                    .await?;
+                if let Some(qq) = qq.as_ref()
+                    && decrypt_secret(&qq.qq_app_secret, secret_key).is_err()
+                {
+                    return Err(IngestError::Configuration(
+                        "投递配置不可用：QQ 账号密钥无法解密".to_string(),
+                    ));
+                }
+                qq.map(|qq| qq.qq_appid)
             }
             Provider::WechatIlink => {
                 match queries::wechat_ilink_accounts::find_by_delivery_account_id(
@@ -117,7 +126,20 @@ pub async fn load_channel_snapshot(
                 )
                 .await?
                 {
-                    Some(wechat) if wechat.login_state == "active" => Some(wechat.ilink_bot_id),
+                    Some(wechat) if wechat.login_state == "active" => {
+                        if decrypt_secret(&wechat.bot_token, secret_key).is_err()
+                            || wechat
+                                .ilink_user_id
+                                .as_deref()
+                                .filter(|value| !value.is_empty())
+                                .is_some_and(|value| decrypt_secret(value, secret_key).is_err())
+                        {
+                            return Err(IngestError::Configuration(
+                                "投递配置不可用：微信账号凭据无法解密".to_string(),
+                            ));
+                        }
+                        Some(wechat.ilink_bot_id)
+                    }
                     _ => None,
                 }
             }
@@ -266,7 +288,8 @@ pub async fn ingest_delivery(
         }
     }
 
-    let snapshot = match load_channel_snapshot(state, input.channel).await {
+    let secret_key = input.secret_key.or(state.config.app_secret_key.as_deref());
+    let snapshot = match load_channel_snapshot(state, input.channel, secret_key).await {
         Ok(snapshot) => snapshot,
         Err(IngestError::Configuration(message)) => {
             return Err(IngestError::Configuration(message));
@@ -291,6 +314,27 @@ pub async fn ingest_delivery(
         return Err(IngestError::NoTargets);
     }
 
+    let mut binding_ciphers = HashMap::new();
+    for binding in &snapshot.bindings {
+        if let Some(row) = queries::recipient_bindings::find_by_id(&state.pool, binding.id).await? {
+            binding_ciphers.insert(binding.id, row.platform_user_id);
+        }
+    }
+    let mut recipient_labels = HashMap::new();
+    for recipient in &snapshot.recipients {
+        if let Some(row) = queries::recipients::find_by_id(&state.pool, recipient.id).await? {
+            recipient_labels.insert(recipient.id, row.name);
+        }
+    }
+    let fallback_snapshot =
+        build_fallback_snapshot(&snapshot, &plan, &binding_ciphers, &recipient_labels)
+            .map(|value| {
+                serde_json::to_value(&value).map_err(|err| {
+                    IngestError::Configuration(format!("备用投递快照序列化失败：{err}"))
+                })
+            })
+            .transpose()?;
+
     let mut tx = state.pool.begin().await?;
     let delivery_id = queries::deliveries::insert(
         &mut *tx,
@@ -303,6 +347,7 @@ pub async fn ingest_delivery(
             retry_of_delivery_id: None,
             mode: plan.mode.as_str(),
             primary_provider: plan.primary_provider.map(Provider::as_str),
+            fallback_snapshot: fallback_snapshot.as_ref(),
             hook_type: &input.channel.hook_type,
             push_source: input.push_source,
             source_msgtype: input.source_msgtype,
@@ -389,7 +434,7 @@ pub async fn ingest_delivery(
                         IngestError::Configuration("QQ 群目标缺少 openid".to_string())
                     })?;
                     (
-                        Some(encrypt_secret(group, input.secret_key)),
+                        Some(encrypt_secret(group, secret_key)),
                         hash_token(group),
                         "QQ 群".to_string(),
                     )

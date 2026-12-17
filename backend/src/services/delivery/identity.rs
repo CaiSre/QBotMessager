@@ -22,6 +22,7 @@ use crate::services::wechat::client::{
     ApiBase, ClientSettings, DEFAULT_API_BASE, LoginQrStatus, UserId, WechatClient, WechatErrorKind,
 };
 use crate::services::wechat::login::LOGIN_SESSION_TTL_SECONDS;
+use crate::services::wechat::{LoginCredentials, WechatAccountError, WechatAccountService};
 use crate::state::AppState;
 
 const ACCOUNT_NAME_MAX: usize = 128;
@@ -318,16 +319,16 @@ pub async fn create_account(
         )
         .await?;
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "delivery_account.create",
         "delivery_account",
         Some(account_id.to_string()),
         Some(json!({"provider": provider})),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     let account = require_account(state, account_id).await?;
     let (email, owner_name) = owner_labels(state, account.owner_user_id).await?;
@@ -403,16 +404,16 @@ pub async fn update_account(
         ));
         queries::qq_accounts::update(&mut *tx, account.id, appid, &secret, &host, now).await?;
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "delivery_account.update",
         "delivery_account",
         Some(account.id.to_string()),
         Some(json!({"fields": ["name", "enabled"]})),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     if credential_changed && let Some(key) = old_key {
         state.qq.invalidate(&key);
@@ -472,16 +473,16 @@ pub async fn delete_account(
     .await?;
     super::deidentify::deidentify_account_history(&mut tx, account.id, now).await?;
     queries::delivery_accounts::delete(&mut *tx, account.id).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "delivery_account.delete",
         "delivery_account",
         Some(account.id.to_string()),
         Some(json!({"provider": account.provider})),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     state.wechat.stop_account(account.id).await;
     if let Some(key) = qq_key {
@@ -647,7 +648,7 @@ pub async fn start_wechat_login(
         },
     )
     .await?;
-    audit::record_audit(
+    audit::record_audit_best_effort(
         &state.pool,
         AuditEntry {
             actor_user_id: Some(ctx.user.id),
@@ -658,7 +659,7 @@ pub async fn start_wechat_login(
             ip: ctx.ip,
         },
     )
-    .await?;
+    .await;
     let session = require_login_session(state, session_id).await?;
     wechat_login_details(state, session).await
 }
@@ -844,15 +845,22 @@ async fn poll_login_session(
             return finish_wechat_login(state, session, poll).await;
         }
         LoginQrStatus::BindedRedirect => {
-            update_login_status(
+            if poll.ilink_bot_id.is_some()
+                && poll.api_base.is_some()
+                && poll.ilink_user_id.is_some()
+                && poll.bot_token.is_some()
+            {
+                return finish_wechat_login(state, session, poll).await;
+            }
+            return finish_login_error(
                 state,
-                &session,
+                session,
                 "binded_redirect",
-                None,
-                None,
+                "missing_token",
+                "该微信已绑定过机器人，但本次扫码没有返回新的可用 token；账号不会标记为正常",
                 now.naive_utc(),
             )
-            .await?;
+            .await;
         }
         LoginQrStatus::Expired | LoginQrStatus::VerifyCodeBlocked => {
             let terminal = if matches!(poll.status, LoginQrStatus::Expired) {
@@ -907,19 +915,25 @@ async fn finish_wechat_login(
     session: WechatLoginSession,
     poll: crate::services::wechat::LoginQrPoll,
 ) -> Result<WechatLoginSession, AppError> {
+    let now = Utc::now();
     let (Some(bot_id), Some(api_base), Some(user_id), Some(token)) = (
         poll.ilink_bot_id.as_deref(),
         poll.api_base.as_ref(),
         poll.ilink_user_id.as_ref(),
         poll.bot_token.as_ref(),
     ) else {
+        let status = if matches!(poll.status, LoginQrStatus::BindedRedirect) {
+            "binded_redirect"
+        } else {
+            "error"
+        };
         return finish_login_error(
             state,
             session,
-            "binded_redirect",
+            status,
             "missing_credentials",
             "扫码结果缺少可用 token，账号不会标记为正常",
-            Utc::now().naive_utc(),
+            now.naive_utc(),
         )
         .await;
     };
@@ -930,60 +944,83 @@ async fn finish_wechat_login(
             "error",
             "account_missing",
             "登录会话对应的投递账号已被删除",
-            Utc::now().naive_utc(),
+            now.naive_utc(),
         )
         .await;
     };
-    if let Some(existing) = wechat_account_by_bot_id(&state.pool, bot_id).await?
-        && existing.delivery_account_id != account_id
-    {
-        return finish_login_error(
-            state,
-            session,
-            "error",
-            "bot_already_linked",
-            "该微信机器人已绑定其他投递账号，未覆盖原账号",
-            Utc::now().naive_utc(),
-        )
-        .await;
-    }
-
-    let now = Utc::now().naive_utc();
-    let encrypted_user = encrypt_secret(user_id.expose(), state.config.app_secret_key.as_deref());
-    let encrypted_token = encrypt_secret(token.expose(), state.config.app_secret_key.as_deref());
-    let mut tx = state.pool.begin().await?;
-    let existing =
-        queries::wechat_ilink_accounts::find_by_delivery_account_id(&mut *tx, account_id).await?;
-    if existing.is_some() {
-        queries::wechat_ilink_accounts::update_login(
-            &mut *tx,
-            account_id,
-            Some(&encrypted_user),
-            &encrypted_token,
-            api_base.as_str(),
-            "active",
+    let credentials = LoginCredentials {
+        ilink_bot_id: bot_id.to_string(),
+        api_base: api_base.clone(),
+        ilink_user_id: user_id.clone(),
+        bot_token: token.clone(),
+    };
+    let service =
+        WechatAccountService::new(state.pool.clone(), state.config.app_secret_key.clone());
+    match service
+        .apply_confirmed_login(
+            session.owner_user_id,
+            Some(account_id),
+            &credentials,
+            false,
             now,
         )
-        .await?;
-    } else {
-        queries::wechat_ilink_accounts::insert(
-            &mut *tx,
-            &queries::wechat_ilink_accounts::NewWechatIlinkAccount {
-                delivery_account_id: account_id,
-                ilink_bot_id: bot_id,
-                ilink_user_id: Some(&encrypted_user),
-                bot_token: &encrypted_token,
-                base_url: api_base.as_str(),
-                login_state: "active",
-                created_at: now,
-                updated_at: now,
-            },
-        )
-        .await?;
+        .await
+    {
+        Ok(_) => {}
+        Err(WechatAccountError::Database(error)) => return Err(error.into()),
+        Err(WechatAccountError::Crypto) => {
+            return finish_login_error(
+                state,
+                session,
+                "error",
+                "credentials_invalid",
+                "微信账号凭据加密失败",
+                now.naive_utc(),
+            )
+            .await;
+        }
+        Err(WechatAccountError::AccountUnavailable) => {
+            return finish_login_error(
+                state,
+                session,
+                "error",
+                "account_missing",
+                "登录会话对应的投递账号不可用",
+                now.naive_utc(),
+            )
+            .await;
+        }
+        Err(WechatAccountError::DifferentBot) => {
+            return finish_login_error(
+                state,
+                session,
+                "error",
+                "bot_already_linked",
+                "该微信机器人已绑定其他投递账号，未覆盖原账号",
+                now.naive_utc(),
+            )
+            .await;
+        }
+        Err(WechatAccountError::OwnerChangeRequiresConfirmation) => {
+            return finish_login_error(
+                state,
+                session,
+                "error",
+                "owner_change_requires_confirmation",
+                "微信机器人所有者已变化，需要二次确认",
+                now.naive_utc(),
+            )
+            .await;
+        }
     }
-    queries::recipient_bindings::mark_context_stale_for_account(&mut *tx, account_id, now).await?;
+    // 账号凭据更新后旧 poller 必须立即停止，并由下一次 supervisor 同步按新
+    // 凭据 revision 重新启动，避免旧游标/旧 token 的任务继续运行。
+    state.wechat.stop_account(account_id).await;
+    let secret_key = state.config.app_secret_key.as_deref();
+    let encrypted_user = encrypt_secret(user_id.expose(), secret_key);
+    let encrypted_token = encrypt_secret(token.expose(), secret_key);
     queries::wechat_login_sessions::mark_confirmed(
-        &mut *tx,
+        &state.pool,
         session.id,
         account_id,
         "confirmed",
@@ -991,10 +1028,9 @@ async fn finish_wechat_login(
         Some(&encrypted_user),
         &encrypted_token,
         api_base.as_str(),
-        now,
+        now.naive_utc(),
     )
     .await?;
-    tx.commit().await?;
     require_login_session(state, session.id).await
 }
 
@@ -1126,16 +1162,16 @@ pub async fn create_recipient(
         },
     )
     .await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "recipient.create",
         "recipient",
         Some(id.to_string()),
         None,
     )
-    .await?;
-    tx.commit().await?;
+    .await;
     let recipient = require_recipient(state, id).await?;
     let (email, owner_name) = owner_labels(state, recipient.owner_user_id).await?;
     load_recipient_details(state, recipient, email, owner_name).await
@@ -1170,16 +1206,16 @@ pub async fn update_recipient(
         return Err(AppError::conflict("接收人名称已存在"));
     }
     queries::recipients::update_name_enabled(&mut *tx, recipient.id, &name, enabled, now).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "recipient.update",
         "recipient",
         Some(recipient.id.to_string()),
         Some(json!({"fields": ["name", "enabled"]})),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
     let updated = require_recipient(state, recipient.id).await?;
     let (email, owner_name) = owner_labels(state, updated.owner_user_id).await?;
     load_recipient_details(state, updated, email, owner_name).await
@@ -1214,16 +1250,16 @@ pub async fn delete_recipient(
     let mut tx = state.pool.begin().await?;
     super::deidentify::deidentify_recipient_history(&mut tx, recipient.id, now).await?;
     queries::recipients::delete(&mut *tx, recipient.id).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "recipient.delete",
         "recipient",
         Some(recipient.id.to_string()),
         None,
     )
-    .await?;
-    tx.commit().await?;
+    .await;
     Ok(())
 }
 
@@ -1354,7 +1390,17 @@ pub async fn create_binding_session(
 
     let now = Utc::now();
     let expires_at = (now + ChronoDuration::seconds(BIND_CODE_TTL_SECONDS)).naive_utc();
-    let code = BindCode::generate();
+    // QQ 回调按 qq_bind 的字符集解析绑定码，生成端必须与解析端一致；
+    // 微信仍使用 8 位数字码。
+    let (code, code_hash) = if provider == ACCOUNT_PROVIDER_QQ {
+        let code = crate::services::qq_bind::generate_code();
+        let hash = hash_token(&code);
+        (code, hash)
+    } else {
+        let code = BindCode::generate();
+        let hash = code.hash();
+        (code.expose().to_string(), hash)
+    };
     let mut tx = state.pool.begin().await?;
     queries::delivery_accounts::lock_owner(&mut *tx, recipient.owner_user_id).await?;
     if queries::recipient_bindings::find_for_recipient_account_provider(
@@ -1384,7 +1430,7 @@ pub async fn create_binding_session(
     let session_id = queries::recipient_bind_sessions::insert(
         &mut *tx,
         &queries::recipient_bind_sessions::NewRecipientBindSession {
-            code_hash: &code.hash(),
+            code_hash: &code_hash,
             created_by: ctx.user.id,
             recipient_id: recipient.id,
             delivery_account_id: account.id,
@@ -1403,24 +1449,28 @@ pub async fn create_binding_session(
         let limiter = state.limiters.get(&key);
         match state
             .qq
-            .generate_url_link(&key, &host, &appid, &secret, code.expose(), &limiter)
+            .generate_url_link(&key, &host, &appid, &secret, &code, &limiter)
             .await
         {
             Ok(link) => url = Some(link),
             Err(err) => {
-                let _ = queries::recipient_bind_sessions::set_status(
-                    &state.pool,
-                    session_id,
-                    "blocked",
-                    None,
-                    Utc::now().naive_utc(),
-                )
-                .await;
+                // 绑定码尚未返回给调用方，链接生成失败时回收刚创建的会话，
+                // 避免留下用户不可见的 pending 占用配额。
+                if let Err(cleanup) =
+                    queries::recipient_bind_sessions::delete_pending_by_id(&state.pool, session_id)
+                        .await
+                {
+                    tracing::warn!(
+                        error = %cleanup,
+                        session_id,
+                        "QQ 分享链接生成失败后清理绑定会话失败"
+                    );
+                }
                 return Err(AppError::ExternalService(err.message));
             }
         }
     }
-    audit::record_audit(
+    audit::record_audit_best_effort(
         &state.pool,
         AuditEntry {
             actor_user_id: Some(ctx.user.id),
@@ -1435,7 +1485,7 @@ pub async fn create_binding_session(
             ip: ctx.ip,
         },
     )
-    .await?;
+    .await;
 
     Ok(IssuedBindingSession {
         session_id,
@@ -1443,7 +1493,7 @@ pub async fn create_binding_session(
         provider,
         delivery_account_id: account.id,
         expires_at,
-        code: code.expose().to_string(),
+        code,
         url,
     })
 }
@@ -1546,23 +1596,23 @@ pub async fn delete_binding(
     sqlx::query(
         "UPDATE wechat_pending_outbox SET status = 'cancelled', cancel_reason = 'binding_removed', \
          completed_at = ?, updated_at = ? WHERE recipient_binding_id IS NULL \
-         AND recipient_id = ? AND status = 'pending'",
+         AND recipient_id = ? AND status IN ('pending', 'replaying')",
     )
     .bind(now)
     .bind(now)
     .bind(recipient.id)
     .execute(&mut *tx)
     .await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "recipient.binding_delete",
         "recipient",
         Some(recipient.id.to_string()),
         Some(json!({"provider": provider, "delivery_account_id": account.id})),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
     Ok(())
 }
 
@@ -1598,8 +1648,17 @@ pub async fn update_binding_keepalive(
     if updated == 0 {
         return Err(AppError::not_found("绑定不存在"));
     }
-    audit_tx(
-        &mut tx,
+    let binding = queries::recipient_bindings::find_for_recipient_account_provider(
+        &mut *tx,
+        recipient.id,
+        account.id,
+        provider,
+    )
+    .await?
+    .ok_or_else(|| AppError::not_found("绑定不存在"))?;
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         ctx,
         "recipient.binding_keepalive",
         "recipient",
@@ -1610,16 +1669,7 @@ pub async fn update_binding_keepalive(
             "keepalive_enabled": keepalive_enabled,
         })),
     )
-    .await?;
-    let binding = queries::recipient_bindings::find_for_recipient_account_provider(
-        &mut *tx,
-        recipient.id,
-        account.id,
-        provider,
-    )
-    .await?
-    .ok_or_else(|| AppError::not_found("绑定不存在"))?;
-    tx.commit().await?;
+    .await;
     load_binding_details(state, binding).await
 }
 
@@ -1643,7 +1693,14 @@ pub async fn consume_recipient_bind_code(
     if !valid_identity {
         return Ok(RecipientBindOutcome::Unavailable);
     }
-    let code_hash = hash_token(code);
+    let code_hash = if provider == ACCOUNT_PROVIDER_QQ {
+        let Some(parsed) = crate::services::qq_bind::parse_bind_code(code) else {
+            return Ok(RecipientBindOutcome::Unavailable);
+        };
+        hash_token(&parsed)
+    } else {
+        hash_token(code)
+    };
     let platform_hash = hash_token(platform_identity);
     let mut tx = pool.begin().await?;
     let Some(session) =
@@ -1820,16 +1877,16 @@ async fn owner_labels(state: &AppState, user_id: i64) -> Result<(String, String)
         .unwrap_or_default())
 }
 
-async fn audit_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+async fn audit_best_effort(
+    pool: &sqlx::MySqlPool,
     ctx: IdentityActor<'_>,
     action: &str,
     target_type: &str,
     target_id: Option<String>,
     detail: Option<serde_json::Value>,
-) -> Result<(), AppError> {
-    audit::record_audit_on(
-        &mut **tx,
+) {
+    audit::record_audit_best_effort(
+        pool,
         AuditEntry {
             actor_user_id: Some(ctx.user.id),
             action,

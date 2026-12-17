@@ -733,6 +733,28 @@ impl RuntimeSettings {
         pool: &MySqlPool,
         qq_allowed_hosts: &[String],
     ) -> Result<(), AppError> {
+        self.load_with_env_import(pool, qq_allowed_hosts, true)
+            .await
+    }
+
+    /// 只读加载数据库中的运行期设置，不执行环境变量默认值导入写库。
+    ///
+    /// 供 `worker` 拆分模式启动与周期重载使用：默认值导入只允许 HTTP 模式执行。
+    pub async fn load_readonly(
+        &mut self,
+        pool: &MySqlPool,
+        qq_allowed_hosts: &[String],
+    ) -> Result<(), AppError> {
+        self.load_with_env_import(pool, qq_allowed_hosts, false)
+            .await
+    }
+
+    async fn load_with_env_import(
+        &mut self,
+        pool: &MySqlPool,
+        qq_allowed_hosts: &[String],
+        import_env: bool,
+    ) -> Result<(), AppError> {
         self.reset_to_defaults();
 
         let rows: Vec<(String, String)> =
@@ -742,6 +764,9 @@ impl RuntimeSettings {
         let rows: BTreeMap<String, String> = rows.into_iter().collect();
 
         for item in CATALOG.iter() {
+            if !import_env {
+                break;
+            }
             if rows.contains_key(item.key) {
                 continue;
             }
@@ -840,10 +865,11 @@ impl RuntimeSettings {
             }
         }
 
-        if self
-            .sources
-            .values()
-            .any(|source| *source == SettingSource::Environment)
+        if import_env
+            && self
+                .sources
+                .values()
+                .any(|source| *source == SettingSource::Environment)
         {
             tracing::info!("已将环境变量中的非默认系统设置导入数据库");
         }

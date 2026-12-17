@@ -17,8 +17,8 @@ use crate::services::users;
 use crate::state::AppState;
 
 use super::{
-    WEBHOOK_TOKEN_PLACEHOLDER, audit_tx, default_true, ensure_max_length, ensure_min_length,
-    isoformat, webhook_base,
+    WEBHOOK_TOKEN_PLACEHOLDER, audit_best_effort, default_true, ensure_max_length,
+    ensure_min_length, isoformat, webhook_base,
 };
 
 /// 启停插件。
@@ -180,8 +180,9 @@ pub(super) async fn patch_plugin(
     if queries::plugins::set_enabled(&mut *tx, &id, enabled, now).await? == 0 {
         return Err(AppError::not_found("插件未安装"));
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         if enabled {
             "plugin.enable"
@@ -193,8 +194,7 @@ pub(super) async fn patch_plugin(
         Some(json!({"enabled": enabled})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     let row = queries::plugins::find(&state.pool, &id).await?;
     let channel_count = queries::plugins::channel_counts(&state.pool)
@@ -307,8 +307,9 @@ pub(super) async fn create_custom_plugin(
     };
     let plugin_id = plugins::custom_plugin_id(slug);
     queries::plugins::insert_custom_if_missing(&mut *tx, &plugin_id, data.enabled, now).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "custom_plugin.create",
         "custom_plugin",
@@ -316,8 +317,7 @@ pub(super) async fn create_custom_plugin(
         Some(json!({"name": name})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     reload_custom_after_update(&state.pool, slug).await;
     let row = queries::custom_plugins::find_by_slug(&state.pool, slug)
@@ -409,8 +409,9 @@ pub(super) async fn patch_custom_plugin(
         queries::plugins::insert_custom_if_missing(&mut *tx, &plugin_id, enabled, now).await?;
         queries::plugins::set_enabled(&mut *tx, &plugin_id, enabled, now).await?;
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "custom_plugin.update",
         "custom_plugin",
@@ -418,8 +419,7 @@ pub(super) async fn patch_custom_plugin(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     reload_custom_after_update(&state.pool, &slug).await;
     let row = queries::custom_plugins::find_by_slug(&state.pool, &slug)
@@ -453,8 +453,9 @@ pub(super) async fn delete_custom_plugin(
     queries::plugins::delete(&mut *tx, &plugin_id).await?;
     // 保留通道数据但停用，避免重建同 slug 后旧通道与旧 token 自动复活。
     queries::channels::disable_for_hook_type(&mut *tx, &plugin_id).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "custom_plugin.delete",
         "custom_plugin",
@@ -462,8 +463,7 @@ pub(super) async fn delete_custom_plugin(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     reload_custom_after_update(&state.pool, &slug).await;
     Ok(HttpResponse::Ok().json(json!({"ok": true})))

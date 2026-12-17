@@ -146,6 +146,9 @@ pub fn wechat_notice_outcome(result: Result<SendReceipt, WechatError>) -> Notice
     match result {
         Ok(SendReceipt::Delivered { .. }) => NoticeSendOutcome::Delivered,
         Ok(SendReceipt::DeliveredUnconfirmed) => NoticeSendOutcome::DeliveredUnconfirmed,
+        Err(error) if error.kind == WechatErrorKind::LoginExpired => {
+            NoticeSendOutcome::LoginExpired
+        }
         Err(error) if error.kind == WechatErrorKind::ContextExpired => {
             NoticeSendOutcome::ContextExpired
         }

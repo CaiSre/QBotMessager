@@ -31,7 +31,6 @@ use actix_web::middleware::from_fn;
 use actix_web::web;
 use chrono::NaiveDateTime;
 use serde_json::Value;
-use sqlx::MySql;
 
 use super::{require_super_admin_step_up_mw, require_user_mw};
 
@@ -185,18 +184,18 @@ pub(crate) fn ensure_optional_length(
     ensure_max_length(label, value, max)
 }
 
-/// 写入审计记录（同事务）。
-pub(crate) async fn audit_tx(
-    tx: &mut sqlx::Transaction<'_, MySql>,
+/// 业务事务提交后 best-effort 写入审计记录。
+pub(crate) async fn audit_best_effort(
+    pool: &sqlx::MySqlPool,
     actor: &User,
     action: &str,
     target_type: &str,
     target_id: Option<String>,
     detail: Option<Value>,
     ip: Option<&str>,
-) -> Result<(), AppError> {
-    audit_service::record_audit_on(
-        &mut **tx,
+) {
+    audit_service::record_audit_best_effort(
+        pool,
         AuditEntry {
             actor_user_id: Some(actor.id),
             action,

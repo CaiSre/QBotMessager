@@ -19,6 +19,8 @@ pub struct NewDelivery<'a> {
     pub mode: &'a str,
     /// 主 provider。
     pub primary_provider: Option<&'a str>,
+    /// 创建时持久化的备用侧快照。
+    pub fallback_snapshot: Option<&'a Value>,
     /// 钩子类型。
     pub hook_type: &'a str,
     /// 推送来源。
@@ -157,10 +159,10 @@ where
         "INSERT INTO deliveries \
          (owner_user_id, channel_id, request_id, provider_delivery_id, \
           provider_delivery_hash, retry_of_delivery_id, mode, primary_provider, \
-          hook_type, push_source, source_msgtype, payload, content_text, \
+          fallback_snapshot, hook_type, push_source, source_msgtype, payload, content_text, \
           content_msg_type, content_markdown, content_len, status, total_targets, \
           created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
     )
     .bind(delivery.owner_user_id)
     .bind(delivery.channel_id)
@@ -170,6 +172,7 @@ where
     .bind(delivery.retry_of_delivery_id)
     .bind(delivery.mode)
     .bind(delivery.primary_provider)
+    .bind(delivery.fallback_snapshot)
     .bind(delivery.hook_type)
     .bind(delivery.push_source)
     .bind(delivery.source_msgtype)
@@ -184,6 +187,22 @@ where
     .execute(executor)
     .await?;
     Ok(result.last_insert_id() as i64)
+}
+
+/// 读取 delivery 创建时持久化的备用侧快照。
+pub async fn find_fallback_snapshot<'e, E>(
+    executor: E,
+    id: i64,
+) -> Result<Option<Value>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let value: Option<Option<Value>> =
+        sqlx::query_scalar("SELECT fallback_snapshot FROM deliveries WHERE id = ?")
+            .bind(id)
+            .fetch_optional(executor)
+            .await?;
+    Ok(value.flatten())
 }
 
 /// 在事务中锁定 delivery 行，供历史并行 leg 安全汇总。

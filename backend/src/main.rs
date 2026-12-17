@@ -24,12 +24,24 @@ use std::time::Duration;
 use actix_web::{App, HttpServer, web};
 use qbotmessager::api;
 use qbotmessager::config::{AppMode, Config};
+use qbotmessager::lifecycle::{WorkerWaitOutcome, await_worker_until, wait_until, worker_deadline};
 use qbotmessager::services::queue::PushQueue;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
 use qbotmessager::web as site;
 use sqlx::mysql::MySqlPoolOptions;
 use tracing_subscriber::EnvFilter;
+
+/// HTTP 优雅收尾预算。
+const HTTP_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+/// `all` 模式 worker 收尾预算（在 HTTP 收尾之后最多再等）。
+const ALL_WORKER_BUDGET: Duration = Duration::from_secs(20);
+/// `all` 模式从收到信号起的总预算。
+const ALL_TOTAL_BUDGET: Duration = Duration::from_secs(25);
+/// `worker` 模式从收到信号起的总预算。
+const WORKER_TOTAL_BUDGET: Duration = Duration::from_secs(25);
+/// worker 本地健康端口停止预算。
+const WORKER_HEALTH_STOP_BUDGET: Duration = Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -76,7 +88,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut runtime = RuntimeSettings::new(config.app_secret_key.clone());
-    runtime.load(&pool, &config.qq_allowed_hosts).await?;
+    if config.app_mode.runs_http() {
+        // 环境变量默认值导入写库只允许 HTTP 模式执行。
+        runtime.load(&pool, &config.qq_allowed_hosts).await?;
+    } else {
+        runtime
+            .load_readonly(&pool, &config.qq_allowed_hosts)
+            .await?;
+    }
 
     // 首次启动引导：初始超级管理员（幂等）。
     // 只在 HTTP 模式执行，避免多个 worker 进程重复引导。
@@ -126,15 +145,60 @@ async fn run_http_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::E
     let server = build_server(state)?;
 
     let handle = server.handle();
+    let shutdown_started = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
+    let started_task = shutdown_started.clone();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(None::<tokio::time::Instant>);
     tokio::spawn(async move {
         let _ = qbotmessager::worker::shutdown_signal().await;
+        let now = tokio::time::Instant::now();
+        *started_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(now);
+        let _ = stop_tx.send(Some(now));
         handle.stop(true).await;
+    });
+    let mut wechat_stop = tokio::spawn(async move {
+        let started = match stop_rx.wait_for(|value| value.is_some()).await {
+            Ok(value) => *value,
+            Err(_) => return,
+        };
+        if let Some(started) = started {
+            wechat.stop_all_until(started + HTTP_SHUTDOWN_BUDGET).await;
+        }
     });
 
     server.await?;
-    wechat.stop_all().await;
+    let started = *shutdown_started
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(started) = started {
+        let deadline = started + HTTP_SHUTDOWN_BUDGET;
+        if wait_until(deadline, &mut wechat_stop).await.is_none() {
+            tracing::warn!("微信 poller 未在 HTTP 关停预算（5s）内停止，已中止任务");
+            wechat_stop.abort();
+        }
+    }
     tracing::info!("QBotMessager 后端已停止");
     Ok(())
+}
+
+/// 在给定预算内停止 worker 本地健康服务。
+async fn stop_worker_health(
+    handle: actix_web::dev::ServerHandle,
+    mut task: tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let deadline = tokio::time::Instant::now() + WORKER_HEALTH_STOP_BUDGET;
+    if tokio::time::timeout_at(deadline, handle.stop(true))
+        .await
+        .is_err()
+    {
+        tracing::warn!("worker 健康端口未在 1s 预算内停止，主动中止任务");
+        task.abort();
+        return;
+    }
+    if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+        task.abort();
+    }
 }
 
 /// 构造 HTTP 服务：`web` 与 `all` 模式的路由、worker 数与关停预算完全一致。
@@ -226,37 +290,61 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
     });
 
     let release_state = state.clone();
+    let wechat = release_state.wechat.clone();
     let server = build_server(state)?;
 
     let handle = server.handle();
+    let shutdown_started = Arc::new(std::sync::Mutex::new(None::<tokio::time::Instant>));
+    let started_task = shutdown_started.clone();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(None::<tokio::time::Instant>);
     tokio::spawn(async move {
         let _ = qbotmessager::worker::shutdown_signal().await;
+        let now = tokio::time::Instant::now();
+        *started_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(now);
+        let _ = stop_tx.send(Some(now));
         handle.stop(true).await;
+    });
+    let mut wechat_stop = tokio::spawn(async move {
+        let started = match stop_rx.wait_for(|value| value.is_some()).await {
+            Ok(value) => *value,
+            Err(_) => return,
+        };
+        if let Some(started) = started {
+            wechat.stop_all_until(started + ALL_TOTAL_BUDGET).await;
+        }
     });
 
     server.await?;
-    release_state.wechat.stop_all().await;
-
+    let now = tokio::time::Instant::now();
+    let started = shutdown_started
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or(now);
+    let total_deadline = started + ALL_TOTAL_BUDGET;
     // 关停预算 25s = HTTP 5s + worker 20s，compose 的 stop_grace_period 为 30s，
-    // 留 5s 余量。HTTP 已停止收尾后，在这里等监督任务发出 worker 结束通知。
+    // 留 5s 余量；微信 poller 停止与 HTTP/worker 并行并共享同一总截止时间。
+    let deadline = worker_deadline(started, now, ALL_TOTAL_BUDGET, ALL_WORKER_BUDGET);
     let mut worker_done_rx = worker_done_rx;
-    match tokio::time::timeout(Duration::from_secs(20), &mut worker_done_rx).await {
-        Ok(Ok(())) => {
+    match wait_until(deadline, &mut worker_done_rx).await {
+        Some(_) => {
             tracing::info!("推送 worker 已停止");
             qbotmessager::worker::release_worker_leases(&release_state).await;
         }
-        Ok(Err(_lost)) => {
-            tracing::warn!("worker 结束通知通道已关闭，仍执行租约兜底释放");
-            qbotmessager::worker::release_worker_leases(&release_state).await;
-        }
-        Err(_) => {
+        None => {
             // 在跑任务未在预算内结束：中止 worker 并兜底释放租约，避免下次
-            // 启动被 90s 租约挡住。中止后等监督任务确认，防止释放后仍有心跳。
-            tracing::warn!("等待推送 worker 收尾超时（20s），中止 worker 并释放租约后退出");
+            // 启动被 90s 租约挡住；不再追加额外等待，确保总预算不超 25s。
+            tracing::warn!(
+                "等待推送 worker 收尾超时（20s/总预算 25s），中止 worker 并释放租约后退出"
+            );
             worker_abort.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut worker_done_rx).await;
             qbotmessager::worker::release_worker_leases(&release_state).await;
         }
+    }
+    if wait_until(total_deadline, &mut wechat_stop).await.is_none() {
+        tracing::warn!("微信 poller 未在总关停预算（25s）内停止，已中止任务");
+        wechat_stop.abort();
     }
 
     tracing::info!("QBotMessager 后端已停止");
@@ -270,49 +358,59 @@ async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error:
     let health_handle = health_server.handle();
     let health_task = tokio::spawn(health_server);
     let mut worker_handle = tokio::spawn(qbotmessager::worker::run(state.clone()));
+    let worker_abort = worker_handle.abort_handle();
 
     let completed = tokio::select! {
         outcome = &mut worker_handle => Some(outcome),
         _ = qbotmessager::worker::shutdown_signal() => None,
     };
-    let outcome = match completed {
-        Some(outcome) => outcome,
+    match completed {
+        Some(outcome) => match outcome {
+            Ok(Ok(())) => {
+                tracing::info!("推送 worker 已停止");
+                qbotmessager::worker::release_worker_leases(&state).await;
+                stop_worker_health(health_handle, health_task).await;
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "推送 worker 已退出，进程跟随退出");
+                std::process::exit(1);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "推送 worker 任务终止，进程跟随退出");
+                std::process::exit(1);
+            }
+        },
         None => {
-            // worker 已收到同一关停信号并停止拉取；限时等待在跑任务收尾。
-            match tokio::time::timeout(Duration::from_secs(25), &mut worker_handle).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    // 与 all 模式一致：中止 worker 后兜底释放租约，避免下次启动
-                    // 被 90s 租约挡住。
-                    tracing::warn!("等待推送 worker 收尾超时（25s），中止 worker 并释放租约后退出");
-                    worker_handle.abort();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut worker_handle).await;
+            // 收到关停信号：健康端口 1s 内停止，与 worker 收尾并行，共享 25s 总预算。
+            let deadline = tokio::time::Instant::now() + WORKER_TOTAL_BUDGET;
+            let health_stop = tokio::spawn(stop_worker_health(health_handle, health_task));
+            let outcome = await_worker_until(&mut worker_handle, worker_abort, deadline).await;
+            let _ = health_stop.await;
+            match outcome {
+                WorkerWaitOutcome::Finished(Ok(Ok(()))) => {
+                    tracing::info!("推送 worker 已停止");
                     qbotmessager::worker::release_worker_leases(&state).await;
-                    health_handle.stop(true).await;
-                    let _ = health_task.await;
-                    return Ok(());
+                    Ok(())
+                }
+                WorkerWaitOutcome::Finished(Ok(Err(err))) => {
+                    tracing::error!(error = %err, "推送 worker 已退出，进程跟随退出");
+                    std::process::exit(1);
+                }
+                WorkerWaitOutcome::Finished(Err(err)) => {
+                    tracing::error!(error = %err, "推送 worker 任务终止，进程跟随退出");
+                    std::process::exit(1);
+                }
+                WorkerWaitOutcome::TimedOut => {
+                    // 与 all 模式一致：中止 worker 后兜底释放租约，避免下次启动
+                    // 被 90s 租约挡住；不再追加额外等待，确保总预算不超 25s。
+                    tracing::warn!("等待推送 worker 收尾超时（25s），中止 worker 并释放租约后退出");
+                    qbotmessager::worker::release_worker_leases(&state).await;
+                    Ok(())
                 }
             }
         }
-    };
-
-    match outcome {
-        Ok(Ok(())) => {
-            tracing::info!("推送 worker 已停止");
-            qbotmessager::worker::release_worker_leases(&state).await;
-        }
-        Ok(Err(err)) => {
-            tracing::error!(error = %err, "推送 worker 已退出，进程跟随退出");
-            std::process::exit(1);
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "推送 worker 任务终止，进程跟随退出");
-            std::process::exit(1);
-        }
     }
-    health_handle.stop(true).await;
-    let _ = health_task.await;
-    Ok(())
 }
 
 /// 初始化 tracing：`RUST_LOG` 优先，缺省 INFO。

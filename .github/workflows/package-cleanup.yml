@@ -9,10 +9,10 @@ on:
         type: boolean
         default: true
       minimum_age_days:
-        description: "untagged 版本至少存在多少天才可删除；必须大于 90 天 artifact 保留期"
+        description: "untagged 版本严格早于多少天前才可删除；最小 90（对应 90 天 artifact 保留期）"
         required: true
         type: number
-        default: 91
+        default: 90
       confirm_delete:
         description: "非 dry-run 时必须输入 delete-untagged"
         required: true
@@ -49,14 +49,21 @@ jobs:
             echo "minimum_age_days must be an integer" >&2
             exit 1
           }
-          [ "$MINIMUM_AGE_DAYS" -ge 91 ] || {
-            echo "minimum_age_days must be at least 91 to outlive the 90-day CI artifact retention" >&2
+          [ "$MINIMUM_AGE_DAYS" -ge 90 ] || {
+            echo "minimum_age_days must be at least 90 (strictly before the 90-day CI artifact retention cutoff)" >&2
             exit 1
           }
 
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          OWNER_PATH="users"
+          if gh api "/orgs/${OWNER}" >/dev/null 2>&1; then
+            OWNER_PATH="orgs"
+          fi
+          PACKAGE_API="/${OWNER_PATH}/${OWNER}/packages/container/${PACKAGE}"
+
           VERSIONS_JSON="$(
-            gh api --paginate -H 'Accept: application/vnd.github+json' \
-              "/user/packages/container/${PACKAGE}/versions"
+            gh api --paginate --slurp -H 'Accept: application/vnd.github+json' \
+              "${PACKAGE_API}/versions" | jq 'add // []'
           )"
           mapfile -t PROTECTED_TAGS < <(
             jq -r '
@@ -130,7 +137,7 @@ jobs:
           for version_id in "${DELETE_IDS[@]}"; do
             gh api --method DELETE \
               -H 'Accept: application/vnd.github+json' \
-              "/user/packages/container/${PACKAGE}/versions/${version_id}" >/dev/null
+              "${PACKAGE_API}/versions/${version_id}" >/dev/null
             echo "Deleted ${version_id}"
           done
           echo "Deleted ${#DELETE_IDS[@]}/${CANDIDATE_COUNT} versions."

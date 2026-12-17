@@ -1713,8 +1713,15 @@ async fn platform_identity_cannot_bind_two_recipients_on_same_account() {
             )
             .await
             .unwrap(),
-        BindingConsumeOutcome::Unavailable
+        BindingConsumeOutcome::Conflict
     ));
+    let session_status: String =
+        sqlx::query_scalar("SELECT status FROM recipient_bind_sessions WHERE code_hash = ?")
+            .bind(second.code.hash())
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(session_status, "conflict");
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM recipient_bindings \
          WHERE delivery_account_id = ? AND provider = 'wechat_ilink' AND platform_user_hash = ?",
@@ -2438,7 +2445,6 @@ async fn context_token_refresh_resets_send_count_and_new_token_gets_new_claim() 
         .await;
     let now = Utc.with_ymd_and_hms(2026, 1, 9, 2, 0, 0).unwrap();
     fixture.set_binding_send_count(binding, 7).await;
-    fixture.set_binding_recovery_pending(binding, true).await;
     fixture.set_binding_keepalive(binding, true).await;
     fixture
         .set_binding_captured_at(binding, now - chrono::Duration::hours(21))
@@ -2473,7 +2479,7 @@ async fn context_token_refresh_resets_send_count_and_new_token_gets_new_claim() 
     .fetch_one(&fixture.pool)
     .await
     .unwrap();
-    assert_eq!(row, (0, true, true));
+    assert_eq!(row, (0, false, true));
 
     fixture
         .set_binding_captured_at(binding, now - chrono::Duration::hours(21))
@@ -2660,7 +2666,7 @@ async fn keepalive_retryable_releases_claim_and_context_expired_stops_loop() {
     assert!(row.1.is_none());
 
     let delivered = notices
-        .send_due_keepalive(due, 10, policy, |_| {
+        .send_due_keepalive(due + chrono::Duration::seconds(5), 10, policy, |_| {
             std::future::ready(NoticeSendOutcome::Delivered)
         })
         .await
@@ -2881,7 +2887,7 @@ async fn pending_replay_retryable_releases_pre_expiry_and_retries_once() {
     let second = pending
         .replay_for_binding(
             binding,
-            now + chrono::Duration::seconds(1),
+            now + chrono::Duration::seconds(5),
             offset,
             move |request| {
                 sent_for_success.lock().unwrap().push(request.body);
@@ -3095,7 +3101,7 @@ async fn stale_recovery_confirmation_does_not_clear_refreshed_token() {
 
     assert_eq!(
         notices
-            .confirm_recovery(binding, now + chrono::Duration::seconds(1), |_| {
+            .confirm_recovery(binding, now + chrono::Duration::seconds(5), |_| {
                 std::future::ready(NoticeSendOutcome::Delivered)
             })
             .await
@@ -3298,7 +3304,7 @@ async fn recovery_confirmation_retryable_failure_can_retry_and_context_expired_s
 
     assert_eq!(
         notices
-            .confirm_recovery(binding, now + chrono::Duration::seconds(1), |_| {
+            .confirm_recovery(binding, now + chrono::Duration::seconds(5), |_| {
                 std::future::ready(NoticeSendOutcome::Delivered)
             })
             .await
@@ -3328,7 +3334,7 @@ async fn recovery_confirmation_retryable_failure_can_retry_and_context_expired_s
     fixture.set_binding_recovery_pending(binding, true).await;
     assert_eq!(
         notices
-            .confirm_recovery(binding, now + chrono::Duration::seconds(2), |_| {
+            .confirm_recovery(binding, now + chrono::Duration::seconds(6), |_| {
                 std::future::ready(NoticeSendOutcome::ContextExpired)
             })
             .await
@@ -3349,7 +3355,7 @@ async fn recovery_confirmation_retryable_failure_can_retry_and_context_expired_s
     assert_eq!(row, ("failed".to_string(), true, 0));
     assert_eq!(
         notices
-            .confirm_recovery(binding, now + chrono::Duration::seconds(3), |_| {
+            .confirm_recovery(binding, now + chrono::Duration::seconds(7), |_| {
                 std::future::ready(NoticeSendOutcome::Delivered)
             })
             .await
@@ -3371,7 +3377,7 @@ async fn recovery_confirmation_retryable_failure_can_retry_and_context_expired_s
     .unwrap();
     assert_eq!(
         notices
-            .confirm_recovery(binding, now + chrono::Duration::seconds(4), |_| {
+            .confirm_recovery(binding, now + chrono::Duration::seconds(8), |_| {
                 std::future::ready(NoticeSendOutcome::Delivered)
             })
             .await

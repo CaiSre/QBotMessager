@@ -43,9 +43,11 @@ use crate::services::queue::{
     vacuum_finished, worker_name,
 };
 use crate::services::retention;
+use crate::services::wechat::production::process_due_wechat_retries;
 use crate::services::wechat::{
-    ApiBase, BotCredentials, BotToken, ClientSettings, KeepaliveClaim, NoticeSendOutcome, UserId,
-    WechatClient, WechatNoticeService, WechatPendingStore, WechatQuotaPolicy, stable_client_id,
+    ApiBase, BotCredentials, BotToken, ClientSettings, KeepaliveClaim, NoticeSendOutcome,
+    PollerHealthUpdate, UserId, WechatClient, WechatHealthStore, WechatNoticeService,
+    WechatPendingStore, WechatQuotaPolicy, stable_client_id,
 };
 use crate::state::AppState;
 
@@ -454,7 +456,10 @@ pub async fn refresh_runtime_settings(state: WorkerData) -> Result<(), WorkerErr
     let state = state.0.clone();
     // 先读出副本再在锁外做数据库 IO，避免长时间占用共享写锁。
     let mut next = state.settings().clone();
-    if let Err(err) = next.load(&state.pool, &state.config.qq_allowed_hosts).await {
+    if let Err(err) = next
+        .load_readonly(&state.pool, &state.config.qq_allowed_hosts)
+        .await
+    {
         return Err(format!("同步系统设置失败：{err}").into());
     }
     next.apply_side_effects(&state.limiters, &state.login_limiter, &state.issue_limiter);
@@ -594,6 +599,16 @@ fn spawn_wechat_context_maintenance(state: Arc<AppState>) -> JoinHandle<()> {
         loop {
             ticker.tick().await;
             let now = Utc::now();
+            let notices = WechatNoticeService::new(state.pool.clone());
+            match notices.expire_stale_pre_expiry(now).await {
+                Ok(expired) if expired > 0 => {
+                    tracing::info!(expired, "已清理窗口结束的微信提前提醒")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "清理微信提前提醒窗口失败");
+                }
+            }
             let pending =
                 WechatPendingStore::new(state.pool.clone(), state.config.app_secret_key.clone());
             match pending.expire_due(now).await {
@@ -612,6 +627,15 @@ fn spawn_wechat_context_maintenance(state: Arc<AppState>) -> JoinHandle<()> {
                     tracing::warn!(error = %error, "处理微信待补发到期失败");
                 }
             }
+            match process_due_wechat_retries(&state, now, WECHAT_KEEPALIVE_BATCH_SIZE).await {
+                Ok(processed) if processed > 0 => {
+                    tracing::info!(processed, "已自动重试到期的微信待补发与恢复确认")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "自动重试微信待补发与恢复确认失败");
+                }
+            }
             process_due_wechat_keepalive(&state, now).await;
         }
     })
@@ -628,6 +652,7 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
     let pool = state.pool.clone();
     let secret_key = state.config.app_secret_key.clone();
     let http = state.http.clone();
+    let state_ref = state;
     let result = notices
         .send_due_keepalive(
             now,
@@ -638,8 +663,15 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
                 let secret_key = secret_key.clone();
                 let http = http.clone();
                 let client_settings = client_settings.clone();
+                let account_id = claim.delivery_account_id;
                 async move {
-                    send_keepalive_message(pool, secret_key, http, client_settings, claim).await
+                    let outcome =
+                        send_keepalive_message(pool, secret_key, http, client_settings, claim)
+                            .await;
+                    if outcome == NoticeSendOutcome::LoginExpired {
+                        handle_auxiliary_login_expired(state_ref, account_id, now).await;
+                    }
+                    outcome
                 }
             },
         )
@@ -658,6 +690,30 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
     }
 }
 
+async fn handle_auxiliary_login_expired(
+    state: &AppState,
+    account_id: i64,
+    now: chrono::DateTime<Utc>,
+) {
+    let health = WechatHealthStore::new(state.pool.clone()).with_runtime(state.runtime.clone());
+    if let Err(error) = health
+        .record(account_id, PollerHealthUpdate::LoginExpired { at: now })
+        .await
+    {
+        tracing::warn!(error = %error, account_id, "记录微信辅助发送登录失效失败");
+        if let Err(error) = queries::wechat_ilink_accounts::mark_login_expired(
+            &state.pool,
+            account_id,
+            now.naive_utc(),
+        )
+        .await
+        {
+            tracing::warn!(error = %error, account_id, "落库微信账号登录失效失败");
+        }
+    }
+    state.wechat.stop_account(account_id).await;
+}
+
 async fn send_keepalive_message(
     pool: MySqlPool,
     secret_key: Option<String>,
@@ -673,9 +729,33 @@ async fn send_keepalive_message(
         return NoticeSendOutcome::Failed;
     };
     if binding.provider != "wechat_ilink"
+        || !binding.keepalive_enabled
+        || binding.context_recovery_pending
         || binding.context_token_stale_at.is_some()
+        || binding.context_token_captured_at.is_none()
         || binding.context_token_hash.as_deref() != Some(claim.token_hash.as_str())
     {
+        return NoticeSendOutcome::Failed;
+    }
+    let Some(recipient) = queries::recipients::find_by_id(&pool, binding.recipient_id)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return NoticeSendOutcome::Failed;
+    };
+    if !recipient.enabled {
+        return NoticeSendOutcome::Failed;
+    }
+    let Some(delivery_account) =
+        queries::delivery_accounts::find_by_id(&pool, binding.delivery_account_id)
+            .await
+            .ok()
+            .flatten()
+    else {
+        return NoticeSendOutcome::Failed;
+    };
+    if !delivery_account.enabled || delivery_account.provider != "wechat_ilink" {
         return NoticeSendOutcome::Failed;
     }
     let Some(context_token) = binding.context_token.as_deref() else {

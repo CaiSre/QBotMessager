@@ -556,7 +556,7 @@ async fn seed_provider_account(
         sqlx::query(
             "INSERT INTO qq_accounts \
              (delivery_account_id, qq_appid, qq_app_secret, qq_host, created_at, updated_at) \
-             VALUES (?, ?, 'enc1:secret', 'https://api.bot.qq.com', ?, ?)",
+             VALUES (?, ?, 'plain1:secret', 'https://api.bot.qq.com', ?, ?)",
         )
         .bind(account_id)
         .bind(format!("appid-{suffix}"))
@@ -570,7 +570,7 @@ async fn seed_provider_account(
             "INSERT INTO wechat_ilink_accounts \
              (delivery_account_id, ilink_bot_id, ilink_user_id, bot_token, login_state, \
               created_at, updated_at) \
-             VALUES (?, ?, 'enc1:owner', 'enc1:bot-token', 'active', ?, ?)",
+             VALUES (?, ?, 'plain1:owner', 'plain1:bot-token', 'active', ?, ?)",
         )
         .bind(account_id)
         .bind(format!("wechat-bot-{suffix}"))
@@ -2756,7 +2756,7 @@ async fn identity_account_recipient_and_binding_lifecycle() {
             .expect_err("其他用户不应读取绑定会话");
     assert_eq!(cross_session.detail(), "接收人不存在");
 
-    let qq_code = format!("qq-bind-{suffix}");
+    let qq_code = qbotmessager::services::qq_bind::generate_code();
     let qq_session = queries::recipient_bind_sessions::insert(
         &pool,
         &queries::recipient_bind_sessions::NewRecipientBindSession {
@@ -2879,7 +2879,7 @@ async fn identity_account_recipient_and_binding_lifecycle() {
         identity::create_recipient(&state, ctx, &format!("冲突接收人-{suffix}"), true)
             .await
             .expect("创建冲突接收人失败");
-    let conflict_code = format!("qq-conflict-{suffix}");
+    let conflict_code = qbotmessager::services::qq_bind::generate_code();
     let conflict_session = queries::recipient_bind_sessions::insert(
         &pool,
         &queries::recipient_bind_sessions::NewRecipientBindSession {
@@ -2915,7 +2915,7 @@ async fn identity_account_recipient_and_binding_lifecycle() {
             .expect("查询冲突会话状态失败");
     assert_eq!(conflict_status, "conflict");
 
-    let owner_mismatch_code = format!("qq-owner-mismatch-{suffix}");
+    let owner_mismatch_code = qbotmessager::services::qq_bind::generate_code();
     let owner_mismatch_session = queries::recipient_bind_sessions::insert(
         &pool,
         &queries::recipient_bind_sessions::NewRecipientBindSession {

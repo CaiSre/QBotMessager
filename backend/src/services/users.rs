@@ -541,8 +541,9 @@ pub async fn admin_update_user(
         "previous_name": previous_name,
         "name": new_name.as_deref(),
     });
-    crate::services::audit::record_audit_on(
-        &mut *tx,
+    tx.commit().await.map_err(map_name_duplicate)?;
+    crate::services::audit::record_audit_best_effort(
+        pool,
         crate::services::audit::AuditEntry {
             actor_user_id: Some(actor.id),
             action: "user.update",
@@ -552,8 +553,7 @@ pub async fn admin_update_user(
             ip,
         },
     )
-    .await?;
-    tx.commit().await.map_err(map_name_duplicate)?;
+    .await;
 
     if let Some(role) = patch.role {
         target.role = role.to_string();

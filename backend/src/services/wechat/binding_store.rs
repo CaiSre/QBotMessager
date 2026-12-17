@@ -41,8 +41,10 @@ pub enum BindingConsumeOutcome {
         /// 已完成绑定 ID。
         binding_id: i64,
     },
-    /// 不存在、跨账号、过期、失效或身份冲突；对外统一不可用。
+    /// 不存在、跨账号、过期或失效；对外统一不可用。
     Unavailable,
+    /// 平台身份已绑定其他接收人，会话标记为冲突。
+    Conflict,
 }
 
 /// 绑定会话服务错误。
@@ -252,9 +254,28 @@ impl WechatBindingService {
         )
         .await?
         else {
+            // 未知绑定码同样计入该机器人未完成会话的失败次数，外部响应保持一致。
+            queries::recipient_bind_sessions::increment_pending_failures_for_account(
+                &mut *transaction,
+                delivery_account_id,
+                provider,
+                now,
+                i32::from(MAX_BIND_FAILURES),
+            )
+            .await?;
+            transaction.commit().await?;
             return Ok(BindingConsumeOutcome::Unavailable);
         };
         if session.delivery_account_id != delivery_account_id || session.provider != provider {
+            // 跨账号/跨 provider 的码仍累计到码所属会话，不在响应中区分归属。
+            queries::recipient_bind_sessions::record_failure(
+                &mut *transaction,
+                session.id,
+                now,
+                i32::from(MAX_BIND_FAILURES),
+            )
+            .await?;
+            transaction.commit().await?;
             return Ok(BindingConsumeOutcome::Unavailable);
         }
         if session.status == "bound" {
@@ -311,15 +332,16 @@ impl WechatBindingService {
         .await?
         {
             if existing.recipient_id != session.recipient_id {
-                queries::recipient_bind_sessions::record_failure(
+                queries::recipient_bind_sessions::set_status(
                     &mut *transaction,
                     session.id,
+                    "conflict",
+                    None,
                     now,
-                    i32::from(MAX_BIND_FAILURES),
                 )
                 .await?;
                 transaction.commit().await?;
-                return Ok(BindingConsumeOutcome::Unavailable);
+                return Ok(BindingConsumeOutcome::Conflict);
             }
             if let Some(token) = context_token {
                 let cipher = try_encrypt_secret(token, self.secret_key.as_deref())
@@ -384,15 +406,16 @@ impl WechatBindingService {
         {
             Ok(id) => id,
             Err(sqlx::Error::Database(database)) if database.is_unique_violation() => {
-                queries::recipient_bind_sessions::record_failure(
+                queries::recipient_bind_sessions::set_status(
                     &mut *transaction,
                     session.id,
+                    "conflict",
+                    None,
                     now,
-                    i32::from(MAX_BIND_FAILURES),
                 )
                 .await?;
                 transaction.commit().await?;
-                return Ok(BindingConsumeOutcome::Unavailable);
+                return Ok(BindingConsumeOutcome::Conflict);
             }
             Err(error) => return Err(BindingStoreError::Database(error)),
         };

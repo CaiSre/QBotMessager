@@ -14,13 +14,14 @@ use crate::db::models::{
 };
 use crate::db::queries;
 use crate::services::delivery::domain::{
-    DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetResultSnapshot,
-    TargetStatus, select_fallback_targets, summarize_delivery,
+    AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
+    DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetProvider,
+    TargetResultSnapshot, TargetStatus, select_fallback_targets, summarize_delivery,
 };
 use crate::services::delivery::execution::{LegTargetResult, execute_leg_targets};
 use crate::services::delivery::job::DeliveryLegJob;
 use crate::services::delivery::provider::{ProviderFailureKind, ProviderSendOutcome};
-use crate::services::delivery::snapshot::load_channel;
+use crate::services::delivery::snapshot::DeliveryFallbackSnapshot;
 use crate::services::push::{ContentPreview, send_qq_target, send_wechat_target};
 use crate::services::qq::QqTarget;
 use crate::services::queue::{JOB_EXPIRES_SECONDS, JOB_RETRIES};
@@ -498,33 +499,79 @@ async fn create_or_keep_fallback_leg(
     let Some(channel_id) = delivery.channel_id else {
         return Ok(None);
     };
-    let loaded = match load_channel(&state.pool, channel_id).await {
-        Ok(loaded) => loaded,
-        Err(crate::services::delivery::snapshot::SnapshotError::Database(error)) => {
-            return Err(RunError::Database(error));
-        }
+    let Some(raw_snapshot) =
+        queries::deliveries::find_fallback_snapshot(&state.pool, delivery.id).await?
+    else {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            "delivery 缺少备用侧快照，不创建备用 leg"
+        );
+        return Ok(None);
+    };
+    let fallback: DeliveryFallbackSnapshot = match serde_json::from_value(raw_snapshot) {
+        Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 delivery_id = delivery.id,
-                "主备切换时无法加载通道快照，不创建备用 leg"
+                "备用侧快照解析失败，不创建备用 leg"
             );
             return Ok(None);
         }
     };
-    let Some(fallback_account) = loaded
-        .snapshot
-        .accounts
-        .iter()
-        .find(|account| account.provider != primary_provider)
-        .cloned()
+    let fallback_provider = match fallback.provider.parse::<Provider>() {
+        Ok(provider) => provider,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                delivery_id = delivery.id,
+                "备用侧快照 provider 无效，不创建备用 leg"
+            );
+            return Ok(None);
+        }
+    };
+    if fallback_provider == primary_provider || fallback.owner_user_id != delivery.owner_user_id {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            "备用侧快照与 delivery 不匹配，不创建备用 leg"
+        );
+        return Ok(None);
+    }
+    let channel = match queries::channels::find_runtime_state(&state.pool, channel_id).await? {
+        Some(channel) if channel.enabled && channel.owner_user_id == delivery.owner_user_id => {
+            channel
+        }
+        _ => {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                channel_id,
+                "通道已删除、停用或归属变化，不创建备用 leg"
+            );
+            return Ok(None);
+        }
+    };
+    let Some(_account) =
+        queries::delivery_accounts::find_by_id(&state.pool, fallback.delivery_account_id).await?
     else {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            delivery_account_id = fallback.delivery_account_id,
+            "备用投递账号已删除，不创建备用 leg"
+        );
         return Ok(None);
     };
+    if _account.provider != fallback.provider || _account.owner_user_id != channel.owner_user_id {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            delivery_account_id = fallback.delivery_account_id,
+            "备用投递账号 provider 或归属不一致，不创建备用 leg"
+        );
+        return Ok(None);
+    }
     if queries::delivery_legs::find_by_delivery_provider_role(
         &state.pool,
         delivery.id,
-        fallback_account.provider.as_str(),
+        fallback_provider.as_str(),
         "fallback",
     )
     .await?
@@ -552,10 +599,95 @@ async fn create_or_keep_fallback_leg(
             })
         })
         .collect();
+
+    // 用创建时快照构造备用侧视图；仅保留运行期仍存在、启用且归属一致的
+    // 账号、接收人与绑定，避免回读实时通道配置改变旧 delivery 的目标。
+    let mut live_targets = Vec::new();
+    let mut fallback_target_by_logical = HashMap::new();
+    for snapshot_target in &fallback.targets {
+        let Some(recipient) =
+            queries::recipients::find_by_id(&state.pool, snapshot_target.recipient_id).await?
+        else {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_id = snapshot_target.recipient_id,
+                "备用接收人已删除，跳过备用目标"
+            );
+            continue;
+        };
+        if !recipient.enabled || recipient.owner_user_id != fallback.owner_user_id {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_id = snapshot_target.recipient_id,
+                "备用接收人已停用或归属变化，跳过备用目标"
+            );
+            continue;
+        }
+        let Some(binding) = queries::recipient_bindings::find_by_id(
+            &state.pool,
+            snapshot_target.recipient_binding_id,
+        )
+        .await?
+        else {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_binding_id = snapshot_target.recipient_binding_id,
+                "备用绑定已删除，跳过备用目标"
+            );
+            continue;
+        };
+        if binding.recipient_id != snapshot_target.recipient_id
+            || binding.delivery_account_id != fallback.delivery_account_id
+            || binding.provider != fallback.provider
+        {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_binding_id = snapshot_target.recipient_binding_id,
+                "备用绑定与快照不匹配，跳过备用目标"
+            );
+            continue;
+        }
+        fallback_target_by_logical.insert(snapshot_target.channel_target_id, snapshot_target);
+        live_targets.push(ChannelTargetSnapshot {
+            id: snapshot_target.channel_target_id,
+            kind: TargetKind::Recipient,
+            provider: TargetProvider::Both,
+            recipient_id: Some(snapshot_target.recipient_id),
+            qq_group_id: None,
+        });
+    }
+    let live_snapshot = ChannelSnapshot {
+        channel_id,
+        owner_user_id: channel.owner_user_id,
+        mode: ChannelMode::Failover,
+        legacy_parallel: false,
+        primary_provider: Some(primary_provider),
+        accounts: vec![AccountSnapshot {
+            id: _account.id,
+            owner_user_id: _account.owner_user_id,
+            provider: fallback_provider,
+            public_identity: String::new(),
+            enabled: _account.enabled,
+        }],
+        recipients: Vec::new(),
+        targets: live_targets,
+        bindings: fallback
+            .targets
+            .iter()
+            .map(|target| BindingSnapshot {
+                id: target.recipient_binding_id,
+                recipient_id: target.recipient_id,
+                delivery_account_id: fallback.delivery_account_id,
+                provider: fallback_provider,
+                platform_identity_hash: target.target_hash.clone(),
+                enabled: true,
+            })
+            .collect(),
+    };
     let candidates = select_fallback_targets(
-        &loaded.snapshot,
+        &live_snapshot,
         primary_provider,
-        fallback_account.provider,
+        fallback_provider,
         &results,
     );
     let primary_needs_fallback = results.iter().any(|result| {
@@ -578,8 +710,8 @@ async fn create_or_keep_fallback_leg(
             &queries::delivery_legs::NewDeliveryLeg {
                 delivery_id: delivery.id,
                 owner_user_id: delivery.owner_user_id,
-                provider: fallback_account.provider.as_str(),
-                delivery_account_id: Some(fallback_account.id),
+                provider: fallback_provider.as_str(),
+                delivery_account_id: Some(_account.id),
                 leg_role: "fallback",
                 target_count: 0,
                 status,
@@ -609,8 +741,8 @@ async fn create_or_keep_fallback_leg(
         &queries::delivery_legs::NewDeliveryLeg {
             delivery_id: delivery.id,
             owner_user_id: delivery.owner_user_id,
-            provider: fallback_account.provider.as_str(),
-            delivery_account_id: Some(fallback_account.id),
+            provider: fallback_provider.as_str(),
+            delivery_account_id: Some(_account.id),
             leg_role: "fallback",
             target_count: candidates.len() as i32,
             status: "pending",
@@ -630,21 +762,11 @@ async fn create_or_keep_fallback_leg(
         }
         Err(error) => return Err(error.into()),
     };
-    let target_by_id: HashMap<i64, &DeliveryLegTarget> =
-        targets.iter().map(|target| (target.id, target)).collect();
     for candidate in &candidates {
-        let Some(source) = target_by_id.get(&candidate.source_target_id) else {
-            return Err(RunError::Internal(
-                "主 leg 失败 target 在快照中不存在".to_string(),
-            ));
-        };
-        let Some(binding) = loaded.bindings.get(&candidate.binding_id) else {
-            return Err(RunError::Internal("备用绑定在通道快照中不存在".to_string()));
-        };
-        let label = loaded.recipients.get(&candidate.recipient_id).map_or_else(
-            || source.target_label.clone(),
-            |recipient| recipient.name.clone(),
-        );
+        let snapshot_target = fallback_target_by_logical
+            .get(&candidate.logical_target_id)
+            .copied()
+            .ok_or_else(|| RunError::Internal("备用目标在创建时快照中不存在".to_string()))?;
         queries::delivery_leg_targets::insert(
             &mut *transaction,
             &queries::delivery_leg_targets::NewDeliveryLegTarget {
@@ -652,11 +774,11 @@ async fn create_or_keep_fallback_leg(
                 delivery_leg_id: fallback_id,
                 channel_target_id: Some(candidate.logical_target_id),
                 recipient_id: Some(candidate.recipient_id),
-                recipient_binding_id: Some(binding.id),
+                recipient_binding_id: Some(snapshot_target.recipient_binding_id),
                 target_kind: TargetKind::Recipient.as_str(),
-                platform_target: Some(binding.platform_user_id.as_str()),
-                target_hash: &binding.platform_user_hash,
-                target_label: &label,
+                platform_target: Some(snapshot_target.platform_target.as_str()),
+                target_hash: &snapshot_target.target_hash,
+                target_label: &snapshot_target.target_label,
                 created_at: now,
             },
         )

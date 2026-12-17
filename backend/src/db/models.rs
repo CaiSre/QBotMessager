@@ -500,6 +500,8 @@ pub struct DeliveryNotice {
     pub status: String,
     /// 当前领取租约截止时间。
     pub lease_until: Option<NaiveDateTime>,
+    /// 可重试失败后的下次尝试时间。
+    pub next_retry_at: Option<NaiveDateTime>,
     /// 已尝试领取次数。
     pub attempts: i32,
     /// 标题。
@@ -539,6 +541,10 @@ pub struct WechatPendingOutbox {
     pub original_created_at: NaiveDateTime,
     /// 待补发窗口结束时间。
     pub expires_at: NaiveDateTime,
+    /// 自动重试的下次尝试时间；手工入站恢复不依赖该字段。
+    pub next_retry_at: Option<NaiveDateTime>,
+    /// 已开始的自动/手工补发尝试次数。
+    pub replay_attempts: i32,
     /// `pending` / `replaying` / `delivered` / `expired` / `cancelled`。
     pub status: String,
     /// 取消原因。
