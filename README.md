@@ -35,7 +35,7 @@
 
 - **可插拔外部接口**：`HookPlugin` 负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；主流程只做通道鉴权、投递计划、入队与 provider 执行。新增平台只需实现契约并注册。
 - **内置插件**：钉钉、企业微信、飞书、GitHub、RustFS 五个插件随首次启动自动安装，超级管理员可在「插件管理」页独立启停；停用只阻止新请求，不删除通道与历史日志。入口分别为 `/webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu`、`/webhook/github/{token}` 与 `/webhook/rustfs`：GitHub 强制校验 `X-Hub-Signature-256`，RustFS 以 `Authorization` 头中的通道 token 鉴权。
-- **自定义插件**：超级管理员可在「插件管理」页创建插件，填写 slug、名称、请求体上限与用于去重的请求头，并用 JSON Pointer 规则映射请求体字段；入口为 `/webhook/custom-{slug}`，凭据通过 `X-Webhook-Token` 传递。通道默认强制校验 HMAC-SHA256 签名，也可显式选择 token-only 模式，兼容无法设置签名请求头的外部来源。旧版路径 Token 在通道轮换前保持兼容，轮换后旧地址也必须携带签名。
+- **自定义插件**：超级管理员可在「插件管理」页创建插件，填写 slug、名称、请求体上限与用于去重的请求头，并用 JSON Pointer 规则映射请求体字段；入口为 `/webhook/custom-{slug}`，凭据通过 `X-Webhook-Token` 传递。通道默认强制校验 HMAC-SHA256 签名，也可显式选择 token-only 模式，兼容无法设置签名请求头的外部来源。两种模式均启用防重放：投递 ID 取配置的投递请求头，缺失时回退 `X-QBot-Nonce`，均缺失时返回 400；无显式 `auth_mode` 的旧通道按签名模式处理，缺少签名密钥时返回 401，需在管理端轮换凭据后按签名规则发送。
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
   - 企业微信：text / markdown / markdown_v2 / news / image / file / voice / template_card
@@ -110,7 +110,7 @@ Rust worker 层（APP_MODE=all/worker）
 
 ### 插件模型
 
-内置插件在编译期注册，自定义插件在启动或管理端增删改后从 `custom_plugins` 表热加载；`plugins` 表只保存安装与启停状态。每个插件自行负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；Webhook 主流程只保留注册表查找、启用门禁、通道鉴权、通道快照读取、投递计划、入队与 provider 执行。自定义插件按配置的请求头顺序取第一个非空值作为投递 ID，并用 `message_rules` 中的 `title` / `content` / `source` / `url` JSON Pointer 映射消息；未配置规则时整段请求体作为文本下发。
+内置插件在编译期注册，自定义插件在启动或管理端增删改后从 `custom_plugins` 表热加载；`plugins` 表只保存安装与启停状态。每个插件自行负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；Webhook 主流程只保留注册表查找、启用门禁、通道鉴权、通道快照读取、投递计划、入队与 provider 执行。自定义插件按配置的请求头顺序取第一个非空值作为投递 ID，缺失时回退 `X-QBot-Nonce`，并用 `message_rules` 中的 `title` / `content` / `source` / `url` JSON Pointer 映射消息；未配置规则时整段请求体作为文本下发。
 
 ## 快速开始
 
@@ -302,8 +302,8 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 - **响应格式**：钉钉 / 企业微信返回 `errcode` / `errmsg`，飞书返回 `code` / `msg` / `data`。
 - **GitHub**：token 只在 URL 路径中传递，并强制校验 `X-Hub-Signature-256`；成功返回 `{"ok": true}`。所有事件类型都会处理，已知事件使用专门格式、其余使用通用格式；`workflow_run` 仅推送 completed，其余动作返回 200 以免 GitHub 判定投递失败并重试。
 - **RustFS**：token 通过 `Authorization: Bearer` 传递，成功返回 `{"ok": true}`；事件类型与对象筛选在 RustFS 桶通知侧配置，插件不做二次过滤，投递按原始请求体哈希去重。
-- **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`；配置了用于去重的请求头时，按首个非空值防重放。创建通道时 `auth_mode=signature`（默认）强制 HMAC 签名；`auth_mode=token` 只校验 Webhook Token，不校验请求体签名，兼容无法设置 `X-QBot-Timestamp` 等请求头的外部来源。token-only 模式若未配置投递头则无法防重放，建议配置来源会发送的唯一事件 ID 请求头。未轮换的旧通道仍可使用路径 token；若未配置投递头，保持旧版可重放行为，请在升级后尽快轮换。
-- 自定义插件签名模式请求头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。轮换后必须携带完整签名与 nonce。
+- **自定义插件**：仅接受 JSON，成功返回 `{"ok": true}`，失败返回 `{"ok": false, "error": "..."}`。创建通道时 `auth_mode=signature`（默认）强制 HMAC 签名；`auth_mode=token` 只校验 Webhook Token，不校验请求体签名，兼容无法设置 `X-QBot-Timestamp` 等请求头的外部来源。两种模式均启用防重放：投递 ID 按 `delivery_headers` 顺序取第一个非空请求头，缺失时回退 `X-QBot-Nonce`；两者都缺失时返回 400「缺少投递 ID，无法防重放」。无显式 `auth_mode` 的旧通道按签名模式处理；签名模式缺少存储密钥时一律返回 401「旧版通道请先轮换凭据以启用签名」，需在控制台轮换凭据生成新的签名密钥后按 HMAC 规则发送。
+- 自定义插件签名模式请求头：`X-QBot-Timestamp`（Unix 秒，允许 ±300 秒偏差）、`X-QBot-Nonce`（16~128 位 URL-safe 字符）与 `X-QBot-Signature`。签名为 `sha256=<hex>`，HMAC 覆盖 `POST`、请求路径、时间戳、nonce、请求体 SHA-256，以及配置的投递请求头名和值。签名模式必须携带完整签名与 nonce。
 - **状态码**：鉴权或 GitHub 签名失败返回 401；目标缺失、请求体目标字段或消息不支持返回 400；维护模式返回 503。队列满时 `Reject503` 插件返回 503，`SyncFallback` 插件仅在 `APP_MODE=all` 且通道为 `single` 时同步发送；拆分模式与 `failover` / `parallel` 通道队列不可用或已满时返回 503。QQ / 微信侧的异步失败记录在投递记录中，不一定改变 Webhook 响应。
 
 ### 用户与权限
@@ -324,7 +324,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 |---|---|---|
 | 健康检查 | `GET /healthz`、`GET /readyz` | 存活探针；就绪探针检查数据库连通性与推送 worker 心跳 |
 | 数据面 | `POST /webhook/{plugin_id}` | 插件化入站；内置 `dingtalk` / `wecom` / `feishu` / `rustfs` |
-| | `POST /webhook/{plugin_id}/{token}` | 路径凭据插件；内置 GitHub（校验 `X-Hub-Signature-256`）与 `custom-{slug}` |
+| | `POST /webhook/{plugin_id}/{token}` | 路径凭据插件；内置 GitHub（校验 `X-Hub-Signature-256`）与兼容旧地址路径形态的 `custom-{slug}` |
 | 认证 | `GET /api/auth/providers` | 注册开关、可用登录方式与邮件验证码开关（公开） |
 | | `POST /api/auth/login`、`/logout`、`/register` | 用户名或邮箱密码登录、退出、邀请码注册（配置 SMTP 后需邮箱验证码） |
 | | `POST /api/auth/email-code`、`/password/reset` | 发送注册/找回密码验证码、用验证码重置密码；注册发码需邀请码 |
@@ -437,7 +437,7 @@ bun run build
 - 附件（图片 / 文件 / 语音）不会下发到 QQ 或微信：QQ 需要先调用富媒体上传接口，当前未实现。
 - 飞书新版 schema 2.0 卡片的 `card.body.elements` 未解析（旧版 `card.elements` 正常）。
 - 钉钉 `audio` / `file` / `picture` 类型未支持。
-- 内置平台中除 GitHub 外，入站使用自建 token（`X-Webhook-Token` 或 `Authorization: Bearer`），不校验平台钩子签名（钉钉 sign、飞书 sign / verification token）；自定义插件另有独立的 HMAC 签名模式；适合由用户侧将钩子格式请求转发到本服务。
+- 内置平台中除 GitHub 外，入站使用自建 token（`X-Webhook-Token` 或 `Authorization: Bearer`），不校验平台钩子签名（钉钉 sign、飞书 sign / verification token）；自定义插件另有独立的 HMAC 签名或仅 Token 模式；适合由用户侧将钩子格式请求转发到本服务。
 - RustFS 通知没有签名能力，仅以 `Authorization` 头中的通道 token 鉴权；私网部署需在 `RUSTFS_OUTBOUND_ALLOW_ORIGINS` 放行本服务源，RustFS 对端点源根路径的健康检查（`HEAD /`）依赖已构建的静态产物。
 - GitHub 与 RustFS 通道仅接受 `application/json` 投递，且不支持在「推送调试」页构造事件；GitHub 调试请直接用其 Webhook 测试投递，RustFS 调试请由桶通知触发真实事件。
 - 真实 QQ / 微信推送与 OAuth2 第三方登录需要有效凭据，自动化测试仅覆盖到打桩或 mock 层。

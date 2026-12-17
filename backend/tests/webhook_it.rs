@@ -39,6 +39,7 @@ use qbotmessager::config::Config;
 use qbotmessager::crypto::{encrypt_secret, hash_token};
 use qbotmessager::db::queries;
 use qbotmessager::markdown::{degrade_tables, sanitize_markdown, sanitize_text};
+use qbotmessager::plugins::custom;
 use qbotmessager::renderer::{MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT, render_qq, render_qq_with_limits};
 use qbotmessager::services::delivery::domain::Provider;
 use qbotmessager::services::delivery::job::DeliveryLegJob;
@@ -47,7 +48,7 @@ use qbotmessager::services::queue::{PushQueue, QueueError, leg_dedupe_key};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 /// 进程内串行化：运行期设置与队列内容都是共享状态。
@@ -442,6 +443,34 @@ fn github_request_with_delivery(
 ) -> TestRequest {
     github_request(path_token, event, body, Some(signature))
         .insert_header(("X-GitHub-Delivery", delivery_id))
+}
+
+fn custom_signed_request(
+    uri: &str,
+    body: &Value,
+    token: &str,
+    secret: &str,
+    timestamp: &str,
+    nonce: &str,
+) -> TestRequest {
+    let raw = serde_json::to_vec(body).expect("序列化自定义 Webhook 失败");
+    let body_hash = Sha256::digest(&raw);
+    let canonical = format!(
+        "POST\n{uri}\n{timestamp}\n{nonce}\n{}",
+        hex_lower(&body_hash)
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC 接受任意长度密钥");
+    mac.update(canonical.as_bytes());
+    let signature = format!("sha256={}", hex_lower(&mac.finalize().into_bytes()));
+    TestRequest::default()
+        .method(Method::POST)
+        .uri(uri)
+        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header(("X-Webhook-Token", token))
+        .insert_header((custom::TIMESTAMP_HEADER, timestamp))
+        .insert_header((custom::NONCE_HEADER, nonce))
+        .insert_header((custom::SIGNATURE_HEADER, signature))
+        .set_payload(raw)
 }
 
 // --------------------------------------------------------------------------- 数据
@@ -866,7 +895,7 @@ async fn delivery_count(fixture: &Fixture, channel_id: i64) -> i64 {
 }
 
 #[actix_web::test]
-async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
+async fn legacy_custom_webhook_requires_rotation_before_signed_delivery() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup_with_queue(Some(20)).await;
     clear_push_jobs(&fixture.pool).await;
@@ -881,7 +910,7 @@ async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
         &queries::custom_plugins::NewCustomPlugin {
             slug: &slug,
             name: "旧版自定义插件",
-            description: "兼容未轮换通道",
+            description: "未轮换的旧通道",
             enabled: true,
             body_limit: None,
             delivery_headers: &json!([]),
@@ -896,25 +925,65 @@ async fn legacy_custom_webhook_pushes_and_replays_until_rotation() {
         .await
         .expect("加载自定义插件失败");
 
-    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, &plugin_id).await;
+    let (channel_id, token, secret) = make_channel(&fixture, bot_id, &plugin_id).await;
     assert!(secret.is_none(), "未轮换通道不应生成签名密钥");
-    let uri = format!("/webhook/{plugin_id}/{token}");
     let body = json!({"title": "旧版自定义", "content": "未配置投递头"});
 
-    let first = send!(app, json_request(&uri, &body));
+    let legacy_uri = format!("/webhook/{plugin_id}/{token}");
+    let rejected = send!(app, json_request(&legacy_uri, &body));
+    let rejected = assert_status!(rejected, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        rejected.json(),
+        json!({"ok": false, "error": "旧版通道请先轮换凭据以启用签名"})
+    );
+    let rejected_header = send!(
+        app,
+        webhook_request(&format!("/webhook/{plugin_id}"), &body, &token)
+    );
+    let rejected_header = assert_status!(rejected_header, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        rejected_header.json()["error"],
+        json!("旧版通道请先轮换凭据以启用签名")
+    );
+    assert!(fixture.mock.calls().is_empty());
+
+    let session = session_for(&fixture, owner).await;
+    let rotated = send!(
+        app,
+        json_request(&format!("/api/channels/{channel_id}/rotate"), &json!({}))
+            .insert_header((header::COOKIE, format!("sid={session}")))
+    );
+    let rotated = assert_status!(rotated, StatusCode::OK).json();
+    assert_eq!(rotated["auth_mode"], json!("signature"));
+    let new_token = rotated["webhook_token"]
+        .as_str()
+        .expect("轮换响应缺少 webhook_token")
+        .to_string();
+    let new_secret = rotated["secret"]
+        .as_str()
+        .expect("轮换旧通道应返回签名密钥")
+        .to_string();
+    assert_ne!(new_token, token);
+
+    let uri = format!("/webhook/{plugin_id}");
+    let timestamp = Utc::now().timestamp().to_string();
+    let nonce = format!("nonce-{}", uuid::Uuid::new_v4().simple());
+    let request =
+        || custom_signed_request(&uri, &body, &new_token, &new_secret, &timestamp, &nonce);
+    let first = send!(app, request());
     let first = assert_status!(first, StatusCode::OK);
     assert_eq!(first.json(), json!({"ok": true}));
     execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(fixture.mock.calls().len(), 1);
 
-    let replay = send!(app, json_request(&uri, &body));
+    let replay = send!(app, request());
     let replay = assert_status!(replay, StatusCode::OK);
     assert_eq!(replay.json(), json!({"ok": true}));
     execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(
         fixture.mock.calls().len(),
-        2,
-        "未轮换且未配置投递头的旧通道必须保持可重放行为"
+        1,
+        "轮换后的签名通道重复投递应按防重放忽略"
     );
 }
 
@@ -952,6 +1021,14 @@ async fn token_only_custom_webhook_accepts_header_token_and_dedupes_delivery() {
     let (_channel_id, token) = make_token_only_channel(&fixture, bot_id, &plugin_id).await;
     let uri = format!("/webhook/{plugin_id}");
     let body = json!({"title": "Token-only", "content": "无需签名头"});
+    let missing_delivery = send!(app, webhook_request(&uri, &body, &token));
+    let missing_delivery = assert_status!(missing_delivery, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        missing_delivery.json(),
+        json!({"ok": false, "error": "缺少投递 ID，无法防重放"})
+    );
+    assert!(fixture.mock.calls().is_empty());
+
     let request = || {
         json_request(&uri, &body)
             .insert_header(("X-Webhook-Token", token.as_str()))

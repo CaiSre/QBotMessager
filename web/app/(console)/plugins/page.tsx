@@ -275,8 +275,8 @@ export default function PluginsPage() {
           <CardHeader>
             <CardTitle>自定义插件</CardTitle>
             <CardDescription>
-              创建后到「投递中心」新增通道即可获得 Webhook Token 与签名密钥；请求需携带
-              HMAC 签名头。
+              创建后到「投递中心」新增通道即可获得 Webhook Token；签名模式同时生成签名密钥并
+              要求携带 HMAC 签名头，token-only 模式仅校验 Webhook Token。
             </CardDescription>
             <CardAction>
               <Button size="sm" onClick={() => setCustomOpen(true)}>
@@ -385,8 +385,8 @@ export default function PluginsPage() {
                   onChange={(event) => setCustomField("headers", event.target.value)}
                 />
                 <FieldDescription>
-                  逗号或换行分隔；按顺序取第一个非空值作为投递 ID。旧通道留空时保持
-                  可重放行为；轮换后使用签名 nonce 防重放。
+                  逗号或换行分隔；按顺序取第一个非空值作为投递 ID，缺失时回退 X-QBot-Nonce；
+                  两者都缺失时请求返回 400，无法防重放。
                 </FieldDescription>
               </Field>
 
