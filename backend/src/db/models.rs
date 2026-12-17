@@ -749,34 +749,6 @@ pub struct ChannelRuntimeState {
     pub enabled: bool,
 }
 
-/// 兼容推送日志到新投递聚合的关联。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct PushLogDeliveryLinks {
-    /// 推送日志主键。
-    pub id: i64,
-    /// 逻辑 delivery（历史日志可为空）。
-    pub delivery_id: Option<i64>,
-    /// delivery leg（历史日志可为空）。
-    pub delivery_leg_id: Option<i64>,
-    /// delivery target（历史日志可为空）。
-    pub delivery_leg_target_id: Option<i64>,
-    /// 投递账号（历史日志可为空）。
-    pub delivery_account_id: Option<i64>,
-}
-
-/// 新推送日志可同时写入的 delivery 关联。
-#[derive(Debug, Clone, Default)]
-pub struct PushLogDeliveryLinksUpdate {
-    /// 逻辑 delivery。
-    pub delivery_id: Option<i64>,
-    /// delivery leg。
-    pub delivery_leg_id: Option<i64>,
-    /// delivery target。
-    pub delivery_leg_target_id: Option<i64>,
-    /// 投递账号。
-    pub delivery_account_id: Option<i64>,
-}
-
 /// 入站插件安装状态。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PluginRow {
@@ -817,51 +789,6 @@ pub struct CustomPluginRow {
     pub created_at: NaiveDateTime,
     /// 最近更新时间。
     pub updated_at: NaiveDateTime,
-}
-
-/// 推送日志（审计）。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct PushLog {
-    /// 主键。
-    pub id: i64,
-    /// 归属用户。
-    pub owner_user_id: i64,
-    /// 通道（删除通道后置空）。
-    pub channel_id: Option<i64>,
-    /// 逻辑 delivery（历史日志可为空）。
-    pub delivery_id: Option<i64>,
-    /// delivery leg（历史日志可为空）。
-    pub delivery_leg_id: Option<i64>,
-    /// delivery target（历史日志可为空）。
-    pub delivery_leg_target_id: Option<i64>,
-    /// 投递账号（删除账号后置空）。
-    pub delivery_account_id: Option<i64>,
-    /// 钩子类型。
-    pub hook_type: String,
-    /// 推送来源（用户自填）。
-    pub push_source: String,
-    /// 钩子原始消息类型。
-    pub source_msgtype: String,
-    /// 推送目标。
-    pub target: String,
-    /// QQ 消息类型。
-    pub qq_msg_type: Option<i32>,
-    /// 内容预览。
-    pub content_preview: String,
-    /// 内容长度。
-    pub content_len: i32,
-    /// 推送状态。
-    pub status: String,
-    /// 错误码。
-    pub error_code: Option<String>,
-    /// 错误信息。
-    pub error_message: Option<String>,
-    /// 耗时（毫秒）；列类型是 DOUBLE，读取侧同样用 f64，避免截断成单精度。
-    pub duration_ms: f64,
-    /// 请求 ID。
-    pub request_id: String,
-    /// 创建时间。
-    pub created_at: NaiveDateTime,
 }
 
 /// 后台写操作审计。

@@ -16,10 +16,10 @@ use sqlx::{Executor, FromRow, MySql, QueryBuilder, Row};
 use crate::db::models::{
     AdminAuditLog, AuthIdentity, Channel, ChannelDeliveryConfig, ChannelDestination,
     ChannelRuntimeState, ChannelTarget, CustomPluginRow, Delivery, DeliveryAccount, DeliveryLeg,
-    DeliveryLegTarget, DeliveryNotice, InviteCode, OAuthProvider, PluginRow, PushLog,
-    PushLogDeliveryLinks, PushLogDeliveryLinksUpdate, QqAccount, Recipient, RecipientBindSession,
-    RecipientBinding, SystemAlert, User, WechatIlinkAccount, WechatKeepaliveCandidate,
-    WechatLoginSession, WechatPendingOutbox, WechatPendingStageContext, WechatReminderContext,
+    DeliveryLegTarget, DeliveryNotice, InviteCode, OAuthProvider, PluginRow, QqAccount, Recipient,
+    RecipientBindSession, RecipientBinding, SystemAlert, User, WechatIlinkAccount,
+    WechatKeepaliveCandidate, WechatLoginSession, WechatPendingOutbox, WechatPendingStageContext,
+    WechatReminderContext,
 };
 
 /// 默认分页大小（与管理端日志接口一致）。
@@ -4086,6 +4086,127 @@ pub mod delivery_leg_targets {
     }
 }
 
+/// 基于 target 最终结果的投递统计。
+pub mod delivery_stats {
+    use super::*;
+
+    /// 时间窗口内已尝试 target 的汇总。
+    #[derive(Debug, Clone, Default)]
+    pub struct DeliveryStatsCounts {
+        /// 已尝试 target 数。
+        pub total: i64,
+        /// 成功 target 数。
+        pub success: i64,
+    }
+
+    /// 最近失败 target 的视图行。
+    #[derive(Debug, Clone, sqlx::FromRow)]
+    pub struct RecentFailure {
+        /// target 主键。
+        pub id: i64,
+        /// delivery 钩子类型。
+        pub hook_type: String,
+        /// delivery 推送来源。
+        pub push_source: String,
+        /// target 展示文本。
+        pub target: String,
+        /// 错误码。
+        pub error_code: Option<String>,
+        /// 错误信息。
+        pub error_message: Option<String>,
+        /// 完成时间；无完成时间时取创建时间。
+        pub created_at: NaiveDateTime,
+    }
+
+    /// 统计时间窗口内已尝试 target 的总数与成功数。
+    ///
+    /// 窗口按完成时间（缺失时回退 `updated_at`）计算，仅包含 `attempts > 0`
+    /// 的 target，避免把尚未发送或未尝试的阻断目标计入成功率。
+    pub async fn count_between<'e, E>(
+        executor: E,
+        owner_user_id: Option<i64>,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+    ) -> Result<DeliveryStatsCounts, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        let row = sqlx::query(
+            "SELECT CAST(COUNT(*) AS SIGNED) AS total, \
+             COALESCE(\
+               CAST(SUM(t.status IN ('delivered', 'delivered_unconfirmed')) AS SIGNED), 0\
+             ) AS success \
+             FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id \
+             WHERE COALESCE(t.completed_at, t.updated_at) >= ? \
+               AND COALESCE(t.completed_at, t.updated_at) < ? \
+               AND t.attempts > 0 \
+               AND (? IS NULL OR d.owner_user_id = ?)",
+        )
+        .bind(start)
+        .bind(end)
+        .bind(owner_user_id)
+        .bind(owner_user_id)
+        .fetch_one(executor)
+        .await?;
+        Ok(DeliveryStatsCounts {
+            total: row.try_get("total")?,
+            success: row.try_get("success")?,
+        })
+    }
+
+    /// 按 delivery 推送来源统计时间窗口内已尝试的 target 数。
+    pub async fn push_source_counts_between<'e, E>(
+        executor: E,
+        owner_user_id: Option<i64>,
+        start: NaiveDateTime,
+        end: NaiveDateTime,
+    ) -> Result<Vec<(String, i64)>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as(
+            "SELECT d.push_source, CAST(COUNT(*) AS SIGNED) \
+             FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id \
+             WHERE COALESCE(t.completed_at, t.updated_at) >= ? \
+               AND COALESCE(t.completed_at, t.updated_at) < ? \
+               AND t.attempts > 0 \
+               AND (? IS NULL OR d.owner_user_id = ?) \
+             GROUP BY d.push_source ORDER BY COUNT(*) DESC",
+        )
+        .bind(start)
+        .bind(end)
+        .bind(owner_user_id)
+        .bind(owner_user_id)
+        .fetch_all(executor)
+        .await
+    }
+
+    /// 最近的失败 target。
+    pub async fn recent_failures<'e, E>(
+        executor: E,
+        owner_user_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<RecentFailure>, sqlx::Error>
+    where
+        E: Executor<'e, Database = MySql>,
+    {
+        sqlx::query_as(
+            "SELECT t.id, d.hook_type, d.push_source, t.target_label AS target, \
+             t.error_code, t.error_message, \
+             COALESCE(t.completed_at, t.created_at) AS created_at \
+             FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id \
+             WHERE t.status = 'failed' \
+               AND (? IS NULL OR d.owner_user_id = ?) \
+             ORDER BY COALESCE(t.completed_at, t.updated_at) DESC, t.id DESC LIMIT ?",
+        )
+        .bind(owner_user_id)
+        .bind(owner_user_id)
+        .bind(limit)
+        .fetch_all(executor)
+        .await
+    }
+}
+
 /// 提醒与恢复确认。
 pub mod delivery_notices {
     use super::*;
@@ -5556,304 +5677,6 @@ pub mod system_alerts {
     }
 }
 
-/// 推送日志。
-pub mod push_logs {
-    use super::*;
-
-    /// 一条推送日志的插入参数。
-    #[derive(Debug, Clone)]
-    pub struct NewPushLog<'a> {
-        /// 归属用户。
-        pub owner_user_id: i64,
-        /// 通道。
-        pub channel_id: Option<i64>,
-        /// 钩子类型。
-        pub hook_type: &'a str,
-        /// 推送来源（用户自填）。
-        pub push_source: &'a str,
-        /// 钩子原始消息类型。
-        pub source_msgtype: &'a str,
-        /// 推送目标。
-        pub target: &'a str,
-        /// QQ 消息类型。
-        pub qq_msg_type: Option<i32>,
-        /// 内容预览。
-        pub content_preview: &'a str,
-        /// 内容长度。
-        pub content_len: i32,
-        /// 推送状态。
-        pub status: &'a str,
-        /// 错误码。
-        pub error_code: Option<&'a str>,
-        /// 错误信息。
-        pub error_message: Option<&'a str>,
-        /// 耗时（毫秒）。
-        pub duration_ms: f64,
-        /// 请求 ID。
-        pub request_id: &'a str,
-        /// 创建时间。
-        pub created_at: NaiveDateTime,
-    }
-
-    /// 查询过滤条件；所有字段均为可选。
-    #[derive(Debug, Clone, Default)]
-    pub struct PushLogFilter<'a> {
-        /// 归属用户；`None` 表示不限（超管视角）。
-        pub owner_user_id: Option<i64>,
-        /// 钩子类型精确匹配。
-        pub hook_type: Option<&'a str>,
-        /// 状态精确匹配。
-        pub status: Option<&'a str>,
-        /// 内容关键词。
-        pub keyword: Option<&'a str>,
-    }
-
-    /// 插入推送日志，返回自增主键。
-    pub async fn insert<'e, E>(executor: E, log: &NewPushLog<'_>) -> Result<i64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "INSERT INTO push_logs (owner_user_id, channel_id, hook_type, \
-             push_source, source_msgtype, target, qq_msg_type, content_preview, content_len, \
-             status, error_code, error_message, duration_ms, request_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(log.owner_user_id)
-        .bind(log.channel_id)
-        .bind(log.hook_type)
-        .bind(log.push_source)
-        .bind(log.source_msgtype)
-        .bind(log.target)
-        .bind(log.qq_msg_type)
-        .bind(log.content_preview)
-        .bind(log.content_len)
-        .bind(log.status)
-        .bind(log.error_code)
-        .bind(log.error_message)
-        .bind(log.duration_ms)
-        .bind(log.request_id)
-        .bind(log.created_at)
-        .execute(executor)
-        .await?;
-        Ok(result.last_insert_id() as i64)
-    }
-
-    /// 插入推送日志并同时写入 delivery/leg/target/account 关联。
-    ///
-    /// 旧调用方继续使用 [`insert`]；新投递链路使用本函数，历史日志关联为空。
-    pub async fn insert_with_delivery_links<'e, E>(
-        executor: E,
-        log: &NewPushLog<'_>,
-        links: &PushLogDeliveryLinksUpdate,
-    ) -> Result<i64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let result = sqlx::query(
-            "INSERT INTO push_logs (owner_user_id, channel_id, \
-             delivery_id, delivery_leg_id, delivery_leg_target_id, delivery_account_id, \
-             hook_type, push_source, source_msgtype, target, qq_msg_type, content_preview, \
-             content_len, status, error_code, error_message, duration_ms, request_id, \
-             created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(log.owner_user_id)
-        .bind(log.channel_id)
-        .bind(links.delivery_id)
-        .bind(links.delivery_leg_id)
-        .bind(links.delivery_leg_target_id)
-        .bind(links.delivery_account_id)
-        .bind(log.hook_type)
-        .bind(log.push_source)
-        .bind(log.source_msgtype)
-        .bind(log.target)
-        .bind(log.qq_msg_type)
-        .bind(log.content_preview)
-        .bind(log.content_len)
-        .bind(log.status)
-        .bind(log.error_code)
-        .bind(log.error_message)
-        .bind(log.duration_ms)
-        .bind(log.request_id)
-        .bind(log.created_at)
-        .execute(executor)
-        .await?;
-        Ok(result.last_insert_id() as i64)
-    }
-
-    /// 读取一条日志的新投递关联。
-    pub async fn find_delivery_links<'e, E>(
-        executor: E,
-        id: i64,
-    ) -> Result<Option<PushLogDeliveryLinks>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, PushLogDeliveryLinks>(
-            "SELECT id, delivery_id, delivery_leg_id, delivery_leg_target_id, \
-             delivery_account_id FROM push_logs WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 追加过滤条件（固定 SQL 片段 + 绑定参数）。
-    fn push_filters(qb: &mut QueryBuilder<MySql>, filter: &PushLogFilter<'_>) {
-        qb.push(" WHERE 1 = 1");
-        if let Some(owner_user_id) = filter.owner_user_id {
-            qb.push(" AND p.owner_user_id = ").push_bind(owner_user_id);
-        }
-        if let Some(hook_type) = filter.hook_type {
-            qb.push(" AND p.hook_type = ").push_bind(hook_type);
-        }
-        if let Some(status) = filter.status {
-            qb.push(" AND p.status = ").push_bind(status);
-        }
-        if let Some(keyword) = filter.keyword {
-            qb.push(" AND p.content_preview LIKE ")
-                .push_bind(like_contains(keyword));
-        }
-    }
-
-    /// 统计满足条件的日志数。
-    pub async fn count<'e, E>(executor: E, filter: &PushLogFilter<'_>) -> Result<i64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let mut qb = QueryBuilder::<MySql>::new("SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs p");
-        push_filters(&mut qb, filter);
-        qb.build_query_scalar::<i64>().fetch_one(executor).await
-    }
-
-    /// 分页查询日志与归属用户邮箱（按 id 倒序）。
-    pub async fn list<'e, E>(
-        executor: E,
-        filter: &PushLogFilter<'_>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<(PushLog, String)>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT p.id, p.owner_user_id, p.channel_id, p.delivery_id, \
-             p.delivery_leg_id, p.delivery_leg_target_id, p.delivery_account_id, p.hook_type, \
-             p.push_source, \
-             p.source_msgtype, p.target, p.qq_msg_type, p.content_preview, p.content_len, \
-             p.status, p.error_code, p.error_message, p.duration_ms, p.request_id, p.created_at, \
-             u.email FROM push_logs p JOIN users u ON u.id = p.owner_user_id",
-        );
-        push_filters(&mut qb, filter);
-        qb.push(" ORDER BY p.id DESC LIMIT ")
-            .push_bind(limit)
-            .push(" OFFSET ")
-            .push_bind(offset);
-        let rows = qb.build().fetch_all(executor).await?;
-        let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            let log = PushLog::from_row(&row)?;
-            let email: String = row.try_get("email")?;
-            result.push((log, email));
-        }
-        Ok(result)
-    }
-
-    /// 按主键查询。
-    pub async fn find_by_id<'e, E>(executor: E, id: i64) -> Result<Option<PushLog>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        sqlx::query_as::<_, PushLog>(
-            "SELECT id, owner_user_id, channel_id, delivery_id, delivery_leg_id, \
-             delivery_leg_target_id, delivery_account_id, hook_type, push_source, \
-             source_msgtype, target, qq_msg_type, content_preview, content_len, status, \
-             error_code, error_message, duration_ms, request_id, created_at \
-             FROM push_logs WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(executor)
-        .await
-    }
-
-    /// 统计时间区间内的日志数；`status` 为 `None` 时不区分状态。
-    pub async fn count_between<'e, E>(
-        executor: E,
-        owner_user_id: Option<i64>,
-        start: NaiveDateTime,
-        end: NaiveDateTime,
-        status: Option<&str>,
-    ) -> Result<i64, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs p WHERE p.created_at >= ",
-        );
-        qb.push_bind(start)
-            .push(" AND p.created_at < ")
-            .push_bind(end);
-        if let Some(owner_user_id) = owner_user_id {
-            qb.push(" AND p.owner_user_id = ").push_bind(owner_user_id);
-        }
-        if let Some(status) = status {
-            qb.push(" AND p.status = ").push_bind(status);
-        }
-        qb.build_query_scalar::<i64>().fetch_one(executor).await
-    }
-
-    /// 按推送来源统计时间区间内的日志数。
-    pub async fn push_source_counts_between<'e, E>(
-        executor: E,
-        owner_user_id: Option<i64>,
-        start: NaiveDateTime,
-        end: NaiveDateTime,
-    ) -> Result<Vec<(String, i64)>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT p.push_source, CAST(COUNT(*) AS SIGNED) FROM push_logs p \
-             WHERE p.created_at >= ",
-        );
-        qb.push_bind(start)
-            .push(" AND p.created_at < ")
-            .push_bind(end);
-        if let Some(owner_user_id) = owner_user_id {
-            qb.push(" AND p.owner_user_id = ").push_bind(owner_user_id);
-        }
-        qb.push(" GROUP BY p.push_source ORDER BY COUNT(*) DESC");
-        qb.build_query_as::<(String, i64)>()
-            .fetch_all(executor)
-            .await
-    }
-
-    /// 最近的失败日志。
-    pub async fn recent_failures<'e, E>(
-        executor: E,
-        owner_user_id: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<PushLog>, sqlx::Error>
-    where
-        E: Executor<'e, Database = MySql>,
-    {
-        let mut qb = QueryBuilder::<MySql>::new(
-            "SELECT p.id, p.owner_user_id, p.channel_id, p.delivery_id, \
-             p.delivery_leg_id, p.delivery_leg_target_id, p.delivery_account_id, p.hook_type, \
-             p.push_source, \
-             p.source_msgtype, p.target, p.qq_msg_type, p.content_preview, p.content_len, \
-             p.status, p.error_code, p.error_message, p.duration_ms, p.request_id, p.created_at \
-             FROM push_logs p WHERE p.status = 'failed'",
-        );
-        if let Some(owner_user_id) = owner_user_id {
-            qb.push(" AND p.owner_user_id = ").push_bind(owner_user_id);
-        }
-        qb.push(" ORDER BY p.id DESC LIMIT ").push_bind(limit);
-        qb.build_query_as::<PushLog>().fetch_all(executor).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5892,8 +5715,5 @@ mod tests {
         assert!(filter.action.is_none());
         assert!(filter.actor_user_id.is_none());
         assert!(filter.since.is_none());
-        let filter = push_logs::PushLogFilter::default();
-        assert!(filter.owner_user_id.is_none());
-        assert!(filter.keyword.is_none());
     }
 }

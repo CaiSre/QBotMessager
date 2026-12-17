@@ -162,7 +162,7 @@ docker compose up -d --build
 ### 数据库
 
 - `sqlx::migrate!` 编译期内嵌，启动自动执行；记录表是 `_qbot_migrations`，不要与 apalis 的 `_sqlx_migrations` 合并。
-- legacy 回填位于 `backend/src/db/backfill.rs`，只在升级窗口把 `bot_profiles` / `channels` / `push_logs` 映射到投递账号、接收人、绑定、destination 与 target；回填失败必须中止启动。
+- legacy 回填位于 `backend/src/db/backfill.rs`，只在升级窗口把 `bot_profiles` / `channels` 映射到投递账号、接收人、绑定、destination 与 target；回填失败必须中止启动。`push_logs` 兼容投影已删除，由 cleanup 后的独立迁移删表。
 - MySQL 与 MariaDB 差异集中在初始迁移的用户名唯一索引；`db/mod.rs` 在 MariaDB 下改写为生成列 + 唯一索引，并用断言防止文本漂移。**不要重排/改格式初始迁移 SQL**。
 - 查询集中在 `db/queries.rs`：`?` 绑定、动态过滤用 `QueryBuilder`、对 `Executor` 泛型以支持事务。
 - 分页统一用 `normalize_pagination`（默认 20，上限 200）。
@@ -171,7 +171,7 @@ docker compose up -d --build
 
 - 会话 Cookie + PBKDF2 + OAuth2 授权码 + WebAuthn；角色只有 `super_admin` 与 `user`。
 - 普通用户按 `owner_user_id` 隔离；用户级路由挂 `require_user_mw`，`/api/admin/*` 挂 `require_super_admin_mw`。
-- 用户级接口为 `/api/delivery-accounts`、`/api/wechat-login-sessions`、`/api/recipients`、`/api/deliveries`、`/api/channels`、`GET /api/plugins`；`/api/bot-profiles`、`/api/logs`、`/api/stats` 是 legacy / 兼容接口。
+- 用户级接口为 `/api/delivery-accounts`、`/api/wechat-login-sessions`、`/api/recipients`、`/api/deliveries`、`/api/channels`、`GET /api/plugins`、`GET /api/stats`；`/api/bot-profiles` 与 `/api/logs` 已移除，请求按未匹配 `/api/*` 返回 404；`/api/stats` 业务指标来自 delivery、运维指标来自 leg/target。
 - 超管写操作、OAuth 绑定/解绑、Passkey 注册/删除、无密码账号设置首个密码等要求 10 分钟内 step-up；改密/换邮箱用当前密码校验。
 - OAuth 邀请码先由 `POST /api/auth/oauth/{provider_key}/prepare` 写入短时 HttpOnly Cookie，`/start` 消费后清除，不放在 URL。
 - 认证与管理 API 错误统一 `{"detail": "<中文信息>"}`；前端 `detailOf()` 依赖该结构。Webhook 响应由插件决定。

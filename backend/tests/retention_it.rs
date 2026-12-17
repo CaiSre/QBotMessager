@@ -1,6 +1,6 @@
 //! 数据保留集成测试。
 //!
-//! 使用真实 MySQL 验证各表按保留天数删除、推送日志预览单独清空，
+//! 使用真实 MySQL 验证各表按保留天数删除、投递正文与 payload 单独清空，
 //! 以及未过期/最近数据不受影响。
 
 mod common;
@@ -68,16 +68,16 @@ async fn count(pool: &MySqlPool, sql: &'static str, value: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn cleanup_respects_retention_days_and_clears_previews() {
+async fn cleanup_respects_retention_days_and_clears_delivery_payloads() {
     let _guard = CLEANUP_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let email = format!("retention-{suffix}@example.com");
     let audit_target = format!("audit-{suffix}");
-    let request_old = format!("push-old-{suffix}");
-    let request_recent = format!("push-recent-{suffix}");
-    let request_fresh = format!("push-fresh-{suffix}");
+    let request_old = format!("delivery-old-{suffix}");
+    let request_recent = format!("delivery-recent-{suffix}");
+    let request_fresh = format!("delivery-fresh-{suffix}");
 
     let user_id = sqlx::query(
         "INSERT INTO users (email, name, password_hash, role, status, created_at) \
@@ -158,25 +158,27 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
     .await
     .expect("插入审计日志失败");
 
-    for (request_id, created_at, preview) in [
+    for (request_id, created_at, content_text) in [
         (&request_old, now - Duration::days(100), "old-secret"),
         (&request_recent, now - Duration::days(10), "recent-secret"),
         (&request_fresh, now - Duration::days(1), "fresh-secret"),
     ] {
         sqlx::query(
-            "INSERT INTO push_logs \
-             (owner_user_id, hook_type, push_source, source_msgtype, target, \
-              content_preview, content_len, status, duration_ms, request_id, created_at) \
-             VALUES (?, 'github', 'test', 'push', 'openid', ?, ?, 'success', 1, ?, ?)",
+            "INSERT INTO deliveries \
+             (owner_user_id, channel_id, request_id, mode, hook_type, push_source, \
+              source_msgtype, content_text, content_len, status, total_targets, created_at, \
+              updated_at) \
+             VALUES (?, NULL, ?, 'single', 'github', 'test', 'push', ?, ?, 'delivered', 0, ?, ?)",
         )
         .bind(user_id)
-        .bind(preview)
-        .bind(preview.len() as i32)
         .bind(request_id)
+        .bind(content_text)
+        .bind(content_text.len() as i32)
+        .bind(created_at)
         .bind(created_at)
         .execute(&pool)
         .await
-        .expect("插入推送日志失败");
+        .expect("插入投递记录失败");
     }
 
     let policy = RetentionPolicy::default();
@@ -188,8 +190,8 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
     assert!(report.email_codes >= 1, "{report:?}");
     assert!(report.email_guards >= 1, "{report:?}");
     assert!(report.audit_logs >= 1, "{report:?}");
-    assert!(report.push_logs >= 1, "{report:?}");
-    assert!(report.push_previews_cleared >= 1, "{report:?}");
+    assert!(report.deliveries >= 1, "{report:?}");
+    assert!(report.delivery_payloads_cleared >= 1, "{report:?}");
 
     for (token, expected) in [(&token_old, 0), (&token_revoked, 0), (&token_active, 1)] {
         assert_eq!(
@@ -237,32 +239,32 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
     assert_eq!(
         count(
             &pool,
-            "SELECT COUNT(*) FROM push_logs WHERE request_id = ?",
+            "SELECT COUNT(*) FROM deliveries WHERE request_id = ?",
             &request_old
         )
         .await,
         0,
-        "超过保留期的推送日志应删除"
+        "超过保留期的投递明细应删除"
     );
     assert_eq!(
         count(
             &pool,
-            "SELECT COUNT(*) FROM push_logs WHERE request_id = ? AND content_preview = ''",
+            "SELECT COUNT(*) FROM deliveries WHERE request_id = ? AND content_text IS NULL",
             &request_recent
         )
         .await,
         1,
-        "保留期内但超过预览期的日志应清空预览"
+        "保留期内但超过正文保留期的投递应清空正文"
     );
     assert_eq!(
         count(
             &pool,
-            "SELECT COUNT(*) FROM push_logs WHERE request_id = ? AND content_preview = 'fresh-secret'",
+            "SELECT COUNT(*) FROM deliveries WHERE request_id = ? AND content_text = 'fresh-secret'",
             &request_fresh
         )
         .await,
         1,
-        "预览保留期内的日志不应清空"
+        "正文保留期内的投递不应清空"
     );
 
     // 清理幂等：第二次没有可删行，也不影响剩余数据。
@@ -273,8 +275,8 @@ async fn cleanup_respects_retention_days_and_clears_previews() {
     assert_eq!(again.email_codes, 0);
     assert_eq!(again.email_guards, 0);
     assert_eq!(again.audit_logs, 0);
-    assert_eq!(again.push_logs, 0);
-    assert_eq!(again.push_previews_cleared, 0);
+    assert_eq!(again.deliveries, 0);
+    assert_eq!(again.delivery_payloads_cleared, 0);
 }
 
 #[tokio::test]

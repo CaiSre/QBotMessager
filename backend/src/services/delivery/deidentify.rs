@@ -9,8 +9,6 @@ use sqlx::{MySql, Transaction};
 
 use crate::error::AppError;
 
-/// 兼容日志中的去标识化目标。
-pub const REDACTED_PUSH_TARGET: &str = "已删除目标";
 /// 接收人 target 的去标识化展示文本。
 pub const REDACTED_RECIPIENT_LABEL: &str = "已删除接收人";
 /// QQ 群 target 的去标识化展示文本。
@@ -50,8 +48,6 @@ const RECIPIENT_PENDING_REDACTION_SQL: &str = "\
 pub struct DeidentifyReport {
     /// 已清理的 delivery target 数。
     pub targets: u64,
-    /// 已清理的兼容推送日志数。
-    pub push_logs: u64,
     /// 已清理的微信待补发记录数。
     pub pending: u64,
     /// 已清理的微信登录会话数。
@@ -93,33 +89,6 @@ pub async fn deidentify_account_history(
     .await?
     .rows_affected();
 
-    let mut push_logs = sqlx::query(
-        "UPDATE push_logs p \
-         JOIN delivery_leg_targets t ON t.id = p.delivery_leg_target_id \
-         JOIN delivery_legs l ON l.id = t.delivery_leg_id \
-         SET p.target = ?, p.error_message = NULL \
-         WHERE l.delivery_account_id = ? \
-           AND (p.target <> ? OR p.error_message IS NOT NULL)",
-    )
-    .bind(REDACTED_PUSH_TARGET)
-    .bind(account_id)
-    .bind(REDACTED_PUSH_TARGET)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    push_logs += sqlx::query(
-        "UPDATE push_logs \
-         SET target = ?, error_message = NULL \
-         WHERE delivery_account_id = ? \
-           AND (target <> ? OR error_message IS NOT NULL)",
-    )
-    .bind(REDACTED_PUSH_TARGET)
-    .bind(account_id)
-    .bind(REDACTED_PUSH_TARGET)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-
     let login_sessions = sqlx::query(
         "UPDATE wechat_login_sessions \
          SET qrcode = '', qrcode_url = NULL, ilink_bot_id = NULL, ilink_user_id = NULL, \
@@ -136,7 +105,6 @@ pub async fn deidentify_account_history(
 
     Ok(DeidentifyReport {
         targets,
-        push_logs,
         pending,
         login_sessions,
     })
@@ -176,23 +144,8 @@ pub async fn deidentify_recipient_history(
     .await?
     .rows_affected();
 
-    let push_logs = sqlx::query(
-        "UPDATE push_logs p \
-         JOIN delivery_leg_targets t ON t.id = p.delivery_leg_target_id \
-         SET p.target = ?, p.error_message = NULL \
-         WHERE t.recipient_id = ? \
-           AND (p.target <> ? OR p.error_message IS NOT NULL)",
-    )
-    .bind(REDACTED_PUSH_TARGET)
-    .bind(recipient_id)
-    .bind(REDACTED_PUSH_TARGET)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-
     Ok(DeidentifyReport {
         targets,
-        push_logs,
         pending,
         login_sessions: 0,
     })

@@ -6,7 +6,7 @@
 //! - 系统设置目录导出、持久化、校验与即时生效
 //! - 用户管理（角色与状态保护、邀请码）与资源隔离
 //! - OAuth 提供方 CRUD、密钥回显掩码、GitHub 预设
-//! - 推送日志分页 / 过滤
+//! - 统计接口（时区边界、target 聚合、来源与趋势）
 //!
 //! 驱动方式：`actix_web::test::init_service` + `TestRequest`，数据库为真实 MySQL。
 //! 进程内只执行一次 `sqlx::migrate!`，并用全局互斥锁串行化测试：
@@ -32,9 +32,7 @@ use hmac::{Hmac, Mac};
 use qbotmessager::auth::{passwords, sessions};
 use qbotmessager::config::Config;
 use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
-use qbotmessager::db::models::{
-    PushLogDeliveryLinksUpdate, ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED,
-};
+use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::plugins::custom;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
@@ -458,45 +456,6 @@ fn find_setting<'a>(payload: &'a Value, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("设置中缺少 {key}"))
 }
 
-/// 插入一条推送日志，返回主键。
-#[allow(clippy::too_many_arguments)]
-async fn insert_push_log(
-    fixture: &Fixture,
-    owner_id: i64,
-    hook_type: &str,
-    push_source: &str,
-    status: &str,
-    content_preview: &str,
-    request_id: &str,
-    created_at: NaiveDateTime,
-) -> i64 {
-    let (error_code, error_message) = if status == "failed" {
-        (Some("50012"), Some("机器人已被移除"))
-    } else {
-        (None, None)
-    };
-    sqlx::query(
-        "INSERT INTO push_logs (owner_user_id, hook_type, push_source, source_msgtype, target, \
-         content_preview, content_len, status, error_code, error_message, duration_ms, \
-         request_id, created_at) VALUES (?, ?, ?, 'text', ?, ?, ?, ?, ?, ?, 12.5, ?, ?)",
-    )
-    .bind(owner_id)
-    .bind(hook_type)
-    .bind(push_source)
-    .bind(format!("user:{request_id}"))
-    .bind(content_preview)
-    .bind(content_preview.chars().count() as i32)
-    .bind(status)
-    .bind(error_code)
-    .bind(error_message)
-    .bind(request_id)
-    .bind(created_at)
-    .execute(&fixture.pool)
-    .await
-    .expect("插入推送日志失败")
-    .last_insert_id() as i64
-}
-
 // --------------------------------------------------------------------------- 权限
 
 #[actix_web::test]
@@ -507,7 +466,6 @@ async fn requires_login_returns_401() {
 
     for uri in [
         "/api/channels",
-        "/api/logs",
         "/api/admin/users",
         "/api/admin/invites",
         "/api/admin/oauth-providers",
@@ -570,6 +528,27 @@ async fn legacy_bot_routes_return_generic_404() {
 }
 
 #[actix_web::test]
+async fn removed_log_routes_return_generic_404() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(fixture.state.clone()))
+            .configure(qbotmessager::api::configure)
+            .configure(qbotmessager::web::configure),
+    )
+    .await;
+    let (_user, token) = make_user(&fixture, "logs404").await;
+    let auth = cookies(&token);
+
+    for uri in ["/api/logs", "/api/logs/1"] {
+        let reply = send!(app, get_with(uri, &auth));
+        let reply = assert_status!(reply, StatusCode::NOT_FOUND);
+        assert_eq!(reply.detail(), "接口不存在", "{uri}");
+    }
+}
+
+#[actix_web::test]
 async fn non_super_admin_is_scoped_and_forbidden() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
@@ -581,11 +560,6 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let channels = send!(app, get_with("/api/channels", &auth));
     let channels = assert_status!(channels, StatusCode::OK);
     assert_eq!(channels.json(), json!([]));
-
-    let logs = send!(app, get_with("/api/logs", &auth));
-    let logs = assert_status!(logs, StatusCode::OK);
-    assert_eq!(logs.json()["total"], json!(0));
-    assert_eq!(logs.json()["items"], json!([]));
 
     // 超管专属端点一律 403。
     for uri in [
@@ -1469,324 +1443,6 @@ async fn custom_plugin_token_only_channel_lifecycle() {
     assert_status!(invalid, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
-// ------------------------------------------------------------------------- 日志
-
-#[actix_web::test]
-async fn logs_pagination_and_filters() {
-    // test_failure_returns_502_and_logs_error 的读取侧）
-    let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
-    let app = app!(fixture.state.clone());
-    let (owner, owner_token) = make_user(&fixture, "logs").await;
-    let auth = cookies(&owner_token);
-    let (other, other_token) = make_user(&fixture, "logsother").await;
-
-    let keyword = format!("{}-kw", fixture.prefix);
-    let now = Utc::now().naive_utc();
-    let mut ids = Vec::new();
-    for index in 0..25 {
-        let hook_type = if index % 2 == 0 { "dingtalk" } else { "wecom" };
-        let push_source = if index % 2 == 0 {
-            "订单系统"
-        } else {
-            "监控告警"
-        };
-        let status = if index % 2 == 0 { "success" } else { "failed" };
-        let preview = if index % 5 == 0 {
-            format!("{keyword}-{index}")
-        } else {
-            format!("{}-plain-{index}", fixture.prefix)
-        };
-        let request_id = format!("{}-log-{index}", fixture.prefix);
-        ids.push(
-            insert_push_log(
-                &fixture,
-                owner.id,
-                hook_type,
-                push_source,
-                status,
-                &preview,
-                &request_id,
-                now - ChronoDuration::seconds(index as i64),
-            )
-            .await,
-        );
-    }
-
-    // 默认分页。
-    let first = send!(app, get_with("/api/logs", &auth));
-    let first = assert_status!(first, StatusCode::OK).json();
-    assert_eq!(first["total"], json!(25));
-    assert_eq!(first["page"], json!(1));
-    assert_eq!(first["page_size"], json!(20));
-    assert_eq!(first["items"].as_array().unwrap().len(), 20);
-    let first_item = &first["items"][0];
-    assert_eq!(first_item["owner_email"], json!(owner.email));
-    assert_eq!(first_item["hook_type"], json!("dingtalk"));
-    assert_eq!(first_item["push_source"], json!("订单系统"));
-    assert_eq!(first_item["status"], json!("success"));
-    assert_eq!(
-        first_item["target"],
-        json!(format!("user:{}-log-24", fixture.prefix))
-    );
-    assert!(first_item["created_at"].as_str().is_some());
-    assert_eq!(first_item["duration_ms"], json!(12.5));
-
-    // 分页边界。
-    let page_two = send!(app, get_with("/api/logs?page=2&page_size=10", &auth));
-    let page_two = assert_status!(page_two, StatusCode::OK).json();
-    assert_eq!(page_two["page"], json!(2));
-    assert_eq!(page_two["page_size"], json!(10));
-    assert_eq!(page_two["items"].as_array().unwrap().len(), 10);
-    let page_three = send!(app, get_with("/api/logs?page=3&page_size=10", &auth));
-    let page_three = assert_status!(page_three, StatusCode::OK).json();
-    assert_eq!(page_three["items"].as_array().unwrap().len(), 5);
-
-    // 钩子类型、状态、关键词过滤。
-    let dingtalk = send!(app, get_with("/api/logs?hook_type=dingtalk", &auth));
-    let dingtalk = assert_status!(dingtalk, StatusCode::OK).json();
-    assert_eq!(dingtalk["total"], json!(13));
-    assert!(
-        dingtalk["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|row| row["hook_type"] == json!("dingtalk"))
-    );
-
-    let failed = send!(app, get_with("/api/logs?status=failed", &auth));
-    let failed = assert_status!(failed, StatusCode::OK).json();
-    assert_eq!(failed["total"], json!(12));
-    assert_eq!(failed["items"][0]["error_code"], json!("50012"));
-
-    let keyword_rows = send!(
-        app,
-        get_with(&format!("/api/logs?keyword={keyword}"), &auth)
-    );
-    let keyword_rows = assert_status!(keyword_rows, StatusCode::OK).json();
-    assert_eq!(keyword_rows["total"], json!(5));
-
-    let combined = send!(
-        app,
-        get_with("/api/logs?hook_type=wecom&status=failed", &auth)
-    );
-    let combined = assert_status!(combined, StatusCode::OK).json();
-    assert_eq!(combined["total"], json!(12));
-
-    // 非法分页参数。
-    for query in [
-        "page=0",
-        "page=10001",
-        "page=abc",
-        "page_size=0",
-        "page_size=201",
-        "page_size=abc",
-    ] {
-        let reply = send!(app, get_with(&format!("/api/logs?{query}"), &auth));
-        let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(!reply.detail().is_empty(), "{query}");
-    }
-
-    // 超管按关键词可见全部用户的日志。
-    let (_admin, admin_token) = make_admin(&fixture, "logsadmin").await;
-    let super_rows = send!(
-        app,
-        get_with(
-            &format!("/api/logs?keyword={keyword}"),
-            &cookies(&admin_token)
-        )
-    );
-    let super_rows = assert_status!(super_rows, StatusCode::OK).json();
-    assert_eq!(super_rows["total"], json!(5));
-
-    // 详情：本人可读，他人 404。
-    let detail_id = ids[7];
-    let detail = send!(app, get_with(&format!("/api/logs/{detail_id}"), &auth));
-    let detail = assert_status!(detail, StatusCode::OK).json();
-    assert_eq!(detail["id"], json!(detail_id));
-    assert_eq!(detail["owner_email"], json!(owner.email));
-    assert_eq!(
-        detail["request_id"],
-        json!(format!("{}-log-7", fixture.prefix))
-    );
-
-    let foreign = send!(
-        app,
-        get_with(&format!("/api/logs/{detail_id}"), &cookies(&other_token))
-    );
-    let foreign = assert_status!(foreign, StatusCode::NOT_FOUND);
-    assert_eq!(foreign.detail(), "日志不存在");
-
-    let ghost = send!(app, get_with("/api/logs/999999999", &auth));
-    let ghost = assert_status!(ghost, StatusCode::NOT_FOUND);
-    assert_eq!(ghost.detail(), "日志不存在");
-
-    // 他人的日志不出现在自己的列表里。
-    insert_push_log(
-        &fixture,
-        other.id,
-        "feishu",
-        "集成测试",
-        "success",
-        &format!("{}-other", fixture.prefix),
-        &format!("{}-other-log", fixture.prefix),
-        now,
-    )
-    .await;
-    let own = send!(app, get_with("/api/logs", &auth));
-    let own = assert_status!(own, StatusCode::OK).json();
-    assert_eq!(own["total"], json!(25));
-    let other_scope = send!(app, get_with("/api/logs", &cookies(&other_token)));
-    let other_scope = assert_status!(other_scope, StatusCode::OK).json();
-    assert_eq!(other_scope["total"], json!(1));
-}
-
-/// 历史日志关联为空，新链路日志可写入 delivery/leg/target/account 关联。
-#[actix_web::test]
-async fn push_logs_delivery_links_are_backward_compatible() {
-    let _guard = TEST_LOCK.lock().await;
-    let fixture = setup().await;
-    let app = app!(fixture.state.clone());
-    let (owner, owner_token) = make_user(&fixture, "loglinks").await;
-    let auth = cookies(&owner_token);
-    let now = Utc::now().naive_utc();
-
-    let legacy_id = insert_push_log(
-        &fixture,
-        owner.id,
-        "dingtalk",
-        "历史",
-        "success",
-        "旧日志",
-        &format!("{}-legacy", fixture.prefix),
-        now,
-    )
-    .await;
-    let legacy = send!(app, get_with(&format!("/api/logs/{legacy_id}"), &auth));
-    let legacy = assert_status!(legacy, StatusCode::OK).json();
-    assert_eq!(legacy["delivery_id"], Value::Null);
-    assert_eq!(legacy["delivery_leg_id"], Value::Null);
-    assert_eq!(legacy["delivery_leg_target_id"], Value::Null);
-    assert_eq!(legacy["delivery_account_id"], Value::Null);
-
-    let account_id = sqlx::query(
-        "INSERT INTO delivery_accounts \
-         (owner_user_id, name, provider, enabled, created_at, updated_at) \
-         VALUES (?, ?, 'qq', TRUE, ?, ?)",
-    )
-    .bind(owner.id)
-    .bind(format!("{}-account", fixture.prefix))
-    .bind(now)
-    .bind(now)
-    .execute(&fixture.pool)
-    .await
-    .expect("插入投递账号失败")
-    .last_insert_id() as i64;
-    let delivery_id = sqlx::query(
-        "INSERT INTO deliveries \
-         (owner_user_id, channel_id, request_id, mode, hook_type, push_source, source_msgtype, \
-          content_len, status, created_at, updated_at) \
-         VALUES (?, NULL, ?, 'single', 'dingtalk', '新链路', 'text', 3, 'delivered', ?, ?)",
-    )
-    .bind(owner.id)
-    .bind(format!("{}-delivery", fixture.prefix))
-    .bind(now)
-    .bind(now)
-    .execute(&fixture.pool)
-    .await
-    .expect("插入 delivery 失败")
-    .last_insert_id() as i64;
-    let leg_id = sqlx::query(
-        "INSERT INTO delivery_legs \
-         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
-          dispatch_state, created_at, updated_at) \
-         VALUES (?, ?, 'qq', ?, 'primary', 'succeeded', 'queued', ?, ?)",
-    )
-    .bind(delivery_id)
-    .bind(owner.id)
-    .bind(account_id)
-    .bind(now)
-    .bind(now)
-    .execute(&fixture.pool)
-    .await
-    .expect("插入 delivery leg 失败")
-    .last_insert_id() as i64;
-    let target_id = sqlx::query(
-        "INSERT INTO delivery_leg_targets \
-         (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
-          created_at, updated_at) \
-         VALUES (?, ?, 'recipient', ?, '已脱敏', 'delivered', ?, ?)",
-    )
-    .bind(delivery_id)
-    .bind(leg_id)
-    .bind(format!("hash-{}", fixture.prefix))
-    .bind(now)
-    .bind(now)
-    .execute(&fixture.pool)
-    .await
-    .expect("插入 delivery target 失败")
-    .last_insert_id() as i64;
-
-    let request_id = format!("{}-linked", fixture.prefix);
-    let log_id = queries::push_logs::insert_with_delivery_links(
-        &fixture.pool,
-        &queries::push_logs::NewPushLog {
-            owner_user_id: owner.id,
-            channel_id: None,
-            hook_type: "dingtalk",
-            push_source: "新链路",
-            source_msgtype: "text",
-            target: "user:masked",
-            qq_msg_type: Some(0),
-            content_preview: "新日志",
-            content_len: 3,
-            status: "success",
-            error_code: None,
-            error_message: None,
-            duration_ms: 1.0,
-            request_id: &request_id,
-            created_at: now,
-        },
-        &PushLogDeliveryLinksUpdate {
-            delivery_id: Some(delivery_id),
-            delivery_leg_id: Some(leg_id),
-            delivery_leg_target_id: Some(target_id),
-            delivery_account_id: Some(account_id),
-        },
-    )
-    .await
-    .expect("写入带关联的推送日志失败");
-
-    let detail = send!(app, get_with(&format!("/api/logs/{log_id}"), &auth));
-    let detail = assert_status!(detail, StatusCode::OK).json();
-    assert_eq!(detail["delivery_id"], json!(delivery_id));
-    assert_eq!(detail["delivery_leg_id"], json!(leg_id));
-    assert_eq!(detail["delivery_leg_target_id"], json!(target_id));
-    assert_eq!(detail["delivery_account_id"], json!(account_id));
-
-    // 列表同时返回历史日志与新日志，前端可据关联字段跳转 delivery 时间线。
-    let list = send!(app, get_with("/api/logs?page=1&page_size=20", &auth));
-    let list = assert_status!(list, StatusCode::OK).json();
-    assert_eq!(list["total"], json!(2));
-    let items = list["items"].as_array().expect("日志列表缺少 items");
-    let legacy_item = items
-        .iter()
-        .find(|item| item["id"] == json!(legacy_id))
-        .expect("列表缺少历史日志");
-    assert_eq!(legacy_item["delivery_id"], Value::Null);
-    assert_eq!(legacy_item["delivery_leg_id"], Value::Null);
-    assert_eq!(legacy_item["delivery_leg_target_id"], Value::Null);
-    assert_eq!(legacy_item["delivery_account_id"], Value::Null);
-    let linked_item = items
-        .iter()
-        .find(|item| item["id"] == json!(log_id))
-        .expect("列表缺少新链路日志");
-    assert_eq!(linked_item["delivery_id"], json!(delivery_id));
-    assert_eq!(linked_item["delivery_leg_id"], json!(leg_id));
-    assert_eq!(linked_item["delivery_leg_target_id"], json!(target_id));
-    assert_eq!(linked_item["delivery_account_id"], json!(account_id));
-}
-
 // ------------------------------------------------------------------------- 用户
 
 #[actix_web::test]
@@ -2658,6 +2314,94 @@ async fn settings_login_limiter_applies_immediately() {
 
 // ----------------------------------------------------------------------- 统计
 
+struct StatsTargetSeed<'a> {
+    owner_id: i64,
+    hook_type: &'a str,
+    push_source: &'a str,
+    status: &'a str,
+    target_label: &'a str,
+    attempts: i32,
+    created_at: NaiveDateTime,
+    completed_at: Option<NaiveDateTime>,
+    updated_at: NaiveDateTime,
+}
+
+/// 插入 delivery/leg/target 夹具并返回 target 主键。
+async fn insert_stats_target(
+    fixture: &Fixture,
+    request_id: &str,
+    seed: StatsTargetSeed<'_>,
+) -> i64 {
+    let delivery_status = if seed.status == "failed" {
+        "failed"
+    } else {
+        "delivered"
+    };
+    let delivery_id = sqlx::query(
+        "INSERT INTO deliveries \
+         (owner_user_id, channel_id, request_id, mode, hook_type, push_source, source_msgtype, \
+          content_len, status, total_targets, created_at, updated_at) \
+         VALUES (?, NULL, ?, 'single', ?, ?, 'text', 0, ?, 1, ?, ?)",
+    )
+    .bind(seed.owner_id)
+    .bind(request_id)
+    .bind(seed.hook_type)
+    .bind(seed.push_source)
+    .bind(delivery_status)
+    .bind(seed.created_at)
+    .bind(seed.updated_at)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入统计 delivery 失败")
+    .last_insert_id() as i64;
+    let leg_status = if seed.status == "failed" {
+        "failed"
+    } else {
+        "succeeded"
+    };
+    let leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          target_count, pending_targets, created_at, updated_at) \
+         VALUES (?, ?, 'qq', NULL, 'primary', ?, 1, 0, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(seed.owner_id)
+    .bind(leg_status)
+    .bind(seed.created_at)
+    .bind(seed.updated_at)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入统计 leg 失败")
+    .last_insert_id() as i64;
+    let (error_code, error_message) = if seed.status == "failed" {
+        (Some("50012"), Some("机器人已被移除"))
+    } else {
+        (None, None)
+    };
+    sqlx::query(
+        "INSERT INTO delivery_leg_targets \
+         (delivery_id, delivery_leg_id, target_kind, target_hash, target_label, status, \
+          attempts, error_code, error_message, duration_ms, completed_at, created_at, updated_at) \
+         VALUES (?, ?, 'recipient', ?, ?, ?, ?, ?, ?, 12.5, ?, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(hash_token(request_id))
+    .bind(seed.target_label)
+    .bind(seed.status)
+    .bind(seed.attempts)
+    .bind(error_code)
+    .bind(error_message)
+    .bind(seed.completed_at)
+    .bind(seed.created_at)
+    .bind(seed.updated_at)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入统计 target 失败")
+    .last_insert_id() as i64
+}
+
 #[actix_web::test]
 async fn stats_today_follows_timezone_and_trend() {
     // `_local_midnight_utc` 是私有函数，改为通过 HTTP + UTC 时区验证边界行为。
@@ -2672,58 +2416,119 @@ async fn stats_today_follows_timezone_and_trend() {
 
     let today = Utc::now().date_naive();
     let midnight = today.and_hms_opt(0, 0, 0).expect("合法零点");
-    let before = insert_push_log(
+    let before_request = format!("{}-before", fixture.prefix);
+    let before = insert_stats_target(
         &fixture,
-        owner.id,
-        "dingtalk",
-        "订单系统",
-        "success",
-        "本地昨天",
-        &format!("{}-before", fixture.prefix),
-        midnight - ChronoDuration::seconds(1),
+        &before_request,
+        StatsTargetSeed {
+            owner_id: owner.id,
+            hook_type: "dingtalk",
+            push_source: "订单系统",
+            status: "delivered",
+            target_label: &format!("user:{before_request}"),
+            attempts: 1,
+            created_at: midnight - ChronoDuration::seconds(1),
+            completed_at: Some(midnight - ChronoDuration::seconds(1)),
+            updated_at: midnight - ChronoDuration::seconds(1),
+        },
     )
     .await;
-    let after_success = insert_push_log(
+    let success_request = format!("{}-after-ok", fixture.prefix);
+    let after_success = insert_stats_target(
         &fixture,
-        owner.id,
-        "dingtalk",
-        "订单系统",
-        "success",
-        "本地今天成功",
-        &format!("{}-after-ok", fixture.prefix),
-        midnight + ChronoDuration::seconds(1),
+        &success_request,
+        StatsTargetSeed {
+            owner_id: owner.id,
+            hook_type: "dingtalk",
+            push_source: "订单系统",
+            status: "delivered",
+            target_label: &format!("user:{success_request}"),
+            attempts: 1,
+            created_at: midnight + ChronoDuration::seconds(1),
+            completed_at: Some(midnight + ChronoDuration::seconds(1)),
+            updated_at: midnight + ChronoDuration::seconds(1),
+        },
     )
     .await;
-    let after_failed = insert_push_log(
+    // 完成时间为空时窗口回退到 updated_at，失败时间回退到创建时间。
+    let failed_request = format!("{}-after-fail", fixture.prefix);
+    let after_failed = insert_stats_target(
         &fixture,
-        owner.id,
-        "wecom",
-        "监控告警",
-        "failed",
-        "本地今天失败",
-        &format!("{}-after-fail", fixture.prefix),
-        midnight + ChronoDuration::seconds(2),
+        &failed_request,
+        StatsTargetSeed {
+            owner_id: owner.id,
+            hook_type: "wecom",
+            push_source: "监控告警",
+            status: "failed",
+            target_label: &format!("user:{failed_request}"),
+            attempts: 1,
+            created_at: midnight + ChronoDuration::seconds(2),
+            completed_at: None,
+            updated_at: midnight + ChronoDuration::seconds(2),
+        },
     )
     .await;
-    // 其他用户今天的日志不应计入。
-    insert_push_log(
+    // 未确认送达同样计为成功；窗口按 updated_at 纳入今天。
+    let unconfirmed_request = format!("{}-unconfirmed", fixture.prefix);
+    insert_stats_target(
         &fixture,
-        other.id,
-        "feishu",
-        "订单系统",
-        "success",
-        "别人的今天",
-        &format!("{}-other", fixture.prefix),
-        midnight + ChronoDuration::seconds(3),
+        &unconfirmed_request,
+        StatsTargetSeed {
+            owner_id: owner.id,
+            hook_type: "dingtalk",
+            push_source: "订单系统",
+            status: "delivered_unconfirmed",
+            target_label: &format!("user:{unconfirmed_request}"),
+            attempts: 1,
+            created_at: midnight - ChronoDuration::days(10),
+            completed_at: None,
+            updated_at: midnight + ChronoDuration::seconds(3),
+        },
+    )
+    .await;
+    // 没有任何尝试的 target 不计入统计。
+    let unattempted_request = format!("{}-unattempted", fixture.prefix);
+    insert_stats_target(
+        &fixture,
+        &unattempted_request,
+        StatsTargetSeed {
+            owner_id: owner.id,
+            hook_type: "dingtalk",
+            push_source: "订单系统",
+            status: "delivered",
+            target_label: &format!("user:{unattempted_request}"),
+            attempts: 0,
+            created_at: midnight + ChronoDuration::seconds(4),
+            completed_at: Some(midnight + ChronoDuration::seconds(4)),
+            updated_at: midnight + ChronoDuration::seconds(4),
+        },
+    )
+    .await;
+    // 其他用户今天的投递不应计入普通用户统计。
+    let other_request = format!("{}-other", fixture.prefix);
+    insert_stats_target(
+        &fixture,
+        &other_request,
+        StatsTargetSeed {
+            owner_id: other.id,
+            hook_type: "feishu",
+            push_source: "订单系统",
+            status: "delivered",
+            target_label: &format!("user:{other_request}"),
+            attempts: 1,
+            created_at: midnight + ChronoDuration::seconds(5),
+            completed_at: Some(midnight + ChronoDuration::seconds(5)),
+            updated_at: midnight + ChronoDuration::seconds(5),
+        },
     )
     .await;
 
     let stats = send!(app, get_with("/api/stats", &auth));
     let stats = assert_status!(stats, StatusCode::OK).json();
     assert_eq!(stats["scope"], json!("mine"));
-    assert_eq!(stats["today"]["total"], json!(2));
-    assert_eq!(stats["today"]["success"], json!(1));
-    assert_eq!(stats["success_rate"], json!(0.5));
+    assert_eq!(stats["today"]["total"], json!(3));
+    assert_eq!(stats["today"]["success"], json!(2));
+    assert_eq!(stats["success_rate"], json!(0.6667));
 
     let sources = stats["by_source"]
         .as_array()
@@ -2737,7 +2542,7 @@ async fn stats_today_follows_timezone_and_trend() {
         })
         .collect::<Vec<_>>();
     assert!(
-        sources.contains(&("订单系统".to_string(), 1)),
+        sources.contains(&("订单系统".to_string(), 2)),
         "{sources:?}"
     );
     assert!(
@@ -2751,8 +2556,16 @@ async fn stats_today_follows_timezone_and_trend() {
     assert_eq!(failures[0]["id"], json!(after_failed));
     assert_eq!(failures[0]["hook_type"], json!("wecom"));
     assert_eq!(failures[0]["push_source"], json!("监控告警"));
+    assert_eq!(
+        failures[0]["target"],
+        json!(format!("user:{failed_request}"))
+    );
     assert_eq!(failures[0]["error_code"], json!("50012"));
     assert_eq!(failures[0]["error_message"], json!("机器人已被移除"));
+    assert_eq!(
+        failures[0]["created_at"],
+        json!(format!("{}T00:00:02", today.format("%Y-%m-%d")))
+    );
 
     let trend = stats["trend"].as_array().unwrap();
     assert_eq!(trend.len(), 7);
@@ -2773,16 +2586,15 @@ async fn stats_today_follows_timezone_and_trend() {
         .iter()
         .map(|row| row["count"].as_i64().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(counts, vec![0, 0, 0, 0, 0, 1, 2]);
+    assert_eq!(counts, vec![0, 0, 0, 0, 0, 1, 3]);
 
-    // 未使用的日志 id 仅用于确保插入成功。
     assert!(before > 0 && after_success > 0);
 
     let (_admin, admin_token) = make_admin(&fixture, "statsadmin").await;
     let all = send!(app, get_with("/api/stats", &cookies(&admin_token)));
     let all = assert_status!(all, StatusCode::OK).json();
     assert_eq!(all["scope"], json!("all"));
-    assert!(all["today"]["total"].as_i64().unwrap() >= 2);
+    assert!(all["today"]["total"].as_i64().unwrap() >= 4);
 }
 
 // --------------------------------------------------------------------------- 超管保护

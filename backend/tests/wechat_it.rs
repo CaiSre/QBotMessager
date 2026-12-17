@@ -649,8 +649,10 @@ async fn sensitive_wechat_flow_does_not_leak_to_logs_audit_or_previews() {
     let target_id = sqlx::query(
         "INSERT INTO delivery_leg_targets \
          (delivery_id, delivery_leg_id, recipient_id, recipient_binding_id, target_kind, \
-          platform_target, target_hash, target_label, status, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, 'recipient', ?, ?, '接收人', 'pending', ?, ?)",
+          platform_target, target_hash, target_label, status, attempts, error_message, \
+          duration_ms, completed_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 'recipient', ?, ?, '接收人', 'failed', 1, '微信发送失败', \
+                 12, ?, ?, ?)",
     )
     .bind(delivery_id)
     .bind(leg_id)
@@ -660,39 +662,23 @@ async fn sensitive_wechat_flow_does_not_leak_to_logs_audit_or_previews() {
     .bind(hash_token(&user_id))
     .bind(now)
     .bind(now)
+    .bind(now)
     .execute(&fixture.pool)
     .await
     .expect("插入投递 target 失败")
     .last_insert_id() as i64;
-    sqlx::query(
-        "INSERT INTO push_logs \
-         (owner_user_id, delivery_id, delivery_leg_id, delivery_leg_target_id, \
-          delivery_account_id, hook_type, push_source, source_msgtype, target, \
-          content_preview, content_len, status, error_message, duration_ms, request_id, created_at) \
-         VALUES (?, ?, ?, ?, ?, 'github', '消息测试', 'text', '接收人', '业务消息', 4, \
-                 'failed', '微信发送失败', 12, ?, ?)",
-    )
-    .bind(owner)
-    .bind(delivery_id)
-    .bind(leg_id)
-    .bind(target_id)
-    .bind(account)
-    .bind(format!("msg-leak-scan-{}", fixture.prefix))
-    .bind(now)
-    .execute(&fixture.pool)
-    .await
-    .expect("插入兼容日志失败");
 
-    let preview: (String, String, String) = sqlx::query_as(
-        "SELECT target, content_preview, COALESCE(error_message, '') FROM push_logs \
-         WHERE delivery_leg_target_id = ?",
+    let result: (String, String, String) = sqlx::query_as(
+        "SELECT t.target_label, COALESCE(d.content_text, ''), COALESCE(t.error_message, '') \
+         FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id \
+         WHERE t.id = ?",
     )
     .bind(target_id)
     .fetch_one(&fixture.pool)
     .await
-    .expect("读取数据库预览失败");
+    .expect("读取投递结果失败");
     assert_eq!(
-        preview,
+        result,
         (
             "接收人".to_string(),
             "业务消息".to_string(),

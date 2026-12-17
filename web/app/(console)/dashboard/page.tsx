@@ -45,26 +45,24 @@ export default function DashboardPage() {
   const me = useMe();
   const { data, error, loading } = useApi<Stats>("/api/stats");
 
-  const today = data?.today ?? { total: 0, success: 0 };
   const trend = data?.trend ?? [];
   const bySource = data?.by_source ?? [];
   const recentFailures = data?.recent_failures ?? [];
   const business = data?.business;
   const operations = data?.operations;
 
-  const todayTotal = business?.today_total ?? business?.total ?? today.total ?? 0;
-  const businessDelivered = business?.delivered ?? business?.success ?? today.success ?? 0;
+  const todayTotal = business?.today_total ?? 0;
+  const businessDelivered = business?.delivered ?? 0;
   const waitingToken = business?.waiting_token ?? 0;
   const businessFailed = business?.failed ?? 0;
   const businessExpired = business?.expired ?? 0;
-  const completedDeliveries = business
-    ? (business.delivered ?? 0) +
-      (business.partial ?? 0) +
-      (business.failed ?? 0) +
-      (business.expired ?? 0)
-    : todayTotal;
+  const completedDeliveries =
+    (business?.delivered ?? 0) +
+    (business?.partial ?? 0) +
+    (business?.failed ?? 0) +
+    (business?.expired ?? 0);
   const businessRate =
-    completedDeliveries > 0 ? (business?.success_rate ?? data?.success_rate ?? 0) : null;
+    completedDeliveries > 0 ? (business?.success_rate ?? 0) : null;
   const weekTotal = trend.reduce((sum, day) => sum + (day.count ?? 0), 0);
 
   const legsTotal = operations?.legs_total;

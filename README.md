@@ -103,7 +103,7 @@ Rust worker 层（APP_MODE=all/worker）
 ```
 
 - 启动时按版本边界执行 `sqlx::migrate!` 内嵌迁移（幂等），无需额外迁移容器或命令；升级时先完成一次性、fail-closed 的旧投递身份迁移并校验，通过后才执行清理旧表与旧列的 destructive DDL。
-- 入队与幂等守卫均落在 MySQL；worker 按 provider 账号频控节奏发送并写入 delivery/leg/target 与兼容日志，全链路无外部中间件。
+- 入队与幂等守卫均落在 MySQL；worker 按 provider 账号频控节奏发送并写入 delivery/leg/target 投递聚合，全链路无外部中间件。
 - 运行模式由 `APP_MODE` 决定：默认 `all`；拆分部署时 `web` 只提供 HTTP，`worker` 只消费队列，不绑定业务 HTTP 端口，仅提供回环健康探针。消费端按投递账号稳定身份分片（`WORKER_SHARDS` 1~64）：QQ 为 `qq:{host}:{appid}`，微信为 `wechat_ilink:{ilink_bot_id}`；同一账号只由一个分片消费，`all` 模式要求单副本。
 - 微信 poller 只在 `all` / `web` 模式运行，`worker` 模式不启动 poller；单个 poller 失败不阻塞 QQ 投递，也不使 `/readyz` 失败。
 - 启动时执行幂等引导：仅在提供 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 时创建或提升超级管理员，不创建投递账号、逻辑接收人、绑定或通道；重复执行不修改身份数据。
@@ -214,7 +214,7 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 | `TRUST_PROXY` | 是否启用上游反向代理转发头；直连部署保持 `false`，由 Nginx/Caddy 转发时**必须**设 `true`，否则所有用户共用一个来源 IP 额度 | `false` |
 | `TRUSTED_PROXIES` | 允许提供转发头的直连代理 CIDR，逗号分隔；仅命中时读取 `X-Forwarded-For` 最右一跳与 `X-Forwarded-Proto`。`TRUST_PROXY=false` 时必须留空 | 留空且 `TRUST_PROXY=true` 时信任回环与常见私网 |
 | `PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER` | 推送队列总积压上限 / 单用户积压上限；单用户超额时仅该用户的新投递返回忙 | `200` / `20` |
-| `RETENTION_SESSIONS_DAYS` / `RETENTION_EMAIL_CODES_DAYS` / `RETENTION_EMAIL_GUARDS_DAYS` / `RETENTION_AUDIT_DAYS` / `RETENTION_PUSH_LOGS_DAYS` / `RETENTION_PUSH_PREVIEW_DAYS` / `RETENTION_DELIVERY_NOTICE_DAYS` / `RETENTION_SYSTEM_ALERT_DAYS` / `RETENTION_WECHAT_PENDING_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 推送日志与投递明细 / 日志预览与 delivery 正文 / 投递提醒 / 系统告警 / 微信终态待补发的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` / `30` / `30` / `7` |
+| `RETENTION_SESSIONS_DAYS` / `RETENTION_EMAIL_CODES_DAYS` / `RETENTION_EMAIL_GUARDS_DAYS` / `RETENTION_AUDIT_DAYS` / `RETENTION_PUSH_LOGS_DAYS` / `RETENTION_PUSH_PREVIEW_DAYS` / `RETENTION_DELIVERY_NOTICE_DAYS` / `RETENTION_SYSTEM_ALERT_DAYS` / `RETENTION_WECHAT_PENDING_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 投递明细（`RETENTION_PUSH_LOGS_DAYS` 沿用历史键名）/ delivery 正文与 payload（`RETENTION_PUSH_PREVIEW_DAYS` 沿用历史键名）/ 投递提醒 / 系统告警 / 微信终态待补发的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` / `30` / `30` / `7` |
 | `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
@@ -265,9 +265,11 @@ compose 默认以只读根文件系统、移除全部 Linux capabilities 并启�
 1. 完成全库冷备份，并在 staging 用生产备份演练升级。冷备份仅作为运维安全手段，应用不提供旧 schema 或旧二进制的原地回滚路径。
 2. 由部署层停止外部 HTTP/写流量，保留旧 worker 消费旧 `PushJob` 队列，最多等待 20 分钟；未排空则重启旧版本并中止升级。
 3. 停止旧 worker，确认旧队列为空，再做一次最终冷备份。
-4. 保持对外入口停止，启动新二进制；迁移窗口的停写由部署层停止入口或停止 `all`/`web` 实例完成，应用不提供维护开关。启动先执行清理边界之前的迁移，再运行一次性、fail-closed 的旧投递身份迁移：把剩余旧机器人、默认目标、旧通道与 `push_logs` 关联映射到投递账号、逻辑接收人、绑定与通道目标，丢弃未完成的旧绑定会话，并核对映射数量与唯一性。只有该阶段成功提交后，才执行删除旧表与旧身份列的 destructive DDL；任何映射缺失、冲突或校验不一致都会中止启动，不执行 destructive DDL，也不开始提供写服务。启动成功后微信 poller 按 `APP_MODE` 运行，入口流量仍应保持停止。
-5. 启动失败时不要跳过校验：按日志修正旧数据后，从同一版本重新启动。迁移成功后核对投递账号数、QQ 账号数、通道 destination 数、用户/群目标数与 `push_logs` 关联数，并检查 `/healthz`、`/readyz` 与迁移记录；不一致立即停止。
+4. 保持对外入口停止，启动新二进制；迁移窗口的停写由部署层停止入口或停止 `all`/`web` 实例完成，应用不提供维护开关。启动先执行清理边界之前的迁移，再运行一次性、fail-closed 的旧投递身份迁移：把剩余旧机器人、默认目标、旧通道映射到投递账号、逻辑接收人、绑定与通道目标，丢弃未完成的旧绑定会话，并核对映射数量与唯一性。只有该阶段成功提交后，才执行删除旧表、旧身份列与已退役 `push_logs` 表的 destructive DDL；任何映射缺失、冲突或校验不一致都会中止启动，不执行 destructive DDL，也不开始提供写服务。启动成功后微信 poller 按 `APP_MODE` 运行，入口流量仍应保持停止。
+5. 启动失败时不要跳过校验：按日志修正旧数据后，从同一版本重新启动。迁移成功后核对投递账号数、QQ 账号数、通道 destination 数、用户/群目标数，并确认 `push_logs` 表已删除；检查 `/healthz`、`/readyz` 与迁移记录，不一致立即停止。
 6. 核对无误后恢复入口流量，先启用一个测试微信账号/通道，验证后再逐步放开用户。此前依赖环境变量导入的用户，需要登录后在「投递中心」创建投递账号与逻辑接收人。
+
+本版本同时移除 `push_logs` 兼容投影与 `/api/logs`、`/api/logs/{log_id}` 接口；投递记录统一通过 `/api/deliveries` 查询。`/api/stats` 保持 JSON 字段形状与 `business`/`operations` 口径不变，但 `today`、`success_rate`、`by_source`、`trend`、`recent_failures` 改由 `delivery_leg_targets` 最终结果按 target 计数（窗口按完成时间/更新时间且仅计已尝试 target）。
 
 回滚边界：
 
@@ -335,7 +337,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | | `/api/recipients` | 逻辑接收人、QQ / 微信绑定与绑定码会话 |
 | | `/api/deliveries`、`POST /api/deliveries/{id}/retry` | 投递列表、详情时间线与失败目标重试 |
 | | `/api/channels` | Webhook 通道与目标配置（按归属过滤） |
-| | `GET /api/logs`、`GET /api/logs/{log_id}`、`GET /api/stats` | 兼容日志与统计（按归属过滤） |
+| | `GET /api/stats` | 投递统计（按归属过滤；业务指标来自 delivery，运维指标来自 leg/target） |
 | | `GET /api/plugins` | 插件元数据（登录可读，供创建通道选择） |
 | 超管 | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
 | | `GET /api/admin/alerts` | 系统告警查询 |
@@ -419,7 +421,7 @@ bun run build
 
 - 生产环境务必设置 `APP_SECRET_KEY`（缺失时默认拒绝启动），密钥丢失将无法解密已入库的敏感字段。仅本地调试可显式设置 `ALLOW_PLAINTEXT_SECRETS=true` 降级明文。
 - 使用 HTTPS，并在「系统设置」中开启 Cookie 仅限 HTTPS、填写真实对外地址，保证 OAuth 回调与 Webhook 地址正确。HTTPS 下会话 Cookie 自动使用 `__Host-` 前缀；响应下发带 `includeSubDomains` 的 HSTS，并按页面内联脚本哈希生成 CSP，不使用 `script-src 'unsafe-inline'`。
-- 过期会话、验证码、审计、推送日志与投递明细、投递提醒、系统告警与终态微信待补发由 worker 定期清理；推送日志的内容预览与 delivery 正文默认 7 天后清空，可通过 `RETENTION_*` 环境变量调整或关闭。
+- 过期会话、验证码、审计、投递明细、投递提醒、系统告警与终态微信待补发由 worker 定期清理；delivery 正文与 payload 默认 7 天后清空，可通过 `RETENTION_*` 环境变量调整或关闭。
 - 部署在反向代理之后必须设置 `TRUST_PROXY=true`，并把代理 CIDR 写入 `TRUSTED_PROXIES`：后端只信任命中 CIDR 的直连对端提供的 `X-Forwarded-For` / `X-Forwarded-Proto`；不设时所有用户共用一个 IP 桶，一个人就能打满全站的登录失败与验证码发码额度。
 - 应用容器只启用 HTTP/1.1；需要 HTTP/2 时由前置反向代理终止 TLS 并提供。
 - 只有在提供方确实验证过邮箱归属时才开启 OAuth2 提供方的「信任邮箱」，否则同邮箱的本地账号可能被冒名登录接管。

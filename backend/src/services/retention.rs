@@ -1,4 +1,4 @@
-//! 数据保留：按天数清理过期会话、验证码、审计、推送与投递数据。
+//! 数据保留：按天数清理过期会话、验证码、审计与投递数据。
 //!
 //! 由 worker 内的定时任务执行，避免 Web 线程承担批量删除；
 //! 每张表按小批次删除并让出执行权，长时间运行的实例也能持续收敛。
@@ -28,10 +28,6 @@ pub struct RetentionReport {
     pub email_guards: u64,
     /// 删除的管理审计日志数。
     pub audit_logs: u64,
-    /// 删除的推送日志数。
-    pub push_logs: u64,
-    /// 被清空内容预览的推送日志数。
-    pub push_previews_cleared: u64,
     /// 删除的 delivery 数（leg/target 由外键级联）。
     pub deliveries: u64,
     /// 被清空 payload 与正文的 delivery 数。
@@ -51,7 +47,7 @@ pub struct RetentionReport {
 }
 
 impl RetentionReport {
-    /// 是否发生了任何清理（包括清空内容预览）。
+    /// 是否发生了任何清理（包括清空 delivery 正文）。
     pub fn is_empty(&self) -> bool {
         self.total() == 0
     }
@@ -62,8 +58,6 @@ impl RetentionReport {
             + self.email_codes
             + self.email_guards
             + self.audit_logs
-            + self.push_logs
-            + self.push_previews_cleared
             + self.deliveries
             + self.delivery_payloads_cleared
             + self.delivery_notices
@@ -120,10 +114,9 @@ pub async fn cleanup_once(
         .await?;
     }
 
-    // 日志本身仍在保留期内时，单独清空消息片段，兼顾排查与隐私。
+    // 投递明细仍在保留期内时，单独清空消息片段，兼顾排查与隐私。
     if policy.push_preview_days > 0 {
         let cutoff = now - Duration::days(i64::from(policy.push_preview_days));
-        report.push_previews_cleared = clear_previews(pool, cutoff).await?;
         report.delivery_payloads_cleared = clear_delivery_payloads(pool, cutoff).await?;
     }
 
@@ -162,12 +155,6 @@ pub async fn cleanup_once(
 
     if policy.push_logs_days > 0 {
         let cutoff = now - Duration::days(i64::from(policy.push_logs_days));
-        report.push_logs = delete_batches(
-            pool,
-            "DELETE FROM push_logs WHERE created_at < ? LIMIT ?",
-            cutoff,
-        )
-        .await?;
         report.deliveries = delete_batches(
             pool,
             "DELETE FROM deliveries WHERE created_at < ? LIMIT ?",
@@ -242,27 +229,6 @@ async fn delete_batches(
             return Ok(removed);
         }
         // 大批量清理时给其它数据库操作让路。
-        tokio::task::yield_now().await;
-    }
-}
-
-/// 分批清空过期日志的内容预览。
-async fn clear_previews(pool: &MySqlPool, cutoff: NaiveDateTime) -> Result<u64, AppError> {
-    let mut cleared = 0_u64;
-    loop {
-        let result = sqlx::query(
-            "UPDATE push_logs SET content_preview = '' \
-             WHERE created_at < ? AND content_preview <> '' LIMIT ?",
-        )
-        .bind(cutoff)
-        .bind(BATCH_SIZE as i64)
-        .execute(pool)
-        .await?;
-        let affected = result.rows_affected();
-        cleared += affected;
-        if affected < BATCH_SIZE {
-            return Ok(cleared);
-        }
         tokio::task::yield_now().await;
     }
 }
@@ -362,8 +328,6 @@ pub async fn run(pool: MySqlPool, policy: RetentionPolicy) {
                 email_codes = report.email_codes,
                 email_guards = report.email_guards,
                 audit_logs = report.audit_logs,
-                push_logs = report.push_logs,
-                push_previews_cleared = report.push_previews_cleared,
                 "已清理过期数据"
             ),
             Ok(_) => {}
@@ -383,8 +347,6 @@ mod tests {
             email_codes: 2,
             email_guards: 3,
             audit_logs: 4,
-            push_logs: 5,
-            push_previews_cleared: 6,
             deliveries: 7,
             delivery_payloads_cleared: 8,
             delivery_notices: 9,
@@ -394,14 +356,14 @@ mod tests {
             recipient_bind_sessions: 13,
             stale_context_tokens: 14,
         };
-        assert_eq!(report.total(), 105);
+        assert_eq!(report.total(), 94);
         assert!(!report.is_empty());
     }
 
     #[test]
-    fn preview_only_cleanup_is_not_empty() {
+    fn delivery_payload_cleanup_is_not_empty() {
         let report = RetentionReport {
-            push_previews_cleared: 1,
+            delivery_payloads_cleared: 1,
             ..Default::default()
         };
         assert!(!report.is_empty());

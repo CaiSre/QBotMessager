@@ -151,9 +151,9 @@ pub struct RetentionPolicy {
     pub email_guards_days: u32,
     /// 管理审计日志保留天数。
     pub audit_days: u32,
-    /// 推送日志保留天数。
+    /// 投递明细保留天数（沿用历史配置键 `RETENTION_PUSH_LOGS_DAYS`）。
     pub push_logs_days: u32,
-    /// 推送日志内容预览保留天数。
+    /// delivery 正文与 payload 保留天数（沿用历史配置键 `RETENTION_PUSH_PREVIEW_DAYS`）。
     pub push_preview_days: u32,
     /// delivery notice 保留天数。
     pub delivery_notice_days: u32,

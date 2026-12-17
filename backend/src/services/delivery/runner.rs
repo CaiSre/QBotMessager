@@ -13,7 +13,6 @@ use crate::db::models::{
     Delivery, DeliveryAccount, DeliveryLeg, DeliveryLegTarget, Recipient, RecipientBinding,
 };
 use crate::db::queries;
-use crate::db::queries::push_logs::{self, NewPushLog};
 use crate::services::delivery::domain::{
     DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetResultSnapshot,
     TargetStatus, select_fallback_targets, summarize_delivery,
@@ -148,7 +147,6 @@ pub async fn execute_leg(
         };
     let mut prepared =
         prepare_targets(state, &leg, &account, &targets, &failover_context_expired).await?;
-    let preview = ContentPreview::new(&content);
 
     let report = execute_leg_targets(
         delivery.id,
@@ -323,26 +321,9 @@ pub async fn execute_leg(
     )
     .await;
 
-    let target_by_id: HashMap<i64, DeliveryLegTarget> =
-        queries::delivery_leg_targets::list_for_leg(&state.pool, leg.id)
-            .await?
-            .into_iter()
-            .map(|target| (target.id, target))
-            .collect();
     let login_expired = report.login_expired();
     for result in &report.targets {
-        persist_target_result(
-            state,
-            &delivery,
-            &account,
-            result,
-            target_by_id.get(&result.target_id),
-            &preview,
-            content.msg_type,
-            last_attempt,
-            now,
-        )
-        .await?;
+        persist_target_result(state, result, last_attempt, now).await?;
     }
     if leg.provider == "wechat_ilink" {
         let pending =
@@ -435,9 +416,6 @@ async fn block_leg(
 ) -> Result<LegRunOutcome, RunError> {
     let target_ids =
         queries::delivery_leg_targets::list_retryable_ids_for_leg(&state.pool, leg.id).await?;
-    let preview = ContentPreview::new(&job.content);
-    let account =
-        queries::delivery_accounts::find_by_id(&state.pool, job.delivery_account_id).await?;
     let targets = queries::delivery_leg_targets::list_for_leg(&state.pool, leg.id).await?;
     for target in targets
         .iter()
@@ -456,19 +434,6 @@ async fn block_leg(
             now,
         )
         .await?;
-        write_push_log(
-            state,
-            delivery,
-            account.as_ref(),
-            target,
-            &preview,
-            job.content.msg_type,
-            "failed",
-            Some(code),
-            Some(message),
-            0.0,
-        )
-        .await;
     }
     finalize_primary_fallback(state, delivery, leg, &job.content).await?;
     let summary = aggregate_delivery(&state.pool, delivery.id).await?;
@@ -1050,15 +1015,9 @@ async fn prepare_sender(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_target_result(
     state: &AppState,
-    delivery: &Delivery,
-    account: &DeliveryAccount,
     result: &crate::services::delivery::execution::LegExecutionTarget,
-    target: Option<&DeliveryLegTarget>,
-    preview: &ContentPreview,
-    msg_type: i32,
     last_attempt: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<(), RunError> {
@@ -1077,26 +1036,6 @@ async fn persist_target_result(
         now,
     )
     .await?;
-    if let Some(target) = target {
-        let log_status = if matches!(status, "delivered" | "delivered_unconfirmed") {
-            "success"
-        } else {
-            "failed"
-        };
-        write_push_log(
-            state,
-            delivery,
-            Some(account),
-            target,
-            preview,
-            msg_type,
-            log_status,
-            error_code,
-            error_message,
-            result.duration_ms,
-        )
-        .await;
-    }
     Ok(())
 }
 
@@ -1165,52 +1104,6 @@ fn classify_result(
                 )
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_push_log(
-    state: &AppState,
-    delivery: &Delivery,
-    account: Option<&DeliveryAccount>,
-    target: &DeliveryLegTarget,
-    preview: &ContentPreview,
-    msg_type: i32,
-    status: &str,
-    error_code: Option<&str>,
-    error_message: Option<&str>,
-    duration_ms: f64,
-) {
-    let log = NewPushLog {
-        owner_user_id: delivery.owner_user_id,
-        channel_id: delivery.channel_id,
-        hook_type: &delivery.hook_type,
-        push_source: &delivery.push_source,
-        source_msgtype: &delivery.source_msgtype,
-        target: &target.target_label,
-        qq_msg_type: Some(msg_type),
-        content_preview: &preview.preview,
-        content_len: preview.len,
-        status,
-        error_code,
-        error_message,
-        duration_ms,
-        request_id: &delivery.request_id,
-        created_at: Utc::now().naive_utc(),
-    };
-    let links = crate::db::models::PushLogDeliveryLinksUpdate {
-        delivery_id: Some(delivery.id),
-        delivery_leg_id: Some(target.delivery_leg_id),
-        delivery_leg_target_id: Some(target.id),
-        delivery_account_id: account.map(|account| account.id),
-    };
-    if let Err(error) = push_logs::insert_with_delivery_links(&state.pool, &log, &links).await {
-        tracing::error!(
-            error = %error,
-            delivery_id = delivery.id,
-            target_id = target.id,
-            "写入投递兼容日志失败"
-        );
     }
 }
 

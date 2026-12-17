@@ -3,8 +3,6 @@
 //! 仅需登录、按 owner 隔离的用户级资源：
 //! - `GET/POST   /api/channels`；`PATCH/DELETE /api/channels/{id}`；
 //!   `POST /api/channels/{id}/rotate`
-//! - `GET  /api/logs?page=&page_size=&hook_type=&status=&keyword=`；
-//!   `GET /api/logs/{log_id}`
 //! - `GET  /api/stats`
 //!
 //! 超级管理员资源（`/api/admin`）：
@@ -37,7 +35,7 @@ use super::{AuthUser, require_super_admin_step_up_mw, require_user_mw};
 use crate::crypto::{encrypt_secret, hash_token, mask_stored_secret, random_token};
 use crate::db::models::{
     ACCOUNT_PROVIDER_QQ, ACCOUNT_PROVIDER_WECHAT_ILINK, Channel, ChannelTarget, CustomPluginRow,
-    PluginRow, PushLog, User,
+    PluginRow, User,
 };
 use crate::db::queries;
 use crate::db::queries::channels::NewChannel;
@@ -89,12 +87,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
                     .route(web::delete().to(delete_channel)),
             )
             .route("/{channel_id}/rotate", web::post().to(rotate_channel)),
-    )
-    .service(
-        web::scope("/api/logs")
-            .wrap(from_fn(require_user_mw))
-            .route("", web::get().to(list_logs))
-            .route("/{log_id}", web::get().to(get_log)),
     )
     .service(
         web::scope("/api/stats")
@@ -1790,122 +1782,6 @@ fn validate_custom_body_limit(value: Option<i64>) -> Result<Option<i32>, AppErro
 
 // ------------------------------------------------------------------------- 日志
 
-/// 推送日志视图；字段与 `web/lib/types.ts` 的 `PushLog` 对齐。
-#[derive(Debug, Serialize)]
-struct PushLogView {
-    id: i64,
-    owner_user_id: i64,
-    owner_email: Option<String>,
-    delivery_id: Option<i64>,
-    delivery_leg_id: Option<i64>,
-    delivery_leg_target_id: Option<i64>,
-    delivery_account_id: Option<i64>,
-    hook_type: String,
-    push_source: String,
-    source_msgtype: String,
-    target: String,
-    qq_msg_type: Option<i32>,
-    content_preview: String,
-    content_len: i32,
-    status: String,
-    error_code: Option<String>,
-    error_message: Option<String>,
-    duration_ms: f64,
-    request_id: String,
-    created_at: String,
-}
-
-impl PushLogView {
-    fn new(row: &PushLog, owner_email: Option<String>) -> Self {
-        Self {
-            id: row.id,
-            owner_user_id: row.owner_user_id,
-            owner_email,
-            delivery_id: row.delivery_id,
-            delivery_leg_id: row.delivery_leg_id,
-            delivery_leg_target_id: row.delivery_leg_target_id,
-            delivery_account_id: row.delivery_account_id,
-            hook_type: row.hook_type.clone(),
-            push_source: row.push_source.clone(),
-            source_msgtype: row.source_msgtype.clone(),
-            target: row.target.clone(),
-            qq_msg_type: row.qq_msg_type,
-            content_preview: row.content_preview.clone(),
-            content_len: row.content_len,
-            status: row.status.clone(),
-            error_code: row.error_code.clone(),
-            error_message: row.error_message.clone(),
-            duration_ms: row.duration_ms,
-            request_id: row.request_id.clone(),
-            created_at: isoformat(row.created_at),
-        }
-    }
-}
-
-/// 日志分页视图；字段与 `web/lib/types.ts` 的 `LogPage` 对齐。
-#[derive(Debug, Serialize)]
-struct PushLogPage {
-    total: i64,
-    page: i64,
-    page_size: i64,
-    items: Vec<PushLogView>,
-}
-
-/// `GET /api/logs`
-async fn list_logs(
-    actor: AuthUser,
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let params = query_params(&req);
-
-    let page = parse_query_int(&params, "page", 1)?;
-    let page_size = parse_query_int(&params, "page_size", 20)?;
-    if page < 1 {
-        return Err(AppError::validation("page 必须大于等于 1"));
-    }
-    if page > queries::MAX_PAGE {
-        return Err(AppError::validation(format!(
-            "page 不能超过 {}",
-            queries::MAX_PAGE
-        )));
-    }
-    if !(1..=200).contains(&page_size) {
-        return Err(AppError::validation("page_size 需在 1 到 200 之间"));
-    }
-    let (page_size, offset) = queries::normalize_pagination(page, page_size);
-
-    let hook_type = params.get("hook_type").filter(|value| !value.is_empty());
-    let status = params.get("status").filter(|value| !value.is_empty());
-    let keyword = params.get("keyword").filter(|value| !value.is_empty());
-    let owner_user_id = if users::is_super_admin(&actor) {
-        None
-    } else {
-        Some(actor.id)
-    };
-
-    let filter = queries::push_logs::PushLogFilter {
-        owner_user_id,
-        hook_type: hook_type.map(String::as_str),
-        status: status.map(String::as_str),
-        keyword: keyword.map(String::as_str),
-    };
-    let total = queries::push_logs::count(&state.pool, &filter).await?;
-    let rows = queries::push_logs::list(&state.pool, &filter, page_size, offset).await?;
-
-    let items: Vec<PushLogView> = rows
-        .into_iter()
-        .map(|(row, owner_email)| PushLogView::new(&row, Some(owner_email)))
-        .collect();
-    Ok(HttpResponse::Ok().json(PushLogPage {
-        total,
-        page,
-        page_size,
-        items,
-    }))
-}
-
 /// `GET /api/admin/audit`
 ///
 /// 仅超级管理员可查询；所有过滤条件均为精确匹配（keyword 除外）。
@@ -1992,25 +1868,6 @@ fn parse_query_time(
             Ok(Some(parsed.naive_utc()))
         }
     }
-}
-
-/// `GET /api/logs/{log_id}`
-async fn get_log(
-    actor: AuthUser,
-    state: web::Data<AppState>,
-    path: web::Path<i64>,
-) -> Result<HttpResponse, AppError> {
-    let actor = actor.0;
-    let Some(row) = queries::push_logs::find_by_id(&state.pool, path.into_inner()).await? else {
-        return Err(AppError::not_found("日志不存在"));
-    };
-    if row.owner_user_id != actor.id && !users::is_super_admin(&actor) {
-        return Err(AppError::not_found("日志不存在"));
-    }
-    let owner_email = queries::users::find_by_id(&state.pool, row.owner_user_id)
-        .await?
-        .map(|user| user.email);
-    Ok(HttpResponse::Ok().json(PushLogView::new(&row, owner_email)))
 }
 
 /// 读取查询参数中的整数；缺失时使用默认值。
@@ -2889,15 +2746,14 @@ async fn get_stats(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpRe
     let start = local_midnight_utc(today, &timezone);
     let end = local_midnight_utc(today + ChronoDuration::days(1), &timezone);
 
-    let total_today =
-        queries::push_logs::count_between(&state.pool, owner_user_id, start, end, None).await?;
-    let success_today =
-        queries::push_logs::count_between(&state.pool, owner_user_id, start, end, Some("success"))
-            .await?;
+    let today_counts =
+        queries::delivery_stats::count_between(&state.pool, owner_user_id, start, end).await?;
+    let total_today = today_counts.total;
+    let success_today = today_counts.success;
     let recent_failures =
-        queries::push_logs::recent_failures(&state.pool, owner_user_id, 5).await?;
+        queries::delivery_stats::recent_failures(&state.pool, owner_user_id, 5).await?;
     let by_source =
-        queries::push_logs::push_source_counts_between(&state.pool, owner_user_id, start, end)
+        queries::delivery_stats::push_source_counts_between(&state.pool, owner_user_id, start, end)
             .await?;
     let delivery_counts =
         queries::deliveries::status_counts_between(&state.pool, owner_user_id, start, end).await?;
@@ -2918,8 +2774,9 @@ async fn get_stats(actor: AuthUser, state: web::Data<AppState>) -> Result<HttpRe
         let day_start = local_midnight_utc(day, &timezone);
         let day_end = local_midnight_utc(day + ChronoDuration::days(1), &timezone);
         let count =
-            queries::push_logs::count_between(&state.pool, owner_user_id, day_start, day_end, None)
-                .await?;
+            queries::delivery_stats::count_between(&state.pool, owner_user_id, day_start, day_end)
+                .await?
+                .total;
         trend.push(StatsTrendPoint {
             date: day.format("%Y-%m-%d").to_string(),
             count,
@@ -3187,31 +3044,6 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    fn sample_log() -> PushLog {
-        PushLog {
-            id: 7,
-            owner_user_id: 3,
-            channel_id: None,
-            delivery_id: None,
-            delivery_leg_id: None,
-            delivery_leg_target_id: None,
-            delivery_account_id: None,
-            hook_type: "dingtalk".to_string(),
-            push_source: "订单".to_string(),
-            source_msgtype: "text".to_string(),
-            target: "user-openid".to_string(),
-            qq_msg_type: Some(0),
-            content_preview: "hello".to_string(),
-            content_len: 5,
-            status: "success".to_string(),
-            error_code: None,
-            error_message: None,
-            duration_ms: 12.5,
-            request_id: "req-1".to_string(),
-            created_at: Utc::now().naive_utc(),
-        }
-    }
-
     #[test]
     fn channel_views_match_frontend_contract() {
         let channel = ChannelView {
@@ -3270,45 +3102,7 @@ mod tests {
     }
 
     #[test]
-    fn log_and_stats_views_match_frontend_contract() {
-        let log = PushLogView::new(&sample_log(), Some("owner@example.com".to_string()));
-        assert_fields(
-            &serde_json::to_value(&log).unwrap(),
-            &[
-                "id",
-                "owner_user_id",
-                "owner_email",
-                "delivery_id",
-                "delivery_leg_id",
-                "delivery_leg_target_id",
-                "delivery_account_id",
-                "hook_type",
-                "push_source",
-                "source_msgtype",
-                "target",
-                "qq_msg_type",
-                "content_preview",
-                "content_len",
-                "status",
-                "error_code",
-                "error_message",
-                "duration_ms",
-                "request_id",
-                "created_at",
-            ],
-        );
-
-        let page = PushLogPage {
-            total: 1,
-            page: 1,
-            page_size: 20,
-            items: vec![log],
-        };
-        assert_fields(
-            &serde_json::to_value(&page).unwrap(),
-            &["total", "page", "page_size", "items"],
-        );
-
+    fn stats_view_matches_frontend_contract() {
         let stats = StatsView {
             scope: "mine",
             today: StatsToday {

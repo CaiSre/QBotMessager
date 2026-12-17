@@ -27,7 +27,8 @@ use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATU
 use qbotmessager::db::queries;
 use qbotmessager::db::queries::users::NewUser;
 use qbotmessager::db::{
-    CLEANUP_MIGRATION_VERSION, MigrationError, PRE_CLEANUP_MIGRATION_VERSION, migrator,
+    CLEANUP_MIGRATION_VERSION, DROP_PUSH_LOGS_MIGRATION_VERSION, MigrationError,
+    PRE_CLEANUP_MIGRATION_VERSION, migrator,
 };
 use qbotmessager::services::queue::{QueueError, ensure_no_legacy_active_jobs};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
@@ -148,7 +149,6 @@ async fn count(pool: &MySqlPool, table: &str) -> i64 {
         "channels" => "SELECT CAST(COUNT(*) AS SIGNED) FROM channels",
         "channel_destinations" => "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_destinations",
         "channel_targets" => "SELECT CAST(COUNT(*) AS SIGNED) FROM channel_targets",
-        "push_logs" => "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs",
         other => panic!("未登记的表名：{other}"),
     };
     sqlx::query_scalar(sql)
@@ -160,7 +160,6 @@ async fn count(pool: &MySqlPool, table: &str) -> i64 {
 /// 清空引导涉及的投递与账号表（先子表后父表）。
 async fn reset(pool: &MySqlPool) {
     for sql in [
-        "DELETE FROM push_logs",
         "DELETE FROM channel_targets",
         "DELETE FROM channel_destinations",
         "DELETE FROM recipient_bindings",
@@ -339,21 +338,6 @@ async fn insert_legacy_fixture(
     .await
     .expect("插入 legacy 通道失败")
     .last_insert_id() as i64;
-
-    sqlx::query(
-        "INSERT INTO push_logs \
-         (owner_user_id, channel_id, bot_profile_id, hook_type, push_source, source_msgtype, \
-          target, status, request_id, created_at) \
-         VALUES (?, ?, ?, 'dingtalk', 'legacy', 'text', 'legacy-target', 'delivered', ?, ?)",
-    )
-    .bind(owner_user_id)
-    .bind(channel_id)
-    .bind(bot_id)
-    .bind(format!("legacy-request-{marker}"))
-    .bind(now)
-    .execute(pool)
-    .await
-    .expect("插入 legacy 日志失败");
 
     sqlx::query(
         "INSERT INTO qq_bind_sessions \
@@ -776,14 +760,13 @@ async fn new_database_migrates_to_clean_schema() {
         .await
         .expect("新库迁移失败");
 
-    for table in ["bot_profiles", "qq_bind_sessions"] {
+    for table in ["bot_profiles", "qq_bind_sessions", "push_logs"] {
         assert!(!table_exists(&pool, table).await, "{table} 不应存在");
     }
     for (table, column) in [
         ("channels", "bot_profile_id"),
         ("delivery_accounts", "legacy_bot_profile_id"),
         ("recipients", "legacy_identity_hash"),
-        ("push_logs", "bot_profile_id"),
     ] {
         assert!(
             !column_exists(&pool, table, column).await,
@@ -821,6 +804,10 @@ async fn new_database_migrates_to_clean_schema() {
         first_versions.contains(&CLEANUP_MIGRATION_VERSION),
         "迁移记录缺少 cleanup 版本"
     );
+    assert!(
+        first_versions.contains(&DROP_PUSH_LOGS_MIGRATION_VERSION),
+        "迁移记录缺少 drop push_logs 版本"
+    );
 
     qbotmessager::db::run_migrations_with_secret(&pool, None)
         .await
@@ -833,7 +820,7 @@ async fn new_database_migrates_to_clean_schema() {
 }
 
 /// 旧库升级：adapter 忽略旧标记，映射剩余数据、丢弃旧绑定会话并保持幂等；
-/// cleanup 通过后才删除旧表/旧列/旧标记。
+/// cleanup 通过后才删除旧表/旧列/旧标记与兼容 `push_logs` 表。
 #[tokio::test]
 async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     let _guard = TEST_LOCK.lock().await;
@@ -874,8 +861,6 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     assert_eq!(report.recipient_targets_created, 2);
     assert_eq!(report.group_targets, 1);
     assert_eq!(report.group_targets_created, 1);
-    assert_eq!(report.push_logs_linked, 1);
-    assert_eq!(report.push_logs_verified, 1);
     assert_eq!(report.qq_bind_sessions_discarded, 1);
     assert_eq!(report.qq_bind_sessions_pending, 1);
 
@@ -885,7 +870,6 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     assert!(column_exists(&pool, "channels", "bot_profile_id").await);
     assert!(column_exists(&pool, "delivery_accounts", "legacy_bot_profile_id").await);
     assert!(column_exists(&pool, "recipients", "legacy_identity_hash").await);
-    assert!(column_exists(&pool, "push_logs", "bot_profile_id").await);
 
     let mapped_accounts: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT id, owner_user_id FROM delivery_accounts \
@@ -896,7 +880,7 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     .await
     .expect("查询回填账号失败");
     assert_eq!(mapped_accounts.len(), 1);
-    let account_id = mapped_accounts[0].0;
+    assert_eq!(mapped_accounts[0].1, owner_user_id);
 
     let bindings: Vec<String> =
         sqlx::query_scalar("SELECT platform_user_id FROM recipient_bindings ORDER BY id")
@@ -935,17 +919,6 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     .expect("读取群目标失败");
     assert_eq!(group_targets, vec![fixture.group_openid.clone()]);
 
-    let linked_logs: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs \
-         WHERE channel_id = ? AND delivery_account_id = ?",
-    )
-    .bind(fixture.channel_id)
-    .bind(account_id)
-    .fetch_one(&pool)
-    .await
-    .expect("核对历史日志失败");
-    assert_eq!(linked_logs, 1);
-
     // 重复执行 adapter：不重复写入，仍保持完整映射与核对结果。
     let repeated = run_legacy_identity_migration(&pool, Some(&secret_key))
         .await
@@ -964,8 +937,6 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     assert_eq!(repeated.recipient_targets_created, 0);
     assert_eq!(repeated.group_targets, 1);
     assert_eq!(repeated.group_targets_created, 0);
-    assert_eq!(repeated.push_logs_linked, 0);
-    assert_eq!(repeated.push_logs_verified, 1);
     assert_eq!(repeated.qq_bind_sessions_discarded, 1);
 
     // 执行完整两阶段迁移：pre 迁移无操作、adapter 幂等、cleanup 生效。
@@ -973,7 +944,7 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
         .await
         .expect("执行完整迁移失败");
 
-    for table in ["bot_profiles", "qq_bind_sessions"] {
+    for table in ["bot_profiles", "qq_bind_sessions", "push_logs"] {
         assert!(
             !table_exists(&pool, table).await,
             "cleanup 后 {table} 应删除"
@@ -983,7 +954,6 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
         ("channels", "bot_profile_id"),
         ("delivery_accounts", "legacy_bot_profile_id"),
         ("recipients", "legacy_identity_hash"),
-        ("push_logs", "bot_profile_id"),
     ] {
         assert!(
             !column_exists(&pool, table, column).await,
@@ -1005,11 +975,11 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     assert_eq!(count(&pool, "recipient_bindings").await, 2);
     assert_eq!(count(&pool, "channel_destinations").await, 1);
     assert_eq!(count(&pool, "channel_targets").await, 3);
-    assert_eq!(count(&pool, "push_logs").await, 1);
 
     let versions = migration_versions(&pool).await;
     assert_versions_ordered(&versions);
     assert!(versions.contains(&CLEANUP_MIGRATION_VERSION));
+    assert!(versions.contains(&DROP_PUSH_LOGS_MIGRATION_VERSION));
 
     // cleanup 后重启：adapter 检测不到 legacy schema，跳过且不重复写入。
     let after_cleanup = run_legacy_identity_migration(&pool, Some(&secret_key))
@@ -1070,7 +1040,6 @@ async fn legacy_migration_aborts_on_unmapped_channel_without_cleanup() {
     assert!(column_exists(&pool, "channels", "bot_profile_id").await);
     assert!(column_exists(&pool, "delivery_accounts", "legacy_bot_profile_id").await);
     assert!(column_exists(&pool, "recipients", "legacy_identity_hash").await);
-    assert!(column_exists(&pool, "push_logs", "bot_profile_id").await);
     assert!(
         !migration_versions(&pool)
             .await
@@ -1092,13 +1061,6 @@ async fn legacy_migration_aborts_on_unmapped_channel_without_cleanup() {
             "核对失败后 {table} 应随事务回滚"
         );
     }
-    let unlinked_logs: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM push_logs WHERE delivery_account_id IS NOT NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("统计历史日志关联失败");
-    assert_eq!(unlinked_logs, 0);
     let pending_sessions: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM qq_bind_sessions WHERE status = 'pending'",
     )
@@ -1194,6 +1156,7 @@ async fn migrated_database_has_delivery_schema_and_unique_versions() {
     let versions = migration_versions(&pool).await;
     assert_versions_ordered(&versions);
     assert!(versions.contains(&CLEANUP_MIGRATION_VERSION));
+    assert!(versions.contains(&DROP_PUSH_LOGS_MIGRATION_VERSION));
     for table in [
         "delivery_accounts",
         "recipient_bindings",

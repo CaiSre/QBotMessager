@@ -21,6 +21,9 @@ pub const CLEANUP_MIGRATION_VERSION: i64 = 20261219000000;
 /// cleanup 前最后一个迁移的版本；两阶段迁移在此后运行身份迁移 adapter。
 pub const PRE_CLEANUP_MIGRATION_VERSION: i64 = CLEANUP_MIGRATION_VERSION - 1;
 
+/// 删除兼容 `push_logs` 投影表的迁移版本（`20261220000000_drop_push_logs.sql`）。
+pub const DROP_PUSH_LOGS_MIGRATION_VERSION: i64 = 20261220000000;
+
 /// 初始迁移中用户名唯一索引的 MySQL 写法：函数索引（8.0.13+）。
 const MYSQL_NAME_INDEX: &str = concat!(
     "  -- 函数索引：用户名忽略大小写唯一（MySQL 8.0.13+）\n",
@@ -113,7 +116,8 @@ pub enum MigrationError {
 /// 迁移分为三段并共用 `_qbot_migrations`：
 /// 1. 应用 cleanup 边界前的历史迁移（旧表与投递聚合并存）；
 /// 2. 执行一次性的 legacy 身份迁移 adapter 并核对映射；
-/// 3. 仅在校验通过后应用 cleanup 迁移，删除旧表、旧列与旧完成标记。
+/// 3. 仅在校验通过后应用 cleanup 边界及其后的迁移，删除旧表、旧列、旧完成标记
+///    与已退役的兼容 `push_logs` 表。
 pub async fn run_migrations(pool: &MySqlPool) -> Result<(), MigrationError> {
     run_migrations_with_secret(pool, None).await
 }
@@ -153,8 +157,6 @@ pub async fn run_migrations_with_secret(
             recipient_targets_created = report.recipient_targets_created,
             group_targets = report.group_targets,
             group_targets_created = report.group_targets_created,
-            push_logs_linked = report.push_logs_linked,
-            push_logs_verified = report.push_logs_verified,
             qq_bind_sessions_discarded = report.qq_bind_sessions_discarded,
             "legacy 投递身份迁移已核对"
         );
@@ -300,6 +302,24 @@ mod tests {
                 "cleanup 迁移缺少预期语句片段 {fragment}"
             );
         }
+    }
+
+    #[test]
+    fn drop_push_logs_migration_is_embedded() {
+        let migrator = migrator(false);
+        let migration = migrator
+            .migrations
+            .iter()
+            .find(|migration| migration.version == DROP_PUSH_LOGS_MIGRATION_VERSION)
+            .expect("drop push_logs 迁移应嵌入");
+        assert!(migration.version > CLEANUP_MIGRATION_VERSION);
+        assert!(
+            migration
+                .sql
+                .as_str()
+                .contains("DROP TABLE IF EXISTS push_logs;"),
+            "drop push_logs 迁移缺少删表语句"
+        );
     }
 
     /// 迁移集合里没有目标初始迁移时，MariaDB 改写必须显式中止；否则改写被静默
