@@ -5306,7 +5306,7 @@ async fn api_wechat_login_owner_change_requires_confirmation() {
         )
     );
     assert_eq!(poll.0, StatusCode::OK, "{}", poll.1);
-    assert_eq!(poll.1["status"], "error");
+    assert_eq!(poll.1["status"], "need_owner_confirm");
     let message = poll.1["message"].as_str().unwrap_or_default();
     assert!(message.contains("需要二次确认"), "{message}");
 
@@ -5321,11 +5321,48 @@ async fn api_wechat_login_owner_change_requires_confirmation() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(session.status, "error");
+    assert_eq!(session.status, "need_owner_confirm");
     assert_eq!(
         session.last_error_code.as_deref(),
         Some("owner_change_requires_confirmation")
     );
+    assert!(session.confirmed_at.is_none());
+
+    let confirm = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::POST,
+            format!("/api/wechat-login-sessions/{session_id}/confirm-owner-change"),
+            &session_token,
+        )
+    );
+    assert_eq!(confirm.0, StatusCode::OK, "{}", confirm.1);
+    assert_eq!(confirm.1["status"], "confirmed");
+    let account_row = fixture.delivery_account(account).await;
+    assert_eq!(account_row.owner_user_id, owner);
+    let wechat = fixture.account(account).await;
+    assert_eq!(
+        decrypt_secret(&wechat.bot_token, Some(&fixture.key)).unwrap(),
+        "api-owner-new-token"
+    );
+    let session = queries::wechat_login_sessions::find_by_id(&fixture.pool, session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, "confirmed");
+    assert!(session.confirmed_at.is_some());
+    assert_eq!(session.last_error_code, None);
+
+    let repeated = login_api_send!(
+        app,
+        auth_request(
+            actix_web::http::Method::POST,
+            format!("/api/wechat-login-sessions/{session_id}/confirm-owner-change"),
+            &session_token,
+        )
+    );
+    assert_eq!(repeated.0, StatusCode::OK, "{}", repeated.1);
+    assert_eq!(repeated.1["status"], "confirmed");
 }
 
 #[tokio::test]

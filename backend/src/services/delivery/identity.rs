@@ -19,7 +19,8 @@ use crate::services::audit::{self, AuditEntry};
 use crate::services::users;
 use crate::services::wechat::binding::{BIND_CODE_TTL_SECONDS, BindCode, MAX_UNUSED_BIND_CODES};
 use crate::services::wechat::client::{
-    ApiBase, ClientSettings, DEFAULT_API_BASE, LoginQrStatus, UserId, WechatClient, WechatErrorKind,
+    ApiBase, BotToken, ClientSettings, DEFAULT_API_BASE, LoginQrStatus, UserId, WechatClient,
+    WechatErrorKind,
 };
 use crate::services::wechat::login::LOGIN_SESSION_TTL_SECONDS;
 use crate::services::wechat::{LoginCredentials, WechatAccountError, WechatAccountService};
@@ -998,7 +999,172 @@ async fn finish_wechat_login(
             .await;
         }
         Err(WechatAccountError::OwnerChangeRequiresConfirmation) => {
-            return finish_login_error(
+            let secret_key = state.config.app_secret_key.as_deref();
+            let encrypted_user = encrypt_secret(user_id.expose(), secret_key);
+            let encrypted_token = encrypt_secret(token.expose(), secret_key);
+            queries::wechat_login_sessions::mark_owner_confirmation_pending(
+                &state.pool,
+                session.id,
+                bot_id,
+                &encrypted_user,
+                &encrypted_token,
+                api_base.as_str(),
+                "owner_change_requires_confirmation",
+                "微信机器人所有者已变化，需要二次确认",
+                now.naive_utc(),
+            )
+            .await?;
+            return require_login_session(state, session.id).await;
+        }
+    }
+    finalize_confirmed_login(state, session.id, account_id, &credentials, now.naive_utc()).await
+}
+
+/// 确认微信机器人所有者发生变化并完成登录。
+///
+/// 待确认凭据在扫码成功时已加密保存在登录会话中；只有显式确认后才把账号
+/// 所有者更新为登录会话所有者并完成凭据落库。
+pub async fn confirm_wechat_owner_change(
+    state: &AppState,
+    actor: &User,
+    session_id: i64,
+) -> Result<WechatLoginDetails, AppError> {
+    let session = owned_login_session(state, actor, session_id).await?;
+    if session.status == "confirmed" {
+        return wechat_login_details(state, session).await;
+    }
+    if session.status != "need_owner_confirm" {
+        return Err(AppError::conflict("当前登录会话不需要确认所有者变化"));
+    }
+    let now = Utc::now();
+    if now.naive_utc() >= session.expires_at {
+        queries::wechat_login_sessions::update_poll_state(
+            &state.pool,
+            session.id,
+            "expired",
+            &session.qrcode,
+            session.qrcode_url.as_deref(),
+            session.base_url.as_deref(),
+            None,
+            session.refresh_count,
+            Some("expired"),
+            Some("登录会话已过期"),
+            now.naive_utc(),
+        )
+        .await?;
+        return Err(AppError::conflict("登录会话已过期，请重新获取二维码"));
+    }
+    let Some(account_id) = session.delivery_account_id else {
+        return finish_login_error_details(
+            state,
+            session,
+            "error",
+            "account_missing",
+            "登录会话对应的投递账号已被删除",
+            now.naive_utc(),
+        )
+        .await;
+    };
+    let (Some(bot_id), Some(encrypted_user), Some(encrypted_token), Some(base_url)) = (
+        session.ilink_bot_id.clone(),
+        session.ilink_user_id.clone(),
+        session.bot_token.clone(),
+        session.base_url.clone(),
+    ) else {
+        return finish_login_error_details(
+            state,
+            session,
+            "error",
+            "credentials_invalid",
+            "登录会话缺少待确认凭据",
+            now.naive_utc(),
+        )
+        .await;
+    };
+    let secret_key = state.config.app_secret_key.as_deref();
+    let user_id = decrypt_secret(&encrypted_user, secret_key)
+        .ok()
+        .and_then(|value| UserId::new(value).ok());
+    let token = decrypt_secret(&encrypted_token, secret_key)
+        .ok()
+        .and_then(|value| BotToken::new(value).ok());
+    let (Some(user_id), Some(token)) = (user_id, token) else {
+        return finish_login_error_details(
+            state,
+            session,
+            "error",
+            "credentials_invalid",
+            "微信账号凭据解密失败",
+            now.naive_utc(),
+        )
+        .await;
+    };
+    let Ok(api_base) = ApiBase::parse(&base_url) else {
+        return finish_login_error_details(
+            state,
+            session,
+            "error",
+            "login_endpoint_invalid",
+            "微信登录地址不在允许的主机列表中",
+            now.naive_utc(),
+        )
+        .await;
+    };
+    let credentials = LoginCredentials {
+        ilink_bot_id: bot_id,
+        api_base,
+        ilink_user_id: user_id,
+        bot_token: token,
+    };
+    let service =
+        WechatAccountService::new(state.pool.clone(), state.config.app_secret_key.clone());
+    match service
+        .apply_confirmed_login(
+            session.owner_user_id,
+            Some(account_id),
+            &credentials,
+            true,
+            now,
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(WechatAccountError::Database(error)) => return Err(error.into()),
+        Err(WechatAccountError::Crypto) => {
+            return finish_login_error_details(
+                state,
+                session,
+                "error",
+                "credentials_invalid",
+                "微信账号凭据加密失败",
+                now.naive_utc(),
+            )
+            .await;
+        }
+        Err(WechatAccountError::AccountUnavailable) => {
+            return finish_login_error_details(
+                state,
+                session,
+                "error",
+                "account_missing",
+                "登录会话对应的投递账号不可用",
+                now.naive_utc(),
+            )
+            .await;
+        }
+        Err(WechatAccountError::DifferentBot) => {
+            return finish_login_error_details(
+                state,
+                session,
+                "error",
+                "bot_already_linked",
+                "该微信机器人已绑定其他投递账号，未覆盖原账号",
+                now.naive_utc(),
+            )
+            .await;
+        }
+        Err(WechatAccountError::OwnerChangeRequiresConfirmation) => {
+            return finish_login_error_details(
                 state,
                 session,
                 "error",
@@ -1009,25 +1175,50 @@ async fn finish_wechat_login(
             .await;
         }
     }
+    let session =
+        finalize_confirmed_login(state, session.id, account_id, &credentials, now.naive_utc())
+            .await?;
+    wechat_login_details(state, session).await
+}
+
+async fn finalize_confirmed_login(
+    state: &AppState,
+    session_id: i64,
+    account_id: i64,
+    credentials: &LoginCredentials,
+    now: NaiveDateTime,
+) -> Result<WechatLoginSession, AppError> {
     // 账号凭据更新后旧 poller 必须立即停止，并由下一次 supervisor 同步按新
     // 凭据 revision 重新启动，避免旧游标/旧 token 的任务继续运行。
     state.wechat.stop_account(account_id).await;
     let secret_key = state.config.app_secret_key.as_deref();
-    let encrypted_user = encrypt_secret(user_id.expose(), secret_key);
-    let encrypted_token = encrypt_secret(token.expose(), secret_key);
+    let encrypted_user = encrypt_secret(credentials.ilink_user_id.expose(), secret_key);
+    let encrypted_token = encrypt_secret(credentials.bot_token.expose(), secret_key);
     queries::wechat_login_sessions::mark_confirmed(
         &state.pool,
-        session.id,
+        session_id,
         account_id,
         "confirmed",
-        bot_id,
+        &credentials.ilink_bot_id,
         Some(&encrypted_user),
         &encrypted_token,
-        api_base.as_str(),
-        now.naive_utc(),
+        credentials.api_base.as_str(),
+        now,
     )
     .await?;
-    require_login_session(state, session.id).await
+    require_login_session(state, session_id).await
+}
+
+async fn finish_login_error_details(
+    state: &AppState,
+    session: WechatLoginSession,
+    status: &str,
+    code: &str,
+    message: &str,
+    now: NaiveDateTime,
+) -> Result<WechatLoginDetails, AppError> {
+    let session = finish_login_error(state, session, status, code, message, now).await?;
+    wechat_login_details(state, session).await
 }
 
 async fn finish_login_error(
@@ -1088,6 +1279,7 @@ fn terminal_login_status(status: &str) -> bool {
             | "verify_code_blocked"
             | "binded_redirect"
             | "login_expired"
+            | "need_owner_confirm"
             | "error"
     )
 }

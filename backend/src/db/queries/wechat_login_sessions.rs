@@ -108,6 +108,43 @@ where
     Ok(result.rows_affected())
 }
 
+/// 保存待所有者二次确认的扫码凭据。
+///
+/// 凭据与登录成功时一样先加密保存，会话进入待确认状态后不再继续轮询上游。
+#[allow(clippy::too_many_arguments)]
+pub async fn mark_owner_confirmation_pending<'e, E>(
+    executor: E,
+    id: i64,
+    ilink_bot_id: &str,
+    ilink_user_id: &str,
+    bot_token: &str,
+    base_url: &str,
+    error_code: &str,
+    error_message: &str,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        "UPDATE wechat_login_sessions SET status = 'need_owner_confirm', \
+         ilink_bot_id = ?, ilink_user_id = ?, bot_token = ?, base_url = ?, \
+         last_error_code = ?, last_error_message = ?, updated_at = ?, \
+         confirmed_at = NULL WHERE id = ?",
+    )
+    .bind(ilink_bot_id)
+    .bind(ilink_user_id)
+    .bind(bot_token)
+    .bind(base_url)
+    .bind(error_code)
+    .bind(error_message)
+    .bind(now)
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// 持久化登录成功凭据。
 #[allow(clippy::too_many_arguments)]
 pub async fn mark_confirmed<'e, E>(

@@ -126,6 +126,7 @@ export type WechatLoginStatus =
   | "expired"
   | "verify_code_blocked"
   | "binded_redirect"
+  | "need_owner_confirm"
   | "login_expired"
   | "error";
 

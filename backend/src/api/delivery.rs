@@ -60,6 +60,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .service(
                 web::resource("/{session_id}/verify-code")
                     .route(web::post().to(submit_wechat_verify_code)),
+            )
+            .service(
+                web::resource("/{session_id}/confirm-owner-change")
+                    .route(web::post().to(confirm_wechat_owner_change)),
             ),
     )
     .service(
@@ -452,6 +456,16 @@ async fn submit_wechat_verify_code(
     let details =
         identity::submit_wechat_verify_code(&state, &actor.0, path.into_inner(), &body.verify_code)
             .await?;
+    Ok(HttpResponse::Ok().json(wechat_login_view(&details)))
+}
+
+async fn confirm_wechat_owner_change(
+    actor: AuthUser,
+    state: web::Data<AppState>,
+    path: web::Path<i64>,
+) -> Result<HttpResponse, AppError> {
+    let details =
+        identity::confirm_wechat_owner_change(&state, &actor.0, path.into_inner()).await?;
     Ok(HttpResponse::Ok().json(wechat_login_view(&details)))
 }
 
@@ -985,6 +999,11 @@ async fn retry_delivery(
             "该 delivery 没有失败或过期的 target 可重试",
         ));
     }
+    let retry_logical_count: HashSet<i64> = retryable
+        .iter()
+        .map(|(target, _, _, _)| target.channel_target_id.unwrap_or(target.id))
+        .collect();
+    let total_targets = retry_logical_count.len() as i32;
     let source_content = source
         .content_text
         .as_deref()
@@ -1011,7 +1030,7 @@ async fn retry_delivery(
         content_msg_type: source.content_msg_type,
         content_markdown: source.content_markdown.as_deref(),
         content_len: source.content_len,
-        total_targets: retryable.len() as i32,
+        total_targets,
         created_at: now,
         updated_at: now,
     };
@@ -1103,7 +1122,7 @@ async fn retry_delivery(
         "delivery.retry",
         "delivery",
         Some(source.id.to_string()),
-        Some(json!({"retry_delivery_id": delivery_id, "target_count": retryable.len()})),
+        Some(json!({"retry_delivery_id": delivery_id, "target_count": total_targets})),
         state.client_ip(&req).as_deref(),
     )
     .await;

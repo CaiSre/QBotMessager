@@ -998,13 +998,33 @@ pub fn plan_retry(
         if group == GroupStatus::Delivered || group == GroupStatus::Cancelled {
             continue;
         }
-        ids.extend(
-            rows.iter()
-                .filter(|target| {
-                    target.status == TargetStatus::Failed || target.status == TargetStatus::Expired
-                })
-                .map(|target| target.target_id),
-        );
+        let retryable: Vec<&TargetResultSnapshot> = rows
+            .iter()
+            .copied()
+            .filter(|target| {
+                target.status == TargetStatus::Failed || target.status == TargetStatus::Expired
+            })
+            .collect();
+        // failover 重试只复制主 leg 的失败目标；主 leg 再次失败时由备用快照
+        // 创建 fallback leg，避免主备同时失败时两边被并行重发。
+        let selected = if rows
+            .iter()
+            .any(|target| target.leg_role == LegRole::Fallback)
+        {
+            let primary: Vec<&TargetResultSnapshot> = retryable
+                .iter()
+                .copied()
+                .filter(|target| target.leg_role == LegRole::Primary)
+                .collect();
+            if primary.is_empty() {
+                retryable
+            } else {
+                primary
+            }
+        } else {
+            retryable
+        };
+        ids.extend(selected.iter().map(|target| target.target_id));
     }
     ids.sort_unstable();
     ids.dedup();
@@ -2103,6 +2123,41 @@ mod tests {
             plan_retry(&snapshot, DeliveryStatus::Partial, &targets),
             Ok(RetrySelection {
                 source_target_ids: vec![2, 3]
+            })
+        );
+    }
+
+    #[test]
+    fn retry_failover_both_failed_selects_primary_targets_only() {
+        let snapshot = dual_snapshot(ChannelMode::Failover);
+        let targets = vec![
+            result(1, 100, Provider::Qq, LegRole::Primary, TargetStatus::Failed),
+            result(
+                2,
+                100,
+                Provider::WechatIlink,
+                LegRole::Fallback,
+                TargetStatus::Failed,
+            ),
+            result(
+                3,
+                101,
+                Provider::Qq,
+                LegRole::Primary,
+                TargetStatus::Expired,
+            ),
+            result(
+                4,
+                101,
+                Provider::WechatIlink,
+                LegRole::Fallback,
+                TargetStatus::Expired,
+            ),
+        ];
+        assert_eq!(
+            plan_retry(&snapshot, DeliveryStatus::Failed, &targets),
+            Ok(RetrySelection {
+                source_target_ids: vec![1, 3]
             })
         );
     }

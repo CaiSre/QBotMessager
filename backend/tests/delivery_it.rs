@@ -3088,6 +3088,405 @@ async fn manual_retry_skips_failover_group_already_delivered_by_fallback() {
     }
 }
 
+#[actix_web::test]
+async fn manual_retry_failover_both_failed_retries_primary_only() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([9u8; 32]);
+    let owner = insert_user(&pool, &suffix, now).await;
+    let mock = MockQq::start();
+    let qq_account = seed_provider_account(&pool, owner, "qq", &format!("{suffix}-qq"), now).await;
+    sqlx::query(
+        "UPDATE qq_accounts SET qq_app_secret = ?, qq_host = ? WHERE delivery_account_id = ?",
+    )
+    .bind(encrypt_secret("qq-secret", Some(&key)))
+    .bind(&mock.base_url)
+    .bind(qq_account)
+    .execute(&pool)
+    .await
+    .expect("配置 QQ mock 账号失败");
+    let wechat_account =
+        seed_provider_account(&pool, owner, "wechat_ilink", &format!("{suffix}-wx"), now).await;
+    let recipient_a = insert_recipient(&pool, owner, &format!("转投送达 A-{suffix}"), now).await;
+    let recipient_b = insert_recipient(&pool, owner, &format!("无备用 B-{suffix}"), now).await;
+    let openid_a = format!("failover-retry-openid-a-{suffix}");
+    let openid_b = format!("failover-retry-openid-b-{suffix}");
+    let qq_binding_a = insert_binding(
+        &pool,
+        recipient_a,
+        qq_account,
+        "qq",
+        &format!("{suffix}-qq-a"),
+        now,
+    )
+    .await;
+    let qq_binding_b = insert_binding(
+        &pool,
+        recipient_b,
+        qq_account,
+        "qq",
+        &format!("{suffix}-qq-b"),
+        now,
+    )
+    .await;
+    for (binding_id, openid) in [(qq_binding_a, &openid_a), (qq_binding_b, &openid_b)] {
+        sqlx::query(
+            "UPDATE recipient_bindings SET platform_user_id = ?, platform_user_hash = ? \
+             WHERE id = ?",
+        )
+        .bind(encrypt_secret(openid, Some(&key)))
+        .bind(hash_token(openid))
+        .bind(binding_id)
+        .execute(&pool)
+        .await
+        .expect("更新 QQ 绑定身份失败");
+    }
+    let wechat_binding_a = insert_binding(
+        &pool,
+        recipient_a,
+        wechat_account,
+        "wechat_ilink",
+        &format!("{suffix}-wx-a"),
+        now,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE recipient_bindings SET platform_user_id = ?, platform_user_hash = ? WHERE id = ?",
+    )
+    .bind(encrypt_secret(&format!("wx-openid-a-{suffix}"), Some(&key)))
+    .bind(hash_token(&format!("wx-openid-a-{suffix}")))
+    .bind(wechat_binding_a)
+    .execute(&pool)
+    .await
+    .expect("更新微信绑定身份失败");
+    let channel_id = insert_channel(
+        &pool,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "failover",
+            primary_provider: Some("qq"),
+            destinations: &[("qq", qq_account), ("wechat_ilink", wechat_account)],
+            recipient_id: recipient_a,
+            suffix: &format!("{suffix}-failover-retry"),
+            now,
+        },
+    )
+    .await;
+    queries::channel_targets::insert(
+        &pool,
+        &queries::channel_targets::NewChannelTarget {
+            channel_id,
+            provider: "both",
+            target_kind: "recipient",
+            recipient_id: Some(recipient_b),
+            qq_group_openid: None,
+            created_at: now,
+        },
+    )
+    .await
+    .expect("创建 B 通道目标失败");
+    let state = make_app_state(&pool, &key).await;
+    let delivery_id = ingest_message(
+        &state,
+        channel_id,
+        &format!("msg-failover-retry-{suffix}"),
+        now,
+    )
+    .await;
+    let primary_leg_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM delivery_legs WHERE delivery_id = ? AND leg_role = 'primary'",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询主 leg 失败");
+    let mut primary_target_a = None;
+    let mut primary_target_b = None;
+    let targets: Vec<PrimaryTargetRow> = sqlx::query_as(
+        "SELECT id, recipient_id, channel_target_id, target_hash, platform_target \
+         FROM delivery_leg_targets WHERE delivery_leg_id = ? ORDER BY id",
+    )
+    .bind(primary_leg_id)
+    .fetch_all(&pool)
+    .await
+    .expect("查询主 leg targets 失败");
+    for (target_id, recipient, logical_target, target_hash, platform_target) in targets {
+        if recipient == Some(recipient_a) {
+            primary_target_a = Some((target_id, logical_target, target_hash, platform_target));
+        } else if recipient == Some(recipient_b) {
+            primary_target_b = Some((target_id, logical_target, target_hash, platform_target));
+        }
+    }
+    let (primary_target_a_id, logical_a, hash_a, platform_target_a) =
+        primary_target_a.expect("缺少 A 主 target");
+    let (primary_target_b_id, logical_b, hash_b, platform_target_b) =
+        primary_target_b.expect("缺少 B 主 target");
+    assert!(logical_a.is_some());
+    assert!(logical_b.is_some());
+
+    mock.fail(&format!("user:{openid_a}"));
+    mock.fail(&format!("user:{openid_b}"));
+    let primary_job = DeliveryLegJob::new(
+        delivery_id,
+        primary_leg_id,
+        Provider::Qq,
+        qq_account,
+        owner,
+        vec![primary_target_a_id, primary_target_b_id],
+        RenderedLegContent {
+            msg_type: 0,
+            content: "业务消息".to_string(),
+            markdown: None,
+        },
+        now.and_utc().timestamp(),
+    )
+    .expect("构造主 leg 任务失败");
+    execute_leg(&state, &primary_job, true)
+        .await
+        .expect("执行主 leg 失败");
+    let primary_status: String =
+        sqlx::query_scalar("SELECT status FROM delivery_legs WHERE id = ?")
+            .bind(primary_leg_id)
+            .fetch_one(&pool)
+            .await
+            .expect("查询主 leg 状态失败");
+    assert_eq!(primary_status, "failed");
+    let primary_target_statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM delivery_leg_targets WHERE delivery_leg_id = ? ORDER BY id",
+    )
+    .bind(primary_leg_id)
+    .fetch_all(&pool)
+    .await
+    .expect("查询主 target 状态失败");
+    assert_eq!(primary_target_statuses, vec!["failed", "failed"]);
+
+    let (fallback_leg_id, fallback_status): (i64, String) = sqlx::query_as(
+        "SELECT id, status FROM delivery_legs WHERE delivery_id = ? AND leg_role = 'fallback'",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询备用 leg 失败");
+    assert_eq!(fallback_status, "pending");
+    let fallback_target: (Option<i64>, Option<i64>, String) = sqlx::query_as(
+        "SELECT recipient_id, recipient_binding_id, status FROM delivery_leg_targets \
+         WHERE delivery_leg_id = ?",
+    )
+    .bind(fallback_leg_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询备用 target 失败");
+    assert_eq!(
+        fallback_target,
+        (
+            Some(recipient_a),
+            Some(wechat_binding_a),
+            "pending".to_string()
+        )
+    );
+    let fallback_job_key =
+        qbotmessager::services::queue::leg_dedupe_key(delivery_id, fallback_leg_id);
+    // 模拟微信备用 leg 也失败：主备两侧均为 Failed，重试只能走主 leg。
+    sqlx::query(
+        "UPDATE delivery_leg_targets SET status = 'failed', error_code = 'mock_failed', \
+         error_message = 'mock failed', completed_at = ? WHERE delivery_leg_id = ?",
+    )
+    .bind(now)
+    .bind(fallback_leg_id)
+    .execute(&pool)
+    .await
+    .expect("更新备用 target 失败状态失败");
+    sqlx::query("UPDATE delivery_legs SET status = 'failed', failed_targets = 1 WHERE id = ?")
+        .bind(fallback_leg_id)
+        .execute(&pool)
+        .await
+        .expect("更新备用 leg 失败状态失败");
+    sqlx::query(
+        "UPDATE deliveries SET status = 'failed', total_targets = 2, delivered_targets = 0, \
+         failed_targets = 2 WHERE id = ?",
+    )
+    .bind(delivery_id)
+    .execute(&pool)
+    .await
+    .expect("更新来源 delivery 汇总失败");
+
+    let user = queries::users::find_by_id(&pool, owner)
+        .await
+        .expect("查询用户失败")
+        .expect("用户不存在");
+    let token = sessions::create_session(&pool, &user, 72, None, None)
+        .await
+        .expect("创建测试会话失败");
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state.clone()))
+            .configure(qbotmessager::api::configure),
+    )
+    .await;
+    let retry_key = format!("retry-failover-{suffix}");
+    let send_retry = || {
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/api/deliveries/{delivery_id}/retry"))
+            .insert_header(("Cookie", format!("sid={token}")))
+            .set_json(serde_json::json!({"retry_idempotency_key": retry_key}))
+    };
+    let reply = send_retry().send_request(&app).await;
+    assert_eq!(reply.status(), actix_web::http::StatusCode::CREATED);
+    let body: serde_json::Value = actix_web::test::read_body_json(reply).await;
+    let retry_id = body["id"].as_i64().expect("缺少重试 delivery ID");
+    let repeated = send_retry().send_request(&app).await;
+    assert_eq!(repeated.status(), actix_web::http::StatusCode::OK);
+    let repeated_body: serde_json::Value = actix_web::test::read_body_json(repeated).await;
+    assert_eq!(repeated_body["id"], serde_json::json!(retry_id));
+    assert_eq!(repeated_body["idempotent"], serde_json::json!(true));
+
+    let (retry_total_targets, retry_status): (i32, String) =
+        sqlx::query_as("SELECT total_targets, status FROM deliveries WHERE id = ?")
+            .bind(retry_id)
+            .fetch_one(&pool)
+            .await
+            .expect("查询重试 delivery 汇总失败");
+    assert_eq!(retry_total_targets, 2, "total_targets 应按逻辑接收人计数");
+    assert_eq!(retry_status, "pending");
+    let retry_legs: Vec<(i64, String, String, i32, String)> = sqlx::query_as(
+        "SELECT id, provider, leg_role, target_count, dispatch_state \
+         FROM delivery_legs WHERE delivery_id = ? ORDER BY id",
+    )
+    .bind(retry_id)
+    .fetch_all(&pool)
+    .await
+    .expect("查询重试 legs 失败");
+    assert_eq!(retry_legs.len(), 1, "主备都失败的重试只应创建主 leg");
+    let (retry_leg_id, retry_provider, retry_role, retry_target_count, dispatch_state) =
+        &retry_legs[0];
+    assert_eq!(retry_provider, "qq");
+    assert_eq!(retry_role, "primary");
+    assert_eq!(*retry_target_count, 2);
+    assert_eq!(dispatch_state, "queued");
+
+    let retry_targets: Vec<RetryTargetsRow> = sqlx::query_as(
+        "SELECT t.id, l.id, l.provider, t.target_hash, t.platform_target, t.recipient_id, \
+         t.recipient_binding_id, t.channel_target_id FROM delivery_leg_targets t \
+         JOIN delivery_legs l ON l.id = t.delivery_leg_id WHERE t.delivery_id = ? ORDER BY t.id",
+    )
+    .bind(retry_id)
+    .fetch_all(&pool)
+    .await
+    .expect("查询重试 target 失败");
+    assert_eq!(retry_targets.len(), 2);
+    let mut retry_recipients = Vec::new();
+    for (
+        retry_target_id,
+        retry_target_leg_id,
+        retry_target_provider,
+        retry_hash,
+        retry_platform_target,
+        retry_recipient,
+        retry_binding,
+        retry_logical,
+    ) in &retry_targets
+    {
+        assert_eq!(retry_target_leg_id, retry_leg_id);
+        assert_eq!(retry_target_provider, "qq");
+        retry_recipients.push(*retry_recipient);
+        if *retry_recipient == Some(recipient_a) {
+            assert_eq!(retry_hash, &hash_a);
+            assert_eq!(retry_platform_target, &platform_target_a);
+            assert_eq!(*retry_binding, Some(qq_binding_a));
+            assert_eq!(retry_logical, &logical_a);
+        } else {
+            assert_eq!(*retry_recipient, Some(recipient_b));
+            assert_eq!(retry_hash, &hash_b);
+            assert_eq!(retry_platform_target, &platform_target_b);
+            assert_eq!(*retry_binding, Some(qq_binding_b));
+            assert_eq!(retry_logical, &logical_b);
+        }
+        let _ = retry_target_id;
+    }
+    retry_recipients.sort();
+    assert_eq!(retry_recipients, vec![Some(recipient_a), Some(recipient_b)]);
+
+    let retry_job_key = qbotmessager::services::queue::leg_dedupe_key(retry_id, *retry_leg_id);
+    let job_bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT job FROM jobs WHERE job_type = 'push' AND idempotency_key = ?")
+            .bind(&retry_job_key)
+            .fetch_one(&pool)
+            .await
+            .expect("查询重试队列任务失败");
+    let retry_job: DeliveryLegJob =
+        serde_json::from_slice(&job_bytes).expect("队列任务必须是 DeliveryLegJob");
+    assert_eq!(retry_job.delivery_id, retry_id);
+    let mut job_targets = retry_job.target_ids.clone();
+    job_targets.sort_unstable();
+    assert_eq!(job_targets.len(), 2);
+    let queued_legs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM delivery_legs WHERE delivery_id = ? AND dispatch_state = 'queued'",
+    )
+    .bind(retry_id)
+    .fetch_one(&pool)
+    .await
+    .expect("统计已入队重试 leg 失败");
+    assert_eq!(queued_legs, 1);
+
+    // 主 leg 重试再次失败后，由备份快照生成备用 leg，而不是重试时一并派发。
+    let outcome = execute_leg(&state, &retry_job, true)
+        .await
+        .expect("执行重试主 leg 失败");
+    assert_eq!(
+        (outcome.total, outcome.delivered, outcome.failed),
+        (2, 0, 1)
+    );
+    let (retry_fallback_leg_id, retry_fallback_provider, retry_fallback_status): (
+        i64,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT id, provider, status FROM delivery_legs \
+         WHERE delivery_id = ? AND leg_role = 'fallback'",
+    )
+    .bind(retry_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询重试备用 leg 失败");
+    assert_eq!(retry_fallback_provider, "wechat_ilink");
+    assert_eq!(retry_fallback_status, "pending");
+    let retry_fallback_target: (Option<i64>, Option<i64>, String) = sqlx::query_as(
+        "SELECT recipient_id, recipient_binding_id, status FROM delivery_leg_targets \
+         WHERE delivery_leg_id = ?",
+    )
+    .bind(retry_fallback_leg_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询重试备用 target 失败");
+    assert_eq!(
+        retry_fallback_target,
+        (
+            Some(recipient_a),
+            Some(wechat_binding_a),
+            "pending".to_string()
+        )
+    );
+    let retry_fallback_job_key =
+        qbotmessager::services::queue::leg_dedupe_key(retry_id, retry_fallback_leg_id);
+    let retry_fallback_job: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE job_type = 'push' AND idempotency_key = ?",
+    )
+    .bind(&retry_fallback_job_key)
+    .fetch_one(&pool)
+    .await
+    .expect("查询重试备用队列任务失败");
+    assert_eq!(retry_fallback_job, 1);
+    for key in [&retry_job_key, &retry_fallback_job_key, &fallback_job_key] {
+        sqlx::query("DELETE FROM jobs WHERE job_type = 'push' AND idempotency_key = ?")
+            .bind(key)
+            .execute(&pool)
+            .await
+            .expect("清理队列任务失败");
+    }
+}
+
 #[tokio::test]
 async fn manual_retry_error_branches_are_conflicts_without_new_delivery() {
     let _guard = DELIVERY_TEST_MUTEX.lock().await;
