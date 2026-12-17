@@ -79,6 +79,38 @@ type DeidentifiedTargetRow = (
     String,
 );
 
+type RetryTargetRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+type PrimaryTargetRow = (i64, Option<i64>, Option<i64>, String, Option<String>);
+
+type RetryTargetsRow = (
+    i64,
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+type FallbackTargetRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    String,
+    String,
+    String,
+);
+
 fn database_url() -> String {
     let url = std::env::var("MYSQL_URL")
         .ok()
@@ -2650,15 +2682,7 @@ async fn manual_retry_keeps_target_hash_and_worker_delivers_enqueued_job() {
         retry_recipient,
         retry_binding,
         retry_logical,
-    ): (
-        i64,
-        String,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    ) = sqlx::query_as(
+    ): RetryTargetRow = sqlx::query_as(
         "SELECT id, status, target_hash, platform_target, recipient_id, \
          recipient_binding_id, channel_target_id FROM delivery_leg_targets WHERE delivery_id = ?",
     )
@@ -2853,7 +2877,7 @@ async fn manual_retry_skips_failover_group_already_delivered_by_fallback() {
     .expect("查询主 leg 失败");
     let mut primary_target_a = None;
     let mut primary_target_b = None;
-    let targets: Vec<(i64, Option<i64>, Option<i64>, String, Option<String>)> = sqlx::query_as(
+    let targets: Vec<PrimaryTargetRow> = sqlx::query_as(
         "SELECT id, recipient_id, channel_target_id, target_hash, platform_target \
          FROM delivery_leg_targets WHERE delivery_leg_id = ? ORDER BY id",
     )
@@ -2993,16 +3017,7 @@ async fn manual_retry_skips_failover_group_already_delivered_by_fallback() {
     assert_eq!(repeated_body["id"], serde_json::json!(retry_id));
     assert_eq!(repeated_body["idempotent"], serde_json::json!(true));
 
-    let retry_targets: Vec<(
-        i64,
-        i64,
-        String,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    )> = sqlx::query_as(
+    let retry_targets: Vec<RetryTargetsRow> = sqlx::query_as(
         "SELECT t.id, l.id, l.provider, t.target_hash, t.platform_target, t.recipient_id, \
          t.recipient_binding_id, t.channel_target_id FROM delivery_leg_targets t \
          JOIN delivery_legs l ON l.id = t.delivery_leg_id WHERE t.delivery_id = ?",
@@ -5407,14 +5422,7 @@ async fn failover_fallback_uses_creation_snapshot_after_channel_and_binding_chan
         "备用 leg 必须使用创建时快照中的备用账号，而非修改后的通道账号"
     );
 
-    let mut fallback_targets: Vec<(
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        String,
-        String,
-        String,
-    )> = sqlx::query_as(
+    let mut fallback_targets: Vec<FallbackTargetRow> = sqlx::query_as(
         "SELECT recipient_id, recipient_binding_id, channel_target_id, platform_target, \
          target_hash, target_label FROM delivery_leg_targets WHERE delivery_leg_id = ? \
          ORDER BY recipient_id",
