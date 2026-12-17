@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 ALLOWED_FILES = (
     "backend/Cargo.toml",
@@ -385,6 +388,275 @@ def self_test() -> int:
         files,
     )
     assert not ok, "版本不一致不应通过 release-only"
+
+    base_before = {
+        "backend/Cargo.toml": cargo_before,
+        "backend/Cargo.lock": lock_before,
+        "web/package.json": package_before,
+    }
+    base_after = {
+        "backend/Cargo.toml": cargo_after,
+        "backend/Cargo.lock": lock_after,
+        "web/package.json": package_after,
+    }
+
+    def reject(
+        label: str,
+        *,
+        before: dict[str, str] | None = None,
+        after: dict[str, str] | None = None,
+        changed_files: list[str] | None = None,
+    ) -> str:
+        actual_before = base_before if before is None else before
+        actual_after = base_after if after is None else after
+        actual_changed = files if changed_files is None else changed_files
+        result, reason = check_changes(actual_before, actual_after, actual_changed)
+        assert not result, f"{label} 不应通过 release-only"
+        return reason
+
+    # changed_files 缺失或多余都必须拒绝。
+    reason = reject("changed_files 缺少文件", changed_files=files[:2])
+    assert "缺少" in reason and "web/package.json" in reason, reason
+    reason = reject("changed_files 多余文件", changed_files=[*files, "README.md"])
+    assert "多余" in reason and "README.md" in reason, reason
+
+    # 版本未变化必须拒绝。
+    reason = reject("所有版本未变化", after=base_before)
+    assert "版本未变化" in reason, reason
+    reason = reject(
+        "单个文件版本未变化",
+        after={**base_after, "backend/Cargo.lock": lock_before},
+    )
+    assert "backend/Cargo.lock 版本未变化" in reason, reason
+
+    # 版本格式非法（包括 build metadata）必须拒绝；预发布版本允许。
+    reason = reject(
+        "Cargo.toml 版本格式非法",
+        after={
+            **base_after,
+            "backend/Cargo.toml": cargo_after.replace('version = "1.0.1"', 'version = "1.0"'),
+        },
+    )
+    assert "版本格式非法" in reason, reason
+    reason = reject(
+        "版本带 build metadata",
+        after={
+            **base_after,
+            "backend/Cargo.toml": cargo_after.replace('version = "1.0.1"', 'version = "1.0.1+build"'),
+        },
+    )
+    assert "版本格式非法" in reason, reason
+
+    prerelease_cargo = cargo_before.replace('version = "1.0.0"', 'version = "1.0.1-rc.1"')
+    prerelease_lock = lock_before.replace(
+        'name = "qbotmessager"\nversion = "1.0.0"',
+        'name = "qbotmessager"\nversion = "1.0.1-rc.1"',
+    )
+    prerelease_package = package_before.replace('"1.0.0"', '"1.0.1-rc.1"')
+    ok, value = check_changes(
+        base_before,
+        {
+            "backend/Cargo.toml": prerelease_cargo,
+            "backend/Cargo.lock": prerelease_lock,
+            "web/package.json": prerelease_package,
+        },
+        files,
+    )
+    assert ok and value == "1.0.1-rc.1", (ok, value)
+
+    # Cargo.toml 缺少或重复 [package] version 必须拒绝。
+    reason = reject(
+        "Cargo.toml 缺少 version",
+        after={
+            **base_after,
+            "backend/Cargo.toml": cargo_after.replace('version = "1.0.1"\n', ""),
+        },
+    )
+    assert "缺少 [package] version" in reason, reason
+    reason = reject(
+        "Cargo.toml 重复 version",
+        after={
+            **base_after,
+            "backend/Cargo.toml": cargo_after.replace(
+                'version = "1.0.1"\n',
+                'version = "1.0.1"\nversion = "1.0.1"\n',
+            ),
+        },
+    )
+    assert "多个 version 行" in reason, reason
+
+    # Cargo.lock 缺少/重复 qbotmessager 包、缺少/重复 version 必须拒绝。
+    reason = reject(
+        "Cargo.lock 缺少 qbotmessager 包",
+        after={
+            **base_after,
+            "backend/Cargo.lock": '[[package]]\nname = "serde"\nversion = "1.0.0"\n',
+        },
+    )
+    assert "实际 0 个" in reason, reason
+    reason = reject(
+        "Cargo.lock 重复 qbotmessager 包",
+        after={
+            **base_after,
+            "backend/Cargo.lock": lock_after
+            + '\n[[package]]\nname = "qbotmessager"\nversion = "1.0.1"\n',
+        },
+    )
+    assert "实际 2 个" in reason, reason
+    reason = reject(
+        "Cargo.lock 缺少 qbotmessager version",
+        after={
+            **base_after,
+            "backend/Cargo.lock": '[[package]]\nname = "qbotmessager"\n\n'
+            '[[package]]\nname = "serde"\nversion = "1.0.0"\n',
+        },
+    )
+    assert "缺少 qbotmessager 包的 version" in reason, reason
+    reason = reject(
+        "Cargo.lock 包内重复 version",
+        after={
+            **base_after,
+            "backend/Cargo.lock": '[[package]]\nname = "qbotmessager"\n'
+            'version = "1.0.1"\nversion = "1.0.1"\n\n'
+            '[[package]]\nname = "serde"\nversion = "1.0.0"\n',
+        },
+    )
+    assert "多个 version 行" in reason, reason
+
+    # web/package.json 顶层非对象、缺少/重复/非字符串 version、尾随内容与转义字面量都必须拒绝。
+    reason = reject(
+        "package.json 顶层非对象",
+        after={**base_after, "web/package.json": "[]\n"},
+    )
+    assert "顶层必须是对象" in reason, reason
+    reason = reject(
+        "package.json 缺少 version",
+        after={**base_after, "web/package.json": '{\n  "name": "web"\n}\n'},
+    )
+    assert "缺少顶层 version" in reason, reason
+    reason = reject(
+        "package.json 重复 version",
+        after={
+            **base_after,
+            "web/package.json": '{\n  "name": "web",\n'
+            '  "version": "1.0.0",\n  "version": "1.0.1"\n}\n',
+        },
+    )
+    assert "重复 version" in reason, reason
+    reason = reject(
+        "package.json 非字符串 version",
+        after={
+            **base_after,
+            "web/package.json": '{\n  "name": "web",\n  "version": 101\n}\n',
+        },
+    )
+    assert "web/package.json 解析失败" in reason, reason
+    reason = reject(
+        "package.json 尾随内容",
+        after={**base_after, "web/package.json": package_after + "{}\n"},
+    )
+    assert "web/package.json 解析失败" in reason, reason
+    reason = reject(
+        "package.json 转义 version 字面量",
+        after={
+            **base_after,
+            "web/package.json": '{\n  "name": "web",\n  "version": "1.0.\\u0031"\n}\n',
+        },
+    )
+    assert "标准字符串字面量" in reason, reason
+
+    # before/after 缺少任一允许文件必须拒绝。
+    reason = reject(
+        "before 缺少文件",
+        before={
+            "backend/Cargo.toml": cargo_before,
+            "backend/Cargo.lock": lock_before,
+        },
+    )
+    assert "缺少 web/package.json" in reason, reason
+    reason = reject(
+        "after 缺少文件",
+        after={
+            "backend/Cargo.toml": cargo_after,
+            "backend/Cargo.lock": lock_after,
+        },
+    )
+    assert "缺少 web/package.json" in reason, reason
+
+    # git_show / git_changed_files 与 CLI 路径：在临时仓库中验证成功与失败分支。
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+
+        def run_git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        run_git("init", "-q")
+        run_git("config", "user.name", "Test")
+        run_git("config", "user.email", "test@example.com")
+        run_git("config", "commit.gpgsign", "false")
+        (repo / "backend").mkdir()
+        (repo / "web").mkdir()
+        (repo / "backend/Cargo.toml").write_text(cargo_before, encoding="utf-8")
+        (repo / "backend/Cargo.lock").write_text(lock_before, encoding="utf-8")
+        (repo / "web/package.json").write_text(package_before, encoding="utf-8")
+        run_git("add", "backend/Cargo.toml", "backend/Cargo.lock", "web/package.json")
+        run_git("commit", "-q", "-m", "base")
+        base = run_git("rev-parse", "HEAD")
+
+        (repo / "backend/Cargo.toml").write_text(cargo_after, encoding="utf-8")
+        (repo / "backend/Cargo.lock").write_text(lock_after, encoding="utf-8")
+        (repo / "web/package.json").write_text(package_after, encoding="utf-8")
+        run_git("add", "backend/Cargo.toml", "backend/Cargo.lock", "web/package.json")
+        run_git("commit", "-q", "-m", "chore(release): v1.0.1")
+        head = run_git("rev-parse", "HEAD")
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            assert sorted(git_changed_files(base, head)) == sorted(files)
+            assert git_show(head, "backend/Cargo.toml") == cargo_after
+            assert git_show(base, "backend/missing.toml") is None
+        finally:
+            os.chdir(old_cwd)
+
+        script = Path(__file__).resolve()
+        cli = subprocess.run(
+            [sys.executable, str(script), "--before", base, "--head", head],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli.returncode == 0 and cli.stdout.strip() == "1.0.1", (
+            cli.returncode,
+            cli.stdout,
+            cli.stderr,
+        )
+
+        (repo / "README.md").write_text("# readme\n", encoding="utf-8")
+        run_git("add", "README.md")
+        run_git("commit", "-q", "-m", "chore(release): v1.0.1")
+        extra_head = run_git("rev-parse", "HEAD")
+        cli_fail = subprocess.run(
+            [sys.executable, str(script), "--before", base, "--head", extra_head],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_fail.returncode == 1 and "多余" in cli_fail.stderr, (
+            cli_fail.returncode,
+            cli_fail.stdout,
+            cli_fail.stderr,
+        )
+
     print("release_only_check self-test passed")
     return 0
 
