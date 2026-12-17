@@ -24,8 +24,8 @@ where
     E: Executor<'e, Database = MySql>,
 {
     sqlx::query_as::<_, Recipient>(
-        "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
-         created_at, updated_at FROM recipients WHERE id = ?",
+        "SELECT id, owner_user_id, name, enabled, created_at, updated_at \
+         FROM recipients WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(executor)
@@ -41,8 +41,8 @@ where
     E: Executor<'e, Database = MySql>,
 {
     let rows = sqlx::query_as::<_, Recipient>(
-        "SELECT id, owner_user_id, name, enabled, keepalive_interval_seconds, \
-         created_at, updated_at FROM recipients WHERE owner_user_id = ? ORDER BY id LIMIT ?",
+        "SELECT id, owner_user_id, name, enabled, created_at, updated_at \
+         FROM recipients WHERE owner_user_id = ? ORDER BY id LIMIT ?",
     )
     .bind(owner_user_id)
     .bind(NON_PAGINATED_LIST_LIMIT)
@@ -136,7 +136,7 @@ where
 {
     let mut qb = QueryBuilder::<MySql>::new(
         "SELECT r.id, r.owner_user_id, r.name, r.enabled, \
-         r.keepalive_interval_seconds, r.created_at, r.updated_at, \
+         r.created_at, r.updated_at, \
          u.email AS owner_email, u.name AS owner_name \
          FROM recipients r JOIN users u ON u.id = r.owner_user_id",
     );

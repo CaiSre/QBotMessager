@@ -1,14 +1,16 @@
 //! 推送 worker：apalis + MySQL 队列，按频控节奏执行 Webhook 推送任务。
 //!
-//! 与 Web 进程共用 [`AppState`]。QQ 频控是机器人账号级的，因此按
-//! `bot_host + bot_appid` 分片：同一机器人只由一个分片（一个 worker）消费，
-//! 进程内限流器语义与单进程一致。`WORKER_SHARDS == 1` 时行为与旧版完全相同。
+//! 与 Web 进程共用 [`AppState`]。频控按投递账号稳定身份分片（QQ 为
+//! `qq:{host}:{appid}`，微信为 `wechat_ilink:{ilink_bot_id}`）：同一投递账号只由
+//! 一个分片（一个 worker）消费，进程内限流器语义与单进程一致。`WORKER_SHARDS == 1`
+//! 时行为与旧版完全相同。
 //!
 //! 设计要点：
 //! - 任务超时 180s、重试 2 次（最多 3 次尝试）、固定 5s 重试间隔；
 //! - 运行期设置：`all`/`web` 模式与 HTTP 共享同一份 `AppState`，管理端 PATCH
 //!   即时生效，worker 不做周期 reload（避免整体覆盖共享 `RwLock` 与 PATCH 竞争）；
-//!   `worker` 拆分模式进程收不到 PATCH，因此每 60s 重新 load 并重建限流器；
+//!   `worker` 拆分模式进程收不到 PATCH，因此每 60s 只读重载（`load_readonly`）
+//!   并重建限流器，不导入环境变量写库；
 //! - 定期清理 `sent_guards` 过期行、入队过期任务与 jobs 表终态行；
 //! - 启动时先校验数据库中的分片拓扑与活跃租约，未排空前拒绝切换；只清理历史
 //!   终态任务，并按租约回收崩溃残留的 worker 注册行与在跑任务。

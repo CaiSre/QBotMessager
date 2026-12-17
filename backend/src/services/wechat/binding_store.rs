@@ -441,34 +441,6 @@ impl WechatBindingService {
             binding_id,
         })
     }
-
-    /// 记录一次失败；第 5 次使会话失效。
-    pub async fn record_failure(
-        &self,
-        session_id: i64,
-        now: DateTime<Utc>,
-    ) -> Result<(), BindingStoreError> {
-        let now = now.naive_utc();
-        let mut transaction = self.pool.begin().await?;
-        let Some(session) =
-            queries::recipient_bind_sessions::find_by_id_for_update(&mut *transaction, session_id)
-                .await?
-        else {
-            return Ok(());
-        };
-        if session.status != "pending" {
-            return Ok(());
-        }
-        queries::recipient_bind_sessions::record_failure(
-            &mut *transaction,
-            session_id,
-            now,
-            i32::from(MAX_BIND_FAILURES),
-        )
-        .await?;
-        transaction.commit().await?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

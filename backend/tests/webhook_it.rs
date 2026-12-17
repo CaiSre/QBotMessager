@@ -2420,7 +2420,7 @@ async fn shared_http_client_does_not_follow_redirects() {
 }
 
 #[actix_web::test]
-async fn queue_duplicate_delivery_is_acked() {
+async fn duplicate_delivery_is_acked_by_provider_id() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup_with_queue(Some(20)).await;
     clear_push_jobs(&fixture.pool).await;
@@ -2438,13 +2438,13 @@ async fn queue_duplicate_delivery_is_acked() {
     let first = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
     assert_status!(first, StatusCode::OK);
 
-    // 同一 msgid 的第二次投递应被队列按幂等键判重并直接确认，不得再次发送。
+    // 同一 msgid 的第二次投递应由 provider_delivery_id 去重并直接确认，不得再次入队。
     let duplicate = send!(app, webhook_request("/webhook/dingtalk", &body, &token));
     let duplicate = assert_status!(duplicate, StatusCode::OK);
     assert_eq!(
         duplicate.json()["errmsg"],
         json!("重复投递，已忽略"),
-        "重复投递应按幂等键判重并直接确认，不得再次发送"
+        "重复投递应按 provider_delivery_id 去重并直接确认，不得再次入队"
     );
     assert!(fixture.mock.calls().is_empty());
 

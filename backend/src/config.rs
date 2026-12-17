@@ -110,7 +110,7 @@ pub enum AppMode {
     All,
     /// 仅提供 HTTP，推送由独立 worker 进程消费。
     Web,
-    /// 仅消费推送队列，不绑定端口。
+    /// 仅消费推送队列，不绑定业务 HTTP 端口（仅提供回环健康探针）。
     Worker,
 }
 

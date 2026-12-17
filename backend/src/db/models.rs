@@ -226,8 +226,6 @@ pub struct Recipient {
     pub name: String,
     /// 是否启用。
     pub enabled: bool,
-    /// 微信定时保活提醒间隔（秒）；0 表示关闭。
-    pub keepalive_interval_seconds: i32,
     /// 创建时间。
     pub created_at: NaiveDateTime,
     /// 最近更新时间。

@@ -143,7 +143,7 @@ pub enum MigrationError {
 ///    与已退役的兼容 `push_logs` 表。
 ///
 /// 整个三段流程由 MySQL/MariaDB 会话级命名锁（`GET_LOCK`）串行化，锁持有在
-/// 池外的独立连接上：多实例同时启动时后到者等待先到者完成全部迁移，避免
+/// 池外的独立连接上（单次最多等待 600 秒，超时中止启动）：多实例同时启动时后到者等待先到者完成全部迁移，避免
 /// pre-cleanup 与 cleanup 之间出现并发写映射或 DDL 交叉窗口。锁随连接关闭自动
 /// 释放；显式 `RELEASE_LOCK` 失败也由关闭连接兜底。
 pub async fn run_migrations(pool: &MySqlPool) -> Result<(), MigrationError> {
@@ -368,6 +368,22 @@ mod tests {
                 "cleanup 迁移缺少预期语句片段 {fragment}"
             );
         }
+    }
+
+    #[test]
+    fn deprecated_keepalive_column_migration_is_embedded() {
+        let migrator = migrator(false);
+        let migration = migrator
+            .migrations
+            .iter()
+            .find(|migration| migration.version == 20261223000000)
+            .expect("废弃保活字段迁移应嵌入");
+        let sql = migration.sql.as_str();
+        assert!(
+            sql.contains("MODIFY COLUMN keepalive_interval_seconds")
+                && sql.contains("COMMENT '已废弃"),
+            "废弃保活字段迁移应保留列并标注废弃"
+        );
     }
 
     #[test]

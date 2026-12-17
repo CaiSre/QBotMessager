@@ -2,13 +2,13 @@
 
 ## 1. 死代码与遗留清理
 
-- [ ] 1.1 根据 P1 0.3 决定删除或接线 `backend/src/services/queue.rs` 的 `dedupe_key`，并清理 `queue.rs:425-428` 与测试中的误导性“队列按幂等键判重”注释。
-- [ ] 1.2 根据 P1 0.7 决定删除或实现 `backend/src/plugins/mod.rs` 的 `body_targets` 以及 RustFS/自定义插件的相关覆盖；同步删除无用测试。
-- [ ] 1.3 在 P1 3.10 完成主路径迁移后删除或标记 `backend/src/services/delivery/ingest.rs` 遗留路径及仅验证该路径的测试（迁移为 `submit.rs` 主路径测试）。
-- [ ] 1.4 清理 `recipients.keepalive_interval_seconds` 遗留字段：新增迁移删除或明确标为废弃；移除 `db/models.rs`/queries/测试中的残余引用，用 `retention_it`/`wechat_it` 与迁移单测验证。
-- [ ] 1.5 清理无生产调用的 `backend/src/services/wechat/token.rs` 辅助（`pre_expiry_reminder`、`pre_expiry_text`、`recovery_confirmation`、`PendingBook`、`RecoveryAction` 等）或接线；同步删除仅测试引用。
-- [ ] 1.6 收敛微信状态机与绑定辅助：`BindingSession::attempt`、`binding_store.rs` 失败计数方法、`WechatAccountService`/`LoginMachine` 状态机在 P0/P1 接线后删除重复实现或标记内部使用；更新 `wechat_it` 只走生产路径。
-- [ ] 1.7 确认 `WechatClient::set_channel_version`、`qq_bind::generate_code` 等辅助的调用方已接线或删除；清理 `config.rs`/`main.rs` 中“worker 不绑定端口/不加载设置”等过期注释。
+- [x] 1.1 根据 P1 0.3 决定删除或接线 `backend/src/services/queue.rs` 的 `dedupe_key`，并清理 `queue.rs:425-428` 与测试中的误导性“队列按幂等键判重”注释。
+- [x] 1.2 根据 P1 0.7 决定删除或实现 `backend/src/plugins/mod.rs` 的 `body_targets` 以及 RustFS/自定义插件的相关覆盖；同步删除无用测试。
+- [x] 1.3 在 P1 3.10 完成主路径迁移后删除或标记 `backend/src/services/delivery/ingest.rs` 遗留路径及仅验证该路径的测试（迁移为 `submit.rs` 主路径测试）。
+- [x] 1.4 清理 `recipients.keepalive_interval_seconds` 遗留字段：新增迁移删除或明确标为废弃；移除 `db/models.rs`/queries/测试中的残余引用，用 `retention_it`/`wechat_it` 与迁移单测验证。
+- [x] 1.5 清理无生产调用的 `backend/src/services/wechat/token.rs` 辅助（`pre_expiry_reminder`、`pre_expiry_text`、`recovery_confirmation`、`PendingBook`、`RecoveryAction` 等）或接线；同步删除仅测试引用。
+- [x] 1.6 收敛微信状态机与绑定辅助：`BindingSession::attempt`、`binding_store.rs` 失败计数方法、`WechatAccountService`/`LoginMachine` 状态机在 P0/P1 接线后删除重复实现或标记内部使用；更新 `wechat_it` 只走生产路径。
+- [x] 1.7 确认 `WechatClient::set_channel_version`、`qq_bind::generate_code` 等辅助的调用方已接线或删除；清理 `config.rs`/`main.rs` 中“worker 不绑定端口/不加载设置”等过期注释。
 
 ## 2. 测试矩阵补齐：Webhook / 插件 / 适配器
 

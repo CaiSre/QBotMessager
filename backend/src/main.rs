@@ -1,17 +1,18 @@
 //! QBotMessager 二进制入口。
 //!
 //! 启动顺序：dotenvy → tracing（读 `RUST_LOG`）→ 安装 rustls ring
-//! provider → `Config::from_env` → MySQL 连接池 → 迁移（历史迁移、一次性 legacy
-//! 身份迁移 adapter 与 cleanup 迁移）→（仅 HTTP 模式）安装插件 → 加载运行期设置
+//! provider → `Config::from_env` → MySQL 连接池 → 迁移（命名锁串行化，最长 600s；
+//! 历史迁移、一次性 legacy 身份迁移 adapter、cleanup 及后续迁移）→（仅 HTTP
+//! 模式）安装插件 → 加载运行期设置（HTTP 全量 load，worker 只读 load_readonly）
 //! →（仅 HTTP 模式）首次引导 → 创建 HTTP 客户端 → 队列 → `AppState` → 微信
 //! poller supervisor → 按 `APP_MODE` 启动 → SIGTERM/SIGINT 优雅关停。
 //!
 //! 运行模式（`APP_MODE`）：
 //! - `all`（默认）：同进程提供 HTTP 并消费推送队列，行为与旧版一致；
 //! - `web`：仅提供 HTTP，推送由独立 `worker` 进程消费；
-//! - `worker`：仅消费推送队列，不绑定端口。
+//! - `worker`：仅消费推送队列，不绑定业务 HTTP 端口（仅提供回环健康探针）。
 //!
-//! HTTP 与 worker 都可按 `WORKER_SHARDS` 分片，同一机器人只由一个 worker 消费。
+//! HTTP 与 worker 都可按 `WORKER_SHARDS` 分片，同一投递账号只由一个 worker 消费。
 //! worker 退出即进程退出（由容器编排拉起），`all` 模式下 HTTP 不会在无 worker 时独活。
 //!
 //! `rustls::crypto::ring::default_provider().install_default()` 必须在创建任何
@@ -351,9 +352,9 @@ async fn run_all(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// `worker` 模式：只消费推送队列，不绑定 HTTP 端口。
+/// `worker` 模式：只消费推送队列，不绑定业务 HTTP 端口（仅提供回环健康探针）。
 async fn run_worker_only(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
-    tracing::info!("worker 模式启动，不绑定 HTTP 端口");
+    tracing::info!("worker 模式启动，不绑定业务 HTTP 端口，仅提供回环健康探针");
     let health_server = build_worker_health_server(state.clone())?;
     let health_handle = health_server.handle();
     let health_task = tokio::spawn(health_server);

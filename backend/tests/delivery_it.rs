@@ -37,13 +37,13 @@ use qbotmessager::services::delivery::deidentify::{
 };
 use qbotmessager::services::delivery::domain::Provider;
 use qbotmessager::services::delivery::identity::{self, IdentityActor, NewAccount};
-use qbotmessager::services::delivery::ingest::{
-    IngestDelivery, IngestError, IngestOutcome, ingest_delivery,
-};
 use qbotmessager::services::delivery::job::{DeliveryLegJob, RenderedLegContent};
 use qbotmessager::services::delivery::queue_ops;
 use qbotmessager::services::delivery::runner::execute_leg;
 use qbotmessager::services::delivery::snapshot::load_channel;
+use qbotmessager::services::delivery::submit::{
+    DeliverySubmission, SubmitError, SubmitOutcome, submit_delivery,
+};
 use qbotmessager::services::mail::MailError;
 use qbotmessager::services::push::QQ_CONTEXT_EXPIRED_REMINDER;
 use qbotmessager::services::queue::PushQueue;
@@ -677,34 +677,53 @@ async fn ingest_message(
     state: &AppState,
     channel_id: i64,
     request_id: &str,
-    now: NaiveDateTime,
+    _now: NaiveDateTime,
 ) -> i64 {
-    let channel = queries::channels::find_by_id(&state.pool, channel_id)
-        .await
-        .expect("查询通道失败")
-        .expect("通道不存在");
-    match ingest_delivery(
+    let outcome = submit_delivery(
         state,
-        IngestDelivery {
-            channel: &channel,
-            request_id,
-            provider_delivery_id: Some(request_id),
-            push_source: "投递集成测试",
-            source_msgtype: "text",
-            payload: &serde_json::json!({"text": "业务消息"}),
-            content_text: "业务消息",
-            secret_key: None,
-            now,
+        DeliverySubmission {
+            channel_id,
+            request_id: request_id.to_string(),
+            provider_delivery_id: Some(request_id.to_string()),
+            hook_type: "dingtalk".to_string(),
+            push_source: "投递集成测试".to_string(),
+            source_msgtype: "text".to_string(),
+            payload: Some(serde_json::json!({"text": "业务消息"})),
+            content: RenderedLegContent {
+                msg_type: 0,
+                content: "业务消息".to_string(),
+                markdown: None,
+            },
+            sync_fallback: false,
         },
     )
     .await
-    .expect("创建 delivery 失败")
-    {
-        IngestOutcome::Created { delivery_id } => delivery_id,
-        IngestOutcome::Duplicate { delivery_id } => {
-            panic!("消息不应重复：{delivery_id}")
+    .expect("创建 delivery 失败");
+    let delivery_id = match outcome {
+        SubmitOutcome::Queued { delivery_id } | SubmitOutcome::QueueUnavailable { delivery_id } => {
+            delivery_id
         }
+        SubmitOutcome::SyncFinished { delivery_id, .. } => delivery_id,
+        SubmitOutcome::Duplicate { delivery_id } => {
+            panic!("消息不应重复：{delivery_id:?}")
+        }
+    };
+    // 测试自行执行 leg；清理主路径派发的队列任务，避免占用队列容量影响其他断言。
+    let leg_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM delivery_legs WHERE delivery_id = ?")
+            .bind(delivery_id)
+            .fetch_all(&state.pool)
+            .await
+            .expect("查询派发 leg 失败");
+    for leg_id in leg_ids {
+        let key = qbotmessager::services::queue::leg_dedupe_key(delivery_id, leg_id);
+        sqlx::query("DELETE FROM jobs WHERE job_type = 'push' AND idempotency_key = ?")
+            .bind(key)
+            .execute(&state.pool)
+            .await
+            .expect("清理测试派发任务失败");
     }
+    delivery_id
 }
 
 async fn leg_rows(pool: &MySqlPool, delivery_id: i64) -> Vec<(String, String, String, i32)> {
@@ -719,7 +738,7 @@ async fn leg_rows(pool: &MySqlPool, delivery_id: i64) -> Vec<(String, String, St
 }
 
 #[tokio::test]
-async fn ingest_creates_single_and_failover_and_rejects_legacy_parallel() {
+async fn submit_creates_single_and_failover_and_rejects_legacy_parallel() {
     let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
     let now = Utc::now()
@@ -806,7 +825,7 @@ async fn ingest_creates_single_and_failover_and_rejects_legacy_parallel() {
         vec![(
             "qq".to_string(),
             "primary".to_string(),
-            "ready".to_string(),
+            "queued".to_string(),
             1
         )]
     );
@@ -815,33 +834,33 @@ async fn ingest_creates_single_and_failover_and_rejects_legacy_parallel() {
         vec![(
             "qq".to_string(),
             "primary".to_string(),
-            "ready".to_string(),
+            "queued".to_string(),
             1
         )]
     );
-    let parallel_channel_row = queries::channels::find_by_id(&pool, parallel_channel)
-        .await
-        .expect("查询历史并行通道失败")
-        .expect("历史并行通道不存在");
     let parallel_request = format!("msg-parallel-{suffix}");
-    let parallel_error = ingest_delivery(
+    let parallel_error = submit_delivery(
         &state,
-        IngestDelivery {
-            channel: &parallel_channel_row,
-            request_id: &parallel_request,
-            provider_delivery_id: Some(&parallel_request),
-            push_source: "投递集成测试",
-            source_msgtype: "text",
-            payload: &serde_json::json!({"text": "业务消息"}),
-            content_text: "业务消息",
-            secret_key: None,
-            now,
+        DeliverySubmission {
+            channel_id: parallel_channel,
+            request_id: parallel_request.clone(),
+            provider_delivery_id: Some(parallel_request),
+            hook_type: "dingtalk".to_string(),
+            push_source: "投递集成测试".to_string(),
+            source_msgtype: "text".to_string(),
+            payload: Some(serde_json::json!({"text": "业务消息"})),
+            content: RenderedLegContent {
+                msg_type: 0,
+                content: "业务消息".to_string(),
+                markdown: None,
+            },
+            sync_fallback: false,
         },
     )
     .await
     .expect_err("历史并行通道不得创建新 delivery");
     assert!(
-        matches!(parallel_error, IngestError::Configuration(message) if message.contains("parallel 模式已移除"))
+        matches!(parallel_error, SubmitError::Unavailable(message) if message.contains("parallel 模式已移除"))
     );
     let parallel_deliveries: i64 =
         sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE channel_id = ?")

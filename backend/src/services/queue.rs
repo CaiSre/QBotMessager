@@ -1,11 +1,12 @@
 //! 推送任务队列：MySQL 队列（apalis + apalis-mysql）与幂等守卫。
 //!
 //! Webhook 只做校验与入队后立即确认，实际发送由 worker 按频控节奏完成；
-//! 仅 `APP_MODE=all` 在队列满/不可用时降级为同步发送（GitHub 不重投，始终走同步回退）；
-//! 拆分模式（`web`/`worker`）不做同步回退，队列不可用直接返回 503。
+//! 仅 `APP_MODE=all` 且通道为 `single` 时，队列满/不可用才降级为同步发送；
+//! 拆分模式（`web`/`worker`）与 `failover` 通道一律返回 503，历史 `parallel`
+//! 在规划阶段返回需要迁移的错误。
 //!
 //! 幂等守卫落在 MySQL 表 `sent_guards`：
-//! - 目标级 key = `{request_id}:{target_label}`，用于 worker 至少一次语义下跳过已发送目标；
+//! - 目标级 key = `{delivery_id}:{leg_id}:{target_id}`，用于 worker 至少一次语义下跳过已发送目标；
 //! - 投递级 key = `delivery:{sha256(channel_id:delivery_id)}`，用于同步降级时
 //!   以 `channel_id + delivery_id` 抢占投递权，防止同一投递并发/重投重复推送；
 //! - 用 `INSERT IGNORE` 判首次；读取失败按「未发送」处理；
@@ -312,9 +313,9 @@ impl PushQueue {
             return Err(QueueError::OwnerFull(self.max_pending_per_user));
         }
 
-        // `Done` 行保留到每小时 vacuum：它就是已完成投递的幂等记录，期间同一
-        // delivery 的重投会撞唯一索引并直接确认。只清掉失败终态，让提供方重投
-        // 后重新入队；`Killed` 同样按失败处理，否则该键在 vacuum 前无法重试。
+        // `Done` 行保留到每小时 vacuum：它就是已完成 leg 派发的幂等记录，期间同一
+        // leg 的重复派发会撞唯一索引并直接确认。只清掉失败终态，让重新规划后的 leg
+        // 再次入队；`Killed` 同样按失败处理，否则该键在 vacuum 前无法重试。
         // 分片队列名不同，唯一索引按 (job_type, idempotency_key) 生效，
         // 因此这里覆盖全部分片，避免旧分片的失败行阻塞重投。
         let mut delete = QueryBuilder::<MySql>::new("DELETE FROM jobs WHERE job_type IN (");
@@ -587,9 +588,9 @@ pub async fn activate_push_topology(
 /// 清理已终结的任务行，返回删除数量。
 ///
 /// 语义对齐 apalis 的 vacuum：`Done`、`Killed`，以及尝试次数已耗尽的 `Failed`
-/// 行都不再需要；这里覆盖全部分片队列。`Done` 行同时是已完成
-/// 投递的幂等记录，清理后同一 delivery 的重投会重新入队；因此完成态幂等窗口
-/// 为 `VACUUM_INTERVAL_SECONDS`，窗口内 worker 重试由 `sent_guards` 跳过。
+/// 行都不再需要；这里覆盖全部分片队列。`Done` 行同时是已完成 leg 派发的
+/// 幂等记录，清理后同一 leg 的重派会重新入队；因此完成态幂等窗口为
+/// `VACUUM_INTERVAL_SECONDS`，窗口内 worker 重试由 `sent_guards` 跳过。
 pub async fn vacuum_finished(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
     let names = all_queue_names(shards);
     let mut query = QueryBuilder::<MySql>::new("DELETE FROM jobs WHERE job_type IN (");

@@ -4,7 +4,7 @@
 //! - 响应体字段、状态码与中文错误信息；
 //! - 会话 / OAuth / Passkey 的 Cookie 全部通过 [`crate::auth`] 下的子模块构造；
 //! - 登录失败限速复用 [`crate::services::throttle::AttemptLimiter`]；
-//! - 请求体解析失败统一返回 422（400 用于请求体过大），`detail` 为中文。
+//! - 请求体解析失败统一返回 422（400 用于请求体过大，Passkey finish 的 flow 缺失/非法返回 400 过期提示），`detail` 为中文。
 //!
 //! 端点清单：
 //! - `GET  /api/auth/providers`

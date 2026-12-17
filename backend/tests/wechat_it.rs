@@ -37,7 +37,7 @@ use qbotmessager::services::wechat::account::{
     LoginAccountOutcome, WechatAccountError, WechatAccountService,
 };
 use qbotmessager::services::wechat::binding::{
-    BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, MAX_UNUSED_BIND_CODES,
+    BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, BindCode, MAX_UNUSED_BIND_CODES,
 };
 use qbotmessager::services::wechat::binding_store::{
     BindingConsumeOutcome, BindingStoreError, WechatBindingService,
@@ -1668,11 +1668,22 @@ async fn five_binding_failures_invalidate_the_session() {
         .issue(owner, recipient, account, "wechat_ilink", Utc::now())
         .await
         .unwrap();
+    let wrong = BindCode::from_message("00000000").unwrap();
     for _ in 0..4 {
-        service
-            .record_failure(issued.session.id, Utc::now())
-            .await
-            .unwrap();
+        assert!(matches!(
+            service
+                .consume(
+                    account,
+                    "wechat_ilink",
+                    &wrong,
+                    &format!("identity-wrong-{}", fixture.prefix),
+                    Some("context"),
+                    Utc::now(),
+                )
+                .await
+                .unwrap(),
+            BindingConsumeOutcome::Unavailable
+        ));
     }
     let (status, attempts): (String, i32) =
         sqlx::query_as("SELECT status, attempts FROM recipient_bind_sessions WHERE id = ?")
@@ -1683,10 +1694,28 @@ async fn five_binding_failures_invalidate_the_session() {
     assert_eq!(status, "pending");
     assert_eq!(attempts, 4);
 
-    service
-        .record_failure(issued.session.id, Utc::now())
-        .await
-        .unwrap();
+    assert!(matches!(
+        service
+            .consume(
+                account,
+                "wechat_ilink",
+                &wrong,
+                &format!("identity-wrong-{}", fixture.prefix),
+                Some("context"),
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        BindingConsumeOutcome::Unavailable
+    ));
+    let (status, attempts): (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM recipient_bind_sessions WHERE id = ?")
+            .bind(issued.session.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "invalidated");
+    assert_eq!(attempts, 5);
     assert!(matches!(
         service
             .consume(
@@ -1702,7 +1731,6 @@ async fn five_binding_failures_invalidate_the_session() {
         BindingConsumeOutcome::Unavailable
     ));
 }
-
 #[tokio::test]
 async fn platform_identity_cannot_bind_two_recipients_on_same_account() {
     let _guard = TEST_LOCK.lock().await;
@@ -2539,11 +2567,6 @@ async fn keepalive_is_opt_in_and_window_based_per_binding() {
         .await;
     let captured_at = Utc.with_ymd_and_hms(2026, 1, 8, 1, 0, 0).unwrap();
     fixture.set_binding_captured_at(binding, captured_at).await;
-    sqlx::query("UPDATE recipients SET keepalive_interval_seconds = 1 WHERE id = ?")
-        .bind(recipient)
-        .execute(&fixture.pool)
-        .await
-        .unwrap();
     let notices = fixture.notice_service();
     let policy = WechatQuotaPolicy::default();
     let due = captured_at + chrono::Duration::hours(21);
