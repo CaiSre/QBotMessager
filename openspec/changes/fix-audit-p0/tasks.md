@@ -68,9 +68,9 @@
 
 ## 11. 发布门禁与清理工作流
 
-- [ ] 11.1 收紧 `.github/workflows/ci.yml` 的 release-only diff 校验：仅允许 `backend/Cargo.toml` 的 `[package] version`、`backend/Cargo.lock` 中 `name = "qbotmessager"` 的 `version`、`web/package.json` 顶层 `version` 变化；依赖版本/其他字段必须走完整门禁；消除 `awk exit` + `pipefail` 的 SIGPIPE 脆弱性。
-- [ ] 11.2 为 release-only 判定写可执行校验脚本或轻量测试用例（覆盖合法版本提交、Cargo.lock 依赖版本变更、Cargo.toml 依赖版本变更、未知行）。
-- [ ] 11.3 修复 `.github/workflows/package-cleanup.yml`：`gh api --paginate` 使用 `--slurp` 或逐页解析；按 owner 类型选择 `/users/{owner}` 或 `/orgs/{owner}`；候选年龄阈值对齐“超过 90 天”而非强制 91 天，并保留 dry-run 与 tag manifest 引用保护。
+- [x] 11.1 收紧 `.github/workflows/ci.yml` 的 release-only diff 校验：仅允许 `backend/Cargo.toml` 的 `[package] version`、`backend/Cargo.lock` 中 `name = "qbotmessager"` 的 `version`、`web/package.json` 顶层 `version` 变化；依赖版本/其他字段必须走完整门禁；消除 `awk exit` + `pipefail` 的 SIGPIPE 脆弱性。
+- [x] 11.2 为 release-only 判定写可执行校验脚本或轻量测试用例（覆盖合法版本提交、Cargo.lock 依赖版本变更、Cargo.toml 依赖版本变更、未知行）。
+- [x] 11.3 修复 `.github/workflows/package-cleanup.yml`：`gh api --paginate` 使用 `--slurp` 或逐页解析；按 owner 类型选择 `/users/{owner}` 或 `/orgs/{owner}`；候选年龄阈值对齐“超过 90 天”而非强制 91 天，并保留 dry-run 与 tag manifest 引用保护。
 
 ## 12. 集成验证
 
