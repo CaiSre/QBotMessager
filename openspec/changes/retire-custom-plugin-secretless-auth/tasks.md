@@ -14,5 +14,5 @@
 
 ## 3. 验证
 
-- [ ] 3.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features` 与 `webhook_it`。
+- [x] 3.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features` 与 `webhook_it`。
 - [x] 3.2 在 `web/` 运行 `bun run typecheck`，并检查文档无旧版无密钥放行描述。

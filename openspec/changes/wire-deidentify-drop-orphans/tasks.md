@@ -15,4 +15,4 @@
 ## 3. 验证
 
 - [x] 3.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
-- [ ] 3.2 运行 `delivery_it` 与 `wechat_it` 集成套件。
+- [x] 3.2 运行 `delivery_it` 与 `wechat_it` 集成套件。

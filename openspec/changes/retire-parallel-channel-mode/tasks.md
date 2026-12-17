@@ -16,4 +16,4 @@
 ## 3. 验证
 
 - [x] 3.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
-- [ ] 3.2 运行 `delivery_it` 与 `admin_it`，并在 `web/` 运行 `bun run typecheck`；检查文档无 `parallel` 可用模式漂移。
+- [x] 3.2 运行 `delivery_it` 与 `admin_it`，并在 `web/` 运行 `bun run typecheck`；检查文档无 `parallel` 可用模式漂移。

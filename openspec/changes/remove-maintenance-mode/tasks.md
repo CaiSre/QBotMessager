@@ -15,4 +15,4 @@
 ## 3. 验证
 
 - [x] 3.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
-- [ ] 3.2 运行受影响的集成套件（Admin/QQBot/Bootstrap/Webhook/Delivery/Retention/Auth）并确认无文档残留引用。
+- [x] 3.2 运行受影响的集成套件（Admin/QQBot/Bootstrap/Webhook/Delivery/Retention/Auth）并确认无文档残留引用。
