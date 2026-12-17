@@ -903,6 +903,139 @@ mod tests {
     }
 
     #[test]
+    fn signature_rejects_missing_headers_and_invalid_nonce_or_timestamp() {
+        let plugin = CustomPlugin::for_test("demo", "示例", vec!["X-Delivery-Id".to_string()]);
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let channel = custom_channel(Some(json!({"secret_cipher": "plain1:hmac-secret"})));
+        let raw = r#"{"title":"标题"}"#.as_bytes().to_vec();
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let nonce = "nonce-0123456789abcdef";
+
+        let base = || {
+            actix_web::test::TestRequest::default()
+                .method(actix_web::http::Method::POST)
+                .uri("/webhook/custom-demo")
+                .insert_header(("X-Delivery-Id", "delivery-1"))
+                .set_payload(raw.clone())
+        };
+        let check = |request: actix_web::HttpRequest| {
+            let context = inbound(&request, &raw, &channel, &settings, None);
+            plugin.verify(&context).expect_err("缺少签名头必须拒绝")
+        };
+
+        let missing_timestamp = base()
+            .insert_header((NONCE_HEADER, nonce))
+            .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+            .to_http_request();
+        assert_eq!(
+            check(missing_timestamp).message,
+            "缺少 X-QBot-Timestamp 签名头"
+        );
+
+        let missing_nonce = base()
+            .insert_header((TIMESTAMP_HEADER, timestamp.as_str()))
+            .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+            .to_http_request();
+        assert_eq!(check(missing_nonce).message, "缺少 X-QBot-Nonce 签名头");
+
+        let missing_signature = base()
+            .insert_header((TIMESTAMP_HEADER, timestamp.as_str()))
+            .insert_header((NONCE_HEADER, nonce))
+            .to_http_request();
+        assert_eq!(
+            check(missing_signature).message,
+            "缺少 X-QBot-Signature 签名头"
+        );
+
+        for bad_nonce in ["short", "bad nonce 0123456789", &"a".repeat(129)] {
+            let request = base()
+                .insert_header((TIMESTAMP_HEADER, timestamp.as_str()))
+                .insert_header((NONCE_HEADER, bad_nonce))
+                .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+                .to_http_request();
+            assert_eq!(check(request).message, "nonce 格式非法");
+        }
+
+        let bad_timestamp = base()
+            .insert_header((TIMESTAMP_HEADER, "not-a-timestamp"))
+            .insert_header((NONCE_HEADER, nonce))
+            .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+            .to_http_request();
+        assert_eq!(check(bad_timestamp).message, "签名时间戳格式非法");
+    }
+
+    #[test]
+    fn message_rules_size_boundary_and_empty_object() {
+        assert!(validate_message_rules(&json!({})).is_ok());
+        let mut segments = 0usize;
+        loop {
+            let candidate = json!({"title": format!("${}", ".a".repeat(segments + 1))});
+            if serde_json::to_vec(&candidate).unwrap().len() > MESSAGE_RULES_MAX_BYTES {
+                break;
+            }
+            segments += 1;
+        }
+        let ok = json!({"title": format!("${}", ".a".repeat(segments))});
+        assert!(serde_json::to_vec(&ok).unwrap().len() <= MESSAGE_RULES_MAX_BYTES);
+        assert!(validate_message_rules(&ok).is_ok());
+        let too_big = json!({"title": format!("${}", ".a".repeat(segments + 1))});
+        assert_eq!(
+            validate_message_rules(&too_big).unwrap_err(),
+            "字段映射不能超过 8 KiB"
+        );
+    }
+
+    #[test]
+    fn header_name_boundaries_and_body_limit_storage_fallback() {
+        assert!(valid_header_name(&format!("X-{}", "A".repeat(126))));
+        assert!(!valid_header_name(&format!("X-{}", "A".repeat(127))));
+        assert!(!valid_header_name("bad header"));
+        assert!(!valid_header_name("bad:header"));
+
+        let mut headers: Vec<String> = (0..DELIVERY_HEADERS_MAX)
+            .map(|index| format!("X-H{index}"))
+            .collect();
+        headers.push("x-h0".to_string());
+        headers.push(" ".to_string());
+        assert_eq!(
+            normalize_delivery_headers(&headers).unwrap().len(),
+            DELIVERY_HEADERS_MAX
+        );
+
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let row = |body_limit: Option<i32>| CustomPluginRow {
+            id: 1,
+            slug: "demo".to_string(),
+            name: "示例".to_string(),
+            description: String::new(),
+            enabled: true,
+            body_limit,
+            delivery_headers: json!([]),
+            message_rules: json!({}),
+            created_by: 1,
+            created_at: chrono::Utc::now().naive_utc(),
+            updated_at: chrono::Utc::now().naive_utc(),
+        };
+        assert_eq!(
+            CustomPlugin::new(row(Some(500))).body_limit(&settings),
+            settings.max_body_bytes(),
+            "库中越界 body_limit 回退全局上限"
+        );
+        assert_eq!(
+            CustomPlugin::new(row(Some(1024))).body_limit(&settings),
+            1024
+        );
+        assert_eq!(
+            CustomPlugin::new(row(Some(10_485_760))).body_limit(&settings),
+            10_485_760
+        );
+        assert_eq!(
+            CustomPlugin::new(row(None)).body_limit(&settings),
+            settings.max_body_bytes()
+        );
+    }
+
+    #[test]
     fn token_only_mode_skips_hmac_but_requires_delivery_id() {
         let plugin = CustomPlugin::for_test("demo", "示例", Vec::new());
         let settings = crate::services::runtime_settings::RuntimeSettings::new(None);

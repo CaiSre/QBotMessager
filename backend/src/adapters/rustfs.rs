@@ -507,4 +507,24 @@ mod tests {
         assert_eq!(size_text(1024), "1.0 KiB");
         assert_eq!(size_text(1024 * 1024 * 3 / 2), "1.5 MiB");
     }
+
+    #[test]
+    fn outer_key_without_bucket_prefix_falls_back_to_inner_key() {
+        let payload = target_log(
+            "s3:ObjectCreated:Put",
+            "not-the-bucket/obj.txt",
+            record(
+                "s3:ObjectCreated:Put",
+                "photos",
+                serde_json::json!({ "key": "dir%2Finner.txt" }),
+            ),
+        );
+        let message = RustFSAdapter.parse(&payload, "").expect("解析成功");
+        assert_eq!(message.title.as_deref(), Some("photos · 上传"));
+        assert!(
+            message.body.contains("- **对象**：`dir/inner.txt`"),
+            "外层 Key 不含桶前缀时必须回退内层 key：{}",
+            message.body
+        );
+    }
 }

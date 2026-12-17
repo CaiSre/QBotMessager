@@ -5844,3 +5844,351 @@ async fn audit_insert_failure_does_not_block_business_writes() {
         "触发器应阻断所有审计写入"
     );
 }
+
+#[actix_web::test]
+async fn custom_plugin_validation_boundaries_and_patch_guard() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "custombounds").await;
+    let auth = cookies(&admin_token);
+    let suffix = fixture.prefix.clone();
+
+    // 空/空白 message_rules 路径与超限规则在创建与修改时均拒绝。
+    let mut rules = json!({"title": "$"});
+    let mut max_segments = 0usize;
+    loop {
+        let candidate = json!({"title": format!("${}", ".a".repeat(max_segments + 1))});
+        if serde_json::to_vec(&candidate).unwrap().len() > custom::MESSAGE_RULES_MAX_BYTES {
+            break;
+        }
+        max_segments += 1;
+    }
+    rules["title"] = json!(format!("${}", ".a".repeat(max_segments)));
+    assert!(serde_json::to_vec(&rules).unwrap().len() <= custom::MESSAGE_RULES_MAX_BYTES);
+    let too_big_rules = json!({"title": format!("${}", ".a".repeat(max_segments + 1))});
+    for (rules_value, detail) in [
+        (
+            json!({"title": ""}),
+            "字段映射 title 的路径不合法，应形如 $.a.b".to_string(),
+        ),
+        (
+            json!({"title": "   "}),
+            "字段映射 title 的路径不合法，应形如 $.a.b".to_string(),
+        ),
+        (too_big_rules.clone(), "字段映射不能超过 8 KiB".to_string()),
+    ] {
+        let reply = send!(
+            app,
+            post_json_with(
+                "/api/admin/custom-plugins",
+                &json!({"slug": format!("{suffix}-badrules"), "name": "坏规则", "message_rules": rules_value}),
+                &auth
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), detail);
+    }
+
+    // 请求头：空项/大小写重复不占名额，非法名称拒绝，16 个上限边界。
+    let invalid_header = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({
+                "slug": format!("{suffix}-badheader"),
+                "name": "坏请求头",
+                "delivery_headers": ["Bad Header"],
+            }),
+            &auth
+        )
+    );
+    let invalid_header = assert_status!(invalid_header, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_header.detail(), "请求头名不合法：Bad Header");
+    let long_header = format!("X-{}", "a".repeat(127));
+    assert_eq!(long_header.len(), 129);
+    let long_header_reply = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({
+                "slug": format!("{suffix}-longheader"),
+                "name": "超长请求头",
+                "delivery_headers": [long_header],
+            }),
+            &auth
+        )
+    );
+    let long_header_reply = assert_status!(long_header_reply, StatusCode::BAD_REQUEST);
+    assert!(
+        long_header_reply.detail().starts_with("请求头名不合法："),
+        "{}",
+        long_header_reply.detail()
+    );
+    let max_header = format!("X-{}", "A".repeat(126));
+    assert_eq!(max_header.len(), 128);
+    // 输入 17 项（含大小写重复），规范化后恰好 16 个不同请求头。
+    let mut headers_16: Vec<String> = (0..15).map(|index| format!("X-H{index}")).collect();
+    headers_16.push("x-h0".to_string());
+    headers_16.push(max_header.clone());
+    let base_slug = format!("{suffix}-base");
+    let created = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({
+                "slug": base_slug,
+                "name": "边界基础",
+                "description": "d",
+                "body_limit": 1024,
+                "delivery_headers": headers_16,
+            }),
+            &auth
+        )
+    );
+    let created = assert_status!(created, StatusCode::CREATED).json();
+    let created_headers = created["delivery_headers"].as_array().unwrap();
+    assert_eq!(created_headers.len(), 16);
+    assert_eq!(
+        created_headers.last(),
+        Some(&json!(max_header)),
+        "128 字符请求头可保存，大小写重复已去重"
+    );
+    let over_headers: Vec<String> = (0..17).map(|index| format!("X-Over-{index}")).collect();
+    let over = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({
+                "slug": format!("{suffix}-overheaders"),
+                "name": "过多请求头",
+                "delivery_headers": over_headers,
+            }),
+            &auth
+        )
+    );
+    let over = assert_status!(over, StatusCode::BAD_REQUEST);
+    assert_eq!(over.detail(), "识别请求头最多 16 个");
+
+    // 名称/说明长度边界与空白名称。
+    let blank_name = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": format!("{suffix}-blankname"), "name": "   "}),
+            &auth
+        )
+    );
+    let blank_name = assert_status!(blank_name, StatusCode::BAD_REQUEST);
+    assert_eq!(blank_name.detail(), "插件名称至少 1 个字符");
+    let long_name = "名".repeat(129);
+    let long_name_reply = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": format!("{suffix}-longname"), "name": long_name}),
+            &auth
+        )
+    );
+    let long_name_reply = assert_status!(long_name_reply, StatusCode::BAD_REQUEST);
+    assert_eq!(long_name_reply.detail(), "插件名称最长 128 个字符");
+    let long_desc_reply = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({
+                "slug": format!("{suffix}-longdesc"),
+                "name": "超长说明",
+                "description": "d".repeat(513),
+            }),
+            &auth
+        )
+    );
+    let long_desc_reply = assert_status!(long_desc_reply, StatusCode::BAD_REQUEST);
+    assert_eq!(long_desc_reply.detail(), "插件说明最长 512 个字符");
+
+    let base_uri = format!("/api/admin/custom-plugins/{base_slug}");
+    let boundary_patch = send!(
+        app,
+        patch_json_with(
+            &base_uri,
+            &json!({
+                "name": "名".repeat(128),
+                "description": "d".repeat(512),
+                "message_rules": rules,
+            }),
+            &auth
+        )
+    );
+    let boundary_patch = assert_status!(boundary_patch, StatusCode::OK).json();
+    assert_eq!(
+        boundary_patch["name"]
+            .as_str()
+            .expect("名称应为字符串")
+            .chars()
+            .count(),
+        128
+    );
+    assert_eq!(
+        boundary_patch["description"]
+            .as_str()
+            .expect("说明应为字符串")
+            .chars()
+            .count(),
+        512
+    );
+    assert!(boundary_patch["message_rules"]["title"].is_string());
+
+    for (body, detail) in [
+        (
+            json!({"name": "名".repeat(129)}),
+            "插件名称最长 128 个字符".to_string(),
+        ),
+        (
+            json!({"description": "d".repeat(513)}),
+            "插件说明最长 512 个字符".to_string(),
+        ),
+        (json!({"name": "   "}), "插件名称至少 1 个字符".to_string()),
+        (
+            json!({"message_rules": {"title": ""}}),
+            "字段映射 title 的路径不合法，应形如 $.a.b".to_string(),
+        ),
+        (
+            json!({"message_rules": too_big_rules}),
+            "字段映射不能超过 8 KiB".to_string(),
+        ),
+        (
+            json!({"delivery_headers": ["Bad Header"]}),
+            "请求头名不合法：Bad Header".to_string(),
+        ),
+    ] {
+        let reply = send!(app, patch_json_with(&base_uri, &body, &auth));
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), detail);
+    }
+
+    // 空 message_rules 对象允许保存，表示整包原文投递。
+    let empty_rules = send!(
+        app,
+        patch_json_with(&base_uri, &json!({"message_rules": {}}), &auth)
+    );
+    let empty_rules = assert_status!(empty_rules, StatusCode::OK).json();
+    assert_eq!(empty_rules["message_rules"], json!({}));
+
+    // body_limit 边界、0 清除覆盖与 PATCH 省略保持。
+    let limit_error = "请求体上限需在 1024 到 10485760 字节之间；0 表示清除覆盖";
+    for value in [1023_i64, 10_485_761] {
+        let reply = send!(
+            app,
+            post_json_with(
+                "/api/admin/custom-plugins",
+                &json!({"slug": format!("{suffix}-limit-{value}"), "name": "非法上限", "body_limit": value}),
+                &auth
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), limit_error);
+        let reply = send!(
+            app,
+            patch_json_with(&base_uri, &json!({"body_limit": value}), &auth)
+        );
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), limit_error);
+    }
+    let max_limit = send!(
+        app,
+        patch_json_with(&base_uri, &json!({"body_limit": 10_485_760_i64}), &auth)
+    );
+    let max_limit = assert_status!(max_limit, StatusCode::OK).json();
+    assert_eq!(max_limit["body_limit"], json!(10_485_760_i64));
+    let kept = send!(
+        app,
+        patch_json_with(&base_uri, &json!({"description": "只改说明"}), &auth)
+    );
+    let kept = assert_status!(kept, StatusCode::OK).json();
+    assert_eq!(
+        kept["body_limit"],
+        json!(10_485_760_i64),
+        "PATCH 省略 body_limit 时保持原值"
+    );
+    let cleared = send!(
+        app,
+        patch_json_with(&base_uri, &json!({"body_limit": 0}), &auth)
+    );
+    let cleared = assert_status!(cleared, StatusCode::OK).json();
+    assert!(cleared["body_limit"].is_null(), "body_limit=0 清除覆盖");
+    let min_limit = send!(
+        app,
+        patch_json_with(&base_uri, &json!({"body_limit": 1024}), &auth)
+    );
+    let min_limit = assert_status!(min_limit, StatusCode::OK).json();
+    assert_eq!(min_limit["body_limit"], json!(1024));
+
+    // 重复 slug、未知插件、自定义插件前缀的通用 PATCH 入口。
+    let duplicate = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": base_slug, "name": "重复"}),
+            &auth
+        )
+    );
+    let duplicate = assert_status!(duplicate, StatusCode::CONFLICT);
+    assert_eq!(duplicate.detail(), "slug 已存在");
+    let missing = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/custom-plugins/{suffix}-missing"),
+            &json!({"name": "不存在"}),
+            &auth
+        )
+    );
+    let missing = assert_status!(missing, StatusCode::NOT_FOUND);
+    assert_eq!(missing.detail(), "自定义插件不存在");
+    let generic_patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/plugins/custom-{base_slug}"),
+            &json!({"enabled": false}),
+            &auth
+        )
+    );
+    let generic_patch = assert_status!(generic_patch, StatusCode::BAD_REQUEST);
+    assert_eq!(generic_patch.detail(), "自定义插件请通过自定义插件接口启停");
+
+    // 创建时同样接受 0 表示不覆盖，以及 body_limit 最小值/最大值边界。
+    let min_created = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": format!("{suffix}-min-limit"), "name": "最小上限", "body_limit": 1024}),
+            &auth
+        )
+    );
+    let min_created = assert_status!(min_created, StatusCode::CREATED);
+    assert_eq!(min_created.json()["body_limit"], json!(1024));
+    let max_created = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": format!("{suffix}-max-limit"), "name": "最大上限", "body_limit": 10_485_760_i64}),
+            &auth
+        )
+    );
+    let max_created = assert_status!(max_created, StatusCode::CREATED);
+    assert_eq!(max_created.json()["body_limit"], json!(10_485_760_i64));
+
+    for slug in [
+        base_slug,
+        format!("{suffix}-min-limit"),
+        format!("{suffix}-max-limit"),
+    ] {
+        assert_status!(
+            send!(
+                app,
+                delete_with(&format!("/api/admin/custom-plugins/{slug}"), &auth)
+            ),
+            StatusCode::OK
+        );
+    }
+}

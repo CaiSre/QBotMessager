@@ -35,7 +35,7 @@ use qbotmessager::adapters::{
     UnifiedMessage, WeComAdapter,
 };
 use qbotmessager::auth::sessions;
-use qbotmessager::config::Config;
+use qbotmessager::config::{AppMode, Config};
 use qbotmessager::crypto::{encrypt_secret, hash_token};
 use qbotmessager::db::queries;
 use qbotmessager::markdown::{degrade_tables, sanitize_markdown, sanitize_text};
@@ -238,7 +238,8 @@ impl Fixture {
     }
 }
 
-async fn setup_with_queue_limits(
+async fn setup_with_mode_and_queue(
+    app_mode: AppMode,
     max_pending: Option<usize>,
     max_pending_per_user: usize,
 ) -> Fixture {
@@ -259,7 +260,7 @@ async fn setup_with_queue_limits(
         db_pool_timeout: 10,
         push_queue_max: 20,
         push_queue_max_per_user: 20,
-        app_mode: Default::default(),
+        app_mode,
         worker_shards: 1,
         worker_shard_indices: vec![0],
         retention: Default::default(),
@@ -298,6 +299,13 @@ async fn setup_with_queue_limits(
         fernet_key,
         mock,
     }
+}
+
+async fn setup_with_queue_limits(
+    max_pending: Option<usize>,
+    max_pending_per_user: usize,
+) -> Fixture {
+    setup_with_mode_and_queue(AppMode::All, max_pending, max_pending_per_user).await
 }
 
 async fn setup_with_queue(max_pending: Option<usize>) -> Fixture {
@@ -2645,16 +2653,28 @@ async fn non_path_plugins_reject_path_credentials_with_plugin_shape() {
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
     let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
 
-    for plugin_id in ["dingtalk", "wecom", "feishu"] {
+    for plugin_id in ["dingtalk", "wecom"] {
         let uri = format!("/webhook/{plugin_id}/{token}");
         let reply = send!(app, json_request(&uri, &json!({})));
         let reply = assert_status!(reply, StatusCode::NOT_FOUND);
-        assert!(
-            reply.text().contains("该插件不接受路径凭据"),
-            "{plugin_id}: {}",
-            reply.text()
+        assert_eq!(
+            reply.json(),
+            json!({"errcode": 404, "errmsg": "该插件不接受路径凭据"})
         );
     }
+    let feishu = send!(
+        app,
+        json_request(&format!("/webhook/feishu/{token}"), &json!({}))
+    );
+    let feishu = assert_status!(feishu, StatusCode::NOT_FOUND);
+    assert_eq!(
+        feishu.json(),
+        json!({
+            "code": 404,
+            "msg": "该插件不接受路径凭据",
+            "data": {"error": "该插件不接受路径凭据"}
+        })
+    );
 }
 
 #[actix_web::test]
@@ -2665,7 +2685,7 @@ async fn feishu_response_shape_hides_duplicate_reason_and_reports_errors() {
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-feishu"], None).await;
-    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "feishu").await;
+    let (channel_id, token, _) = make_channel(&fixture, bot_id, "feishu").await;
     let payload = json!({
         "header": {"event_id": format!("feishu-{}", fixture.prefix)},
         "msgtype": "text",
@@ -2685,8 +2705,69 @@ async fn feishu_response_shape_hides_duplicate_reason_and_reports_errors() {
         json!({"code": 0, "msg": "success", "data": {}}),
         "重复投递原因只在 {{errcode, errmsg}} 类响应输出，飞书保持成功形状"
     );
-    execute_and_clear_pending_legs(&fixture).await;
-    assert_eq!(fixture.mock.calls().len(), 1);
+    assert_eq!(
+        delivery_count(&fixture, channel_id).await,
+        1,
+        "重复投递不得新增 delivery"
+    );
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE job_type = 'push' \
+         AND status IN ('Pending', 'Queued')",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计飞书队列任务失败");
+    assert_eq!(queued, 1, "重复投递不得再次入队");
+
+    let missing_token = send!(app, webhook_request("/webhook/feishu", &payload, ""));
+    let missing_token = assert_status!(missing_token, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        missing_token.json(),
+        json!({
+            "code": 401,
+            "msg": "缺少 webhook token",
+            "data": {"error": "缺少 webhook token"}
+        })
+    );
+    let bad_token = send!(
+        app,
+        webhook_request("/webhook/feishu", &payload, "invalid-token")
+    );
+    let bad_token = assert_status!(bad_token, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        bad_token.json(),
+        json!({
+            "code": 401,
+            "msg": "token 无效或通道已停用",
+            "data": {"error": "token 无效或通道已停用"}
+        })
+    );
+    let invalid_json = send!(
+        app,
+        raw_request("/webhook/feishu", b"{not-json".to_vec(), &token)
+    );
+    let invalid_json = assert_status!(invalid_json, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid_json.json(),
+        json!({
+            "code": 400,
+            "msg": "请求体不是合法 JSON",
+            "data": {"error": "请求体不是合法 JSON"}
+        })
+    );
+    let too_large = send!(
+        app,
+        raw_request("/webhook/feishu", vec![b' '; 65_537], &token)
+    );
+    let too_large = assert_status!(too_large, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        too_large.json(),
+        json!({
+            "code": 413,
+            "msg": "请求体过大",
+            "data": {"error": "请求体过大"}
+        })
+    );
 
     let invalid = send!(
         app,
@@ -2705,6 +2786,15 @@ async fn feishu_response_shape_hides_duplicate_reason_and_reports_errors() {
             "data": {"error": "content.text 不能为空"}
         })
     );
+
+    execute_and_clear_pending_legs(&fixture).await;
+    assert_eq!(fixture.mock.calls().len(), 1);
+    assert_eq!(
+        delivery_count(&fixture, channel_id).await,
+        1,
+        "鉴权与负载错误不得新增 delivery"
+    );
+    // 飞书适配器没有 Ignored 分支：飞书不存在可不投递的未订阅事件形态。
 }
 
 #[actix_web::test]
@@ -2754,26 +2844,38 @@ async fn github_ignored_event_returns_ok_shape_without_delivery() {
     let bot_id = make_bot(&fixture, owner, &[], Some("g-default")).await;
     let (channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
     let secret = secret.expect("GitHub 通道必须有签名密钥");
-    let body = json!({
-        "action": "requested",
-        "workflow_run": {"name": "ci"},
-        "repository": {"full_name": "acme/widgets"},
-        "sender": {"login": "octocat"},
-    });
-    let signed = signature(&secret, &body);
-    let delivery = format!("{}-ignored-event", fixture.prefix);
-    let reply = send!(
-        app,
-        github_request_with_delivery(&token, "workflow_run", &delivery, &body, &signed)
-    );
-    let reply = assert_status!(reply, StatusCode::OK);
-    assert_eq!(
-        reply.json(),
-        json!({"ok": true}),
-        "未订阅事件原因不进入 GitHub 平台响应"
-    );
-    assert_eq!(delivery_count(&fixture, channel_id).await, 0);
-    assert!(fixture.mock.calls().is_empty());
+    for (index, action) in ["requested", "in_progress"].into_iter().enumerate() {
+        let body = json!({
+            "action": action,
+            "workflow_run": {"name": "ci"},
+            "repository": {"full_name": "acme/widgets"},
+            "sender": {"login": "octocat"},
+        });
+        let signed = signature(&secret, &body);
+        let delivery = format!("{}-ignored-{index}", fixture.prefix);
+        let reply = send!(
+            app,
+            github_request_with_delivery(&token, "workflow_run", &delivery, &body, &signed)
+        );
+        let reply = assert_status!(reply, StatusCode::OK);
+        assert_eq!(
+            reply.json(),
+            json!({"ok": true}),
+            "未订阅事件原因不进入 GitHub 平台响应（{action}）"
+        );
+        assert_eq!(
+            delivery_count(&fixture, channel_id).await,
+            0,
+            "{action} 事件不得创建 delivery"
+        );
+        let jobs: i64 =
+            sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE job_type = 'push'")
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("统计队列任务失败");
+        assert_eq!(jobs, 0, "{action} 事件不得入队");
+        assert!(fixture.mock.calls().is_empty());
+    }
 }
 
 #[actix_web::test]
@@ -2784,7 +2886,7 @@ async fn rustfs_accepts_main_flow_credentials_and_keeps_platform_response_shape(
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-rustfs"], None).await;
-    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "rustfs").await;
+    let (channel_id, token, _) = make_channel(&fixture, bot_id, "rustfs").await;
     let body_a = br#"{"Records":[{"eventName":"s3:ObjectCreated:Put","s3":{"bucket":{"name":"b"},"object":{"key":"a.txt"}}}]}"#.to_vec();
     let body_b = br#"{"Records":[{"eventName":"s3:ObjectCreated:Put","s3":{"bucket":{"name":"b"},"object":{"key":"b.txt"}}}]}"#.to_vec();
     let body_c = br#"{"Records":[{"eventName":"s3:ObjectCreated:Put","s3":{"bucket":{"name":"b"},"object":{"key":"c.txt"}}}]}"#.to_vec();
@@ -2800,6 +2902,11 @@ async fn rustfs_accepts_main_flow_credentials_and_keeps_platform_response_shape(
         json!({"ok": true}),
         "重复投递原因只在 {{errcode, errmsg}} 类响应输出"
     );
+    assert_eq!(
+        delivery_count(&fixture, channel_id).await,
+        1,
+        "重复请求不得新增 delivery"
+    );
     let job_count: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE job_type = 'push' AND status IN ('Pending', 'Queued')",
     )
@@ -2807,6 +2914,40 @@ async fn rustfs_accepts_main_flow_credentials_and_keeps_platform_response_shape(
     .await
     .expect("统计 RustFS 队列任务失败");
     assert_eq!(job_count, 1, "重复请求不得再次入队");
+
+    let missing_token = send!(app, raw_request("/webhook/rustfs", body_b.clone(), ""));
+    let missing_token = assert_status!(missing_token, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        missing_token.json(),
+        json!({"ok": false, "error": "缺少 webhook token"})
+    );
+    let bad_token = send!(
+        app,
+        raw_request("/webhook/rustfs", body_b.clone(), "invalid-token")
+    );
+    let bad_token = assert_status!(bad_token, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        bad_token.json(),
+        json!({"ok": false, "error": "token 无效或通道已停用"})
+    );
+    let invalid_json = send!(
+        app,
+        raw_request("/webhook/rustfs", b"{not-json".to_vec(), &token)
+    );
+    let invalid_json = assert_status!(invalid_json, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid_json.json(),
+        json!({"ok": false, "error": "请求体不是合法 JSON"})
+    );
+    let too_large = send!(
+        app,
+        raw_request("/webhook/rustfs", vec![b' '; 65_537], &token)
+    );
+    let too_large = assert_status!(too_large, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        too_large.json(),
+        json!({"ok": false, "error": "请求体过大"})
+    );
 
     let bearer = TestRequest::default()
         .method(Method::POST)
@@ -2841,6 +2982,11 @@ async fn rustfs_accepts_main_flow_credentials_and_keeps_platform_response_shape(
         invalid.json(),
         json!({"ok": false, "error": "RustFS 事件缺少 Records"})
     );
+    assert_eq!(
+        delivery_count(&fixture, channel_id).await,
+        4,
+        "错误请求不得新增 delivery"
+    );
 
     execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(
@@ -2848,6 +2994,17 @@ async fn rustfs_accepts_main_flow_credentials_and_keeps_platform_response_shape(
         4,
         "header、bearer、path 与启用后的 query 各触发一次投递"
     );
+    let (source_msgtype, content_text, payload): (String, String, Value) = sqlx::query_as(
+        "SELECT source_msgtype, content_text, payload FROM deliveries WHERE channel_id = ? ORDER BY id LIMIT 1",
+    )
+    .bind(channel_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("读取 RustFS delivery 失败");
+    assert_eq!(source_msgtype, "s3:ObjectCreated:Put");
+    assert!(content_text.contains("上传"), "{content_text}");
+    assert!(content_text.contains("a.txt"), "{content_text}");
+    assert_eq!(payload["Records"][0]["s3"]["object"]["key"], json!("a.txt"));
 }
 
 #[actix_web::test]
@@ -3121,6 +3278,22 @@ async fn failover_queue_unavailable_returns_503_and_parallel_requires_migration(
     let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["ok"], json!(false));
     assert_eq!(reply.json()["error"], json!("推送队列繁忙，请稍后重试"));
+    let failover_delivery_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM deliveries WHERE channel_id = ? AND provider_delivery_id = ?",
+    )
+    .bind(channel_id)
+    .bind(&delivery)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("failover 队列不可用时应保留 delivery 等待补派");
+    let dispatch_state: String = sqlx::query_scalar(
+        "SELECT dispatch_state FROM delivery_legs WHERE delivery_id = ? ORDER BY id LIMIT 1",
+    )
+    .bind(failover_delivery_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询 failover leg 派发状态失败");
+    assert_eq!(dispatch_state, "failed");
 
     sqlx::query("UPDATE channels SET mode = 'parallel', primary_provider = NULL WHERE id = ?")
         .bind(channel_id)
@@ -4298,4 +4471,426 @@ async fn webhook_plugin_state_database_error_returns_503() {
     assert_eq!(reply.json()["errcode"], json!(503));
     assert_eq!(reply.json()["errmsg"], json!("数据库繁忙，请稍后重试"));
     assert_eq!(delivery_count(&fixture, channel_id).await, 0);
+}
+
+#[actix_web::test]
+async fn rustfs_queue_unavailable_keeps_platform_shape_and_records_delivery() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-rustfs-503"], None).await;
+    let (channel_id, token, _) = make_channel(&fixture, bot_id, "rustfs").await;
+    let body = br#"{"Records":[{"eventName":"s3:ObjectCreated:Put","s3":{"bucket":{"name":"b"},"object":{"key":"queued.txt"}}}]}"#.to_vec();
+
+    let reply = send!(app, raw_request("/webhook/rustfs", body, &token));
+    let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        reply.json(),
+        json!({"ok": false, "error": "推送队列繁忙，请稍后重试"})
+    );
+    assert!(fixture.mock.calls().is_empty());
+    assert_eq!(delivery_count(&fixture, channel_id).await, 1);
+    let dispatch_state: String = sqlx::query_scalar(
+        "SELECT dispatch_state FROM delivery_legs WHERE delivery_id = \
+         (SELECT id FROM deliveries WHERE channel_id = ? ORDER BY id DESC LIMIT 1) ORDER BY id LIMIT 1",
+    )
+    .bind(channel_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询 RustFS leg 派发状态失败");
+    assert_eq!(dispatch_state, "failed");
+}
+
+#[actix_web::test]
+async fn content_length_precheck_non_numeric_fallback_and_oversized_body() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-length"], None).await;
+    let (channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let body = json!({"msgtype": "text", "text": {"content": "长度检查"}});
+
+    // 声明长度超限时直接 413，不读取实际请求体。
+    let declared = send!(
+        app,
+        json_request("/webhook/dingtalk", &body)
+            .insert_header((header::CONTENT_LENGTH, "65537"))
+            .insert_header(("X-Webhook-Token", token.as_str()))
+    );
+    let declared = assert_status!(declared, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        declared.json(),
+        json!({"errcode": 413, "errmsg": "请求体过大"})
+    );
+    assert_eq!(delivery_count(&fixture, channel_id).await, 0);
+
+    // 非纯数字 Content-Length 视为缺失，回退到读体时的上限检查。
+    let non_numeric = send!(
+        app,
+        json_request("/webhook/dingtalk", &body)
+            .insert_header((header::CONTENT_LENGTH, "65537x"))
+            .insert_header(("X-Webhook-Token", token.as_str()))
+    );
+    let non_numeric = assert_status!(non_numeric, StatusCode::OK);
+    assert_eq!(non_numeric.json()["errmsg"], json!("ok"));
+    assert_eq!(delivery_count(&fixture, channel_id).await, 1);
+
+    // 未声明长度但实际超限时在读体阶段返回 413。
+    let oversized = send!(
+        app,
+        raw_request("/webhook/dingtalk", vec![b' '; 65_537], &token)
+    );
+    let oversized = assert_status!(oversized, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        oversized.json(),
+        json!({"errcode": 413, "errmsg": "请求体过大"})
+    );
+    assert_eq!(delivery_count(&fixture, channel_id).await, 1);
+    clear_push_jobs(&fixture.pool).await;
+}
+
+#[actix_web::test]
+async fn payload_read_error_returns_400_plugin_shape() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream};
+
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-read-error"], None).await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口失败");
+    let addr = listener.local_addr().expect("读取测试端口失败");
+    let state = fixture.state.clone();
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(web::Data::from(state.clone()))
+            .configure(qbotmessager::api::configure)
+    })
+    .workers(1)
+    .listen(listener)
+    .expect("启动测试 HTTP 服务失败")
+    .run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+
+    // 声明 100 字节却只发送部分正文并半关闭写端，触发读体错误。
+    let response = actix_web::rt::task::spawn_blocking(move || {
+        let mut stream = TcpStream::connect(addr).expect("连接测试服务失败");
+        let head = format!(
+            "POST /webhook/dingtalk HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nX-Webhook-Token: {token}\r\n\
+             Content-Length: 100\r\nConnection: close\r\n\r\n{{\"msgtype\":\"text\""
+        );
+        stream.write_all(head.as_bytes()).expect("写入请求头失败");
+        stream.shutdown(Shutdown::Write).expect("关闭写端失败");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("读取响应失败");
+        String::from_utf8_lossy(&response).into_owned()
+    })
+    .await
+    .expect("测试客户端线程失败");
+
+    drop(handle.stop(false));
+    assert!(response.contains(" 400 "), "{response}");
+    assert!(response.contains("请求体读取失败"), "{response}");
+    assert!(
+        response.contains("\"errcode\":400"),
+        "响应应为并钉钉平台形状：{response}"
+    );
+    assert_eq!(
+        delivery_count(&fixture, _channel_id).await,
+        0,
+        "读取失败不得创建 delivery"
+    );
+}
+
+#[actix_web::test]
+async fn body_limits_apply_github_runtime_and_custom_overrides() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup_with_queue(Some(20)).await;
+    clear_push_jobs(&fixture.pool).await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-limits"], None).await;
+    let (github_channel, github_token, github_secret) =
+        make_channel(&fixture, bot_id, "github").await;
+    let github_secret = github_secret.expect("GitHub 通道必须有签名密钥");
+    let (dingtalk_channel, dingtalk_token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+
+    // GitHub 专用上限：运行时调小后超限 413，调大后同一请求通过。
+    fixture.apply_settings(json!({"github_max_body_bytes": 1024}));
+    let mut big_ping = ping_payload();
+    big_ping["padding"] = json!("a".repeat(1500));
+    let signed = signature(&github_secret, &big_ping);
+    let delivery = format!("{}-gh-big", fixture.prefix);
+    let reply = send!(
+        app,
+        github_request_with_delivery(&github_token, "ping", &delivery, &big_ping, &signed)
+    );
+    let reply = assert_status!(reply, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.json(), json!({"ok": false, "error": "请求体过大"}));
+    assert_eq!(delivery_count(&fixture, github_channel).await, 0);
+
+    fixture.apply_settings(json!({"github_max_body_bytes": 4096}));
+    let reply = send!(
+        app,
+        github_request_with_delivery(&github_token, "ping", &delivery, &big_ping, &signed)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(delivery_count(&fixture, github_channel).await, 1);
+
+    // GitHub 使用专用上限，不受全局 max_body_bytes 影响。
+    fixture.apply_settings(json!({"max_body_bytes": 1024}));
+    let delivery_second = format!("{}-gh-big-second", fixture.prefix);
+    let reply = send!(
+        app,
+        github_request_with_delivery(&github_token, "ping", &delivery_second, &big_ping, &signed)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(delivery_count(&fixture, github_channel).await, 2);
+
+    // 其他插件跟随全局上限运行时调整。
+    let big_text = json!({"msgtype": "text", "text": {"content": "a".repeat(1500)}});
+    let reply = send!(
+        app,
+        webhook_request("/webhook/dingtalk", &big_text, &dingtalk_token)
+    );
+    let reply = assert_status!(reply, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        reply.json(),
+        json!({"errcode": 413, "errmsg": "请求体过大"})
+    );
+    fixture.apply_settings(json!({"max_body_bytes": 4096}));
+    let reply = send!(
+        app,
+        webhook_request("/webhook/dingtalk", &big_text, &dingtalk_token)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(delivery_count(&fixture, dingtalk_channel).await, 1);
+
+    // 自定义插件：显式 body_limit 覆盖全局上限，无覆盖时跟随全局。
+    fixture.apply_settings(json!({"max_body_bytes": 1024}));
+    let now = Utc::now().naive_utc();
+    let mut custom_slugs = Vec::new();
+    for (suffix, limit) in [
+        ("explicit", Some(2048_i32)),
+        ("global", None),
+        ("small", Some(1024_i32)),
+    ] {
+        let slug = format!("{}-body-{suffix}", fixture.prefix);
+        queries::custom_plugins::insert(
+            &fixture.pool,
+            &queries::custom_plugins::NewCustomPlugin {
+                slug: &slug,
+                name: "请求体上限测试",
+                description: "",
+                enabled: true,
+                body_limit: limit,
+                delivery_headers: &json!(["X-Delivery-Id"]),
+                message_rules: &json!({"content": "$.content"}),
+                created_by: owner,
+                created_at: now,
+            },
+        )
+        .await
+        .expect("插入自定义插件失败");
+        custom_slugs.push(slug);
+    }
+    qbotmessager::plugins::install_custom(&fixture.pool)
+        .await
+        .expect("加载自定义插件失败");
+
+    let custom_body = serde_json::to_vec(&json!({"content": "a".repeat(1500)})).unwrap();
+
+    for (index, slug) in custom_slugs.iter().enumerate() {
+        let (_, token) = make_token_only_channel(&fixture, bot_id, &format!("custom-{slug}")).await;
+        let delivery_id = format!("{}-custom-{index}", fixture.prefix);
+        let request = TestRequest::default()
+            .method(Method::POST)
+            .uri(&format!("/webhook/custom-{slug}"))
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .insert_header(("X-Webhook-Token", token.as_str()))
+            .insert_header(("X-Delivery-Id", delivery_id.as_str()))
+            .set_payload(custom_body.clone());
+        let reply = send!(app, request);
+        let expect_ok = index == 0;
+        if expect_ok {
+            assert_status!(reply, StatusCode::OK);
+        } else {
+            let reply = assert_status!(reply, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(reply.json(), json!({"ok": false, "error": "请求体过大"}));
+        }
+    }
+    // small 插件显式上限 1024 小于全局 4096 时同样生效。
+    fixture.apply_settings(json!({"max_body_bytes": 4096}));
+    let small_slug = &custom_slugs[2];
+    let (_, token) =
+        make_token_only_channel(&fixture, bot_id, &format!("custom-{small_slug}")).await;
+    let request = TestRequest::default()
+        .method(Method::POST)
+        .uri(&format!("/webhook/custom-{small_slug}"))
+        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header(("X-Webhook-Token", token.as_str()))
+        .insert_header(("X-Delivery-Id", "custom-small-second"))
+        .set_payload(custom_body);
+    let reply = send!(app, request);
+    let reply = assert_status!(reply, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.json(), json!({"ok": false, "error": "请求体过大"}));
+
+    for slug in &custom_slugs {
+        queries::custom_plugins::delete(&fixture.pool, slug)
+            .await
+            .expect("清理自定义插件失败");
+    }
+    qbotmessager::plugins::reload_custom(&fixture.pool)
+        .await
+        .expect("刷新自定义插件注册表失败");
+    clear_push_jobs(&fixture.pool).await;
+}
+
+#[actix_web::test]
+async fn sync_fallback_matrix_respects_app_mode_and_channel_mode() {
+    let _guard = TEST_LOCK.lock().await;
+    for mode in [AppMode::All, AppMode::Web, AppMode::Worker] {
+        let fixture = setup_with_mode_and_queue(mode, None, 20).await;
+        let app = app!(fixture.state.clone());
+        let owner = make_user(&fixture).await;
+        let bot_id = make_bot(&fixture, owner, &["u-matrix"], None).await;
+        let (github_channel, token, secret) = make_channel(&fixture, bot_id, "github").await;
+        let secret = secret.expect("GitHub 通道必须有签名密钥");
+        let (dingtalk_channel, dingtalk_token, _) =
+            make_channel(&fixture, bot_id, "dingtalk").await;
+        let body = ping_payload();
+        let signed = signature(&secret, &body);
+
+        // 单通道 + SyncFallback 插件（GitHub）：仅 all 模式同步发送。
+        let single_delivery = format!("msg-{}-single-{mode:?}", fixture.prefix);
+        let reply = send!(
+            app,
+            github_request_with_delivery(&token, "ping", &single_delivery, &body, &signed)
+        );
+        match mode {
+            AppMode::All => {
+                let reply = assert_status!(reply, StatusCode::OK);
+                assert_eq!(reply.json(), json!({"ok": true}));
+                assert_eq!(fixture.mock.calls().len(), 1, "all+single 应同步发送");
+            }
+            AppMode::Web | AppMode::Worker => {
+                let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    reply.json(),
+                    json!({"ok": false, "error": "推送队列繁忙，请稍后重试"})
+                );
+                assert!(
+                    fixture.mock.calls().is_empty(),
+                    "拆分模式不得绕过队列同步发送"
+                );
+                let delivery_id: i64 = sqlx::query_scalar(
+                    "SELECT id FROM deliveries WHERE channel_id = ? AND provider_delivery_id = ?",
+                )
+                .bind(github_channel)
+                .bind(&single_delivery)
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("拆分模式应保留 delivery 等待补派");
+                let dispatch_state: String = sqlx::query_scalar(
+                    "SELECT dispatch_state FROM delivery_legs WHERE delivery_id = ? ORDER BY id LIMIT 1",
+                )
+                .bind(delivery_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("查询 leg 派发状态失败");
+                assert_eq!(dispatch_state, "failed");
+            }
+        }
+
+        // 单通道 + Reject503 插件（钉钉）：所有模式队列不可用均 503。
+        let reply = send!(
+            app,
+            webhook_request(
+                "/webhook/dingtalk",
+                &json!({"msgtype": "text", "text": {"content": "队列不可用"}}),
+                &dingtalk_token
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            reply.json(),
+            json!({"errcode": 503, "errmsg": "推送队列繁忙，请稍后重试"})
+        );
+        assert_eq!(delivery_count(&fixture, dingtalk_channel).await, 1);
+
+        // failover + SyncFallback（GitHub）：所有模式均 503，不产生发送。
+        link_wechat_destination(&fixture, github_channel, bot_id).await;
+        sqlx::query("UPDATE channels SET mode = 'failover', primary_provider = 'qq' WHERE id = ?")
+            .bind(github_channel)
+            .execute(&fixture.pool)
+            .await
+            .expect("更新主备通道失败");
+        let calls_before = fixture.mock.calls().len();
+        let failover_delivery = format!("msg-{}-failover-{mode:?}", fixture.prefix);
+        let reply = send!(
+            app,
+            github_request_with_delivery(&token, "ping", &failover_delivery, &body, &signed)
+        );
+        let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            reply.json(),
+            json!({"ok": false, "error": "推送队列繁忙，请稍后重试"})
+        );
+        assert_eq!(
+            fixture.mock.calls().len(),
+            calls_before,
+            "failover 通道不得同步发送"
+        );
+        let failover_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM deliveries WHERE channel_id = ? AND provider_delivery_id = ?",
+        )
+        .bind(github_channel)
+        .bind(&failover_delivery)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("failover 队列不可用时应保留 delivery");
+        let leg_count: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_legs WHERE delivery_id = ?",
+        )
+        .bind(failover_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("统计 failover leg 失败");
+        assert!(leg_count >= 1);
+
+        // 历史 parallel：规划阶段拒绝，不创建 delivery。
+        sqlx::query("UPDATE channels SET mode = 'parallel', primary_provider = NULL WHERE id = ?")
+            .bind(github_channel)
+            .execute(&fixture.pool)
+            .await
+            .expect("更新历史并行通道失败");
+        let parallel_delivery = format!("msg-{}-parallel-{mode:?}", fixture.prefix);
+        let reply = send!(
+            app,
+            github_request_with_delivery(&token, "ping", &parallel_delivery, &body, &signed)
+        );
+        let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+        assert!(
+            reply.json()["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("parallel 模式已移除")
+        );
+        let parallel_count: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE provider_delivery_id = ?",
+        )
+        .bind(&parallel_delivery)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("统计并行 delivery 失败");
+        assert_eq!(parallel_count, 0);
+        assert_eq!(fixture.mock.calls().len(), calls_before);
+    }
 }

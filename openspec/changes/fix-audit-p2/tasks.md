@@ -12,12 +12,12 @@
 
 ## 2. 测试矩阵补齐：Webhook / 插件 / 适配器
 
-- [ ] 2.1 补 `webhook_it` 的 RustFS 成功/失败/重复投递 HTTP 用例，以及飞书 401/400/非法 JSON/Payload 非法/Ignored/重复投递响应断言。
-- [ ] 2.2 补非路径插件收到路径 token 返回 404「该插件不接受路径凭据」、GitHub 缺 token `path_hint` 已有回归、GitHub workflow_run 非 completed 的 Ignored HTTP 用例。
-- [ ] 2.3 补自定义插件校验矩阵：空/空白 `message_rules` 路径、8 KiB 上限、headers 上限/非法 token/去重、名称/说明边界、`body_limit=0` 创建与 PATCH 清除、重复 slug/PATCH 自定义前缀/热加载失败仅日志。
-- [ ] 2.4 补请求体上限路径：纯数字 Content-Length 预检、非纯数字回退、读取错误、GitHub 专用上限、自定义 body_limit 运行时覆盖。
-- [ ] 2.5 补拆分 `web`/`worker` 模式队列不可用 503 的 HTTP 集成用例，以及单通道/failover/历史 parallel 降级组合。
-- [ ] 2.6 补适配器边界单测：企业微信媒体带非空 content、飞书 interactive 顶层 card vs content.card、GitHub 非 http/https 链接/事件头大小写/RustFS 外层 Key 无桶前缀/custom 签名缺少头。
+- [x] 2.1 补 `webhook_it` 的 RustFS 成功/失败/重复投递 HTTP 用例，以及飞书 401/400/非法 JSON/Payload 非法/Ignored/重复投递响应断言。
+- [x] 2.2 补非路径插件收到路径 token 返回 404「该插件不接受路径凭据」、GitHub 缺 token `path_hint` 已有回归、GitHub workflow_run 非 completed 的 Ignored HTTP 用例。
+- [x] 2.3 补自定义插件校验矩阵：空/空白 `message_rules` 路径、8 KiB 上限、headers 上限/非法 token/去重、名称/说明边界、`body_limit=0` 创建与 PATCH 清除、重复 slug/PATCH 自定义前缀/热加载失败仅日志。
+- [x] 2.4 补请求体上限路径：纯数字 Content-Length 预检、非纯数字回退、读取错误、GitHub 专用上限、自定义 body_limit 运行时覆盖。
+- [x] 2.5 补拆分 `web`/`worker` 模式队列不可用 503 的 HTTP 集成用例，以及单通道/failover/历史 parallel 降级组合。
+- [x] 2.6 补适配器边界单测：企业微信媒体带非空 content、飞书 interactive 顶层 card vs content.card、GitHub 非 http/https 链接/事件头大小写/RustFS 外层 Key 无桶前缀/custom 签名缺少头。
 
 ## 3. 测试矩阵补齐：队列 / 投递 / 保留
 

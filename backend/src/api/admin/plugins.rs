@@ -527,3 +527,21 @@ fn validate_custom_body_limit(value: Option<i64>) -> Result<Option<i32>, AppErro
     }
     Ok(Some(value as i32))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::mysql::MySqlPoolOptions;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reload_custom_failure_is_logged_without_panicking_or_changing_builtins() {
+        let pool = MySqlPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("mysql://root@127.0.0.1:1/never")
+            .expect("构造惰性测试连接池失败");
+        // 数据库不可达时热加载失败只记录日志，不向管理端调用方传播错误。
+        reload_custom_after_update(&pool, "broken").await;
+        assert!(plugins::registry().get("dingtalk").is_some());
+    }
+}

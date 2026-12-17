@@ -1109,4 +1109,76 @@ mod tests {
             "负载必须是 JSON 对象"
         );
     }
+
+    #[test]
+    fn non_http_url_is_ignored_and_falls_back_to_next_candidate() {
+        let message = parse(
+            json!({
+                "action": "created",
+                "deployment": {
+                    "environment": "production",
+                    "html_url": "javascript:alert(1)",
+                    "url": "https://api.github.com/repos/o/r/deployments/1",
+                    "target_url": "https://ci.example.com/run/1"
+                },
+                "repository": {"full_name": "o/r"},
+                "sender": {"login": "alice"}
+            }),
+            "deployment",
+        )
+        .expect("解析成功");
+        assert!(
+            message
+                .body
+                .contains("[production](https://ci.example.com/run/1)"),
+            "{}",
+            message.body
+        );
+        assert!(!message.body.contains("javascript:"), "{}", message.body);
+
+        let invalid_only = parse(
+            json!({
+                "action": "created",
+                "deployment": {
+                    "environment": "staging",
+                    "html_url": "javascript:alert(1)",
+                    "target_url": "ftp://example.com/x",
+                    "url": "not-a-url"
+                },
+                "repository": {"full_name": "o/r"},
+                "sender": {"login": "alice"}
+            }),
+            "deployment",
+        )
+        .expect("解析成功");
+        assert!(
+            invalid_only.body.contains("staging"),
+            "{}",
+            invalid_only.body
+        );
+        assert!(
+            !invalid_only.body.contains("javascript:")
+                && !invalid_only.body.contains("ftp://")
+                && !invalid_only.body.contains("not-a-url"),
+            "{}",
+            invalid_only.body
+        );
+    }
+
+    #[test]
+    fn event_header_is_trimmed_and_lowercased_before_dispatch() {
+        let ping = parse(
+            json!({"repository": {"full_name": "o/r"}, "sender": {"login": "alice"}}),
+            "  PING  ",
+        )
+        .expect("解析成功");
+        assert_eq!(ping.source_msgtype, "ping");
+
+        let generic = parse(
+            json!({"action": "created", "repository": {"full_name": "o/r"}}),
+            "  Deployment  ",
+        )
+        .expect("解析成功");
+        assert_eq!(generic.source_msgtype, "deployment.created");
+    }
 }
