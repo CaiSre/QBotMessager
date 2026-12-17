@@ -236,7 +236,7 @@ export default function DeliveryCenterPage() {
               setGuideOpen(true);
             }}
           >
-            微信测试与验证（实验性）
+            微信使用指引
           </Button>
         }
         description="统一管理 QQ / 微信 iLink 投递账号、逻辑接收人与 Webhook 通道"
@@ -262,15 +262,10 @@ export default function DeliveryCenterPage() {
         <TabsContent value="accounts">
           <div className="flex flex-col gap-4">
             <Alert>
-              <AlertTitle className="flex flex-wrap items-center gap-2">
-                微信 iLink
-                <span className="rounded-full border px-2 py-0.5 text-xs font-normal">
-                  实验性
-                </span>
-              </AlertTitle>
+              <AlertTitle>微信 iLink</AlertTitle>
               <AlertDescription>
                 微信主动发送依赖接收人最近一次私聊产生的
-                <code className="mx-1">context_token</code>。请用真实微信完成扫码、绑定和测试消息验证；登录失效的账号不会参与投递。
+                <code className="mx-1">context_token</code>。登录失效的账号不会参与投递。
               </AlertDescription>
             </Alert>
             <DeliveryAccountsCard

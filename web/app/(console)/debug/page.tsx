@@ -498,10 +498,7 @@ export default function DebugPage() {
       ) : null}
       {selectedWechatChannel ? (
         <Alert className="mb-4">
-          <AlertTitle className="flex flex-wrap items-center gap-2">
-            微信 iLink
-            <Badge variant="outline">实验性</Badge>
-          </AlertTitle>
+          <AlertTitle>微信 iLink</AlertTitle>
           <AlertDescription>
             测试消息会真实投递到通道配置的微信接收人。请先完成扫码登录与接收人绑定，并确认目标微信最近私聊过机器人；发送后在「投递记录」检查 target 状态。
           </AlertDescription>

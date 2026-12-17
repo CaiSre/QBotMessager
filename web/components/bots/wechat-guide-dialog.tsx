@@ -3,7 +3,6 @@
 import Link from "next/link";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
@@ -28,12 +27,9 @@ export function WechatGuideDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle className="flex flex-wrap items-center gap-2">
-            微信投递测试与验证指引
-            <Badge variant="outline">实验性</Badge>
-          </DialogTitle>
+          <DialogTitle>微信投递使用指引</DialogTitle>
           <DialogDescription>
-            {account ? `账号「${account.name}」` : "微信 iLink"}需要真实微信扫码、私聊和收消息共同验证。
+            {account ? `账号「${account.name}」的` : ""}微信投递操作步骤与测试消息结果判读。
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-4 text-sm">

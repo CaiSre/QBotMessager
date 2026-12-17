@@ -129,7 +129,7 @@ export function DeliveryAccountDialog({
           </DialogTitle>
           <DialogDescription>
             {isWechat
-              ? "先创建账号，再通过微信扫码完成登录；实验性能力需要真实微信端验证。"
+              ? "先创建账号，再通过微信扫码完成登录。"
               : "账号凭据加密保存，列表只展示掩码。"}
           </DialogDescription>
         </DialogHeader>
@@ -138,7 +138,7 @@ export function DeliveryAccountDialog({
             {isWechat ? (
               <Alert>
                 <AlertDescription>
-                  微信 iLink 仍属实验性能力。二维码登录成功后还需创建接收人并完成绑定，主动发送依赖最近一次私聊产生的上下文。
+                  二维码登录成功后还需创建接收人并完成绑定，主动发送依赖最近一次私聊产生的上下文。
                 </AlertDescription>
               </Alert>
             ) : null}

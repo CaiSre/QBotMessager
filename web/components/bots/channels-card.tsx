@@ -145,9 +145,6 @@ export function ChannelsCard({
                   channel.migration_required === true || mode === "parallel";
                 const modeLabel =
                   mode === "parallel" ? "历史并行" : CHANNEL_MODE_LABELS[mode];
-                const includesWechat = (channel.destinations ?? []).some(
-                  (destination) => destination.provider === "wechat_ilink",
-                );
                 return (
                   <TableRow key={channel.id}>
                     <TableCell>
@@ -161,7 +158,6 @@ export function ChannelsCard({
                             插件不可用
                           </Badge>
                         ) : null}
-                        {includesWechat ? <Badge variant="outline">实验性</Badge> : null}
                       </div>
                     </TableCell>
                     <TableCell>
