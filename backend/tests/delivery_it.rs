@@ -5169,6 +5169,443 @@ async fn failover_failed_recipient_without_fallback_binding_creates_no_fallback_
 }
 
 #[tokio::test]
+async fn failover_fallback_uses_creation_snapshot_after_channel_and_binding_changes() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([16u8; 32]);
+    let owner = insert_user(&pool, &format!("{suffix}-snap"), now).await;
+    let qq_account = seed_provider_account(&pool, owner, "qq", &format!("{suffix}-qq"), now).await;
+    let wx_old = seed_provider_account(
+        &pool,
+        owner,
+        "wechat_ilink",
+        &format!("{suffix}-wx-old"),
+        now,
+    )
+    .await;
+    let wx_new = seed_provider_account(
+        &pool,
+        owner,
+        "wechat_ilink",
+        &format!("{suffix}-wx-new"),
+        now,
+    )
+    .await;
+    let label_a = format!("旧接收人A-{suffix}");
+    let label_b = format!("旧接收人B-{suffix}");
+    let recipient_a = insert_recipient(&pool, owner, &label_a, now).await;
+    let recipient_b = insert_recipient(&pool, owner, &label_b, now).await;
+    let recipient_c = insert_recipient(&pool, owner, &format!("后加接收人C-{suffix}"), now).await;
+    for (recipient, suffix_part) in [
+        (recipient_a, format!("{suffix}-qq-a")),
+        (recipient_b, format!("{suffix}-qq-b")),
+    ] {
+        insert_binding(&pool, recipient, qq_account, "qq", &suffix_part, now).await;
+    }
+    let old_wx_a = format!("wx-old-a-{suffix}");
+    let old_wx_b = format!("wx-old-b-{suffix}");
+    let new_wx_a = format!("wx-new-a-{suffix}");
+    let old_cipher_a = encrypt_secret(&old_wx_a, Some(&key));
+    let old_cipher_b = encrypt_secret(&old_wx_b, Some(&key));
+    let binding_a = insert_binding(
+        &pool,
+        recipient_a,
+        wx_old,
+        "wechat_ilink",
+        &format!("{suffix}-wx-a"),
+        now,
+    )
+    .await;
+    let binding_b = insert_binding(
+        &pool,
+        recipient_b,
+        wx_old,
+        "wechat_ilink",
+        &format!("{suffix}-wx-b"),
+        now,
+    )
+    .await;
+    for (binding_id, cipher, identity) in [
+        (binding_a, old_cipher_a.clone(), old_wx_a.as_str()),
+        (binding_b, old_cipher_b.clone(), old_wx_b.as_str()),
+    ] {
+        sqlx::query(
+            "UPDATE recipient_bindings SET platform_user_id = ?, platform_user_hash = ? \
+             WHERE id = ?",
+        )
+        .bind(cipher)
+        .bind(hash_token(identity))
+        .bind(binding_id)
+        .execute(&pool)
+        .await
+        .expect("更新旧微信绑定身份失败");
+    }
+    let channel_id = insert_channel(
+        &pool,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "failover",
+            primary_provider: Some("qq"),
+            destinations: &[("qq", qq_account), ("wechat_ilink", wx_old)],
+            recipient_id: recipient_a,
+            suffix: &format!("{suffix}-snap"),
+            now,
+        },
+    )
+    .await;
+    let logical_b = queries::channel_targets::insert(
+        &pool,
+        &queries::channel_targets::NewChannelTarget {
+            channel_id,
+            provider: "both",
+            target_kind: "recipient",
+            recipient_id: Some(recipient_b),
+            qq_group_openid: None,
+            created_at: now,
+        },
+    )
+    .await
+    .expect("创建 B 通道目标失败");
+    let logical_a: i64 = sqlx::query_scalar(
+        "SELECT id FROM channel_targets WHERE channel_id = ? AND recipient_id = ?",
+    )
+    .bind(channel_id)
+    .bind(recipient_a)
+    .fetch_one(&pool)
+    .await
+    .expect("查询 A 通道目标失败");
+    let state = make_app_state(&pool, &key).await;
+    let delivery_id = ingest_message(
+        &state,
+        channel_id,
+        &format!("msg-fallback-snapshot-{suffix}"),
+        now,
+    )
+    .await;
+    let snapshot_before: serde_json::Value =
+        queries::deliveries::find_fallback_snapshot(&pool, delivery_id)
+            .await
+            .expect("读取备用快照失败")
+            .expect("failover delivery 必须持久化备用快照");
+    assert_eq!(
+        snapshot_before["delivery_account_id"],
+        serde_json::json!(wx_old)
+    );
+    let snapshot_targets = snapshot_before["targets"]
+        .as_array()
+        .expect("备用快照缺少 targets");
+    assert_eq!(snapshot_targets.len(), 2);
+
+    // 创建后修改通道备用账号、通道目标、接收人名称与绑定身份。
+    sqlx::query(
+        "UPDATE channel_destinations SET delivery_account_id = ? \
+         WHERE channel_id = ? AND provider = 'wechat_ilink'",
+    )
+    .bind(wx_new)
+    .bind(channel_id)
+    .execute(&pool)
+    .await
+    .expect("修改通道备用账号失败");
+    queries::channel_targets::insert(
+        &pool,
+        &queries::channel_targets::NewChannelTarget {
+            channel_id,
+            provider: "both",
+            target_kind: "recipient",
+            recipient_id: Some(recipient_c),
+            qq_group_openid: None,
+            created_at: now,
+        },
+    )
+    .await
+    .expect("新增 C 通道目标失败");
+    for (recipient_id, name) in [
+        (recipient_a, format!("新接收人A-{suffix}")),
+        (recipient_b, format!("新接收人B-{suffix}")),
+    ] {
+        sqlx::query("UPDATE recipients SET name = ? WHERE id = ?")
+            .bind(name)
+            .bind(recipient_id)
+            .execute(&pool)
+            .await
+            .expect("修改接收人名称失败");
+    }
+    sqlx::query(
+        "UPDATE recipient_bindings SET platform_user_id = ?, platform_user_hash = ? WHERE id = ?",
+    )
+    .bind(encrypt_secret(&new_wx_a, Some(&key)))
+    .bind(hash_token(&new_wx_a))
+    .bind(binding_a)
+    .execute(&pool)
+    .await
+    .expect("轮换 A 微信绑定身份失败");
+
+    let (primary_leg_id, primary_target_ids): (i64, Vec<i64>) = {
+        let leg_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM delivery_legs WHERE delivery_id = ? AND leg_role = 'primary'",
+        )
+        .bind(delivery_id)
+        .fetch_one(&pool)
+        .await
+        .expect("查询主 leg 失败");
+        let target_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM delivery_leg_targets WHERE delivery_leg_id = ? ORDER BY id",
+        )
+        .bind(leg_id)
+        .fetch_all(&pool)
+        .await
+        .expect("查询主 leg targets 失败");
+        (leg_id, target_ids)
+    };
+    assert_eq!(primary_target_ids.len(), 2);
+    sqlx::query("UPDATE delivery_accounts SET enabled = FALSE WHERE id = ?")
+        .bind(qq_account)
+        .execute(&pool)
+        .await
+        .expect("停用主账号失败");
+    let primary_job = DeliveryLegJob::new(
+        delivery_id,
+        primary_leg_id,
+        Provider::Qq,
+        qq_account,
+        owner,
+        primary_target_ids,
+        RenderedLegContent {
+            msg_type: 0,
+            content: "业务消息".to_string(),
+            markdown: None,
+        },
+        now.and_utc().timestamp(),
+    )
+    .expect("构造主 leg 任务失败");
+    execute_leg(&state, &primary_job, true)
+        .await
+        .expect("执行主 leg 失败");
+
+    let fallback_leg: (i64, String, String, i32) = sqlx::query_as(
+        "SELECT id, provider, status, target_count FROM delivery_legs \
+         WHERE delivery_id = ? AND leg_role = 'fallback'",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询备用 leg 失败");
+    assert_eq!(fallback_leg.1, "wechat_ilink");
+    assert_eq!(fallback_leg.2, "pending");
+    assert_eq!(fallback_leg.3, 2);
+    let fallback_account: Option<i64> =
+        sqlx::query_scalar("SELECT delivery_account_id FROM delivery_legs WHERE id = ?")
+            .bind(fallback_leg.0)
+            .fetch_one(&pool)
+            .await
+            .expect("查询备用 leg 账号失败");
+    assert_eq!(
+        fallback_account,
+        Some(wx_old),
+        "备用 leg 必须使用创建时快照中的备用账号，而非修改后的通道账号"
+    );
+
+    let mut fallback_targets: Vec<(
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        String,
+        String,
+        String,
+    )> = sqlx::query_as(
+        "SELECT recipient_id, recipient_binding_id, channel_target_id, platform_target, \
+         target_hash, target_label FROM delivery_leg_targets WHERE delivery_leg_id = ? \
+         ORDER BY recipient_id",
+    )
+    .bind(fallback_leg.0)
+    .fetch_all(&pool)
+    .await
+    .expect("查询备用 targets 失败");
+    fallback_targets.sort_by_key(|row| row.0);
+    assert_eq!(fallback_targets.len(), 2);
+    assert_eq!(fallback_targets[0].0, Some(recipient_a));
+    assert_eq!(fallback_targets[0].1, Some(binding_a));
+    assert_eq!(fallback_targets[0].2, Some(logical_a));
+    assert_eq!(fallback_targets[0].3, old_cipher_a);
+    assert_eq!(fallback_targets[0].4, hash_token(&old_wx_a));
+    assert_eq!(fallback_targets[0].5, label_a);
+    assert_eq!(fallback_targets[1].0, Some(recipient_b));
+    assert_eq!(fallback_targets[1].1, Some(binding_b));
+    assert_eq!(fallback_targets[1].2, Some(logical_b));
+    assert_eq!(fallback_targets[1].3, old_cipher_b);
+    assert_eq!(fallback_targets[1].4, hash_token(&old_wx_b));
+    assert_eq!(fallback_targets[1].5, label_b);
+    let fallback_c_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_leg_targets WHERE delivery_leg_id = ? \
+         AND recipient_id = ?",
+    )
+    .bind(fallback_leg.0)
+    .bind(recipient_c)
+    .fetch_one(&pool)
+    .await
+    .expect("统计 C 备用 target 失败");
+    assert_eq!(
+        fallback_c_count, 0,
+        "后加入通道的接收人不应出现在旧 delivery"
+    );
+    let snapshot_after: serde_json::Value =
+        queries::deliveries::find_fallback_snapshot(&pool, delivery_id)
+            .await
+            .expect("读取修改后的备用快照失败")
+            .expect("备用快照不可丢失");
+    assert_eq!(snapshot_after, snapshot_before);
+    let fallback_job_key =
+        qbotmessager::services::queue::leg_dedupe_key(delivery_id, fallback_leg.0);
+    sqlx::query("DELETE FROM jobs WHERE job_type = 'push' AND idempotency_key = ?")
+        .bind(&fallback_job_key)
+        .execute(&pool)
+        .await
+        .expect("清理备用队列任务失败");
+}
+
+#[actix_web::test]
+async fn failover_all_success_creates_not_needed_fallback_leg() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([17u8; 32]);
+    let owner = insert_user(&pool, &format!("{suffix}-allok"), now).await;
+    let mock = MockQq::start();
+    let qq_account = seed_provider_account(&pool, owner, "qq", &format!("{suffix}-qq"), now).await;
+    sqlx::query(
+        "UPDATE qq_accounts SET qq_app_secret = ?, qq_host = ? WHERE delivery_account_id = ?",
+    )
+    .bind(encrypt_secret("qq-secret", Some(&key)))
+    .bind(&mock.base_url)
+    .bind(qq_account)
+    .execute(&pool)
+    .await
+    .expect("配置 QQ mock 账号失败");
+    let wx_account =
+        seed_provider_account(&pool, owner, "wechat_ilink", &format!("{suffix}-wx"), now).await;
+    let recipient = insert_recipient(&pool, owner, &format!("全成功接收人-{suffix}"), now).await;
+    let openid = format!("allok-openid-{suffix}");
+    let qq_binding = insert_binding(
+        &pool,
+        recipient,
+        qq_account,
+        "qq",
+        &format!("{suffix}-qq"),
+        now,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE recipient_bindings SET platform_user_id = ?, platform_user_hash = ? WHERE id = ?",
+    )
+    .bind(encrypt_secret(&openid, Some(&key)))
+    .bind(hash_token(&openid))
+    .bind(qq_binding)
+    .execute(&pool)
+    .await
+    .expect("更新 QQ 绑定身份失败");
+    let wx_binding = insert_binding(
+        &pool,
+        recipient,
+        wx_account,
+        "wechat_ilink",
+        &format!("{suffix}-wx"),
+        now,
+    )
+    .await;
+    let wx_identity = format!("allok-wx-{suffix}");
+    sqlx::query(
+        "UPDATE recipient_bindings SET platform_user_id = ?, platform_user_hash = ? WHERE id = ?",
+    )
+    .bind(encrypt_secret(&wx_identity, Some(&key)))
+    .bind(hash_token(&wx_identity))
+    .bind(wx_binding)
+    .execute(&pool)
+    .await
+    .expect("更新微信绑定身份失败");
+    let channel_id = insert_channel(
+        &pool,
+        ChannelSeed {
+            owner_user_id: owner,
+            mode: "failover",
+            primary_provider: Some("qq"),
+            destinations: &[("qq", qq_account), ("wechat_ilink", wx_account)],
+            recipient_id: recipient,
+            suffix: &format!("{suffix}-allok"),
+            now,
+        },
+    )
+    .await;
+    let state = make_app_state(&pool, &key).await;
+    let delivery_id = ingest_message(&state, channel_id, &format!("msg-allok-{suffix}"), now).await;
+    let (leg_id, target_id): (i64, i64) = sqlx::query_as(
+        "SELECT l.id, t.id FROM delivery_legs l \
+         JOIN delivery_leg_targets t ON t.delivery_leg_id = l.id WHERE l.delivery_id = ?",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询主 leg 失败");
+    let job = DeliveryLegJob::new(
+        delivery_id,
+        leg_id,
+        Provider::Qq,
+        qq_account,
+        owner,
+        vec![target_id],
+        RenderedLegContent {
+            msg_type: 0,
+            content: "业务消息".to_string(),
+            markdown: None,
+        },
+        now.and_utc().timestamp(),
+    )
+    .expect("构造主 leg 任务失败");
+    let outcome = execute_leg(&state, &job, true)
+        .await
+        .expect("执行主 leg 失败");
+    assert_eq!(
+        (outcome.total, outcome.delivered, outcome.failed),
+        (1, 1, 0)
+    );
+    let delivery_status: String = sqlx::query_scalar("SELECT status FROM deliveries WHERE id = ?")
+        .bind(delivery_id)
+        .fetch_one(&pool)
+        .await
+        .expect("查询 delivery 状态失败");
+    assert_eq!(delivery_status, "delivered");
+    let fallback: (String, String, i32, Option<i64>) = sqlx::query_as(
+        "SELECT leg_role, status, target_count, delivery_account_id FROM delivery_legs \
+         WHERE delivery_id = ? AND leg_role = 'fallback'",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询备用 leg 失败");
+    assert_eq!(
+        fallback,
+        (
+            "fallback".to_string(),
+            "not_needed".to_string(),
+            0,
+            Some(wx_account)
+        )
+    );
+    let fallback_target_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_leg_targets t \
+         JOIN delivery_legs l ON l.id = t.delivery_leg_id \
+         WHERE l.delivery_id = ? AND l.leg_role = 'fallback'",
+    )
+    .bind(delivery_id)
+    .fetch_one(&pool)
+    .await
+    .expect("统计备用 target 失败");
+    assert_eq!(fallback_target_count, 0);
+}
+
+#[tokio::test]
 async fn alert_state_changes_send_once_and_p2_stays_in_app() {
     let _delivery_guard = DELIVERY_TEST_MUTEX.lock().await;
     let _guard = ALERT_TEST_MUTEX.lock().await;

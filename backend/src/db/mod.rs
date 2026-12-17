@@ -371,6 +371,21 @@ mod tests {
     }
 
     #[test]
+    fn fallback_snapshot_migration_is_embedded() {
+        let migrator = migrator(false);
+        let migration = migrator
+            .migrations
+            .iter()
+            .find(|migration| migration.version == 20261221000000)
+            .expect("备用快照迁移应嵌入");
+        let sql = migration.sql.as_str();
+        assert!(
+            sql.contains("ADD COLUMN fallback_snapshot JSON NULL"),
+            "备用快照迁移缺少列定义"
+        );
+    }
+
+    #[test]
     fn drop_push_logs_migration_is_embedded() {
         let migrator = migrator(false);
         let migration = migrator

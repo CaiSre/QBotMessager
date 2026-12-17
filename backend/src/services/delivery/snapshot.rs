@@ -366,3 +366,137 @@ pub fn build_fallback_snapshot(
         targets,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::delivery::domain::{DeliveryPlan, LegPlan, LegRole};
+
+    fn failover_snapshot() -> ChannelSnapshot {
+        ChannelSnapshot {
+            channel_id: 10,
+            owner_user_id: 7,
+            mode: ChannelMode::Failover,
+            legacy_parallel: false,
+            primary_provider: Some(Provider::Qq),
+            accounts: vec![
+                AccountSnapshot {
+                    id: 1,
+                    owner_user_id: 7,
+                    provider: Provider::Qq,
+                    public_identity: "app-1".to_string(),
+                    enabled: true,
+                },
+                AccountSnapshot {
+                    id: 2,
+                    owner_user_id: 7,
+                    provider: Provider::WechatIlink,
+                    public_identity: "bot-1".to_string(),
+                    enabled: true,
+                },
+            ],
+            recipients: vec![
+                RecipientSnapshot {
+                    id: 11,
+                    owner_user_id: 7,
+                    enabled: true,
+                },
+                RecipientSnapshot {
+                    id: 12,
+                    owner_user_id: 7,
+                    enabled: true,
+                },
+            ],
+            targets: vec![
+                ChannelTargetSnapshot {
+                    id: 101,
+                    kind: TargetKind::Recipient,
+                    provider: TargetProvider::Both,
+                    recipient_id: Some(11),
+                    qq_group_id: None,
+                },
+                ChannelTargetSnapshot {
+                    id: 102,
+                    kind: TargetKind::Recipient,
+                    provider: TargetProvider::Both,
+                    recipient_id: Some(12),
+                    qq_group_id: None,
+                },
+                ChannelTargetSnapshot {
+                    id: 103,
+                    kind: TargetKind::QqGroup,
+                    provider: TargetProvider::Qq,
+                    recipient_id: None,
+                    qq_group_id: Some("group-1".to_string()),
+                },
+            ],
+            bindings: vec![
+                BindingSnapshot {
+                    id: 201,
+                    recipient_id: 11,
+                    delivery_account_id: 2,
+                    provider: Provider::WechatIlink,
+                    platform_identity_hash: "hash-11".to_string(),
+                    enabled: true,
+                },
+                BindingSnapshot {
+                    id: 202,
+                    recipient_id: 12,
+                    delivery_account_id: 2,
+                    provider: Provider::WechatIlink,
+                    platform_identity_hash: "hash-12".to_string(),
+                    enabled: false,
+                },
+                BindingSnapshot {
+                    id: 203,
+                    recipient_id: 11,
+                    delivery_account_id: 1,
+                    provider: Provider::Qq,
+                    platform_identity_hash: "qq-hash-11".to_string(),
+                    enabled: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn fallback_snapshot_copies_primary_fallback_and_filters_targets() {
+        let snapshot = failover_snapshot();
+        let plan = DeliveryPlan {
+            mode: ChannelMode::Failover,
+            primary_provider: Some(Provider::Qq),
+            legs: vec![LegPlan {
+                provider: Provider::Qq,
+                delivery_account_id: 1,
+                role: LegRole::Primary,
+                targets: Vec::new(),
+            }],
+        };
+        let ciphers = HashMap::from([(201_i64, "enc-11".to_string()), (202, "enc-12".to_string())]);
+        let labels = HashMap::from([
+            (11_i64, "接收人 A".to_string()),
+            (12, "接收人 B".to_string()),
+        ]);
+
+        let fallback = build_fallback_snapshot(&snapshot, &plan, &ciphers, &labels)
+            .expect("failover 应生成备用快照");
+        assert_eq!(fallback.owner_user_id, 7);
+        assert_eq!(fallback.delivery_account_id, 2);
+        assert_eq!(fallback.provider, "wechat_ilink");
+        assert_eq!(fallback.targets.len(), 1);
+        let target = &fallback.targets[0];
+        assert_eq!(target.channel_target_id, 101);
+        assert_eq!(target.recipient_id, 11);
+        assert_eq!(target.recipient_binding_id, 201);
+        assert_eq!(target.platform_target, "enc-11");
+        assert_eq!(target.target_hash, "hash-11");
+        assert_eq!(target.target_label, "接收人 A");
+
+        let single = DeliveryPlan {
+            mode: ChannelMode::Single,
+            primary_provider: None,
+            legs: Vec::new(),
+        };
+        assert!(build_fallback_snapshot(&snapshot, &single, &ciphers, &labels).is_none());
+    }
+}

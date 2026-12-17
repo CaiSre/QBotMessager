@@ -28,10 +28,10 @@
 
 ## 5. 主备备用 leg 快照
 
-- [ ] 5.1 设计并新增迁移（不修改历史 SQL），在 delivery 创建时持久化备用侧所需的账号、接收人、绑定与目标快照；兼容 MySQL/MariaDB，并用 `cargo test --lib` 迁移/模型单测验证。
-- [ ] 5.2 改造 `backend/src/services/delivery/runner.rs` 的 `create_or_keep_fallback_leg`：从 delivery 快照构造 fallback targets，不再执行期 `load_channel` 回读实时通道；保留账号/通道/接收人/绑定停用或删除的校验。
-- [ ] 5.3 补 `delivery_it` 用例：创建 delivery 后修改通道账号/接收人/绑定，旧 delivery 仍按创建时快照执行 fallback；全成功与失败接收人无备用绑定的 fallback 行为与规格一致。
-- [ ] 5.4 检查主备接管终态与统计在快照改造后保持不变，运行 `delivery_it` 相关回归。
+- [x] 5.1 设计并新增迁移（不修改历史 SQL），在 delivery 创建时持久化备用侧所需的账号、接收人、绑定与目标快照；兼容 MySQL/MariaDB，并用 `cargo test --lib` 迁移/模型单测验证。
+- [x] 5.2 改造 `backend/src/services/delivery/runner.rs` 的 `create_or_keep_fallback_leg`：从 delivery 快照构造 fallback targets，不再执行期 `load_channel` 回读实时通道；保留账号/通道/接收人/绑定停用或删除的校验。
+- [x] 5.3 补 `delivery_it` 用例：创建 delivery 后修改通道账号/接收人/绑定，旧 delivery 仍按创建时快照执行 fallback；全成功与失败接收人无备用绑定的 fallback 行为与规格一致。
+- [x] 5.4 检查主备接管终态与统计在快照改造后保持不变，运行 `delivery_it` 相关回归。
 
 ## 6. 微信重新登录协调
 
