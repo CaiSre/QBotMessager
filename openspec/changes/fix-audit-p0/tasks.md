@@ -2,10 +2,10 @@
 
 ## 1. 手动重试与主备重试语义
 
-- [ ] 1.1 修改 `backend/src/api/delivery.rs` 的重试 target 构造，复制源 target 的 `target_hash` 而非生成 `retry:...` 合成哈希；用 `delivery_it` 覆盖失败 target 重试后不再因 `binding_changed` 被阻断。
-- [ ] 1.2 重试规划接入 `backend/src/services/delivery/domain.rs` 的 `plan_retry`，排除同一逻辑组中已由备用侧送达/取消的失败 target；补 failover 混合成功与失败接收人的重试集成测试。
-- [ ] 1.3 确保重试 leg 立即通过现有队列派发/补派机制推进，而不是仅置 `ready` 等待 60 秒轮询；用 `delivery_it`/`admin_it` 验证重试请求后 worker 能消费并回写最终状态。
-- [ ] 1.4 统一手动重试的幂等与文案，覆盖重复提交、无失败 target、来源正文已清理、账号已删除等分支；运行 `cargo test --test delivery_it` 与 `admin_it` 相关用例。
+- [x] 1.1 修改 `backend/src/api/delivery.rs` 的重试 target 构造，复制源 target 的 `target_hash` 而非生成 `retry:...` 合成哈希；用 `delivery_it` 覆盖失败 target 重试后不再因 `binding_changed` 被阻断。
+- [x] 1.2 重试规划接入 `backend/src/services/delivery/domain.rs` 的 `plan_retry`，排除同一逻辑组中已由备用侧送达/取消的失败 target；补 failover 混合成功与失败接收人的重试集成测试。
+- [x] 1.3 确保重试 leg 立即通过现有队列派发/补派机制推进，而不是仅置 `ready` 等待 60 秒轮询；用 `delivery_it`/`admin_it` 验证重试请求后 worker 能消费并回写最终状态。
+- [x] 1.4 统一手动重试的幂等与文案，覆盖重复提交、无失败 target、来源正文已清理、账号已删除等分支；运行 `cargo test --test delivery_it` 与 `admin_it` 相关用例。
 
 ## 2. QQ 绑定码与分享链接失败
 
