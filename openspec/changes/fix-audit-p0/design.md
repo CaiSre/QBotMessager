@@ -68,7 +68,7 @@ delivery 创建时除主 leg target 外，持久化备用侧所需快照（账�
 ### 9. 生命周期与发布门禁
 
 - 关停：`wechat.stop_all()` 纳入统一截止时间（与 HTTP/worker 收尾并行或计入总预算）；移除 abort 后的额外 2 秒盲等；worker 健康端口遵守 1 秒预算；补三种模式时序测试。
-- 启动：worker 不执行环境变量默认值导入写库，按只读或周期重载路径获取设置；保持 HTTP 模式插件安装/引导行为不变。
+- 启动：worker 不执行环境变量默认值导入写库，按只读或周期重载路径获取设置；保持 HTTP 模式插件安装/引导行为不变。同步澄清 `service-runtime` 与 `runtime-settings` 中 worker 只读加载、环境变量导入仅 HTTP 模式的规格表述。
 - CI：release-only diff 精确匹配 `backend/Cargo.toml` 的 `[package] version`、`backend/Cargo.lock` 中 `name = "qbotmessager"` 包的 version、`web/package.json` 顶层 version；其他行（含依赖版本）必须走完整门禁；避免 `awk exit` 与 `pipefail` 的 SIGPIPE 脆弱性。package-cleanup 使用 `--paginate --slurp`（或逐页解析），按 owner 类型选择 `/users` 或 `/orgs`，年龄阈值对齐“超过 90 天”。
 
 ## Risks / Trade-offs

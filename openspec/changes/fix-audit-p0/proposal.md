@@ -17,7 +17,7 @@
 - 修复 poller 告警：poller 告警通过统一 alert 记录/通知路径写入与恢复，确保 P0 恢复通知可发送且无竞态。
 - 修复运行时生命周期：将微信停止纳入关停预算并去除预算外的额外等待；worker 启动不导入环境变量默认值写库，非 HTTP 模式只做只读设置加载。
 - 收紧发布门禁：release-only diff 只放行三个文件的版本字段，不再放行依赖版本行；修复 package-cleanup 分页、owner 路径与 90 天边界。
-- 本次不修改任何主规格文本；所有修复均对齐当前 `openspec/specs/` 的既有要求，变更在 `.openspec.yaml` 中设置 `skip_specs: true`。
+- 本次除同步澄清 worker 只读加载运行期设置的规格措辞外不修改主规格文本；其余修复均对齐当前 `openspec/specs/` 的既有要求，变更在 `.openspec.yaml` 中设置 `skip_specs: true`。
 
 ## Capabilities
 
@@ -27,7 +27,7 @@
 
 ### Modified Capabilities
 
-无。本次是恢复既有规格要求的实现修复，不改变 requirement 文本；需要裁决或修订规格的漂移项归入 P1 计划。
+无。除同步澄清 worker 只读加载运行期设置的规格表述外，本次是恢复既有规格要求的实现修复，不改变其余 requirement 文本；需要裁决或修订规格的漂移项归入 P1 计划。
 
 ## Impact
 

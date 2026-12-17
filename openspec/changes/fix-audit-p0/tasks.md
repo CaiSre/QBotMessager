@@ -74,11 +74,11 @@
 
 ## 12. 集成验证
 
-- [ ] 12.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`，确认无新告警且单元测试通过。
-- [ ] 12.2 使用 MySQL 8.4 与 MariaDB 11.8 准备八个测试库，运行 `admin_it`、`auth_it`、`bootstrap_it`、`delivery_it`、`qqbot_it`、`retention_it`、`webhook_it`、`wechat_it`，确认 P0 修复无回归；无法连接数据库时记录未验证范围与风险。
-- [ ] 12.3 在 `web/` 运行 `bun run typecheck`（如修改组件或类型则补 `bun run build`）。
-- [ ] 12.4 人工核对每一项修复与当前 `openspec/specs/` 对应 requirement/scenario 一致，确认本变更无需修改规格文本。
+- [x] 12.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`，确认无新告警且单元测试通过。
+- [x] 12.2 使用 MySQL 8.4 与 MariaDB 11.8 准备八个测试库，运行 `admin_it`、`auth_it`、`bootstrap_it`、`delivery_it`、`qqbot_it`、`retention_it`、`webhook_it`、`wechat_it`，确认 P0 修复无回归；无法连接数据库时记录未验证范围与风险。
+- [x] 12.3 在 `web/` 运行 `bun run typecheck`（如修改组件或类型则补 `bun run build`）。
+- [x] 12.4 人工核对每一项修复与当前 `openspec/specs/` 对应 requirement/scenario 一致；同步澄清 `service-runtime` 与 `runtime-settings` 中 worker 只读加载数据库设置、不导入环境变量的规格措辞。
 
 ## Workflow follow-up
 
-- 本变更跳过规格 delta（`skip_specs: true`），因为所有修复都恢复既有主规格要求；实现完成后运行 `openspec validate fix-audit-p0 --strict` 与 OpenSpec 验证流程，再按项目约定归档。P1/P2 议题在后续变更计划中跟踪。
+- 本变更跳过规格 delta（`skip_specs: true`）；除核对时同步澄清 worker 只读加载运行期设置的规格措辞外，其余修复均恢复既有主规格要求；实现完成后运行 `openspec validate fix-audit-p0 --strict` 与 OpenSpec 验证流程，再按项目约定归档。P1/P2 议题在后续变更计划中跟踪。

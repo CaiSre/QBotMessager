@@ -10,17 +10,17 @@
 
 ### Requirement: 启动顺序固定
 
-启动 SHALL 依次执行：加载 `.env`、初始化 tracing（`RUST_LOG` 缺省 info）、安装 rustls ring provider、读取配置、建立 MySQL 连接池、执行迁移、仅 HTTP 模式安装插件与加载运行期设置、仅 HTTP 模式执行首次引导、创建共享 HTTP 客户端、连接队列、构建 `AppState`，最后按 `APP_MODE` 启动。
+启动 SHALL 依次执行：加载 `.env`、初始化 tracing（`RUST_LOG` 缺省 info）、安装 rustls ring provider、读取配置、建立 MySQL 连接池、执行迁移、仅 HTTP 模式安装插件、加载运行期设置（HTTP 模式执行环境变量默认值导入，worker 模式只读加载数据库设置）、仅 HTTP 模式执行首次引导、创建共享 HTTP 客户端、连接队列、构建 `AppState`，最后按 `APP_MODE` 启动。
 
 #### Scenario: all 模式启动
 
 - **WHEN** `APP_MODE=all`
-- **THEN** 进程完成迁移、插件安装、设置加载与引导后，同时提供 HTTP 并消费队列
+- **THEN** 进程完成迁移、插件安装、含环境变量导入的设置初始化与引导后，同时提供 HTTP 并消费队列
 
 #### Scenario: worker 模式启动
 
 - **WHEN** `APP_MODE=worker`
-- **THEN** 进程不安装插件、不执行引导，只消费队列并提供回环健康端口
+- **THEN** 进程不安装插件、不执行引导与环境变量默认值导入写库，只读加载数据库运行期设置后消费队列并提供回环健康端口
 
 ### Requirement: rustls provider 必须先安装
 
