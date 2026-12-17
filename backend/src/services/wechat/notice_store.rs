@@ -428,6 +428,17 @@ impl WechatNoticeService {
         else {
             return Err(NoticeError::Unavailable);
         };
+        if !recipient.enabled {
+            return Err(NoticeError::Unavailable);
+        }
+        let Some(account) =
+            queries::delivery_accounts::find_by_id(&self.pool, binding.delivery_account_id).await?
+        else {
+            return Err(NoticeError::Unavailable);
+        };
+        if !account.enabled || account.provider != "wechat_ilink" {
+            return Err(NoticeError::Unavailable);
+        }
 
         let dedupe_key = notice_key(binding.id, NoticeType::RecoveryConfirmed, &hash);
         let lease_until = (now + Duration::seconds(NOTICE_CLAIM_LEASE_SECONDS)).naive_utc();

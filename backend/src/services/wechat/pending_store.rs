@@ -402,6 +402,35 @@ impl WechatPendingStore {
                 report.failed += 1;
                 break;
             };
+            let Some(recipient) =
+                queries::recipients::find_by_id(&self.pool, binding.recipient_id).await?
+            else {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            };
+            if !recipient.enabled {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            }
+            let Some(account) =
+                queries::delivery_accounts::find_by_id(&self.pool, binding.delivery_account_id)
+                    .await?
+            else {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            };
+            if !account.enabled || account.provider != "wechat_ilink" {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            }
             let Some(token_hash) = binding
                 .context_token_hash
                 .clone()

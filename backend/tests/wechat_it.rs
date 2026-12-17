@@ -51,7 +51,7 @@ use qbotmessager::services::wechat::health_store::{
 use qbotmessager::services::wechat::inbound::{InboundOutcome, WechatInboundService};
 use qbotmessager::services::wechat::login::LoginCredentials;
 use qbotmessager::services::wechat::notice_store::{
-    NoticeSendOutcome, RecoveryNoticeOutcome, WechatNoticeService,
+    NoticeError, NoticeSendOutcome, RecoveryNoticeOutcome, WechatNoticeService,
 };
 use qbotmessager::services::wechat::pending_store::{
     PendingReplayOutcome, PendingStageResult, WechatPendingStore,
@@ -4246,6 +4246,16 @@ async fn keepalive_toctou_rechecks_target_after_candidates_are_claimed() {
         .await;
     fixture.set_binding_keepalive(second_binding, true).await;
 
+    let third_recipient = fixture.add_named_recipient(owner, "toctou-third").await;
+    let third_account = fixture.add_wechat_account(owner, "toctou-third").await;
+    let third_binding = fixture
+        .add_binding(third_account, third_recipient, "context-toctou-third")
+        .await;
+    fixture
+        .set_binding_captured_at(third_binding, captured)
+        .await;
+    fixture.set_binding_keepalive(third_binding, true).await;
+
     let notices = fixture.notice_service();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let pool = fixture.pool.clone();
@@ -4260,24 +4270,195 @@ async fn keepalive_toctou_rechecks_target_after_candidates_are_claimed() {
                     .execute(&pool)
                     .await
                     .unwrap();
+                sqlx::query(
+                    "UPDATE delivery_accounts a \
+                     JOIN recipient_bindings rb ON rb.delivery_account_id = a.id \
+                     SET a.enabled = FALSE WHERE rb.id = ?",
+                )
+                .bind(third_binding)
+                .execute(&pool)
+                .await
+                .unwrap();
                 NoticeSendOutcome::Delivered
             }
         })
         .await
         .unwrap();
     assert_eq!(report.sent, 1);
-    assert_eq!(report.failed, 1);
+    assert_eq!(report.failed, 2);
     assert_eq!(calls.lock().unwrap().len(), 1);
-    let (status, error): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, error_message FROM delivery_notices \
-         WHERE recipient_binding_id = ? AND notice_type = 'pre_expiry'",
+    for binding_id in [second_binding, third_binding] {
+        let (status, error): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_message FROM delivery_notices \
+             WHERE recipient_binding_id = ? AND notice_type = 'pre_expiry'",
+        )
+        .bind(binding_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error.as_deref(), Some("保活目标已不可用"));
+    }
+}
+
+#[tokio::test]
+async fn pending_and_recovery_skip_disabled_recipient_or_account_before_send() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let owner = fixture.user("owner-send-gates").await;
+    let now = Utc.with_ymd_and_hms(2026, 2, 8, 2, 0, 0).unwrap();
+    let offset = FixedOffset::east_opt(8 * 3600).unwrap();
+
+    let recipient = fixture
+        .add_named_recipient(owner, "send-gate-pending")
+        .await;
+    let account = fixture.add_wechat_account(owner, "send-gate-pending").await;
+    let binding = fixture
+        .add_binding(account, recipient, "context-send-gate-pending")
+        .await;
+    fixture.set_binding_captured_at(binding, now).await;
+    let target = fixture
+        .add_wechat_delivery_target(owner, account, recipient, binding, now.naive_utc())
+        .await;
+    let pending = fixture.pending_store();
+    pending
+        .stage_context_expired(target.target_id, "停用不补发", now)
+        .await
+        .unwrap();
+
+    let sent = Arc::new(Mutex::new(0usize));
+    sqlx::query("UPDATE recipients SET enabled = FALSE WHERE id = ?")
+        .bind(recipient)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let sent_for_send = sent.clone();
+    let report = pending
+        .replay_for_binding(binding, now, offset, move |_| {
+            *sent_for_send.lock().unwrap() += 1;
+            std::future::ready(PendingReplayOutcome::Delivered)
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.failed, 1);
+    assert_eq!(*sent.lock().unwrap(), 0);
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM wechat_pending_outbox WHERE delivery_leg_target_id = ?",
     )
-    .bind(second_binding)
+    .bind(target.target_id)
     .fetch_one(&fixture.pool)
     .await
     .unwrap();
-    assert_eq!(status, "failed");
-    assert_eq!(error.as_deref(), Some("保活目标已不可用"));
+    assert_eq!(status, "pending", "停用接收人时待补发不得被发送");
+
+    sqlx::query("UPDATE recipients SET enabled = TRUE WHERE id = ?")
+        .bind(recipient)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE delivery_accounts SET enabled = FALSE WHERE id = ?")
+        .bind(account)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let sent_for_send = sent.clone();
+    let report = pending
+        .replay_for_binding(binding, now, offset, move |_| {
+            *sent_for_send.lock().unwrap() += 1;
+            std::future::ready(PendingReplayOutcome::Delivered)
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.failed, 1);
+    assert_eq!(*sent.lock().unwrap(), 0);
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM wechat_pending_outbox WHERE delivery_leg_target_id = ?",
+    )
+    .bind(target.target_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "pending", "停用账号时待补发不得被发送");
+
+    sqlx::query("UPDATE delivery_accounts SET enabled = TRUE WHERE id = ?")
+        .bind(account)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let sent_for_send = sent.clone();
+    let outcome = pending
+        .replay_for_binding(binding, now, offset, move |_| {
+            *sent_for_send.lock().unwrap() += 1;
+            std::future::ready(PendingReplayOutcome::Delivered)
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.delivered, 1);
+    assert_eq!(*sent.lock().unwrap(), 1);
+
+    fixture.set_binding_recovery_pending(binding, true).await;
+    let notices = fixture.notice_service();
+    sqlx::query("UPDATE recipients SET enabled = FALSE WHERE id = ?")
+        .bind(recipient)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let sent_for_send = sent.clone();
+    let error = notices
+        .confirm_recovery(binding, now, move |_| {
+            *sent_for_send.lock().unwrap() += 1;
+            std::future::ready(NoticeSendOutcome::Delivered)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, NoticeError::Unavailable), "{error:?}");
+    assert_eq!(*sent.lock().unwrap(), 1);
+    let pending_notices: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM delivery_notices \
+         WHERE recipient_binding_id = ? AND notice_type = 'recovery_confirmed'",
+    )
+    .bind(binding)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_notices, 0);
+
+    sqlx::query("UPDATE recipients SET enabled = TRUE WHERE id = ?")
+        .bind(recipient)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE delivery_accounts SET enabled = FALSE WHERE id = ?")
+        .bind(account)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let sent_for_send = sent.clone();
+    let error = notices
+        .confirm_recovery(binding, now, move |_| {
+            *sent_for_send.lock().unwrap() += 1;
+            std::future::ready(NoticeSendOutcome::Delivered)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, NoticeError::Unavailable), "{error:?}");
+    assert_eq!(*sent.lock().unwrap(), 1, "停用账号时恢复确认不得发送");
+
+    sqlx::query("UPDATE delivery_accounts SET enabled = TRUE WHERE id = ?")
+        .bind(account)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let sent_for_send = sent.clone();
+    let outcome = notices
+        .confirm_recovery(binding, now, move |_| {
+            *sent_for_send.lock().unwrap() += 1;
+            std::future::ready(NoticeSendOutcome::Delivered)
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, RecoveryNoticeOutcome::Sent);
+    assert_eq!(*sent.lock().unwrap(), 2);
 }
 
 #[tokio::test]
