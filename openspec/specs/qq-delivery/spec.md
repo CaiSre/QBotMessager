@@ -173,20 +173,6 @@ QQ API 默认地址 SHALL 为 `https://api.bot.qq.com`。自定义地址 SHALL �
 - **WHEN** 生成链接返回 401
 - **THEN** 系统刷新令牌并重试一次
 
-### Requirement: 推送日志字段
-
-每个 QQ target 完成后 SHALL 更新 `delivery_leg_targets`，并保留 owner、delivery account、channel、hook_type、push_source、来源消息类型、去标识化 target、QQ 消息类型、内容预览、内容长度、状态、错误码、错误信息、耗时、request ID 与创建时间。状态至少 SHALL 区分 `delivered` 与 `failed`；上下文失效时对应外键 SHALL 置空。
-
-#### Scenario: 成功日志
-
-- **WHEN** QQ target 发送成功
-- **THEN** target 状态为 `delivered`，错误字段为空
-
-#### Scenario: 上下文失效
-
-- **WHEN** 投递账号或通道已不存在
-- **THEN** 对应外键置空，记录阻断错误码并保留 delivery 关联
-
 ### Requirement: QQ 目标来源与模式约束
 
 QQ leg 的目标 SHALL 完全来自 delivery 创建时的通道快照，不得读取请求体目标或机器人默认目标。QQ 群 target SHALL 只允许出现在 `single` 通道；`failover` 通道中的 QQ 群 SHALL 在保存时被拒绝。系统 SHALL NOT 接受新的 `parallel` 配置。
@@ -253,3 +239,17 @@ QQ provider 返回成功或平台去重码时，系统 SHALL 把对应 target �
 
 - **WHEN** 命中的 QQ target 因可重试错误重发
 - **THEN** 系统从原始逻辑正文重新构造 payload，最终提醒只出现一次
+
+### Requirement: 投递结果字段
+
+每个 QQ target 完成后 SHALL 更新 `delivery_leg_targets`，记录状态、错误码、错误信息、耗时、provider 请求标识、发送时间、完成时间与尝试次数；所属 owner、投递账号、通道、hook_type、push_source、来源消息类型与去标识化 target 由 delivery、leg 与 target 行关联保留，不另写兼容日志。状态至少 SHALL 区分 `delivered` 与 `failed`；上下文失效时对应外键 SHALL 置空。
+
+#### Scenario: 成功结果
+
+- **WHEN** QQ target 发送成功
+- **THEN** target 状态为 `delivered`，错误字段为空
+
+#### Scenario: 上下文失效
+
+- **WHEN** 投递账号或通道已不存在
+- **THEN** 对应外键置空，记录阻断错误码并保留 delivery 关联
