@@ -1,0 +1,234 @@
+//! 控制台端点。
+//!
+//! 入口 [`configure`] 注册路由与鉴权 middleware；各领域实现位于同目录子模块：
+//! `channels`（通道与 Webhook 凭据）、`plugins`（内置与自定义插件）、
+//! `audit`（审计查询）、`users`（用户与邀请码）、`alerts`（系统告警）、
+//! `oauth`（OAuth 提供方）、`settings`（运行期设置）、`stats`（概览统计）。
+//!
+//! 仅需登录、按 owner 隔离的用户级资源：
+//! - `GET/POST   /api/channels`；`PATCH/DELETE /api/channels/{id}`；
+//!   `POST /api/channels/{id}/rotate`
+//! - `GET  /api/stats`
+//!
+//! 超级管理员资源（`/api/admin`）：
+//! - `GET  /api/admin/audit?page=&page_size=&action=&actor_user_id=&keyword=&since=&until=`
+//! - `GET  /api/admin/users`；`PATCH /api/admin/users/{id}`
+//! - `GET/POST   /api/admin/invites`；`DELETE /api/admin/invites/{id}`
+//! - `GET/POST   /api/admin/oauth-providers`；
+//!   `PATCH/DELETE /api/admin/oauth-providers/{id}`
+//! - `GET  /api/plugins`（登录即可查看元数据，供创建通道使用）；
+//!   `GET/PATCH /api/admin/plugins/{plugin_id}`
+//! - `GET/POST   /api/admin/custom-plugins`；
+//!   `PATCH/DELETE /api/admin/custom-plugins/{slug}`
+//! - `GET/PATCH  /api/admin/settings`
+//! - `GET  /api/admin/alerts`
+//!
+//! 鉴权在路由层完成：用户级作用域挂 [`require_user_mw`]，超管资源挂
+//! [`require_super_admin_step_up_mw`]；处理器从 [`crate::api::AuthUser`] 读取已认证用户。
+
+use actix_web::HttpRequest;
+use actix_web::middleware::from_fn;
+use actix_web::web;
+use chrono::NaiveDateTime;
+use serde_json::Value;
+use sqlx::MySql;
+
+use super::{require_super_admin_step_up_mw, require_user_mw};
+
+use crate::db::models::User;
+use crate::error::AppError;
+use crate::services::audit::{self as audit_service, AuditEntry};
+use crate::services::runtime_settings::RuntimeSettings;
+
+mod alerts;
+mod audit;
+mod channels;
+mod oauth;
+mod plugins;
+mod settings;
+mod stats;
+mod users;
+
+/// 注册控制台路由。
+pub fn configure(cfg: &mut web::ServiceConfig) {
+    // 用户级资源：仅要求登录，按 owner 在处理器内隔离。
+    cfg.service(
+        web::scope("/api/channels")
+            .app_data(json_config())
+            .wrap(from_fn(require_user_mw))
+            .service(
+                web::resource("")
+                    .route(web::get().to(channels::list_channels))
+                    .route(web::post().to(channels::create_channel)),
+            )
+            .service(
+                web::resource("/{channel_id}")
+                    .route(web::patch().to(channels::patch_channel))
+                    .route(web::delete().to(channels::delete_channel)),
+            )
+            .route(
+                "/{channel_id}/rotate",
+                web::post().to(channels::rotate_channel),
+            ),
+    )
+    .service(
+        web::scope("/api/stats")
+            .wrap(from_fn(require_user_mw))
+            .route("", web::get().to(stats::get_stats)),
+    )
+    // 插件元数据登录用户即可读取（新增通道时选择插件）；管理写操作在下方
+    // /api/admin 下单独要求超管。
+    .service(
+        web::scope("/api/plugins")
+            .wrap(from_fn(require_user_mw))
+            .route("", web::get().to(plugins::list_plugins)),
+    );
+
+    // 超级管理员资源：读取仅要求角色；写操作统一要求 step-up。
+    cfg.service(
+        web::scope("/api/admin")
+            .app_data(json_config())
+            .wrap(from_fn(require_super_admin_step_up_mw))
+            .service(web::resource("/plugins").route(web::get().to(plugins::list_plugins)))
+            .service(
+                web::resource("/plugins/{plugin_id}").route(web::patch().to(plugins::patch_plugin)),
+            )
+            .service(
+                web::resource("/custom-plugins")
+                    .route(web::get().to(plugins::list_custom_plugins))
+                    .route(web::post().to(plugins::create_custom_plugin)),
+            )
+            .service(
+                web::resource("/custom-plugins/{slug}")
+                    .route(web::patch().to(plugins::patch_custom_plugin))
+                    .route(web::delete().to(plugins::delete_custom_plugin)),
+            )
+            .service(web::resource("/audit").route(web::get().to(audit::list_audit_logs)))
+            .service(web::resource("/users").route(web::get().to(users::list_users)))
+            .service(web::resource("/users/{user_id}").route(web::patch().to(users::patch_user)))
+            .service(
+                web::resource("/invites")
+                    .route(web::get().to(users::list_invites))
+                    .route(web::post().to(users::create_invite)),
+            )
+            .service(
+                web::resource("/invites/{invite_id}").route(web::delete().to(users::revoke_invite)),
+            )
+            .service(
+                web::resource("/oauth-providers")
+                    .route(web::get().to(oauth::list_oauth_providers))
+                    .route(web::post().to(oauth::create_oauth_provider)),
+            )
+            .service(
+                web::resource("/oauth-providers/{provider_id}")
+                    .route(web::patch().to(oauth::patch_oauth_provider))
+                    .route(web::delete().to(oauth::delete_oauth_provider)),
+            )
+            .service(
+                web::resource("/settings")
+                    .route(web::get().to(settings::get_settings))
+                    .route(web::patch().to(settings::patch_settings)),
+            )
+            .service(web::resource("/alerts").route(web::get().to(alerts::list_alerts))),
+    );
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// JSON 解析配置：错误映射复用 [`crate::error::json_payload_error`]。
+fn json_config() -> web::JsonConfig {
+    web::JsonConfig::default()
+        // 管理端配置有明确字段上限，128 KiB 足够覆盖批量填写（与认证端 64 KiB 不同）。
+        .limit(128 * 1024)
+        .error_handler(|err, _req| crate::error::json_payload_error(err).into())
+}
+
+// ----------------------------------------------------------------------- 通用
+
+/// 按字符数校验长度上限。
+pub(crate) fn ensure_max_length(label: &str, value: &str, max: usize) -> Result<(), AppError> {
+    if value.chars().count() > max {
+        return Err(AppError::validation(format!("{label}最长 {max} 个字符")));
+    }
+    Ok(())
+}
+
+/// 必填字段的最小长度。
+pub(crate) fn ensure_min_length(label: &str, value: &str, min: usize) -> Result<(), AppError> {
+    if value.chars().count() < min {
+        return Err(AppError::validation(format!("{label}至少 {min} 个字符")));
+    }
+    Ok(())
+}
+
+/// 可选字段的字符数区间；`None` 表示本次不更新。
+pub(crate) fn ensure_optional_length(
+    label: &str,
+    value: Option<&str>,
+    min: usize,
+    max: usize,
+) -> Result<(), AppError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    ensure_min_length(label, value, min)?;
+    ensure_max_length(label, value, max)
+}
+
+/// 写入审计记录（同事务）。
+pub(crate) async fn audit_tx(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    actor: &User,
+    action: &str,
+    target_type: &str,
+    target_id: Option<String>,
+    detail: Option<Value>,
+    ip: Option<&str>,
+) -> Result<(), AppError> {
+    audit_service::record_audit_on(
+        &mut **tx,
+        AuditEntry {
+            actor_user_id: Some(actor.id),
+            action,
+            target_type: Some(target_type),
+            target_id,
+            detail,
+            ip,
+        },
+    )
+    .await
+}
+
+/// RFC 3339 时间戳（整秒省略小数部分）。
+pub(crate) fn isoformat(value: NaiveDateTime) -> String {
+    if value.and_utc().timestamp_subsec_micros() == 0 {
+        value.format("%Y-%m-%dT%H:%M:%S").to_string()
+    } else {
+        value.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
+    }
+}
+
+pub(crate) fn isoformat_opt(value: Option<NaiveDateTime>) -> Value {
+    value.map_or(Value::Null, |value| Value::String(isoformat(value)))
+}
+
+/// 生成 Webhook 地址前缀：只使用运行期 `public_base_url`。
+///
+/// 未配置时返回空前缀（前端展示的是 `/webhook/...` 相对路径），不回退信任请求
+/// 的 Host 头：反向代理场景下 Host 可由客户端伪造，拼出的地址可能指向攻击者的
+/// 主机，导致凭据被投递到错误位置。
+pub(crate) fn webhook_base(_req: &HttpRequest, settings: &RuntimeSettings) -> String {
+    let configured = settings.public_base_url().trim();
+    if configured.is_empty() {
+        tracing::warn!(
+            "未配置对外访问地址（PUBLIC_BASE_URL），Webhook 地址仅返回相对路径；请在系统设置中配置"
+        );
+        return String::new();
+    }
+    configured.trim_end_matches('/').to_string()
+}
+
+/// 通道列表里代替令牌明文的占位符。
+pub(crate) const WEBHOOK_TOKEN_PLACEHOLDER: &str = "{token}";
