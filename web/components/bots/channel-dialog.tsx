@@ -562,7 +562,7 @@ export function ChannelDialog({
                   description={
                     authMode === "signature"
                       ? "请求需携带 X-QBot-Timestamp、X-QBot-Nonce 与 X-QBot-Signature。"
-                      : "只校验 Webhook Token；建议配置投递 ID 请求头以启用防重放。"
+                      : "只校验 Webhook Token；请求需提供投递 ID 请求头或 X-QBot-Nonce 以防重放。"
                   }
                   id="channel-auth-mode"
                   label="认证方式"

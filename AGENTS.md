@@ -145,7 +145,7 @@ docker compose up -d --build
 
 - `plugins/mod.rs` 定义 `HookPlugin` 与注册表；五个内置插件在 HTTP 模式启动时安装，`plugins` 表只保存安装/启停状态；自定义插件存 `custom_plugins`，管理端增删改后热重载。
 - 主流程只做通用部分：查注册表 → 查启用状态 → 提取 token（路径 > `X-Webhook-Token` > Bearer > 可选 `?token=`）→ 按哈希查通道 → 校验 `Content-Length` 与 `body_limit` → 插件 `verify` → 投递防重放 → `parse` → 渲染 → 读取通道目标快照并生成 delivery/leg/target → 入队或降级。请求体顶层 `openid` / `group_openid` / `wechat_user_id` 已停用，出现时返回 400。
-- 自定义插件 ID 为 `custom-{slug}`；仅接受 JSON，`delivery_headers` 的第一个非空头作为投递 ID，`message_rules` 做字段映射；`auth_mode` 为 HMAC（默认）或 token-only。
+- 自定义插件 ID 为 `custom-{slug}`；仅接受 JSON，`delivery_headers` 按顺序取第一个非空头作为投递 ID，缺失时回退 `X-QBot-Nonce`，`message_rules` 做字段映射；`auth_mode` 为 HMAC（默认）或 token-only，两种模式均启用防重放；无显式 `auth_mode` 的旧通道按签名模式处理，缺密钥一律返回 401，需管理员轮换凭据后恢复。
 - 平台解析统一在 `adapters/`，插件不重复转换。新增平台 = 一个 `HookPlugin` + 一个 `Adapter` + 在 `plugins::registry()` 注册，主流程无需改动。
 - 队列满时 `Reject503` 插件返回 503；`SyncFallback` 插件（GitHub）仅在 `APP_MODE=all` 且通道为 `single` 时同步发送。队列不可用时同样只有 `all + single` 可同步回退；`web`/`worker` 拆分模式与 `failover`/`parallel` 通道一律 503，避免绕过 worker 分片内的频控。
 

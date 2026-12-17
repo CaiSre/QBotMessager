@@ -2,9 +2,9 @@
 //!
 //! 自定义插件与内置插件共用同一条 Webhook 主流程，ID 固定为 `custom-{slug}`：
 //! 凭据通过 `X-Webhook-Token` 传递；通道默认使用 HMAC 签名，也可显式选择
-//! token-only 模式。签名密钥保存在通道 `extra`；存量路径凭据在通道轮换前
-//! 保持兼容，轮换后强制校验 HMAC。投递 ID 优先取配置的请求头；未配置投递头
-//! 的未轮换通道保持旧行为，签名通道轮换后使用签名 nonce 防重放。
+//! token-only 模式。签名密钥保存在通道 `extra`；无显式 `auth_mode` 的旧通道
+//! 按签名模式处理，缺少密钥时返回 401，管理员轮换凭据后才恢复访问。投递 ID
+//! 优先取配置的请求头，缺失时回退 `X-QBot-Nonce`；两种鉴权模式均启用防重放。
 
 use std::borrow::Cow;
 
@@ -170,12 +170,9 @@ impl HookPlugin for CustomPlugin {
             .or_else(|| header_value(ctx.req.headers(), NONCE_HEADER))
     }
 
-    /// 未轮换且未配置投递头的旧通道保持首版行为，不引入新的 nonce 硬性要求。
-    fn replay_guard(&self, ctx: &Inbound<'_>) -> bool {
-        if auth_mode(ctx.channel) == Some(ChannelAuthMode::Token) {
-            return !self.delivery_headers.is_empty();
-        }
-        !(stored_secret(ctx.channel).is_empty() && self.delivery_headers.is_empty())
+    /// 自定义插件始终启用防重放，投递 ID 缺失时由主流程统一返回 400。
+    fn replay_guard(&self, _ctx: &Inbound<'_>) -> bool {
+        true
     }
 
     /// 第三方回调里的 openid 不代表 QQ 目标，一律使用机器人默认目标。
@@ -198,16 +195,13 @@ impl HookPlugin for CustomPlugin {
     }
 
     fn verify(&self, ctx: &Inbound<'_>) -> Result<(), Reject> {
-        if auth_mode(ctx.channel) == Some(ChannelAuthMode::Token) {
+        if effective_auth_mode(ctx.channel) == ChannelAuthMode::Token {
             // token-only 模式仍由 Webhook 主流程校验 X-Webhook-Token、Bearer 或查询参数。
             return Ok(());
         }
 
         let stored = stored_secret(ctx.channel);
         if stored.is_empty() {
-            if ctx.path_token.is_some() {
-                return Ok(());
-            }
             return Err(Reject::new(
                 StatusCode::UNAUTHORIZED,
                 401,
@@ -301,7 +295,7 @@ impl HookPlugin for CustomPlugin {
         channel: &crate::db::models::Channel,
         secret_key: Option<&str>,
     ) -> Result<PreparedChannel, AppError> {
-        if auth_mode(channel) == Some(ChannelAuthMode::Token) {
+        if effective_auth_mode(channel) == ChannelAuthMode::Token {
             return Ok(PreparedChannel {
                 extra: channel.extra.clone(),
                 secret_plain: None,
@@ -489,6 +483,11 @@ pub fn auth_mode(channel: &crate::db::models::Channel) -> Option<ChannelAuthMode
         .and_then(|extra| extra.get("auth_mode"))
         .and_then(Value::as_str)
         .and_then(ChannelAuthMode::parse)
+}
+
+/// 通道生效的认证模式：无显式 `auth_mode` 的旧通道一律按签名模式处理。
+pub fn effective_auth_mode(channel: &crate::db::models::Channel) -> ChannelAuthMode {
+    auth_mode(channel).unwrap_or(ChannelAuthMode::Signature)
 }
 
 fn missing_header(name: &str) -> Reject {
@@ -832,19 +831,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_path_token_stays_compatible_until_rotation() {
+    fn legacy_secretless_channel_requires_rotation() {
         let plugin = CustomPlugin::for_test("demo", "示例", Vec::new());
         let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
         let raw = Vec::new();
         let channel = custom_channel(None);
+
         let request = actix_web::test::TestRequest::default()
             .method(actix_web::http::Method::POST)
             .uri("/webhook/custom-demo/legacy-token")
             .to_http_request();
         let context = inbound(&request, &raw, &channel, &settings, Some("legacy-token"));
-        assert!(plugin.verify(&context).is_ok());
+        assert_eq!(
+            plugin.verify(&context).unwrap_err().message,
+            "旧版通道请先轮换凭据以启用签名"
+        );
         assert_eq!(plugin.delivery_id(&context, &json!({})), None);
-        assert!(!plugin.replay_guard(&context));
+        assert!(plugin.replay_guard(&context));
 
         let request = actix_web::test::TestRequest::default()
             .method(actix_web::http::Method::POST)
@@ -855,6 +858,49 @@ mod tests {
             plugin.verify(&context).unwrap_err().message,
             "旧版通道请先轮换凭据以启用签名"
         );
+
+        let prepared = plugin
+            .rotate_channel(&channel, None)
+            .expect("轮换旧通道应生成签名密钥");
+        let secret = prepared.secret_plain.expect("轮换后应返回一次性明文密钥");
+        let extra = prepared.extra.expect("轮换后应写入通道 extra");
+        assert_eq!(extra["auth_mode"], json!("signature"));
+        assert!(
+            extra["secret_cipher"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        let rotated_channel = custom_channel(Some(extra));
+
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let nonce = "nonce-0123456789abcdef";
+        let request = signed_request(&timestamp, nonce, &raw, "placeholder");
+        let context = inbound(&request, &raw, &rotated_channel, &settings, None);
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(&canonical_bytes(&plugin.delivery_headers, &context));
+        let signature = format!("sha256={}", hex_lower(&mac.finalize().into_bytes()));
+        let request = signed_request(&timestamp, nonce, &raw, &signature);
+        let context = inbound(&request, &raw, &rotated_channel, &settings, None);
+        assert!(plugin.verify(&context).is_ok());
+    }
+
+    #[test]
+    fn token_only_mode_skips_hmac_but_requires_delivery_id() {
+        let plugin = CustomPlugin::for_test("demo", "示例", Vec::new());
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let channel = custom_channel(Some(json!({"auth_mode": "token"})));
+        let request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::POST)
+            .uri("/webhook/custom-demo")
+            .to_http_request();
+        let context = inbound(&request, &[], &channel, &settings, None);
+        assert!(plugin.verify(&context).is_ok());
+        assert!(plugin.replay_guard(&context));
+        assert_eq!(plugin.delivery_id(&context, &json!({})), None);
+
+        let prepared = plugin.rotate_channel(&channel, None).unwrap();
+        assert!(prepared.secret_plain.is_none());
+        assert_eq!(prepared.extra.unwrap()["auth_mode"], json!("token"));
     }
 
     #[test]
@@ -865,11 +911,20 @@ mod tests {
         let request = actix_web::test::TestRequest::default()
             .insert_header((NONCE_HEADER, nonce))
             .to_http_request();
-        let channel = custom_channel(None);
+        let channel = custom_channel(Some(json!({"auth_mode": "token"})));
         let context = inbound(&request, &[], &channel, &settings, None);
         assert_eq!(
             plugin.delivery_id(&context, &json!({})),
             Some(nonce.to_string())
         );
+        assert!(plugin.replay_guard(&context));
+
+        let legacy = custom_channel(None);
+        let context = inbound(&request, &[], &legacy, &settings, None);
+        assert_eq!(
+            plugin.delivery_id(&context, &json!({})),
+            Some(nonce.to_string())
+        );
+        assert!(plugin.replay_guard(&context));
     }
 }

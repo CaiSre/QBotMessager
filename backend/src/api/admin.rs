@@ -823,8 +823,11 @@ fn channel_has_secret(channel: &Channel) -> bool {
         .is_some_and(json_truthy)
 }
 
-/// 通道认证模式；旧通道没有显式字段时按是否保存签名密钥推断。
+/// 通道认证模式；无显式字段时自定义插件按签名模式处理，其余按是否保存签名密钥推断。
 fn channel_auth_mode(channel: &Channel) -> &'static str {
+    if channel.hook_type.starts_with(plugins::custom::ID_PREFIX) {
+        return plugins::custom::effective_auth_mode(channel).as_str();
+    }
     if let Some(mode) = plugins::custom::auth_mode(channel) {
         return mode.as_str();
     }

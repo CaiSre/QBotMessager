@@ -2,11 +2,12 @@
 //!
 //! 端点清单：
 //! - `POST /webhook/{plugin_id}` —— 路径凭据不在 URL 的插件
-//! - `POST /webhook/{plugin_id}/{token}` —— 路径凭据插件（GitHub、自定义插件）
+//! - `POST /webhook/{plugin_id}/{token}` —— 路径凭据插件（GitHub、兼容旧地址路径形态的自定义插件）
 //!
 //! 插件注册表决定路由形态、鉴权、验签、响应体与投递 ID。自定义插件以
-//! `custom-{slug}` 作为普通 `plugin_id` 走同一路径：凭据位于路径第二段，
-//! 是否启用由 `plugins` 表与自定义插件定义共同决定。
+//! `custom-{slug}` 作为普通 `plugin_id` 走同一路径：凭据通过 `X-Webhook-Token`
+//! 等通用方式提取，旧地址的路径形态仍被接受但不再放行无密钥通道；是否启用由
+//! `plugins` 表与自定义插件定义共同决定。
 //! 本模块只保留通用流程：令牌提取、通道查找、读体、目标解析、入队与同步降级。
 
 use std::sync::OnceLock;

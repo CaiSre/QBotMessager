@@ -142,7 +142,7 @@ pub struct Inbound<'a> {
     pub raw: &'a [u8],
     /// 已鉴权的通道。
     pub channel: &'a Channel,
-    /// 旧版路径凭据；仅迁移兼容逻辑使用，新插件不应把它当作唯一认证。
+    /// 旧版路径凭据；仅用于兼容旧地址的 token 提取，新插件不应把它当作唯一认证。
     pub path_token: Option<&'a str>,
     /// 运行期设置。
     pub settings: &'a RuntimeSettings,
@@ -217,7 +217,7 @@ pub trait HookPlugin: Send + Sync {
         None
     }
 
-    /// 当前请求是否启用防重放；插件可根据通道凭据状态兼容旧行为。
+    /// 当前请求是否启用防重放；默认跟随元数据。
     fn replay_guard(&self, _ctx: &Inbound<'_>) -> bool {
         self.meta().replay_guard
     }
@@ -230,7 +230,7 @@ pub trait HookPlugin: Send + Sync {
         format!("{base}/webhook/{}", self.meta().id)
     }
 
-    /// 是否接受旧版路径凭据；自定义插件保留迁移兼容。
+    /// 是否接受旧版路径凭据形态；自定义插件兼容旧地址的路径形态。
     fn accepts_path_token(&self) -> bool {
         self.meta().token_in_path
     }

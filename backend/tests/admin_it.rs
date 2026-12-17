@@ -1397,11 +1397,25 @@ async fn custom_plugin_token_only_channel_lifecycle() {
 
     let uri = format!("/webhook/{plugin_id}");
     let body = json!({"title": "Token-only", "content": "无需签名头"});
+    let missing_delivery = TestRequest::default()
+        .method(Method::POST)
+        .uri(&uri)
+        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header(("X-Webhook-Token", token.as_str()))
+        .set_payload(serde_json::to_vec(&body).expect("序列化自定义 Webhook 失败"));
+    let missing_delivery = send!(app, missing_delivery);
+    let missing_delivery = assert_status!(missing_delivery, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        missing_delivery.json(),
+        json!({"ok": false, "error": "缺少投递 ID，无法防重放"})
+    );
+
     let request = TestRequest::default()
         .method(Method::POST)
         .uri(&uri)
         .insert_header((header::CONTENT_TYPE, "application/json"))
         .insert_header(("X-Webhook-Token", token.as_str()))
+        .insert_header((custom::NONCE_HEADER, "nonce-token-only-0123456789abcdef"))
         .set_payload(serde_json::to_vec(&body).expect("序列化自定义 Webhook 失败"));
     let reply = send!(app, request);
     let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
