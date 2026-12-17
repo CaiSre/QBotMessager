@@ -9,9 +9,9 @@
 
 ## 2. QQ 绑定码与分享链接失败
 
-- [ ] 2.1 在 `backend/src/services/delivery/identity.rs` 按 provider 选择绑定码生成与解析字符集：QQ 使用 `backend/src/services/qq_bind.rs` 的 `generate_code()` 与 `parse_bind_code()`，微信保持现有 8 位码状态机；用 `qqbot_it` 覆盖 API 生成码经好友添加与私聊两条路径完成绑定。
-- [ ] 2.2 修复 QQ 分享链接失败路径：分享链接失败时删除刚创建的绑定会话（或改为先取链接再提交会话），不再保留 `blocked` 残留会话并返回 502；补分享链接失败的 `qqbot_it`/`admin_it` 断言。
-- [ ] 2.3 校验 QQ 绑定码生成满足 600 秒 TTL、只存哈希、8 位且排除易混淆字符；保留旧码幂等/过期/跨账号不可用行为并补测试。
+- [x] 2.1 在 `backend/src/services/delivery/identity.rs` 按 provider 选择绑定码生成与解析字符集：QQ 使用 `backend/src/services/qq_bind.rs` 的 `generate_code()` 与 `parse_bind_code()`，微信保持现有 8 位码状态机；用 `qqbot_it` 覆盖 API 生成码经好友添加与私聊两条路径完成绑定。
+- [x] 2.2 修复 QQ 分享链接失败路径：分享链接失败时删除刚创建的绑定会话（或改为先取链接再提交会话），不再保留 `blocked` 残留会话并返回 502；补分享链接失败的 `qqbot_it`/`admin_it` 断言。
+- [x] 2.3 校验 QQ 绑定码生成满足 600 秒 TTL、只存哈希、8 位且排除易混淆字符；保留旧码幂等/过期/跨账号不可用行为并补测试。
 
 ## 3. Webhook 归属、凭据与错误映射
 

@@ -1,19 +1,22 @@
 //! QQ 机器人回调与接收人绑定码集成测试。
 //!
 //! 覆盖：回调地址验证签名、FRIEND_ADD 好友添加绑定、单聊发送绑定码、签名篡改拒绝、
-//! 过期/重复事件的幂等、未知或停用 AppID 与跨账号绑定拒绝。出站 QQ 接口不参与测试。
+//! 过期/重复事件的幂等、未知或停用 AppID 与跨账号绑定拒绝，以及绑定会话 API 的
+//! 绑定码生成、TTL、只存哈希与分享链接失败回收；出站 QQ 接口由本地 mock 承担。
 
 mod common;
 
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration as StdDuration;
 
 use actix_web::body::MessageBody;
-use actix_web::dev::{Service, ServiceResponse};
+use actix_web::dev::{ServerHandle, Service, ServiceResponse};
 use actix_web::http::StatusCode;
 use actix_web::test::{self, TestRequest};
+use actix_web::{App, HttpResponse, HttpServer, web};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -352,6 +355,82 @@ async fn session_status(fixture: &Fixture, code: &str) -> String {
         .fetch_one(&fixture.pool)
         .await
         .expect("查询接收人绑定会话失败")
+}
+
+#[derive(Default)]
+struct MockQqState {
+    link_fails: AtomicBool,
+}
+
+struct MockQq {
+    base_url: String,
+    state: Arc<MockQqState>,
+    handle: Option<ServerHandle>,
+}
+
+impl MockQq {
+    fn start() -> Self {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定 mock QQ 端口失败");
+        let addr = listener.local_addr().expect("读取 mock QQ 地址失败");
+        let state = Arc::new(MockQqState::default());
+        let factory_state = state.clone();
+        let server = HttpServer::new(move || {
+            App::new()
+                .app_data(web::Data::from(factory_state.clone()))
+                .route("/app/getAppAccessToken", web::post().to(mock_qq_token))
+                .route(
+                    "/v2/generate_url_link",
+                    web::post().to(mock_qq_generate_link),
+                )
+        })
+        .workers(1)
+        .listen(listener)
+        .expect("启动 mock QQ 服务失败")
+        .run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+        Self {
+            base_url: format!("http://{addr}"),
+            state,
+            handle: Some(handle),
+        }
+    }
+
+    fn fail_link(&self, fail: bool) {
+        self.state.link_fails.store(fail, Ordering::SeqCst);
+    }
+}
+
+impl Drop for MockQq {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            drop(handle.stop(false));
+        }
+    }
+}
+
+async fn mock_qq_token() -> HttpResponse {
+    HttpResponse::Ok().json(json!({
+        "access_token": "mock-token",
+        "expires_in": 7200,
+    }))
+}
+
+async fn mock_qq_generate_link(state: web::Data<MockQqState>) -> HttpResponse {
+    if state.link_fails.load(Ordering::SeqCst) {
+        return HttpResponse::InternalServerError().json(json!({"message": "mock link failure"}));
+    }
+    HttpResponse::Ok().json(json!({
+        "data": {"url": "https://q.qq.com/qqbot/bind/test"},
+    }))
+}
+
+fn post_json_with_cookie(uri: &str, body: &Value, session_token: &str) -> TestRequest {
+    TestRequest::post()
+        .uri(uri)
+        .insert_header(("Cookie", format!("sid={session_token}")))
+        .set_json(body)
 }
 
 // --------------------------------------------------------------------------- 用例
@@ -811,4 +890,189 @@ async fn qq_delivery_account_host_is_canonicalized() {
             .await
             .expect("查询 QQ 主机失败");
     assert_eq!(stored, "https://api.bot.qq.com");
+}
+
+const QQ_BIND_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+#[actix_web::test]
+async fn api_qq_binding_code_is_safe_hashed_and_binds_via_callback() {
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let mock = MockQq::start();
+    let (user_id, token) = make_user(&fixture).await;
+    let account_id = create_qq_delivery_account(&fixture, user_id, "API 绑定账号").await;
+    sqlx::query("UPDATE qq_accounts SET qq_host = ? WHERE delivery_account_id = ?")
+        .bind(&mock.base_url)
+        .bind(account_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("更新 QQ 主机失败");
+    let friend_recipient = create_recipient(&fixture, user_id, "好友添加接收人").await;
+    let c2c_recipient = create_recipient(&fixture, user_id, "私聊接收人").await;
+
+    let request = post_json_with_cookie(
+        &format!("/api/recipients/{friend_recipient}/bindings/qq"),
+        &json!({"delivery_account_id": account_id}),
+        &token,
+    );
+    let reply = send!(app, request);
+    let reply = assert_status!(reply, StatusCode::CREATED);
+    let body = reply.json();
+    assert_eq!(body["recipient_id"], friend_recipient);
+    assert_eq!(body["delivery_account_id"], account_id);
+    assert_eq!(body["provider"], "qq");
+    assert_eq!(body["status"], "pending");
+    assert_eq!(body["url"], "https://q.qq.com/qqbot/bind/test");
+    let code = body["code"].as_str().expect("响应缺少绑定码").to_string();
+    assert_eq!(code.len(), 8, "绑定码必须为 8 位：{code}");
+    assert!(
+        code.bytes()
+            .all(|byte| QQ_BIND_CODE_ALPHABET.contains(&byte)),
+        "绑定码包含易混淆字符：{code}"
+    );
+    assert_eq!(qq_bind::parse_bind_code(&code), Some(code.clone()));
+    assert_eq!(
+        qq_bind::parse_bind_code(&format!("绑定 {}", code)),
+        Some(code.clone())
+    );
+
+    let session =
+        queries::recipient_bind_sessions::find_by_code_hash(&fixture.pool, &hash_token(&code))
+            .await
+            .expect("查询绑定会话失败")
+            .expect("绑定会话未按哈希入库");
+    assert_eq!(session.status, "pending");
+    assert_eq!(session.recipient_id, friend_recipient);
+    assert_eq!(session.delivery_account_id, account_id);
+    let ttl_seconds: i64 = sqlx::query_scalar(
+        "SELECT TIMESTAMPDIFF(SECOND, created_at, expires_at) \
+         FROM recipient_bind_sessions WHERE id = ?",
+    )
+    .bind(session.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询绑定会话 TTL 失败");
+    assert_eq!(ttl_seconds, 600);
+    let raw_code_rows: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bind_sessions WHERE code_hash = ?",
+    )
+    .bind(&code)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询明文绑定码失败");
+    assert_eq!(raw_code_rows, 0, "绑定码不得以明文入库");
+
+    let friend_openid = "E5F6A1B2C3D4E5F6A1B2C3D4E5F6A1B2";
+    let first_event = json!({
+        "id": "api-binding-friend-add",
+        "op": 0,
+        "t": "FRIEND_ADD",
+        "d": {"openid": friend_openid, "scene": 2003, "scene_param": code},
+    });
+    let reply = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &first_event)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(
+        bound_recipient(&fixture, account_id, friend_openid).await,
+        Some(friend_recipient)
+    );
+    assert_eq!(session_status(&fixture, &code).await, "bound");
+
+    let request = post_json_with_cookie(
+        &format!("/api/recipients/{c2c_recipient}/bindings/qq"),
+        &json!({"delivery_account_id": account_id}),
+        &token,
+    );
+    let reply = send!(app, request);
+    let reply = assert_status!(reply, StatusCode::CREATED);
+    let second_code = reply.json()["code"]
+        .as_str()
+        .expect("响应缺少绑定码")
+        .to_string();
+    let second_openid = "F6A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3";
+    let second_event = json!({
+        "id": "api-binding-c2c",
+        "op": 0,
+        "t": "C2C_MESSAGE_CREATE",
+        "d": {
+            "id": "api-binding-c2c-message",
+            "content": format!("绑定 {second_code}"),
+            "author": {"user_openid": second_openid},
+        },
+    });
+    let reply = send!(
+        app,
+        signed_callback(&fixture.appid, &fixture.secret, &second_event)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert_eq!(
+        bound_recipient(&fixture, account_id, second_openid).await,
+        Some(c2c_recipient)
+    );
+    assert_eq!(session_status(&fixture, &second_code).await, "bound");
+    assert_eq!(recipient_binding_count(&fixture, account_id).await, 2);
+}
+
+#[actix_web::test]
+async fn qq_link_failure_returns_502_and_removes_pending_session() {
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let mock = MockQq::start();
+    let (user_id, token) = make_user(&fixture).await;
+    let account_id = create_qq_delivery_account(&fixture, user_id, "链接失败账号").await;
+    sqlx::query("UPDATE qq_accounts SET qq_host = ? WHERE delivery_account_id = ?")
+        .bind(&mock.base_url)
+        .bind(account_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("更新 QQ 主机失败");
+    let recipient_id = create_recipient(&fixture, user_id, "链接失败接收人").await;
+
+    mock.fail_link(true);
+    let request = post_json_with_cookie(
+        &format!("/api/recipients/{recipient_id}/bindings/qq"),
+        &json!({"delivery_account_id": account_id}),
+        &token,
+    );
+    let reply = send!(app, request);
+    let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+    assert!(
+        !reply.json()["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "502 响应必须带错误说明"
+    );
+    let session_rows: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bind_sessions \
+         WHERE recipient_id = ? AND delivery_account_id = ?",
+    )
+    .bind(recipient_id)
+    .bind(account_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询绑定会话行数失败");
+    assert_eq!(session_rows, 0, "分享链接失败不得残留 pending 会话");
+
+    mock.fail_link(false);
+    let request = post_json_with_cookie(
+        &format!("/api/recipients/{recipient_id}/bindings/qq"),
+        &json!({"delivery_account_id": account_id}),
+        &token,
+    );
+    let reply = send!(app, request);
+    let reply = assert_status!(reply, StatusCode::CREATED);
+    assert_eq!(reply.json()["url"], "https://q.qq.com/qqbot/bind/test");
+    let pending_rows: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bind_sessions \
+         WHERE recipient_id = ? AND delivery_account_id = ? AND status = 'pending'",
+    )
+    .bind(recipient_id)
+    .bind(account_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询绑定会话行数失败");
+    assert_eq!(pending_rows, 1);
 }
