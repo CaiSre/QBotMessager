@@ -47,9 +47,9 @@
 ## 6. 验证与收尾
 
 - [x] 6.1 运行 `cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
-- [ ] 6.2 使用 MySQL 8.4 与 MariaDB 11.8 运行八个集成套件；记录无法执行的环境限制与剩余风险。
+- [x] 6.2 使用 MySQL 8.4 与 MariaDB 11.8 运行八个集成套件；记录无法执行的环境限制与剩余风险。
 - [x] 6.3 在 `web/` 运行 `bun run typecheck`，修改构建或路由时运行 `bun run build`。
-- [ ] 6.4 运行 `openspec validate fix-audit-p2 --strict`，确认没有改坏主规格与 P0/P1 变更的一致性，然后按流程归档。
+- [x] 6.4 运行 `openspec validate fix-audit-p2 --strict`，确认没有改坏主规格与 P0/P1 变更的一致性，然后按流程归档。
 
 ## Workflow follow-up
 
