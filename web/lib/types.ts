@@ -53,7 +53,10 @@ export type DeliveryProvider = "qq" | "wechat_ilink";
 /** 接收人绑定与通道目标的 provider 名称使用更短的 `wechat`。 */
 export type ChannelSide = "qq" | "wechat";
 export type ChannelTargetProvider = ChannelSide | "both";
-export type ChannelMode = "single" | "failover" | "parallel";
+/** 可新建与可执行的通道模式。 */
+export type ChannelMode = "single" | "failover";
+/** 存储模式：历史 `parallel` 通道仍需只读展示与迁移提示。 */
+export type StoredChannelMode = ChannelMode | "parallel";
 
 export const DELIVERY_PROVIDER_LABELS: Record<DeliveryProvider, string> = {
   qq: "QQ",
@@ -74,7 +77,6 @@ export const CHANNEL_TARGET_PROVIDER_LABELS: Record<ChannelTargetProvider, strin
 export const CHANNEL_MODE_LABELS: Record<ChannelMode, string> = {
   single: "单通道",
   failover: "主备",
-  parallel: "旧并行",
 };
 
 export const DELIVERY_ACCOUNT_STATE_LABELS = {
@@ -217,7 +219,7 @@ export interface Channel {
   auth_mode: "signature" | "token";
   plugin_available: boolean;
   enabled: boolean;
-  mode?: ChannelMode;
+  mode?: StoredChannelMode;
   migration_required?: boolean;
   primary_provider?: ChannelSide | null;
   wechat_pending_ttl_seconds?: number;
@@ -380,7 +382,7 @@ export interface DeliverySummary {
   owner_name?: string | null;
   hook_type: HookType;
   push_source: string;
-  mode?: ChannelMode;
+  mode?: StoredChannelMode;
   status: DeliveryStatus | string;
   primary_provider?: ChannelSide | null;
   targets_total?: number;

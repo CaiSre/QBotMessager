@@ -310,7 +310,7 @@ pub struct ChannelTarget {
 pub struct ChannelDeliveryConfig {
     /// 通道主键。
     pub id: i64,
-    /// `single` / `failover` / `parallel`。
+    /// `single` / `failover`；历史行可能为已移除的 `parallel`。
     pub mode: String,
     /// 主备模式的主 provider；其他模式为空。
     pub primary_provider: Option<String>,
@@ -335,7 +335,7 @@ pub struct Delivery {
     pub provider_delivery_hash: Option<String>,
     /// 手动重试来源。
     pub retry_of_delivery_id: Option<i64>,
-    /// `single` / `failover` / `parallel`。
+    /// `single` / `failover`；历史 delivery 可能为已移除的 `parallel`。
     pub mode: String,
     /// 主备模式的主 provider。
     pub primary_provider: Option<String>,
@@ -392,7 +392,7 @@ pub struct DeliveryLeg {
     pub provider: String,
     /// 投递账号（删除后置空）。
     pub delivery_account_id: Option<i64>,
-    /// `primary` / `fallback` / `parallel`。
+    /// `primary` / `fallback`；历史并行 leg 为 `parallel`。
     pub leg_role: String,
     /// leg 投递状态。
     pub status: String,
@@ -724,7 +724,7 @@ pub struct Channel {
     pub enabled: bool,
     /// 钩子附加配置（JSON）。
     pub extra: Option<Value>,
-    /// `single` / `failover` / `parallel`。
+    /// `single` / `failover`；历史行可能为已移除的 `parallel`。
     pub mode: String,
     /// 主备模式的主 provider。
     pub primary_provider: Option<String>,

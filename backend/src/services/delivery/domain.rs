@@ -53,15 +53,15 @@ impl FromStr for Provider {
     }
 }
 
-/// 通道投递模式。
+/// 可执行的通道投递模式。
+///
+/// 历史 `parallel` 已不可新建，由 [`ChannelSnapshot::legacy_parallel`] 单独标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelMode {
     /// 单 provider。
     Single,
     /// 主备切换。
     Failover,
-    /// 已移除的历史并行模式；仅用于读取历史数据并返回迁移错误。
-    Parallel,
 }
 
 impl ChannelMode {
@@ -70,7 +70,6 @@ impl ChannelMode {
         match self {
             Self::Single => "single",
             Self::Failover => "failover",
-            Self::Parallel => "parallel",
         }
     }
 }
@@ -88,7 +87,9 @@ impl FromStr for ChannelMode {
         match value.trim() {
             "single" => Ok(Self::Single),
             "failover" => Ok(Self::Failover),
-            "parallel" => Ok(Self::Parallel),
+            "parallel" => {
+                Err("parallel 模式已移除，请将通道显式迁移为 single 或 failover".to_string())
+            }
             other => Err(format!("未知通道模式：{other}")),
         }
     }
@@ -97,7 +98,7 @@ impl FromStr for ChannelMode {
 /// leg 在 delivery 中的角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LegRole {
-    /// 主 leg；parallel 的两个 provider leg 都是主 leg。
+    /// 主 leg；历史并行 delivery 的两个 provider leg 都使用该角色。
     Primary,
     /// 主 leg 失败后的备用 leg。
     Fallback,
@@ -415,8 +416,10 @@ pub struct ChannelSnapshot {
     pub channel_id: i64,
     /// 通道所有者。
     pub owner_user_id: i64,
-    /// 投递模式。
+    /// 投递模式；历史 `parallel` 行由 `legacy_parallel` 标记，`mode` 仅占位。
     pub mode: ChannelMode,
+    /// 数据库存储模式是否为已移除的历史 `parallel`。
+    pub legacy_parallel: bool,
     /// 主备模式的主 provider。
     pub primary_provider: Option<Provider>,
     /// 通道使用的投递账号。
@@ -570,6 +573,9 @@ pub enum PlanError {
 
 /// 严格校验通道保存时的账号、归属、目标与绑定组合。
 pub fn validate_channel_configuration(snapshot: &ChannelSnapshot) -> Result<(), PlanError> {
+    if snapshot.legacy_parallel {
+        return Err(PlanError::ParallelModeRemoved);
+    }
     let accounts = validate_accounts_and_mode(snapshot)?;
     validate_recipients_and_bindings(snapshot, &accounts)?;
     validate_targets_strict(snapshot, &accounts)
@@ -581,6 +587,9 @@ pub fn validate_channel_configuration(snapshot: &ChannelSnapshot) -> Result<(), 
 /// 而是保留空 `binding_id` 供执行阶段记录 `binding_missing`；只有所有目标都
 /// 不可用时才拒绝创建 delivery。
 pub fn plan_delivery(snapshot: &ChannelSnapshot) -> Result<DeliveryPlan, PlanError> {
+    if snapshot.legacy_parallel {
+        return Err(PlanError::ParallelModeRemoved);
+    }
     let accounts = validate_accounts_and_mode(snapshot)?;
     validate_recipients_and_bindings(snapshot, &accounts)?;
     if snapshot.targets.is_empty() {
@@ -615,7 +624,6 @@ pub fn plan_delivery(snapshot: &ChannelSnapshot) -> Result<DeliveryPlan, PlanErr
                 targets,
             });
         }
-        ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
         ChannelMode::Failover => {
             let provider = snapshot
                 .primary_provider
@@ -759,7 +767,7 @@ pub struct DeliveryState {
     pub cancelled: bool,
 }
 
-/// 单个逻辑 target 在 failover/parallel 组合后的状态。
+/// 单个逻辑 target 在 failover 或历史 parallel 组合后的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupStatus {
     /// 尚未开始。
@@ -782,7 +790,7 @@ pub enum GroupStatus {
 
 /// delivery 按逻辑 target 汇总后的状态与计数。
 ///
-/// 同一逻辑 target 的 primary/fallback 或 parallel 行只贡献一个计数：
+/// 同一逻辑 target 的 primary/fallback 或历史 parallel 行只贡献一个计数：
 /// primary 失败但 fallback 成功时计为 delivered，不再把原 primary 行计为 failed。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliverySummary {
@@ -794,7 +802,7 @@ pub struct DeliverySummary {
     pub delivered_targets: i32,
     /// 仅由 `delivered_unconfirmed` 结果送达的逻辑 target 数。
     pub unconfirmed_targets: i32,
-    /// 未完全送达的逻辑 target 数，含 parallel 部分成功。
+    /// 未完全送达的逻辑 target 数，含历史 parallel 部分成功。
     pub failed_targets: i32,
     /// 尚未完成的逻辑 target 数。
     pub pending_targets: i32,
@@ -807,7 +815,7 @@ pub struct DeliverySummary {
 /// 按 target 结果汇总 delivery 状态。
 ///
 /// 调用方必须在数据库事务中锁定 delivery 行后，用最新 target 集合调用本函数，
-/// 避免 parallel 两个 leg 以旧快照覆盖彼此的终态。
+/// 避免历史 parallel 两个 leg 以旧快照覆盖彼此的终态。
 pub fn aggregate_delivery(state: &DeliveryState) -> DeliveryStatus {
     summarize_delivery(state).status
 }
@@ -947,8 +955,11 @@ pub struct RetrySelection {
 }
 
 /// 手动重试不可用原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RetryError {
+    /// 通道快照处于已移除的历史并行状态。
+    #[error(transparent)]
+    Plan(#[from] PlanError),
     /// delivery 不处于可重试状态。
     #[error("delivery 状态 {0} 不允许重试")]
     NotRetryable(DeliveryStatus),
@@ -959,9 +970,13 @@ pub enum RetryError {
 
 /// 选择手动重试要复制的 target。
 pub fn plan_retry(
+    snapshot: &ChannelSnapshot,
     status: DeliveryStatus,
     targets: &[TargetResultSnapshot],
 ) -> Result<RetrySelection, RetryError> {
+    if snapshot.legacy_parallel {
+        return Err(PlanError::ParallelModeRemoved.into());
+    }
     if !matches!(
         status,
         DeliveryStatus::Partial | DeliveryStatus::Failed | DeliveryStatus::Expired
@@ -1078,7 +1093,6 @@ fn validate_accounts_and_mode(
                 return Err(PlanError::PrimaryProviderMissingAccount(primary));
             }
         }
-        ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
     }
     Ok(accounts)
 }
@@ -1221,7 +1235,6 @@ fn validate_targets_strict(
                 match snapshot.mode {
                     ChannelMode::Single => {}
                     ChannelMode::Failover => return Err(PlanError::QqGroupInFailover),
-                    ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
                 }
                 if !accounts.contains_key(&Provider::Qq) {
                     return Err(PlanError::TargetProviderNotConfigured {
@@ -1285,7 +1298,6 @@ fn validate_targets_strict(
                         qq_side += 1;
                         wechat_side += 1;
                     }
-                    ChannelMode::Parallel => return Err(PlanError::ParallelModeRemoved),
                 }
             }
         }
@@ -1402,6 +1414,7 @@ fn aggregate_group(rows: &[&TargetResultSnapshot]) -> GroupStatus {
     if rows.len() == 1 {
         return group_status_from_target(rows[0]);
     }
+    // 多行且无 fallback 的组只可能来自历史并行 delivery；保留读侧汇总语义。
     aggregate_parallel_group(rows)
 }
 
@@ -1430,6 +1443,10 @@ fn aggregate_failover_group(rows: &[&TargetResultSnapshot]) -> GroupStatus {
     GroupStatus::Failed
 }
 
+/// 历史并行 delivery 的只读汇总 adapter。
+///
+/// `parallel` 已不可新建，多行且无 fallback 的 target 组只用于历史 delivery
+/// 的时间线与汇总展示。
 fn aggregate_parallel_group(rows: &[&TargetResultSnapshot]) -> GroupStatus {
     if rows.iter().any(|row| row.status == TargetStatus::Running) {
         return GroupStatus::Running;
@@ -1546,6 +1563,7 @@ mod tests {
             channel_id: 7,
             owner_user_id: 1,
             mode,
+            legacy_parallel: false,
             primary_provider: (mode == ChannelMode::Failover).then_some(Provider::Qq),
             accounts: vec![
                 account(10, Provider::Qq, "qq-app"),
@@ -1600,9 +1618,31 @@ mod tests {
         assert_eq!(plan.legs[0].provider, Provider::Qq);
     }
 
+    fn legacy_parallel_snapshot() -> ChannelSnapshot {
+        let mut snapshot = dual_snapshot(ChannelMode::Single);
+        snapshot.legacy_parallel = true;
+        snapshot
+    }
+
     #[test]
-    fn parallel_plan_requires_explicit_migration() {
-        let snapshot = dual_snapshot(ChannelMode::Parallel);
+    fn channel_mode_parses_only_active_modes() {
+        assert_eq!(" single ".parse::<ChannelMode>(), Ok(ChannelMode::Single));
+        assert_eq!("failover".parse::<ChannelMode>(), Ok(ChannelMode::Failover));
+        assert_eq!(
+            "parallel".parse::<ChannelMode>(),
+            Err("parallel 模式已移除，请将通道显式迁移为 single 或 failover".to_string())
+        );
+        assert!(
+            "unknown"
+                .parse::<ChannelMode>()
+                .expect_err("未知模式应被拒绝")
+                .contains("未知通道模式")
+        );
+    }
+
+    #[test]
+    fn legacy_parallel_plan_requires_explicit_migration() {
+        let snapshot = legacy_parallel_snapshot();
         assert_eq!(
             validate_channel_configuration(&snapshot),
             Err(PlanError::ParallelModeRemoved)
@@ -1610,6 +1650,20 @@ mod tests {
         assert_eq!(
             plan_delivery(&snapshot),
             Err(PlanError::ParallelModeRemoved)
+        );
+        assert_eq!(
+            plan_retry(
+                &snapshot,
+                DeliveryStatus::Partial,
+                &[result(
+                    1,
+                    100,
+                    Provider::Qq,
+                    LegRole::Primary,
+                    TargetStatus::Failed,
+                )]
+            ),
+            Err(RetryError::Plan(PlanError::ParallelModeRemoved))
         );
     }
 
@@ -2021,6 +2075,7 @@ mod tests {
 
     #[test]
     fn retry_selects_only_failed_or_expired_targets() {
+        let snapshot = dual_snapshot(ChannelMode::Single);
         let targets = vec![
             result(
                 1,
@@ -2045,7 +2100,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            plan_retry(DeliveryStatus::Partial, &targets),
+            plan_retry(&snapshot, DeliveryStatus::Partial, &targets),
             Ok(RetrySelection {
                 source_target_ids: vec![2, 3]
             })
@@ -2054,12 +2109,14 @@ mod tests {
 
     #[test]
     fn retry_rejects_delivered_and_has_no_targets_when_nothing_failed() {
+        let snapshot = dual_snapshot(ChannelMode::Single);
         assert_eq!(
-            plan_retry(DeliveryStatus::Delivered, &[]),
+            plan_retry(&snapshot, DeliveryStatus::Delivered, &[]),
             Err(RetryError::NotRetryable(DeliveryStatus::Delivered))
         );
         assert_eq!(
             plan_retry(
+                &snapshot,
                 DeliveryStatus::Failed,
                 &[result(
                     1,

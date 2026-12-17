@@ -147,7 +147,7 @@ docker compose up -d --build
 - 主流程只做通用部分：查注册表 → 查启用状态 → 提取 token（路径 > `X-Webhook-Token` > Bearer > 可选 `?token=`）→ 按哈希查通道 → 校验 `Content-Length` 与 `body_limit` → 插件 `verify` → 投递防重放 → `parse` → 渲染 → 读取通道目标快照并生成 delivery/leg/target → 入队或降级。请求体顶层 `openid` / `group_openid` / `wechat_user_id` 已停用，出现时返回 400。
 - 自定义插件 ID 为 `custom-{slug}`；仅接受 JSON，`delivery_headers` 的第一个非空头作为投递 ID，`message_rules` 做字段映射；`auth_mode` 为 HMAC（默认）或 token-only。
 - 平台解析统一在 `adapters/`，插件不重复转换。新增平台 = 一个 `HookPlugin` + 一个 `Adapter` + 在 `plugins::registry()` 注册，主流程无需改动。
-- 队列满时 `Reject503` 插件返回 503；`SyncFallback` 插件（GitHub）仅在 `APP_MODE=all` 且通道为 `single` 时同步发送。队列不可用时同样只有 `all + single` 可同步回退；`web`/`worker` 拆分模式与 `failover`/`parallel` 通道一律 503，避免绕过 worker 分片内的频控。
+- 队列满时 `Reject503` 插件返回 503；`SyncFallback` 插件（GitHub）仅在 `APP_MODE=all` 且通道为 `single` 时同步发送。队列不可用时同样只有 `all + single` 可同步回退；`web`/`worker` 拆分模式与 `failover` 通道一律 503，避免绕过 worker 分片内的频控。历史 `parallel` 通道已停止新投递，在规划阶段返回迁移错误，不会进入同步回退或队列。
 
 ### 队列与投递
 
@@ -157,7 +157,7 @@ docker compose up -d --build
 - 队列任务是 `DeliveryLegJob`；启动时检测旧 `PushJob` 活跃任务并拒绝启动，升级窗口必须先用旧 worker 排空。
 - 幂等两层：`jobs.idempotency_key` 去重；target 发送成功后写 `sent_guards`（`{delivery_id}:{leg_id}:{target_id}`，TTL 900s）。同步回退另用 `delivery:{sha256(channel_id:delivery_id)}` 抢占投递权。
 - `services/delivery/runner.rs` 是 worker 侧 leg 执行入口，执行前重载账号与目标快照；`services/push.rs` 是同步回退与 worker 共用的 QQ / 微信发送适配。任一 target 可重试就整体重排，已成功 target 由 guard 跳过。
-- `failover` 只在主 provider 失败且逻辑接收人具备备用侧绑定时生成备用 leg；`parallel` 会为共用接收人生成两侧 leg，可能各收到一条消息。
+- `failover` 只在主 provider 失败且逻辑接收人具备备用侧绑定时生成备用 leg；历史 `parallel` 通道仅保留历史 delivery 的只读聚合展示，停止新投递并要求显式迁移为 `single` 或 `failover`。
 
 ### 数据库
 

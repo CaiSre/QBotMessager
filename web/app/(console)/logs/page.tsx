@@ -223,7 +223,11 @@ export default function DeliveryLogsPage() {
                         </TableCell>
                         <TableCell>
                           <span className="text-sm">
-                            {row.mode ? CHANNEL_MODE_LABELS[row.mode] : "—"}
+                            {row.mode
+                              ? row.mode === "parallel"
+                                ? "历史并行"
+                                : CHANNEL_MODE_LABELS[row.mode]
+                              : "—"}
                           </span>
                         </TableCell>
                         <TableCell>

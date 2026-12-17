@@ -16,7 +16,7 @@ bun run build
 
 - **投递账号**：QQ 与微信 iLink 账号。微信扫码登录使用 `/api/delivery-accounts/{id}/wechat-login` 会话，并轮询登录状态。
 - **接收人**：逻辑接收人及其账号级 QQ/微信绑定。绑定会话只展示掩码身份；重新绑定会先解绑并要求确认。
-- **Webhook 通道**：配置 `single`、`failover`、`parallel` 模式、provider 账号与目标。
+- **Webhook 通道**：配置 `single` 或 `failover` 模式、provider 账号与目标；历史 `parallel` 通道只读展示并提示迁移。
 
 命名契约：
 
@@ -44,7 +44,7 @@ bun run build
 
 1. 扫码登录投递账号，确认状态变为正常。
 2. 创建接收人，生成微信绑定码，用目标微信私聊机器人发送绑定码，产生首个 `context_token`。
-3. 创建单通道、主备或并行通道，保存一次性 Webhook Token。
+3. 创建单通道或主备通道（旧并行通道需先显式迁移），保存一次性 Webhook Token。
 4. 在“推送调试”页发送测试消息；目标完全来自通道配置，请求体中的 `openid`、`group_openid`、`wechat_user_id` 会返回 400。
 5. 在“投递记录”确认 QQ/微信 leg 与 target 状态：`delivered` 为成功，`delivered_unconfirmed` 为黄色未确认，`waiting_token` 等待私聊恢复，`failed` / `expired` 查看错误码并按需重试。
 6. 验证上下文过期、恢复私聊补发和登录失效重新扫码；拆分 `worker` 模式不运行微信 poller。

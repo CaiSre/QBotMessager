@@ -3200,7 +3200,7 @@ pub mod deliveries {
         Ok(result.last_insert_id() as i64)
     }
 
-    /// 在事务中锁定 delivery 行，供并行 leg 安全汇总。
+    /// 在事务中锁定 delivery 行，供历史并行 leg 安全汇总。
     pub async fn lock_by_id<'e, E>(executor: E, id: i64) -> Result<Option<Delivery>, sqlx::Error>
     where
         E: Executor<'e, Database = MySql>,

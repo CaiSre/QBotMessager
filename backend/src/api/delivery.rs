@@ -866,6 +866,11 @@ async fn retry_delivery(
             "只有部分送达、失败或过期的 delivery 可以重试",
         ));
     }
+    if source.mode == "parallel" {
+        return Err(AppError::conflict(
+            "历史并行 delivery 不支持重试，请先迁移原通道",
+        ));
+    }
     let idempotency_key = body
         .and_then(|body| body.into_inner().retry_idempotency_key)
         .or_else(|| header_value(&req, "x-idempotency-key"))
@@ -1050,6 +1055,7 @@ fn leg_role(mode: &str, role: &str) -> String {
     if mode == "single" && role == "primary" {
         "single".to_string()
     } else if mode == "parallel" {
+        // 历史并行 delivery 时间线的只读兼容映射。
         "parallel".to_string()
     } else {
         role.to_string()

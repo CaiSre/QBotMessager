@@ -217,10 +217,16 @@ pub async fn load_channel_snapshot(
         }
     }
 
-    let mode = channel
-        .mode
-        .parse::<ChannelMode>()
-        .map_err(|err| IngestError::Configuration(err.to_string()))?;
+    let legacy_parallel = channel.mode == "parallel";
+    let mode = if legacy_parallel {
+        // 历史并行通道只用于入口返回迁移错误；mode 占位为 Single，不会进入规划。
+        ChannelMode::Single
+    } else {
+        channel
+            .mode
+            .parse::<ChannelMode>()
+            .map_err(|err| IngestError::Configuration(err.to_string()))?
+    };
     let primary_provider = channel
         .primary_provider
         .as_deref()
@@ -231,6 +237,7 @@ pub async fn load_channel_snapshot(
         channel_id: channel.id,
         owner_user_id: channel.owner_user_id,
         mode,
+        legacy_parallel,
         primary_provider,
         accounts: account_snapshots,
         recipients,

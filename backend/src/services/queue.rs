@@ -1057,7 +1057,6 @@ mod tests {
         assert!(!sync_fallback_allowed(AppMode::Web, ChannelMode::Single));
         assert!(!sync_fallback_allowed(AppMode::Worker, ChannelMode::Single));
         assert!(!sync_fallback_allowed(AppMode::All, ChannelMode::Failover));
-        assert!(!sync_fallback_allowed(AppMode::All, ChannelMode::Parallel));
     }
 
     #[test]
