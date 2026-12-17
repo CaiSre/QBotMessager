@@ -58,7 +58,7 @@
 
 - [x] 9.1 将 `backend/src/services/wechat/health_store.rs` 改为通过统一告警路径（`alerts::record_firing`/`record_recovery`/`notify_alert` 或等效实现）写入并发送 P0 告警/恢复通知；消除与 `evaluate_alerts` 的竞态。
 - [x] 9.2 补 `wechat_it`/告警测试捕获触发与恢复通知（含 P0 恢复通知必发一次），验证 `system_alerts` 状态与通知去重一致。
-- [ ] 9.3 清理解绑后 `replaying` 状态待补发孤儿：解绑路径取消/回收非终态 outbox，`expire_due` 覆盖 `replaying` 或按租约回收；补 `wechat_it`/`delivery_it` 用例。
+- [x] 9.3 清理解绑后 `replaying` 状态待补发孤儿：解绑路径取消/回收非终态 outbox，`expire_due` 覆盖 `replaying` 或按租约回收；补 `wechat_it`/`delivery_it` 用例。
 
 ## 10. 启动顺序与关停预算
 

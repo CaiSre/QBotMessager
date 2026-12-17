@@ -4808,6 +4808,181 @@ async fn delete_binding_deidentifies_single_platform_history_and_clears_pending(
 }
 
 #[tokio::test]
+async fn delete_binding_cancels_orphaned_pending_and_replaying_outbox() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let key = URL_SAFE.encode([15u8; 32]);
+    let owner = insert_user(&pool, &suffix, now).await;
+    let owner_user = queries::users::find_by_id(&pool, owner)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者不存在");
+    let ctx = IdentityActor {
+        user: &owner_user,
+        ip: Some("127.0.0.1"),
+    };
+    let state = make_app_state(&pool, &key).await;
+    let wechat_account =
+        seed_provider_account(&pool, owner, "wechat_ilink", &format!("{suffix}-wx"), now).await;
+    let other_account = seed_provider_account(
+        &pool,
+        owner,
+        "wechat_ilink",
+        &format!("{suffix}-wx-other"),
+        now,
+    )
+    .await;
+    let recipient =
+        insert_recipient(&pool, owner, &format!("orphan-recipient-{suffix}"), now).await;
+    let other_recipient =
+        insert_recipient(&pool, owner, &format!("other-recipient-{suffix}"), now).await;
+    let _wechat_binding = insert_binding(
+        &pool,
+        recipient,
+        wechat_account,
+        "wechat_ilink",
+        &format!("{suffix}-wx"),
+        now,
+    )
+    .await;
+    let other_binding = insert_binding(
+        &pool,
+        recipient,
+        other_account,
+        "wechat_ilink",
+        &format!("{suffix}-wo"),
+        now,
+    )
+    .await;
+    let other_recipient_binding = insert_binding(
+        &pool,
+        other_recipient,
+        other_account,
+        "wechat_ilink",
+        &format!("{suffix}-o2"),
+        now,
+    )
+    .await;
+
+    let pending_seed = seed_delivery(
+        &pool,
+        owner,
+        other_account,
+        recipient,
+        other_binding,
+        "wechat_ilink",
+        &format!("orphan-pending-{suffix}"),
+        &format!("{suffix}-p"),
+        now,
+    )
+    .await;
+    let replaying_seed = seed_delivery(
+        &pool,
+        owner,
+        other_account,
+        recipient,
+        other_binding,
+        "wechat_ilink",
+        &format!("orphan-replaying-{suffix}"),
+        &format!("{suffix}-r"),
+        now,
+    )
+    .await;
+    let expired_seed = seed_delivery(
+        &pool,
+        owner,
+        other_account,
+        recipient,
+        other_binding,
+        "wechat_ilink",
+        &format!("orphan-expired-{suffix}"),
+        &format!("{suffix}-e"),
+        now,
+    )
+    .await;
+    let other_seed = seed_delivery(
+        &pool,
+        owner,
+        other_account,
+        other_recipient,
+        other_recipient_binding,
+        "wechat_ilink",
+        &format!("orphan-other-{suffix}"),
+        &format!("{suffix}-o"),
+        now,
+    )
+    .await;
+
+    for (target_id, status, replay_attempts) in [
+        (pending_seed.target_id, "pending", 0),
+        (replaying_seed.target_id, "replaying", 1),
+        (expired_seed.target_id, "expired", 0),
+        (other_seed.target_id, "pending", 0),
+    ] {
+        sqlx::query(
+            "UPDATE wechat_pending_outbox SET recipient_binding_id = NULL, status = ?, \
+             replay_attempts = ? WHERE delivery_leg_target_id = ?",
+        )
+        .bind(status)
+        .bind(replay_attempts)
+        .bind(target_id)
+        .execute(&pool)
+        .await
+        .expect("构造孤儿待补发失败");
+    }
+
+    identity::delete_binding(&state, ctx, recipient, "wechat_ilink", wechat_account)
+        .await
+        .expect("解绑微信平台失败");
+
+    let pending_row: (String, Option<String>, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT status, cancel_reason, completed_at FROM wechat_pending_outbox \
+         WHERE delivery_leg_target_id = ?",
+    )
+    .bind(pending_seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询孤儿 pending 行失败");
+    assert_eq!(pending_row.0, "cancelled");
+    assert_eq!(pending_row.1.as_deref(), Some("binding_removed"));
+    assert!(pending_row.2.is_some());
+    let replaying_row: (String, Option<String>, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT status, cancel_reason, completed_at FROM wechat_pending_outbox \
+         WHERE delivery_leg_target_id = ?",
+    )
+    .bind(replaying_seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询孤儿 replaying 行失败");
+    assert_eq!(replaying_row.0, "cancelled");
+    assert_eq!(replaying_row.1.as_deref(), Some("binding_removed"));
+    assert!(replaying_row.2.is_some());
+    let expired_row: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, cancel_reason FROM wechat_pending_outbox WHERE delivery_leg_target_id = ?",
+    )
+    .bind(expired_seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询孤儿 expired 行失败");
+    assert_eq!(expired_row.0, "expired");
+    assert_eq!(expired_row.1, None);
+    let other_row: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, cancel_reason FROM wechat_pending_outbox WHERE delivery_leg_target_id = ?",
+    )
+    .bind(other_seed.target_id)
+    .fetch_one(&pool)
+    .await
+    .expect("查询其他接收人待补发行失败");
+    assert_eq!(other_row.0, "pending");
+    assert_eq!(other_row.1, None);
+}
+
+#[tokio::test]
 async fn expired_queue_job_marks_targets_expired_without_attempts() {
     let _guard = DELIVERY_TEST_MUTEX.lock().await;
     let pool = test_pool().await;
