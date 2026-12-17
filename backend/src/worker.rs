@@ -861,3 +861,106 @@ pub async fn shutdown_signal() -> std::io::Result<()> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use apalis::prelude::Data;
+    use sqlx::mysql::MySqlPoolOptions;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::services::runtime_settings::RuntimeSettings;
+
+    #[test]
+    fn settings_refresh_interval_is_sixty_seconds() {
+        assert_eq!(SETTINGS_REFRESH_SECONDS, 60);
+    }
+
+    #[tokio::test]
+    async fn refresh_runtime_settings_failure_keeps_previous_values_sources_and_limiters() {
+        // 已关闭的连接池让 SELECT 立即失败，模拟 worker 只读重载时的数据库故障。
+        let pool = MySqlPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("mysql://root@127.0.0.1:1/qbot_test_worker")
+            .expect("构造不可达连接池失败");
+        pool.close().await;
+        let config = Config {
+            mysql_url: "mysql://root@127.0.0.1:1/qbot_test_worker".to_string(),
+            app_secret_key: None,
+            app_name: "QBotMessager".to_string(),
+            cookie_name: "sid".to_string(),
+            bootstrap_admin_email: String::new(),
+            bootstrap_admin_password: String::new(),
+            qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
+            db_pool_size: 1,
+            db_max_overflow: 0,
+            db_pool_timeout: 1,
+            push_queue_max: 1,
+            push_queue_max_per_user: 1,
+            app_mode: AppMode::All,
+            worker_shards: 1,
+            worker_shard_indices: vec![0],
+            retention: Default::default(),
+            trust_proxy: false,
+            trusted_proxies: Vec::new(),
+            static_dir: PathBuf::new(),
+            http_port: 3000,
+            worker_health_addr: None,
+            actix_workers: 1,
+        };
+        let mut runtime = RuntimeSettings::new(None);
+        let changes = serde_json::json!({
+            "public_base_url": "https://old.example",
+            "qq_qps": 17,
+            "qq_qpm": 43,
+            "qq_min_interval": 0.5,
+            "login_max_failures": 7,
+        });
+        let values = runtime
+            .validate(changes.as_object().expect("预置设置必须是对象"))
+            .expect("预置运行期设置校验失败");
+        runtime.apply(&values);
+        let state = Arc::new(AppState::new(
+            pool,
+            Arc::new(config),
+            runtime,
+            reqwest::Client::new(),
+            None,
+        ));
+        let limiter = state.limiters.get("probe");
+        assert_eq!(limiter.qps(), 17);
+        assert_eq!(limiter.qpm(), 43);
+        assert_eq!(limiter.min_interval(), Duration::from_millis(500));
+
+        let err = refresh_runtime_settings(Data(state.clone()))
+            .await
+            .expect_err("数据库不可达时刷新应失败");
+        assert!(err.to_string().contains("同步系统设置失败"), "{err}");
+
+        {
+            let runtime = state.settings();
+            assert_eq!(runtime.public_base_url(), "https://old.example");
+            assert_eq!(runtime.qq_qps(), 17);
+            assert_eq!(runtime.qq_qpm(), 43);
+            assert_eq!(runtime.qq_min_interval(), 0.5);
+            assert_eq!(runtime.login_max_failures(), 7);
+            for key in [
+                "public_base_url",
+                "qq_qps",
+                "qq_qpm",
+                "qq_min_interval",
+                "login_max_failures",
+            ] {
+                assert_eq!(runtime.source_of(key).as_str(), "database", "{key}");
+            }
+        }
+        assert_eq!(state.limiters.get("probe").qps(), 17);
+        assert_eq!(state.limiters.get("probe").qpm(), 43);
+        assert_eq!(
+            state.limiters.get("probe").min_interval(),
+            Duration::from_millis(500)
+        );
+    }
+}

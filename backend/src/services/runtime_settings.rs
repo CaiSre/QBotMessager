@@ -1751,4 +1751,89 @@ mod tests {
             assert!(!is_known_timezone(value), "{value}");
         }
     }
+
+    #[test]
+    fn catalog_has_34_unique_keys_and_expected_group_counts() {
+        assert_eq!(CATALOG.len(), 34);
+        let mut keys = std::collections::BTreeSet::new();
+        for item in CATALOG.iter() {
+            assert!(keys.insert(item.key), "重复设置键：{}", item.key);
+        }
+        let expected = [
+            (GROUP_SITE, 5usize),
+            (GROUP_ACCOUNT, 6),
+            (GROUP_LOGIN, 3),
+            (GROUP_MAIL, 11),
+            (GROUP_QQ, 6),
+            (GROUP_WECHAT, 3),
+        ];
+        for &(group, count) in &expected {
+            assert_eq!(
+                CATALOG.iter().filter(|item| item.group == group).count(),
+                count,
+                "分组数量不匹配：{group}"
+            );
+        }
+        assert_eq!(
+            CATALOG
+                .iter()
+                .map(|item| item.group)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            expected.len()
+        );
+    }
+
+    #[test]
+    fn wechat_settings_catalog_defaults_bounds_and_version_length() {
+        let version = spec("wechat_ilink_channel_version").unwrap();
+        assert_eq!(version.kind, SettingKind::Str);
+        assert_eq!(version.default, SettingDefault::Str("2.4.10"));
+        assert_eq!(version.max_length, 32);
+
+        let limit = spec("wechat_context_token_send_limit").unwrap();
+        assert_eq!(limit.default, SettingDefault::Int(10));
+        assert_eq!(limit.minimum, Some(1.0));
+        assert_eq!(limit.maximum, Some(100.0));
+
+        let reminder = spec("wechat_context_token_reminder_at").unwrap();
+        assert_eq!(reminder.default, SettingDefault::Int(9));
+        assert_eq!(reminder.minimum, Some(1.0));
+        assert_eq!(reminder.maximum, Some(100.0));
+    }
+
+    #[test]
+    fn wechat_channel_version_length_boundary_and_empty_values() {
+        let settings = RuntimeSettings::new(None);
+        let boundary = "0000000002.0000000004.0000000010";
+        assert_eq!(boundary.chars().count(), 32);
+        assert!(
+            validate_json(
+                &settings,
+                &format!(r#"{{"wechat_ilink_channel_version":"{boundary}"}}"#)
+            )
+            .is_ok()
+        );
+
+        let too_long = format!("{boundary}0");
+        assert_eq!(too_long.chars().count(), 33);
+        let err = validate_json(
+            &settings,
+            &format!(r#"{{"wechat_ilink_channel_version":"{too_long}"}}"#),
+        )
+        .unwrap_err();
+        assert!(err.detail().contains("不能超过 32"), "{}", err.detail());
+
+        for raw in ["", "   "] {
+            let values = validate_json(
+                &settings,
+                &format!(r#"{{"wechat_ilink_channel_version":"{raw}"}}"#),
+            )
+            .expect("空白或空渠道版本允许清空");
+            assert_eq!(
+                values.get("wechat_ilink_channel_version").unwrap().as_str(),
+                ""
+            );
+        }
+    }
 }

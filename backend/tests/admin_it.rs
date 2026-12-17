@@ -35,10 +35,14 @@ use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::plugins::custom;
-use qbotmessager::services::runtime_settings::RuntimeSettings;
+use qbotmessager::services::runtime_settings::{
+    CATALOG, GROUP_ACCOUNT, GROUP_LOGIN, GROUP_MAIL, GROUP_QQ, GROUP_SITE, GROUP_WECHAT,
+    RuntimeSettings,
+};
 use qbotmessager::state::AppState;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Connection as _;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 
 /// 测试账号统一密码。
@@ -456,6 +460,89 @@ fn find_setting<'a>(payload: &'a Value, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("设置中缺少 {key}"))
 }
 
+async fn system_setting_value(pool: &MySqlPool, key: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT `value` FROM system_settings WHERE `key` = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .expect("查询系统设置失败")
+}
+
+async fn restore_system_setting(pool: &MySqlPool, key: &str, previous: Option<&str>) {
+    match previous {
+        Some(value) => {
+            let now = Utc::now().naive_utc();
+            sqlx::query(
+                "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+            )
+            .bind(key)
+            .bind(value)
+            .bind(now)
+            .bind(now)
+            .execute(pool)
+            .await
+            .expect("恢复系统设置失败");
+        }
+        None => {
+            sqlx::query("DELETE FROM system_settings WHERE `key` = ?")
+                .bind(key)
+                .execute(pool)
+                .await
+                .expect("清理系统设置失败");
+        }
+    }
+}
+
+/// 故障注入 SQL 的清理守卫：测试 panic 展开时无法 await，退化为独立连接同步执行清理。
+struct SqlCleanupGuard {
+    url: String,
+    sql: &'static str,
+    armed: bool,
+}
+
+impl SqlCleanupGuard {
+    fn new(sql: &'static str) -> Self {
+        Self {
+            url: database_url(),
+            sql,
+            armed: true,
+        }
+    }
+
+    async fn run(&mut self, pool: &MySqlPool) {
+        sqlx::raw_sql(self.sql)
+            .execute(pool)
+            .await
+            .expect("执行故障注入清理 SQL 失败");
+        self.armed = false;
+    }
+}
+
+impl Drop for SqlCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let url = self.url.clone();
+        let sql = self.sql;
+        let _ = std::thread::spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(async move {
+                    if let Ok(mut conn) = sqlx::MySqlConnection::connect(&url).await {
+                        let _ = sqlx::raw_sql(sql).execute(&mut conn).await;
+                    }
+                });
+            }
+        })
+        .join();
+    }
+}
+
 // --------------------------------------------------------------------------- 权限
 
 #[actix_web::test]
@@ -630,6 +717,38 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let reply = send!(app, get_with("/api/channels", &cookies(&disabled_token)));
     let reply = assert_status!(reply, StatusCode::FORBIDDEN);
     assert_eq!(reply.detail(), "账号已停用");
+}
+
+#[actix_web::test]
+async fn disabled_super_admin_cannot_access_admin_routes() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let disabled = make_account(
+        &fixture,
+        "disabled-admin",
+        Some(PASSWORD),
+        ROLE_SUPER_ADMIN,
+        STATUS_DISABLED,
+    )
+    .await;
+    let token = token_for(&fixture, disabled.id).await;
+    let auth = cookies(&token);
+    for uri in [
+        "/api/admin/users",
+        "/api/admin/settings",
+        "/api/admin/audit",
+    ] {
+        let reply = send!(app, get_with(uri, &auth));
+        let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+        assert_eq!(reply.detail(), "账号已停用", "{uri}");
+    }
+    let patch = send!(
+        app,
+        patch_json_with("/api/admin/settings", &json!({"qq_qps": 5}), &auth)
+    );
+    let patch = assert_status!(patch, StatusCode::FORBIDDEN);
+    assert_eq!(patch.detail(), "账号已停用");
 }
 
 #[actix_web::test]
@@ -1749,6 +1868,47 @@ async fn invites_crud_and_validation() {
         .unwrap();
     assert_eq!(row["revoked"], json!(true));
 
+    // 重复撤销：返回 already_revoked，保留原始撤销时间，也不再新增审计。
+    let fixed_revoked_at =
+        NaiveDateTime::parse_from_str("2025-01-02 03:04:05", "%Y-%m-%d %H:%M:%S").unwrap();
+    sqlx::query("UPDATE invite_codes SET revoked_at = ? WHERE id = ?")
+        .bind(fixed_revoked_at)
+        .bind(invite_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("写入固定撤销时间失败");
+    let inviter_id = invite_id.to_string();
+    let audit_count_before: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
+         WHERE action = 'invite.revoke' AND target_id = ?",
+    )
+    .bind(&inviter_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计邀请码撤销审计失败");
+    let again = send!(
+        app,
+        delete_with(&format!("/api/admin/invites/{invite_id}"), &auth)
+    );
+    let again = assert_status!(again, StatusCode::OK);
+    assert_eq!(again.json(), json!({"ok": true, "already_revoked": true}));
+    let stored_revoked_at: Option<NaiveDateTime> =
+        sqlx::query_scalar("SELECT revoked_at FROM invite_codes WHERE id = ?")
+            .bind(invite_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询撤销时间失败");
+    assert_eq!(stored_revoked_at, Some(fixed_revoked_at));
+    let audit_count_after: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
+         WHERE action = 'invite.revoke' AND target_id = ?",
+    )
+    .bind(&inviter_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("统计邀请码撤销审计失败");
+    assert_eq!(audit_count_after, audit_count_before);
+
     let missing = send!(app, delete_with("/api/admin/invites/999999999", &auth));
     let missing = assert_status!(missing, StatusCode::NOT_FOUND);
     assert_eq!(missing.detail(), "邀请码不存在");
@@ -1768,6 +1928,58 @@ async fn invites_crud_and_validation() {
             reply.detail()
         );
     }
+}
+
+#[actix_web::test]
+async fn invites_list_orders_same_created_at_by_id_desc() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "invitesort").await;
+    let auth = cookies(&admin_token);
+    let same_time =
+        NaiveDateTime::parse_from_str("2035-01-02 03:04:05", "%Y-%m-%d %H:%M:%S").unwrap();
+    let code_a = format!("sort-a-{}", fixture.prefix);
+    let code_b = format!("sort-b-{}", fixture.prefix);
+    let id_a = sqlx::query(
+        "INSERT INTO invite_codes (code, max_uses, used_count, created_at) VALUES (?, 1, 0, ?)",
+    )
+    .bind(&code_a)
+    .bind(same_time)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入排序测试邀请码 A 失败")
+    .last_insert_id() as i64;
+    let id_b = sqlx::query(
+        "INSERT INTO invite_codes (code, max_uses, used_count, created_at) VALUES (?, 1, 0, ?)",
+    )
+    .bind(&code_b)
+    .bind(same_time)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入排序测试邀请码 B 失败")
+    .last_insert_id() as i64;
+    assert!(id_b > id_a);
+
+    let list = send!(app, get_with("/api/admin/invites", &auth));
+    let list = assert_status!(list, StatusCode::OK).json();
+    let rows = list.as_array().expect("邀请码列表必须是数组");
+    let position = |id: i64| {
+        rows.iter()
+            .position(|row| row["id"] == json!(id))
+            .unwrap_or_else(|| panic!("邀请码列表缺少 {id}"))
+    };
+    let pos_a = position(id_a);
+    let pos_b = position(id_b);
+    assert!(pos_b < pos_a, "created_at 相同时 id 更大的邀请码应排在前面");
+    assert_eq!(rows[pos_a]["created_at"], rows[pos_b]["created_at"]);
+
+    sqlx::query("DELETE FROM invite_codes WHERE id IN (?, ?)")
+        .bind(id_a)
+        .bind(id_b)
+        .execute(&fixture.pool)
+        .await
+        .expect("清理排序测试邀请码失败");
 }
 
 // ------------------------------------------------------------------ OAuth 提供方
@@ -2145,6 +2357,35 @@ async fn settings_catalog_patch_and_secret() {
 
     let payload = send!(app, get_with("/api/admin/settings", &auth));
     let payload = assert_status!(payload, StatusCode::OK).json();
+    let groups = payload["groups"].as_array().expect("设置响应缺少 groups");
+    let group_names: Vec<&str> = groups
+        .iter()
+        .map(|group| group["name"].as_str().expect("分组缺少 name"))
+        .collect();
+    assert_eq!(
+        group_names,
+        vec![
+            GROUP_SITE,
+            GROUP_ACCOUNT,
+            GROUP_LOGIN,
+            GROUP_MAIL,
+            GROUP_QQ,
+            GROUP_WECHAT
+        ]
+    );
+    let items: Vec<&Value> = groups
+        .iter()
+        .flat_map(|group| group["items"].as_array().expect("分组缺少 items"))
+        .collect();
+    assert_eq!(items.len(), 34);
+    let expected_keys: std::collections::BTreeSet<&str> =
+        CATALOG.iter().map(|item| item.key).collect();
+    let actual_keys: std::collections::BTreeSet<&str> = items
+        .iter()
+        .map(|item| item["key"].as_str().expect("设置项缺少 key"))
+        .collect();
+    assert_eq!(actual_keys, expected_keys);
+    assert_eq!(actual_keys.len(), 34);
     let qps = find_setting(&payload, "qq_qps");
     assert_eq!(qps["kind"], json!("int"));
     assert_eq!(qps["value"], json!(5));
@@ -3011,6 +3252,111 @@ async fn audit_log_query_requires_super_admin_and_filters() {
         )
     );
     assert_status!(bad_time, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[actix_web::test]
+async fn audit_log_query_filters_actor_and_time_bounds() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (admin, admin_token) = make_admin(&fixture, "auditbounds").await;
+    let (user, _user_token) = make_user(&fixture, "auditbounds-user").await;
+    let auth = cookies(&admin_token);
+    let target = format!("{}-bounds", fixture.prefix);
+    let base = Utc::now().naive_utc().with_nanosecond(0).unwrap() - ChronoDuration::seconds(60);
+    let t0 = base;
+    let t1 = base + ChronoDuration::seconds(1);
+    let t2 = base + ChronoDuration::seconds(2);
+    for (action, actor, created_at) in [
+        ("test.bound.a", admin.id, t0),
+        ("test.bound.b", user.id, t1),
+        ("test.bound.c", admin.id, t2),
+    ] {
+        sqlx::query(
+            "INSERT INTO admin_audit_logs \
+             (actor_user_id, action, target_type, target_id, created_at) \
+             VALUES (?, ?, 'test', ?, ?)",
+        )
+        .bind(actor)
+        .bind(action)
+        .bind(&target)
+        .bind(created_at)
+        .execute(&fixture.pool)
+        .await
+        .expect("插入审计过滤测试记录失败");
+    }
+    let format_time = |value: NaiveDateTime| value.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let t1_text = format_time(t1);
+    let t2_text = format_time(t2);
+    let base_uri = format!("/api/admin/audit?target_id={target}");
+
+    let by_admin = send!(
+        app,
+        get_with(&format!("{base_uri}&actor_user_id={}", admin.id), &auth)
+    );
+    let by_admin = assert_status!(by_admin, StatusCode::OK).json();
+    assert_eq!(by_admin["total"], json!(2));
+    assert_eq!(by_admin["items"][0]["action"], json!("test.bound.c"));
+    assert_eq!(by_admin["items"][1]["action"], json!("test.bound.a"));
+    assert_eq!(by_admin["items"][0]["actor_name"], json!(admin.name));
+
+    let by_user = send!(
+        app,
+        get_with(&format!("{base_uri}&actor_user_id={}", user.id), &auth)
+    );
+    let by_user = assert_status!(by_user, StatusCode::OK).json();
+    assert_eq!(by_user["total"], json!(1));
+    assert_eq!(by_user["items"][0]["action"], json!("test.bound.b"));
+
+    let bad_actor = send!(
+        app,
+        get_with(&format!("{base_uri}&actor_user_id=abc"), &auth)
+    );
+    let bad_actor = assert_status!(bad_actor, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_actor.detail().contains("actor_user_id 必须为整数"),
+        "{}",
+        bad_actor.detail()
+    );
+
+    // since 含边界、until 不含边界：t1 命中，t2 被排除，t0 不在范围内。
+    let interval = send!(
+        app,
+        get_with(
+            &format!("{base_uri}&since={t1_text}&until={t2_text}"),
+            &auth
+        )
+    );
+    let interval = assert_status!(interval, StatusCode::OK).json();
+    assert_eq!(interval["total"], json!(1));
+    assert_eq!(interval["items"][0]["action"], json!("test.bound.b"));
+
+    let until_exact = send!(app, get_with(&format!("{base_uri}&until={t1_text}"), &auth));
+    let until_exact = assert_status!(until_exact, StatusCode::OK).json();
+    assert_eq!(until_exact["total"], json!(1));
+    assert_eq!(until_exact["items"][0]["action"], json!("test.bound.a"));
+
+    let since_exact = send!(app, get_with(&format!("{base_uri}&since={t1_text}"), &auth));
+    let since_exact = assert_status!(since_exact, StatusCode::OK).json();
+    assert_eq!(since_exact["total"], json!(2));
+    assert_eq!(since_exact["items"][0]["action"], json!("test.bound.c"));
+    assert_eq!(since_exact["items"][1]["action"], json!("test.bound.b"));
+
+    let equal_range = send!(
+        app,
+        get_with(
+            &format!("{base_uri}&since={t1_text}&until={t1_text}"),
+            &auth
+        )
+    );
+    let equal_range = assert_status!(equal_range, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(equal_range.detail().contains("since"));
+
+    sqlx::query("DELETE FROM admin_audit_logs WHERE target_id = ?")
+        .bind(&target)
+        .execute(&fixture.pool)
+        .await
+        .expect("清理审计过滤测试记录失败");
 }
 
 #[actix_web::test]
@@ -5103,6 +5449,224 @@ async fn worker_readyz_only_checks_own_shards() {
     }
 }
 
+#[actix_web::test]
+async fn healthz_succeeds_without_database_dependency() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let broken_pool = MySqlPoolOptions::new()
+        .acquire_timeout(StdDuration::from_millis(50))
+        .connect_lazy(&database_url())
+        .expect("构造无效连接池失败");
+    broken_pool.close().await;
+    let state = Arc::new(AppState::new(
+        broken_pool,
+        fixture.state.config.clone(),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state))
+            .configure(qbotmessager::api::configure),
+    )
+    .await;
+    let reply = send!(app, get_with("/healthz", &[]));
+    let reply = assert_status!(reply, StatusCode::OK);
+    let body = reply.json();
+    assert_eq!(body["status"], json!("ok"));
+    assert_eq!(body["version"], json!(env!("CARGO_PKG_VERSION")));
+}
+
+#[actix_web::test]
+async fn worker_readyz_reports_database_failure_in_chinese() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let broken_pool = MySqlPoolOptions::new()
+        .acquire_timeout(StdDuration::from_millis(50))
+        .connect_lazy(&database_url())
+        .expect("构造无效连接池失败");
+    broken_pool.close().await;
+    let state = Arc::new(AppState::new(
+        broken_pool,
+        fixture.state.config.clone(),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state))
+            .route(
+                "/readyz",
+                actix_web::web::get().to(qbotmessager::api::health::worker_readyz),
+            ),
+    )
+    .await;
+    let reply = send!(app, get_with("/readyz", &[]));
+    let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["detail"], json!("数据库不可用"));
+}
+
+#[actix_web::test]
+async fn worker_readyz_reports_heartbeat_query_failure_in_chinese() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    // SELECT 1 可执行，但当前库没有 workers 表：用于区分心跳查询失败与心跳过期。
+    let info_url = common::with_database(&database_url(), "information_schema");
+    let info_pool = MySqlPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(StdDuration::from_secs(5))
+        .connect(&info_url)
+        .await
+        .expect("连接 information_schema 失败");
+    let state = Arc::new(AppState::new(
+        info_pool,
+        fixture.state.config.clone(),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state))
+            .route(
+                "/readyz",
+                actix_web::web::get().to(qbotmessager::api::health::worker_readyz),
+            ),
+    )
+    .await;
+    let reply = send!(app, get_with("/readyz", &[]));
+    let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["detail"], json!("worker 心跳查询失败"));
+}
+
+#[actix_web::test]
+async fn worker_readyz_checks_all_owned_shards() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+        .await
+        .expect("初始化队列 workers 表失败");
+    let names = qbotmessager::services::queue::all_worker_names(3);
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+    let mut config = fixture.state.config.as_ref().clone();
+    config.worker_shards = 3;
+    config.worker_shard_indices = vec![0, 2];
+    let state = Arc::new(AppState::new(
+        fixture.pool.clone(),
+        Arc::new(config),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let app = actix_web::test::init_service(
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::from(state))
+            .route(
+                "/readyz",
+                actix_web::web::get().to(qbotmessager::api::health::worker_readyz),
+            ),
+    )
+    .await;
+
+    // 本进程负责分片 0 与 2：两个都新鲜才就绪，分片 1 缺失不影响。
+    insert_worker_heartbeat(&fixture.pool, &names[0], true).await;
+    insert_worker_heartbeat(&fixture.pool, &names[2], true).await;
+    let ready = send!(app, get_with("/readyz", &[]));
+    let ready = assert_status!(ready, StatusCode::OK);
+    assert_eq!(ready.json()["status"], json!("ok"));
+
+    sqlx::query("UPDATE workers SET last_seen = NOW() - INTERVAL 10 MINUTE WHERE id = ?")
+        .bind(&names[2])
+        .execute(&fixture.pool)
+        .await
+        .expect("使分片 2 心跳过期失败");
+    let expired = send!(app, get_with("/readyz", &[]));
+    let expired = assert_status!(expired, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        expired.json()["detail"],
+        json!("推送 worker 不可用或心跳已过期")
+    );
+
+    insert_worker_heartbeat(&fixture.pool, &names[2], true).await;
+    sqlx::query("DELETE FROM workers WHERE id = ?")
+        .bind(&names[0])
+        .execute(&fixture.pool)
+        .await
+        .expect("删除分片 0 心跳失败");
+    let missing = send!(app, get_with("/readyz", &[]));
+    let missing = assert_status!(missing, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        missing.json()["detail"],
+        json!("推送 worker 不可用或心跳已过期")
+    );
+
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+}
+
+#[actix_web::test]
+async fn health_readyz_heartbeat_window_boundary() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+        .await
+        .expect("初始化队列 workers 表失败");
+    let names = qbotmessager::services::queue::all_worker_names(1);
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+    sqlx::query(
+        "INSERT INTO workers (id, worker_type, storage_name, layers, last_seen, started_at) \
+         VALUES (?, 'push', 'push', '', NOW() - INTERVAL 59 SECOND, NOW() - INTERVAL 10 MINUTE)",
+    )
+    .bind(&names[0])
+    .execute(&fixture.pool)
+    .await
+    .expect("写入 59 秒前心跳失败");
+
+    let app = app!(fixture.state.clone());
+    let ready = send!(app, get_with("/readyz", &[]));
+    let ready = assert_status!(ready, StatusCode::OK);
+    assert_eq!(ready.json()["status"], json!("ok"));
+
+    sqlx::query("UPDATE workers SET last_seen = NOW() - INTERVAL 61 SECOND WHERE id = ?")
+        .bind(&names[0])
+        .execute(&fixture.pool)
+        .await
+        .expect("写入 61 秒前心跳失败");
+    let expired = send!(app, get_with("/readyz", &[]));
+    let expired = assert_status!(expired, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        expired.json()["detail"],
+        json!("推送 worker 不可用或心跳已过期")
+    );
+
+    for name in &names {
+        sqlx::query("DELETE FROM workers WHERE id = ?")
+            .bind(name)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理 worker 行失败");
+    }
+}
+
 // ------------------------------------------------------------------- P1 回归
 
 #[actix_web::test]
@@ -5111,27 +5675,44 @@ async fn settings_patch_rejects_malformed_and_non_object_bodies() {
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
     let (_admin, admin_token) = make_admin(&fixture, "setjson").await;
+    let auth = cookies(&admin_token);
     let cookie = format!("sid={admin_token}");
+    let before = send!(app, get_with("/api/admin/settings", &auth));
+    let before = assert_status!(before, StatusCode::OK).json();
 
-    let malformed = TestRequest::patch()
+    for payload in ["{broken", "[1,2]", "null", "\"text\"", "123", "true", ""] {
+        let request = TestRequest::patch()
+            .uri("/api/admin/settings")
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .insert_header((header::COOKIE, cookie.clone()))
+            .set_payload(payload)
+            .to_request();
+        let reply = call(&app, request).await;
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), "请求体必须是 JSON 对象", "{payload}");
+    }
+
+    let wrong_type = TestRequest::patch()
         .uri("/api/admin/settings")
-        .insert_header((header::CONTENT_TYPE, "application/json"))
+        .insert_header((header::CONTENT_TYPE, "text/plain"))
         .insert_header((header::COOKIE, cookie.clone()))
-        .set_payload("{broken")
+        .set_payload("{}")
         .to_request();
-    let reply = call(&app, malformed).await;
+    let reply = call(&app, wrong_type).await;
     let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
     assert_eq!(reply.detail(), "请求体必须是 JSON 对象");
 
-    let array = TestRequest::patch()
+    let missing_type = TestRequest::patch()
         .uri("/api/admin/settings")
-        .insert_header((header::CONTENT_TYPE, "application/json"))
         .insert_header((header::COOKIE, cookie))
-        .set_payload("[1,2]")
+        .set_payload("{}")
         .to_request();
-    let reply = call(&app, array).await;
+    let reply = call(&app, missing_type).await;
     let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
     assert_eq!(reply.detail(), "请求体必须是 JSON 对象");
+
+    let after = send!(app, get_with("/api/admin/settings", &auth));
+    assert_eq!(assert_status!(after, StatusCode::OK).json(), before);
 }
 
 #[actix_web::test]
@@ -5162,6 +5743,9 @@ async fn settings_wechat_contract_and_single_field_cross_validation() {
     );
     let reminder = find_setting(&payload, "wechat_context_token_reminder_at");
     assert_eq!(reminder["value"], json!(9));
+    assert_eq!(reminder["default"], json!(9));
+    assert_eq!(reminder["minimum"].as_f64(), Some(1.0));
+    assert_eq!(reminder["maximum"].as_f64(), Some(100.0));
     let base_url = find_setting(&payload, "public_base_url");
     assert!(
         base_url["description"]
@@ -5238,13 +5822,433 @@ async fn settings_wechat_contract_and_single_field_cross_validation() {
 }
 
 #[actix_web::test]
+async fn settings_boolean_fields_reject_invalid_types_without_mutation() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setbool").await;
+    let auth = cookies(&admin_token);
+    let keys = [
+        "webhook_allow_query_token",
+        "register_enabled",
+        "cookie_secure",
+        "passkey_require_uv",
+    ];
+    for key in keys {
+        sqlx::query("DELETE FROM system_settings WHERE `key` = ?")
+            .bind(key)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理布尔设置失败");
+    }
+    let before = send!(app, get_with("/api/admin/settings", &auth));
+    let before = assert_status!(before, StatusCode::OK).json();
+    let invalid_values = [
+        json!("maybe"),
+        json!(1),
+        Value::Null,
+        json!({"value": true}),
+        json!([true]),
+    ];
+    for key in keys {
+        for invalid in &invalid_values {
+            let mut object = serde_json::Map::new();
+            object.insert(key.to_string(), invalid.clone());
+            let reply = send!(
+                app,
+                patch_json_with("/api/admin/settings", &Value::Object(object), &auth)
+            );
+            let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+            assert!(
+                reply.detail().contains("必须是布尔值"),
+                "{key} = {invalid}：{}",
+                reply.detail()
+            );
+        }
+    }
+    let after = send!(app, get_with("/api/admin/settings", &auth));
+    assert_eq!(assert_status!(after, StatusCode::OK).json(), before);
+    for key in keys {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM system_settings WHERE `key` = ?",
+        )
+        .bind(key)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("统计布尔设置行失败");
+        assert_eq!(count, 0, "{key} 非法请求不得落库");
+    }
+}
+
+#[actix_web::test]
+async fn settings_wechat_boundaries_cross_field_and_channel_version_chars() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setwxbound").await;
+    let auth = cookies(&admin_token);
+    let keys = [
+        "wechat_ilink_channel_version",
+        "wechat_context_token_send_limit",
+        "wechat_context_token_reminder_at",
+    ];
+    for key in keys {
+        sqlx::query("DELETE FROM system_settings WHERE `key` = ?")
+            .bind(key)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理微信设置失败");
+    }
+    let now = Utc::now().naive_utc();
+    for (key, value) in [
+        ("wechat_context_token_send_limit", "20"),
+        ("wechat_context_token_reminder_at", "9"),
+    ] {
+        sqlx::query(
+            "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("写入微信基线设置失败");
+    }
+    fixture.apply_settings(json!({
+        "wechat_context_token_send_limit": 20,
+        "wechat_context_token_reminder_at": 9
+    }));
+
+    for body in [
+        json!({"wechat_context_token_send_limit": 0}),
+        json!({"wechat_context_token_send_limit": 101}),
+        json!({"wechat_context_token_reminder_at": 0}),
+        json!({"wechat_context_token_reminder_at": 101}),
+        json!({"wechat_context_token_send_limit": 5, "wechat_context_token_reminder_at": 5}),
+        json!({"wechat_context_token_send_limit": 5, "wechat_context_token_reminder_at": 0}),
+        json!({"wechat_context_token_send_limit": 5}),
+        json!({"wechat_context_token_reminder_at": 20}),
+    ] {
+        let reply = send!(app, patch_json_with("/api/admin/settings", &body, &auth));
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert!(!reply.detail().is_empty(), "{body}");
+    }
+    {
+        let runtime = fixture.state.settings();
+        assert_eq!(runtime.wechat_context_token_send_limit(), 20);
+        assert_eq!(runtime.wechat_context_token_reminder_at(), 9);
+        assert_eq!(
+            runtime
+                .source_of("wechat_context_token_send_limit")
+                .as_str(),
+            "database"
+        );
+    }
+    assert_eq!(
+        system_setting_value(&fixture.pool, "wechat_context_token_send_limit")
+            .await
+            .as_deref(),
+        Some("20")
+    );
+    assert_eq!(
+        system_setting_value(&fixture.pool, "wechat_context_token_reminder_at")
+            .await
+            .as_deref(),
+        Some("9")
+    );
+
+    for (send_limit, reminder_at) in [(2_i64, 1_i64), (100, 99)] {
+        let reply = send!(
+            app,
+            patch_json_with(
+                "/api/admin/settings",
+                &json!({
+                    "wechat_context_token_send_limit": send_limit,
+                    "wechat_context_token_reminder_at": reminder_at
+                }),
+                &auth
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::OK).json();
+        assert_eq!(
+            find_setting(&reply, "wechat_context_token_send_limit")["value"],
+            json!(send_limit)
+        );
+        assert_eq!(
+            find_setting(&reply, "wechat_context_token_reminder_at")["value"],
+            json!(reminder_at)
+        );
+        assert_eq!(
+            system_setting_value(&fixture.pool, "wechat_context_token_send_limit").await,
+            Some(send_limit.to_string())
+        );
+        assert_eq!(
+            system_setting_value(&fixture.pool, "wechat_context_token_reminder_at").await,
+            Some(reminder_at.to_string())
+        );
+    }
+
+    let boundary = "0000000002.0000000004.0000000010";
+    assert_eq!(boundary.chars().count(), 32);
+    let accepted = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"wechat_ilink_channel_version": boundary}),
+            &auth
+        )
+    );
+    let accepted = assert_status!(accepted, StatusCode::OK).json();
+    assert_eq!(
+        find_setting(&accepted, "wechat_ilink_channel_version")["value"],
+        json!(boundary)
+    );
+    assert_eq!(
+        system_setting_value(&fixture.pool, "wechat_ilink_channel_version")
+            .await
+            .as_deref(),
+        Some(boundary)
+    );
+
+    let too_long = format!("{boundary}0");
+    let rejected = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"wechat_ilink_channel_version": too_long}),
+            &auth
+        )
+    );
+    let rejected = assert_status!(rejected, StatusCode::BAD_REQUEST);
+    assert!(
+        rejected.detail().contains("不能超过 32"),
+        "{}",
+        rejected.detail()
+    );
+
+    for raw in ["", "   "] {
+        let cleared = send!(
+            app,
+            patch_json_with(
+                "/api/admin/settings",
+                &json!({"wechat_ilink_channel_version": raw}),
+                &auth
+            )
+        );
+        let cleared = assert_status!(cleared, StatusCode::OK).json();
+        assert_eq!(
+            find_setting(&cleared, "wechat_ilink_channel_version")["value"],
+            json!("")
+        );
+        assert_eq!(
+            system_setting_value(&fixture.pool, "wechat_ilink_channel_version")
+                .await
+                .as_deref(),
+            Some("")
+        );
+    }
+
+    for key in keys {
+        sqlx::query("DELETE FROM system_settings WHERE `key` = ?")
+            .bind(key)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理微信设置失败");
+    }
+}
+
+#[actix_web::test]
+async fn settings_corrupted_secret_ciphertext_falls_back_without_failing_load() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let previous_smtp = system_setting_value(&fixture.pool, "smtp_password").await;
+    let previous_qps = system_setting_value(&fixture.pool, "qq_qps").await;
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+         VALUES ('qq_qps', '7', ?, ?) \
+         ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("写入其他设置失败");
+    let other_key = URL_SAFE.encode([7u8; 32]);
+    let wrong_key_cipher = encrypt_secret("wrong-key-secret", Some(&other_key));
+
+    for corrupted in ["enc1:broken".to_string(), wrong_key_cipher] {
+        sqlx::query(
+            "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+             VALUES ('smtp_password', ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+        )
+        .bind(&corrupted)
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("写入损坏密文失败");
+
+        let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+        runtime
+            .load_readonly(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+            .await
+            .expect("敏感项密文损坏不得中断整体加载");
+
+        assert_eq!(runtime.qq_qps(), 7);
+        assert_eq!(runtime.source_of("qq_qps").as_str(), "database");
+        assert_eq!(runtime.smtp_password(), "");
+        assert_eq!(runtime.source_of("smtp_password").as_str(), "database");
+        let item = runtime
+            .describe_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .find(|item| item.key == "smtp_password")
+            .expect("设置目录缺少 smtp_password");
+        assert_eq!(item.value, json!(""));
+        assert_eq!(item.has_value, Some(false));
+    }
+
+    restore_system_setting(&fixture.pool, "qq_qps", previous_qps.as_deref()).await;
+    restore_system_setting(&fixture.pool, "smtp_password", previous_smtp.as_deref()).await;
+}
+
+#[actix_web::test]
+async fn settings_patch_qq_host_enforces_allowed_hosts_for_default_and_custom_config() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "sethostallow").await;
+    let auth = cookies(&admin_token);
+    let previous = system_setting_value(&fixture.pool, "qq_host").await;
+    sqlx::query("DELETE FROM system_settings WHERE `key` = 'qq_host'")
+        .execute(&fixture.pool)
+        .await
+        .expect("清理 qq_host 设置失败");
+
+    let rejected = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"qq_host": "https://other.bot.qq.com"}),
+            &auth
+        )
+    );
+    let rejected = assert_status!(rejected, StatusCode::BAD_REQUEST);
+    assert!(
+        rejected.detail().contains("不在允许的主机列表"),
+        "{}",
+        rejected.detail()
+    );
+    assert_eq!(fixture.state.settings().qq_host(), "https://api.bot.qq.com");
+    assert!(
+        system_setting_value(&fixture.pool, "qq_host")
+            .await
+            .is_none()
+    );
+
+    let mut config = fixture.state.config.as_ref().clone();
+    config.qq_allowed_hosts = vec!["other.bot.qq.com".to_string()];
+    let custom_state = Arc::new(AppState::new(
+        fixture.pool.clone(),
+        Arc::new(config),
+        RuntimeSettings::new(Some(fixture.fernet_key.clone())),
+        fixture.state.http.clone(),
+        None,
+    ));
+    let custom_app = app!(custom_state.clone());
+    let accepted = send!(
+        custom_app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"qq_host": "HTTPS://Other.Bot.QQ.COM:443/"}),
+            &auth
+        )
+    );
+    let accepted = assert_status!(accepted, StatusCode::OK).json();
+    assert_eq!(
+        find_setting(&accepted, "qq_host")["value"],
+        json!("https://other.bot.qq.com")
+    );
+    assert_eq!(
+        custom_state.settings().qq_host(),
+        "https://other.bot.qq.com"
+    );
+    assert_eq!(
+        system_setting_value(&fixture.pool, "qq_host")
+            .await
+            .as_deref(),
+        Some("https://other.bot.qq.com")
+    );
+
+    let rejected_default = send!(
+        custom_app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"qq_host": "https://api.bot.qq.com"}),
+            &auth
+        )
+    );
+    let rejected_default = assert_status!(rejected_default, StatusCode::BAD_REQUEST);
+    assert!(
+        rejected_default.detail().contains("不在允许的主机列表"),
+        "{}",
+        rejected_default.detail()
+    );
+    assert_eq!(
+        custom_state.settings().qq_host(),
+        "https://other.bot.qq.com"
+    );
+    assert_eq!(
+        system_setting_value(&fixture.pool, "qq_host")
+            .await
+            .as_deref(),
+        Some("https://other.bot.qq.com")
+    );
+
+    restore_system_setting(&fixture.pool, "qq_host", previous.as_deref()).await;
+}
+
+#[actix_web::test]
 async fn settings_concurrent_patch_cannot_commit_invalid_cross_field_pair() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let (_admin, admin_token) = make_admin(&fixture, "setrace").await;
+    let keys = [
+        "wechat_context_token_send_limit",
+        "wechat_context_token_reminder_at",
+        "qq_qps",
+        "qq_qpm",
+    ];
+    let now = Utc::now().naive_utc();
+    for (key, value) in [
+        ("wechat_context_token_send_limit", "20"),
+        ("wechat_context_token_reminder_at", "9"),
+        ("qq_qps", "5"),
+        ("qq_qpm", "30"),
+    ] {
+        sqlx::query(
+            "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("写入并发基线设置失败");
+    }
     fixture.apply_settings(json!({
         "wechat_context_token_send_limit": 20,
-        "wechat_context_token_reminder_at": 9
+        "wechat_context_token_reminder_at": 9,
+        "qq_qps": 5,
+        "qq_qpm": 30
     }));
 
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口失败");
@@ -5285,16 +6289,69 @@ async fn settings_concurrent_patch_cannot_commit_invalid_cross_field_pair() {
             .json(&second)
             .send()
     );
-    let first_status = first_resp.expect("发送第一个 PATCH 失败").status().as_u16();
-    let second_status = second_resp
-        .expect("发送第二个 PATCH 失败")
-        .status()
-        .as_u16();
+    let first_resp = first_resp.expect("发送第一个 PATCH 失败");
+    let second_resp = second_resp.expect("发送第二个 PATCH 失败");
+    let first_status = first_resp.status().as_u16();
+    let second_status = second_resp.status().as_u16();
+    let first_body: Value = first_resp.json().await.unwrap_or(Value::Null);
+    let second_body: Value = second_resp.json().await.unwrap_or(Value::Null);
     let mut statuses = [first_status, second_status];
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 400]);
+    if first_status == 200 {
+        assert!(
+            second_body["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+    } else {
+        assert!(
+            first_body["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+    }
+    // 成功方写入自己的两项；被拒请求的独立字段必须保持基线值。
+    let expected = if first_status == 200 {
+        [10_i64, 9, 6, 30]
+    } else {
+        [20, 15, 5, 31]
+    };
+    for (key, value) in keys.iter().zip(expected) {
+        assert_eq!(
+            system_setting_value(&fixture.pool, key).await,
+            Some(value.to_string()),
+            "数据库中的 {key} 应与成功请求一致"
+        );
+    }
     {
         let runtime = fixture.state.settings();
+        assert_eq!(
+            runtime
+                .get("wechat_context_token_send_limit")
+                .unwrap()
+                .as_i64(),
+            expected[0]
+        );
+        assert_eq!(
+            runtime
+                .get("wechat_context_token_reminder_at")
+                .unwrap()
+                .as_i64(),
+            expected[1]
+        );
+        assert_eq!(runtime.get("qq_qps").unwrap().as_i64(), expected[2]);
+        assert_eq!(runtime.get("qq_qpm").unwrap().as_i64(), expected[3]);
+        assert_eq!(
+            runtime.wechat_context_token_send_limit(),
+            expected[0] as i32
+        );
+        assert_eq!(
+            runtime.wechat_context_token_reminder_at(),
+            expected[1] as i32
+        );
+        assert_eq!(runtime.qq_qps(), expected[2] as u32);
+        assert_eq!(runtime.qq_qpm(), expected[3] as u32);
         assert!(
             runtime.wechat_context_token_reminder_at() < runtime.wechat_context_token_send_limit()
         );
@@ -5438,6 +6495,10 @@ async fn pagination_bounds_are_clamped_not_rejected() {
     let (_admin, admin_token) = make_admin(&fixture, "pageadmin").await;
     let admin_auth = cookies(&admin_token);
 
+    let deliveries = send!(app, get_with("/api/deliveries", &user_auth));
+    let deliveries = assert_status!(deliveries, StatusCode::OK).json();
+    assert_eq!(deliveries["page"], json!(1));
+    assert_eq!(deliveries["page_size"], json!(20));
     let deliveries = send!(
         app,
         get_with("/api/deliveries?page=1&page_size=1000", &user_auth)
@@ -5453,13 +6514,34 @@ async fn pagination_bounds_are_clamped_not_rejected() {
     assert_eq!(deliveries["page_size"], json!(20));
     let deliveries = send!(
         app,
+        get_with("/api/deliveries?page=-3&page_size=-7", &user_auth)
+    );
+    let deliveries = assert_status!(deliveries, StatusCode::OK).json();
+    assert_eq!(deliveries["page"], json!(1));
+    assert_eq!(deliveries["page_size"], json!(20));
+    let deliveries = send!(
+        app,
         get_with("/api/deliveries?page=10001&page_size=20", &user_auth)
     );
     let deliveries = assert_status!(deliveries, StatusCode::OK).json();
     assert_eq!(deliveries["page"], json!(10000));
+    for uri in [
+        "/api/deliveries?page=abc",
+        "/api/deliveries?page_size=1.5",
+        "/api/deliveries?page=99999999999999999999999",
+    ] {
+        let reply = send!(app, get_with(uri, &user_auth));
+        let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            reply.detail().contains("必须为整数"),
+            "{uri}：{}",
+            reply.detail()
+        );
+    }
 
     let audits = send!(app, get_with("/api/admin/audit", &admin_auth));
     let audits = assert_status!(audits, StatusCode::OK).json();
+    assert_eq!(audits["page"], json!(1));
     assert_eq!(audits["page_size"], json!(50));
     let audits = send!(
         app,
@@ -5474,6 +6556,27 @@ async fn pagination_bounds_are_clamped_not_rejected() {
     let audits = assert_status!(audits, StatusCode::OK).json();
     assert_eq!(audits["page"], json!(10000));
     assert_eq!(audits["page_size"], json!(20));
+    let audits = send!(
+        app,
+        get_with("/api/admin/audit?page=-2&page_size=-9", &admin_auth)
+    );
+    let audits = assert_status!(audits, StatusCode::OK).json();
+    assert_eq!(audits["page"], json!(1));
+    assert_eq!(audits["page_size"], json!(20));
+    for uri in [
+        "/api/admin/audit?page=abc",
+        "/api/admin/audit?page_size=1.5",
+        "/api/admin/audit?page=99999999999999999999999",
+        "/api/admin/audit?actor_user_id=abc",
+    ] {
+        let reply = send!(app, get_with(uri, &admin_auth));
+        let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            reply.detail().contains("必须为整数"),
+            "{uri}：{}",
+            reply.detail()
+        );
+    }
     let invalid_range = send!(
         app,
         get_with(
@@ -5483,6 +6586,15 @@ async fn pagination_bounds_are_clamped_not_rejected() {
     );
     let invalid_range = assert_status!(invalid_range, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(invalid_range.detail().contains("since"));
+    let equal_range = send!(
+        app,
+        get_with(
+            "/api/admin/audit?since=2026-01-01T00:00:00Z&until=2026-01-01T00:00:00Z",
+            &admin_auth
+        )
+    );
+    let equal_range = assert_status!(equal_range, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(equal_range.detail().contains("since"));
 }
 
 #[actix_web::test]
@@ -5633,6 +6745,19 @@ async fn audit_insert_failure_does_not_block_business_writes() {
     .fetch_one(&fixture.pool)
     .await
     .expect("统计审计日志数量失败");
+    let audit_setting_key = "markdown_max_len";
+    let previous_setting = system_setting_value(&fixture.pool, audit_setting_key).await;
+    let revoke_code = format!("auditrevoke-{}", fixture.prefix);
+    let revoke_invite_id = sqlx::query(
+        "INSERT INTO invite_codes (code, max_uses, used_count, expires_at, created_by, created_at) \
+         VALUES (?, 1, 0, NULL, NULL, ?)",
+    )
+    .bind(&revoke_code)
+    .bind(Utc::now().naive_utc())
+    .execute(&fixture.pool)
+    .await
+    .expect("插入待撤销邀请码失败")
+    .last_insert_id() as i64;
 
     sqlx::raw_sql("DROP TRIGGER IF EXISTS fail_audit_insert")
         .execute(&fixture.pool)
@@ -5645,6 +6770,7 @@ async fn audit_insert_failure_does_not_block_business_writes() {
     .execute(&fixture.pool)
     .await
     .expect("创建审计失败触发器失败");
+    let mut trigger_guard = SqlCleanupGuard::new("DROP TRIGGER IF EXISTS fail_audit_insert");
 
     let invite = send!(
         app,
@@ -5765,11 +6891,23 @@ async fn audit_insert_failure_does_not_block_business_writes() {
             &user_auth
         )
     );
+    let setting_patch = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"markdown_max_len": 4321}),
+            &admin_auth
+        )
+    );
+    let invite_revoke = send!(
+        app,
+        delete_with(
+            &format!("/api/admin/invites/{revoke_invite_id}"),
+            &admin_auth
+        )
+    );
 
-    sqlx::raw_sql("DROP TRIGGER IF EXISTS fail_audit_insert")
-        .execute(&fixture.pool)
-        .await
-        .expect("删除审计失败触发器失败");
+    trigger_guard.run(&fixture.pool).await;
 
     assert_status!(invite, StatusCode::CREATED);
     assert_status!(user_patch, StatusCode::OK);
@@ -5780,6 +6918,13 @@ async fn audit_insert_failure_does_not_block_business_writes() {
     assert_status!(oauth, StatusCode::CREATED);
     let retry = assert_status!(retry, StatusCode::CREATED).json();
     let retry_id = retry["id"].as_i64().expect("重试响应缺少 id");
+    let setting_patch = assert_status!(setting_patch, StatusCode::OK).json();
+    assert_eq!(
+        find_setting(&setting_patch, "markdown_max_len")["value"],
+        json!(4321)
+    );
+    let invite_revoke = assert_status!(invite_revoke, StatusCode::OK);
+    assert_eq!(invite_revoke.json(), json!({"ok": true}));
 
     let stored_name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
         .bind(target.id)
@@ -5831,6 +6976,29 @@ async fn audit_insert_failure_does_not_block_business_writes() {
             .await
             .expect("查询重试来源失败");
     assert_eq!(retry_source, Some(source_delivery));
+    let stored_setting: String =
+        sqlx::query_scalar("SELECT `value` FROM system_settings WHERE `key` = ?")
+            .bind(audit_setting_key)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询改写后的设置失败");
+    assert_eq!(stored_setting, "4321");
+    assert_eq!(
+        fixture
+            .state
+            .settings()
+            .get(audit_setting_key)
+            .unwrap()
+            .as_i64(),
+        4321
+    );
+    let stored_revoked_at: Option<NaiveDateTime> =
+        sqlx::query_scalar("SELECT revoked_at FROM invite_codes WHERE id = ?")
+            .bind(revoke_invite_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询邀请码撤销时间失败");
+    assert!(stored_revoked_at.is_some(), "邀请码撤销必须已落库");
     let audit_count_after: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs WHERE actor_user_id IN (?, ?)",
     )
@@ -5843,6 +7011,12 @@ async fn audit_insert_failure_does_not_block_business_writes() {
         audit_count_after, audit_count_before,
         "触发器应阻断所有审计写入"
     );
+    restore_system_setting(
+        &fixture.pool,
+        audit_setting_key,
+        previous_setting.as_deref(),
+    )
+    .await;
 }
 
 #[actix_web::test]
