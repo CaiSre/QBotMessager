@@ -10,6 +10,8 @@ bun run build
 
 静态导出不支持 headers、rewrites、Server Actions 或依赖请求的服务端 API。控制台页面均为客户端组件，浏览器直接请求 `/api/*`；推送调试页直接请求 `/webhook/*`。
 
+前端当前没有组件测试框架，不引入额外测试依赖；改动以 `bun run typecheck`（修改构建配置或路由时再加 `bun run build`）验证类型与构建，交互行为回归由后端集成测试与人工验证覆盖。
+
 ## 投递中心
 
 `/bots` 分为三个 Tab：
