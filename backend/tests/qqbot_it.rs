@@ -360,6 +360,7 @@ async fn session_status(fixture: &Fixture, code: &str) -> String {
 #[derive(Default)]
 struct MockQqState {
     link_fails: AtomicBool,
+    link_url: std::sync::Mutex<Option<String>>,
 }
 
 struct MockQq {
@@ -400,6 +401,10 @@ impl MockQq {
     fn fail_link(&self, fail: bool) {
         self.state.link_fails.store(fail, Ordering::SeqCst);
     }
+
+    fn link_url(&self, url: Option<&str>) {
+        *self.state.link_url.lock().unwrap() = url.map(str::to_string);
+    }
 }
 
 impl Drop for MockQq {
@@ -421,8 +426,14 @@ async fn mock_qq_generate_link(state: web::Data<MockQqState>) -> HttpResponse {
     if state.link_fails.load(Ordering::SeqCst) {
         return HttpResponse::InternalServerError().json(json!({"message": "mock link failure"}));
     }
+    let url = state
+        .link_url
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| "https://q.qq.com/qqbot/bind/test".to_string());
     HttpResponse::Ok().json(json!({
-        "data": {"url": "https://q.qq.com/qqbot/bind/test"},
+        "data": {"url": url},
     }))
 }
 
@@ -623,6 +634,16 @@ async fn unknown_or_disabled_appid_is_rejected() {
     );
     assert_status!(unknown_op, StatusCode::NOT_FOUND);
 
+    // op=0 事件即使缺少签名头，也必须先因未知 AppID 返回 404。
+    let unknown_event = send!(
+        app,
+        TestRequest::post()
+            .uri("/qqbot/callback")
+            .insert_header(("X-Bot-Appid", "not-configured"))
+            .set_json(json!({"op": 0, "t": "FRIEND_ADD", "d": {"openid": "unknown"}}))
+    );
+    assert_status!(unknown_event, StatusCode::NOT_FOUND);
+
     let (user_id, _) = make_user(&fixture).await;
     create_qq_delivery_account_with(
         &fixture,
@@ -654,6 +675,15 @@ async fn unknown_or_disabled_appid_is_rejected() {
             .set_json(json!({"op": 99, "d": {}}))
     );
     assert_status!(disabled_unknown_op, StatusCode::NOT_FOUND);
+
+    let disabled_event = send!(
+        app,
+        TestRequest::post()
+            .uri("/qqbot/callback")
+            .insert_header(("X-Bot-Appid", fixture.appid.clone()))
+            .set_json(json!({"op": 0, "t": "FRIEND_ADD", "d": {"openid": "disabled"}}))
+    );
+    assert_status!(disabled_event, StatusCode::NOT_FOUND);
 }
 
 #[actix_web::test]
@@ -1075,4 +1105,70 @@ async fn qq_link_failure_returns_502_and_removes_pending_session() {
     .await
     .expect("查询绑定会话行数失败");
     assert_eq!(pending_rows, 1);
+}
+
+#[actix_web::test]
+async fn qq_unsafe_share_link_is_rejected_without_pending_session() {
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let mock = MockQq::start();
+    let (user_id, token) = make_user(&fixture).await;
+    let account_id = create_qq_delivery_account(&fixture, user_id, "不安全链接账号").await;
+    sqlx::query("UPDATE qq_accounts SET qq_host = ? WHERE delivery_account_id = ?")
+        .bind(&mock.base_url)
+        .bind(account_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("更新 QQ 主机失败");
+    let recipient_id = create_recipient(&fixture, user_id, "不安全链接接收人").await;
+    let request = || {
+        post_json_with_cookie(
+            &format!("/api/recipients/{recipient_id}/bindings/qq"),
+            &json!({"delivery_account_id": account_id}),
+            &token,
+        )
+    };
+
+    for unsafe_url in [
+        "http://q.qq.com/qqbot/bind/test",
+        "https://qq.com.evil.test/qqbot/bind",
+        "javascript:alert(1)",
+    ] {
+        mock.link_url(Some(unsafe_url));
+        let reply = send!(app, request());
+        let reply = assert_status!(reply, StatusCode::BAD_GATEWAY);
+        let detail = reply.json()["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(!detail.is_empty(), "不安全分享链接必须返回错误说明");
+        let session_rows: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bind_sessions \
+             WHERE recipient_id = ? AND delivery_account_id = ?",
+        )
+        .bind(recipient_id)
+        .bind(account_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("查询绑定会话行数失败");
+        assert_eq!(
+            session_rows, 0,
+            "不安全 URL {unsafe_url} 不得残留 pending 会话"
+        );
+    }
+
+    mock.link_url(None);
+    let reply = send!(app, request());
+    let reply = assert_status!(reply, StatusCode::CREATED);
+    assert_eq!(reply.json()["url"], "https://q.qq.com/qqbot/bind/test");
+    let pending_rows: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bind_sessions \
+         WHERE recipient_id = ? AND delivery_account_id = ? AND status = 'pending'",
+    )
+    .bind(recipient_id)
+    .bind(account_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询绑定会话行数失败");
+    assert_eq!(pending_rows, 1, "安全 URL 恢复后应正常创建待绑定会话");
 }

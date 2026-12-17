@@ -1782,9 +1782,10 @@ pub async fn delete_binding(
     )
     .await?;
     sqlx::query(
-        "UPDATE wechat_pending_outbox SET status = 'cancelled', cancel_reason = 'binding_removed', \
-         completed_at = ?, updated_at = ? WHERE recipient_binding_id IS NULL \
-         AND recipient_id = ? AND status IN ('pending', 'replaying')",
+        "UPDATE wechat_pending_outbox SET content = '', status = 'cancelled', \
+         cancel_reason = 'binding_removed', completed_at = ?, updated_at = ? \
+         WHERE recipient_binding_id IS NULL AND recipient_id = ? \
+         AND status IN ('pending', 'replaying')",
     )
     .bind(now)
     .bind(now)
