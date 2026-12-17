@@ -277,6 +277,61 @@ mod tests {
         assert_eq!(AppError::not_found("x").retry_after(), None);
     }
 
+    struct TestDatabaseError {
+        message: &'static str,
+        code: Option<&'static str>,
+    }
+
+    impl std::fmt::Display for TestDatabaseError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::fmt::Debug for TestDatabaseError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TestDatabaseError")
+                .field("message", &self.message)
+                .field("code", &self.code)
+                .finish()
+        }
+    }
+
+    impl std::error::Error for TestDatabaseError {}
+
+    impl sqlx::error::DatabaseError for TestDatabaseError {
+        fn message(&self) -> &str {
+            self.message
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.code.map(std::borrow::Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn test_db_error(code: Option<&'static str>) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "database failure",
+            code,
+        }))
+    }
+
     #[test]
     fn sqlx_errors_map_to_retryable_busy_or_internal() {
         assert!(is_busy_database_error("40001", None));
@@ -292,6 +347,84 @@ mod tests {
         let internal = AppError::from(sqlx::Error::RowNotFound);
         assert_eq!(internal.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(internal.detail(), "数据库操作失败");
+    }
+
+    #[test]
+    fn sqlx_database_error_distinguishes_sqlstate_busy_from_ordinary_errors() {
+        let busy = AppError::from(test_db_error(Some("40001")));
+        assert_eq!(busy.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.detail(), "数据库繁忙，请稍后重试");
+        assert_eq!(busy.retry_after(), None);
+
+        let ordinary = AppError::from(test_db_error(Some("42S02")));
+        assert_eq!(ordinary.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(ordinary.detail(), "数据库操作失败");
+
+        let without_code = AppError::from(test_db_error(None));
+        assert_eq!(
+            without_code.status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(without_code.detail(), "数据库操作失败");
+    }
+
+    #[actix_web::test]
+    async fn error_responses_share_json_shape_and_retry_after_is_429_only() {
+        use actix_web::body::to_bytes;
+        use actix_web::http::header::{CONTENT_TYPE, RETRY_AFTER};
+
+        let cases = [
+            (AppError::bad_request("请求非法"), StatusCode::BAD_REQUEST),
+            (AppError::unauthorized("未登录"), StatusCode::UNAUTHORIZED),
+            (AppError::forbidden("无权限"), StatusCode::FORBIDDEN),
+            (AppError::not_found("不存在"), StatusCode::NOT_FOUND),
+            (AppError::conflict("已存在"), StatusCode::CONFLICT),
+            (
+                AppError::validation("字段非法"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                AppError::database_busy("数据库繁忙"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                AppError::configuration("配置缺失"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                AppError::external_service("外部失败"),
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                AppError::internal("内部错误"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ];
+        for (err, expected_status) in cases {
+            let expected_detail = err.detail().to_string();
+            let response = err.error_response();
+            assert_eq!(response.status(), expected_status);
+            assert!(response.headers().get(RETRY_AFTER).is_none());
+            assert_eq!(
+                response.headers().get(CONTENT_TYPE).unwrap(),
+                "application/json"
+            );
+            let body = to_bytes(response.into_body()).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json, serde_json::json!({"detail": expected_detail}));
+        }
+
+        let limited = AppError::rate_limited("操作过于频繁", 30);
+        let response = limited.error_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "30");
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        let body = to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json, serde_json::json!({"detail": "操作过于频繁"}));
     }
 
     #[test]
