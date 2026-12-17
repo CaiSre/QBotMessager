@@ -54,8 +54,13 @@ interface DeliveryRetryResult {
   idempotent: boolean;
 }
 
-function retryable(status: string): boolean {
-  return status === "partial" || status === "failed" || status === "expired";
+function retryable(delivery: Pick<DeliveryDetail, "status" | "mode">): boolean {
+  if (delivery.mode === "parallel") return false;
+  return (
+    delivery.status === "partial" ||
+    delivery.status === "failed" ||
+    delivery.status === "expired"
+  );
 }
 
 function targetName(target: DeliveryTarget): string {
@@ -273,6 +278,11 @@ export function DeliveryDetailDialog({
                 成功后 delivery 的最终状态仍显示“已送达”，不会因主 leg 的失败汇总为 partial。
               </FieldDescription>
             ) : null}
+            {data.mode === "parallel" ? (
+              <FieldDescription>
+                历史并行 delivery 仅支持只读查看，不支持重试；如需继续投递，请先将原通道迁移为单通道或主备。
+              </FieldDescription>
+            ) : null}
 
             <div className="flex flex-col gap-3">
               <p className="font-heading text-base font-medium">投递时间线</p>
@@ -353,7 +363,7 @@ export function DeliveryDetailDialog({
                 <AlertDescription>{retryMessage}</AlertDescription>
               </Alert>
             ) : null}
-            {retryable(data.status) ? (
+            {retryable(data) ? (
               <FieldDescription>
                 手动重试只会复制失败或过期 target，并生成新的 request_id 与 target ID。
               </FieldDescription>
@@ -369,7 +379,7 @@ export function DeliveryDetailDialog({
           >
             刷新时间线
           </Button>
-          {data && retryable(data.status) ? (
+          {data && retryable(data) ? (
             <Button disabled={retrying} onClick={() => void retryDelivery()}>
               {retrying ? "创建中…" : "重试失败目标"}
             </Button>

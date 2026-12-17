@@ -64,6 +64,8 @@ export default function DashboardPage() {
   const businessRate =
     completedDeliveries > 0 ? (business?.success_rate ?? 0) : null;
   const weekTotal = trend.reduce((sum, day) => sum + (day.count ?? 0), 0);
+  const todayTrendTotal =
+    trend.length > 0 ? (trend[trend.length - 1]?.count ?? 0) : 0;
 
   const legsTotal = operations?.legs_total;
   const legsSucceeded = operations?.legs_succeeded;
@@ -199,7 +201,7 @@ export default function DashboardPage() {
           </div>
 
           <p className="text-sm text-muted-foreground">
-            近 7 日共 {weekTotal} 条记录，其中 {todayTotal} 条发生在今天。
+            近 7 日共 {weekTotal} 个已尝试 target，其中今天 {todayTrendTotal} 个。
           </p>
 
           <Card>
