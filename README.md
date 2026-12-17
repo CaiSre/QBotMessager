@@ -406,10 +406,10 @@ bun run build
 │   ├── src/worker.rs       apalis 推送 worker 与定时任务
 │   ├── migrations/         sqlx 迁移（编译期内嵌，启动时执行）
 │   └── tests/              认证 / 管理 / Webhook / QQ 绑定 / 启动引导 / 数据保留 / delivery / 微信协议集成测试
-├── openspec/               规格驱动开发（specs / changes / schemas）
+├── openspec/               规格驱动开发（specs / changes）
 ├── web/                    Next.js 控制台（静态导出）
 │   ├── app/                页面入口：控制台与登录 / 注册 / 找回密码 / OAuth 回跳
-│   │   └── (console)/      概览 / 投递中心 / 消息调试 / 投递记录 / 插件管理 / 审计 / 个人中心 / 系统设置 / 用户 / 安全
+│   │   └── (console)/      概览 / 投递中心 / 推送调试 / 投递记录 / 插件管理 / 审计 / 个人中心 / 系统设置 / 用户 / 安全
 │   ├── components/         控制台组件（投递账号、接收人、通道、投递记录、图表、安全、shadcn/ui）
 │   ├── hooks/              通用 React Hooks
 │   └── lib/                类型、请求封装、通行密钥与代码高亮

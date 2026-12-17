@@ -2,8 +2,9 @@
 //!
 //! 启动顺序：dotenvy → tracing（读 `RUST_LOG`）→ 安装 rustls ring
 //! provider → `Config::from_env` → MySQL 连接池 → 迁移（历史迁移、一次性 legacy
-//! 身份迁移 adapter 与 cleanup 迁移）→ 运行期设置 → `AppState` → 按 `APP_MODE`
-//! 启动 → SIGTERM/SIGINT 优雅关停。
+//! 身份迁移 adapter 与 cleanup 迁移）→（仅 HTTP 模式）安装插件 → 加载运行期设置
+//! →（仅 HTTP 模式）首次引导 → 创建 HTTP 客户端 → 队列 → `AppState` → 微信
+//! poller supervisor → 按 `APP_MODE` 启动 → SIGTERM/SIGINT 优雅关停。
 //!
 //! 运行模式（`APP_MODE`）：
 //! - `all`（默认）：同进程提供 HTTP 并消费推送队列，行为与旧版一致；

@@ -126,7 +126,7 @@ docker compose up -d --build
 
 ### 启动与进程
 
-- 启动顺序固定：`dotenvy` → tracing → 安装 rustls ring provider → `Config::from_env` → 连接池 → 迁移 →（仅 HTTP 模式）安装插件 → 加载运行期设置 →（仅 HTTP 模式）`bootstrap::run` → legacy 回填 → 队列 → `AppState` → 微信 poller supervisor → 按 `APP_MODE` 启动。
+- 启动顺序固定：`dotenvy` → tracing → 安装 rustls ring provider → `Config::from_env` → 连接池 → 迁移（历史迁移 → legacy 身份迁移 → cleanup 迁移）→（仅 HTTP 模式）安装插件 → 加载运行期设置 →（仅 HTTP 模式）`bootstrap::run` → 创建 HTTP 客户端 → 队列 → `AppState` → 微信 poller supervisor → 按 `APP_MODE` 启动。
 - **rustls provider 必须先于任何 reqwest / lettre 客户端安装**；依赖使用 `rustls-no-provider`，否则首次 TLS 握手会 panic。
 - worker 异常退出时进程以非零码退出；`/readyz` 同时检查数据库与 `workers` 心跳，避免“HTTP 还在、队列无人消费”。
 - 插件安装与首次引导只在 `all` / `web` 模式执行。
@@ -181,7 +181,7 @@ docker compose up -d --build
 - 静态导出：不能用 Next 的 headers/rewrites/服务端 API；数据请求由浏览器走 `/api/*`，推送调试页直接 POST `/webhook/{plugin}`。安全头与按页面内联脚本哈希生成的 CSP 由 `backend/src/web.rs` 注入。
 - 控制台页面全部是客户端组件；`(console)/layout.tsx` 通过 `/api/auth/me` 做登录重定向与超管菜单。
 - 统一用 `lib/api.ts` 的 `api<T>()`（`credentials: "include"`、`no-store`、`ApiError`）；列表用 `lib/hooks.ts` 的 `useApi`（SWR）；类型放 `lib/types.ts`。
-- 控制台主导航为概览、投递中心、消息调试、投递记录、安全设置、个人中心；投递中心包含投递账号、逻辑接收人与 Webhook 通道三个 Tab。
+- 控制台主导航为概览、投递中心、推送调试、投递记录、安全设置、个人中心；投递中心包含投递账号、逻辑接收人与 Webhook 通道三个 Tab。
 - 登录/登出调用 `clearApiCache()`；敏感操作 403 走 `withStepUp`（验证后只重试一次）。
 - Next.js 16 有破坏性变更：写前端代码前读 `web/node_modules/next/dist/docs/`；`web/AGENTS.md` 的 `nextjs-agent-rules` 块由 `next dev` 维护，保留不要删。
 
