@@ -26,6 +26,8 @@ bun run build
 
 通道保存的 `targets` 是数组，一个 leg 可执行多个 target。主备模式只把失败接收人交给备用 leg；主 target 失败但 fallback 成功时，delivery 最终状态仍以 `delivered` 展示。`binding_missing`、`binding_changed` 不新增 delivery/target 状态，而是 target `failed` 的 `error_code`。
 
+微信主动发送依赖目标微信最近私聊机器人时捕获的 `context_token`；该上下文只能由用户私聊获得，页面不会伪造或冷启动生成。
+
 ## 投递记录
 
 `/logs` 读取 `/api/deliveries`，详情时间线按 delivery → leg → target 展示：
@@ -33,27 +35,8 @@ bun run build
 - `delivered_unconfirmed` 显示为黄色，计入送达但不自动重试。
 - `failed`、`expired` 显示失败原因；`binding_missing`、`binding_changed` 等配置阻断以错误码展示。
 - 仅 `partial`、`failed`、`expired` delivery 提供“重试失败目标”，重试会创建新 delivery。
+- `waiting_token` 表示上下文已过期，等待目标微信再次私聊机器人后补发。
 
 ## 推送调试
 
 `/debug` 只负责按通道试发测试消息。投递目标完全来自通道配置，页面不提供请求体 `openid`、`group_openid` 或 `wechat_user_id` 输入；旧请求带这些字段时后端返回 400，页面会显示对应说明。面向外部 Webhook 的文案统一使用“消息”语义，业务测试标识使用 `msg-`，提醒/通知使用 `notice-`。
-
-## 微信 iLink 实验性验证
-
-微信 iLink 入口标记为实验性，首版主要依赖 mock 测试，必须在真实微信环境完成以下验证：
-
-1. 扫码登录投递账号，确认状态变为正常。
-2. 创建接收人，生成微信绑定码，用目标微信私聊机器人发送绑定码，产生首个 `context_token`。
-3. 创建单通道或主备通道（旧并行通道需先显式迁移），保存一次性 Webhook Token。
-4. 在“推送调试”页发送测试消息；目标完全来自通道配置，请求体中的 `openid`、`group_openid`、`wechat_user_id` 会返回 400。
-5. 在“投递记录”确认 QQ/微信 leg 与 target 状态：`delivered` 为成功，`delivered_unconfirmed` 为黄色未确认，`waiting_token` 等待私聊恢复，`failed` / `expired` 查看错误码并按需重试。
-6. 验证上下文过期、恢复私聊补发和登录失效重新扫码；拆分 `worker` 模式不运行微信 poller。
-
-`context_token` 只能通过用户私聊获得，页面不会伪造或冷启动生成。
-
-交付前执行：
-
-```bash
-bun run typecheck
-bun run build
-```
