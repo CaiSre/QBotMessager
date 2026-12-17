@@ -34,7 +34,7 @@
 - [ ] 4.2 补 OAuth 失败分类（缺 code、token/userinfo 失败、不可信邮箱、停用、绑定他人、secret 解密失败、空 `?`/`#`、link Cookie 会话失效）与 Passkey flow 缺失/非法/失败 Cookie 清理测试。
 - [ ] 4.3 补运行期设置测试：34 项目录数量与微信 3 项默认值/范围/跨字段、PATCH 非对象 400、非法布尔、数据库非法值来源、`qq_host` 环境/库白名单、并发 PATCH、敏感项解密失败、60 秒 worker 重载失败保留旧值。
 - [ ] 4.4 补健康探针测试（数据库失败中文 detail、workers 心跳过期、all/web 全部分片、worker 自身分片）与 `AppError` sqlx 映射/`Retry-After` 测试。
-- [ ] 4.5 补静态资源真实 HTTP 测试：六个安全头、`/api/*` no-store、HTML CSP 哈希、缓存头、SPA 回退、API JSON 404、路径穿越变体；补 `web.rs` 相关单测。
+- [x] 4.5 补静态资源真实 HTTP 测试：六个安全头、`/api/*` no-store、HTML CSP 哈希、缓存头、SPA 回退、API JSON 404、路径穿越变体；补 `web.rs` 相关单测。
 - [ ] 4.6 补进程级启动/关停测试（非法 APP_MODE、`WORKER_HEALTH_BIND`、SIGTERM/SIGINT 预算、worker 异常退出非零码、租约释放）与 bootstrap 禁用超管边界、配置默认值/分片告警测试。
 - [x] 4.7 补 CI 工作流判定脚本测试/检查（release-only diff 矩阵、release.yml tag 版本校验、package-cleanup 多页/org/90 天边界）；评估 MariaDB 初始化使用 `mysql` 客户端的兼容性。
 
@@ -42,7 +42,7 @@
 
 - [ ] 5.1 若前端仍无自动化测试框架，不引入新依赖；用 `bun run typecheck`（改构建/路由时 `bun run build`）验证 P1 前端修复，并记录缺少组件测试的限制。
 - [ ] 5.2 统一校对 `README.md`、`AGENTS.md`、`web/README.md` 与模块头部注释：移除过期实验性/legacy/设置数量/保活/迁移描述，与 P0/P1 最终实现与规格一致。
-- [ ] 5.3 修复 `PORT=0` 启动日志输出实际监听端口（如可获取），补 `/api` 精确路径缓存头等低风险边界并按需补测试。
+- [x] 5.3 修复 `PORT=0` 启动日志输出实际监听端口（如可获取），补 `/api` 精确路径缓存头等低风险边界并按需补测试。
 
 ## 6. 验证与收尾
 

@@ -25,7 +25,9 @@ use std::time::Duration;
 use actix_web::{App, HttpServer, web};
 use qbotmessager::api;
 use qbotmessager::config::{AppMode, Config};
-use qbotmessager::lifecycle::{WorkerWaitOutcome, await_worker_until, wait_until, worker_deadline};
+use qbotmessager::lifecycle::{
+    WorkerWaitOutcome, await_worker_until, bind_listener, wait_until, worker_deadline,
+};
 use qbotmessager::services::queue::PushQueue;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use qbotmessager::state::AppState;
@@ -220,11 +222,11 @@ fn build_server(state: Arc<AppState>) -> std::io::Result<actix_web::dev::Server>
             .configure(site::configure)
     })
     .workers(workers)
-    .shutdown_timeout(5)
-    .bind(("0.0.0.0", port))?
-    .run();
+    .shutdown_timeout(5);
+    let (listener, actual) = bind_listener(("0.0.0.0", port))?;
+    let server = server.listen(listener)?.run();
 
-    tracing::info!(address = %format!("0.0.0.0:{port}"), ?mode, "HTTP 服务已监听");
+    tracing::info!(address = %actual, ?mode, "HTTP 服务已监听");
     Ok(server)
 }
 
@@ -247,11 +249,11 @@ fn build_worker_health_server(state: Arc<AppState>) -> std::io::Result<actix_web
             .route("/readyz", web::get().to(api::health::worker_readyz))
     })
     .workers(1)
-    .shutdown_timeout(1)
-    .bind(address)?
-    .run();
+    .shutdown_timeout(1);
+    let (listener, actual) = bind_listener(address)?;
+    let server = server.listen(listener)?.run();
 
-    tracing::info!(address = %address, "worker 本地健康服务已监听");
+    tracing::info!(address = %actual, "worker 本地健康服务已监听");
     Ok(server)
 }
 

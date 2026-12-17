@@ -3028,6 +3028,7 @@ async fn static_assets_security_headers_csp_cache_and_path_traversal() {
     std::fs::write(root.join("_next/static/chunks/app.js"), "console.log(1)").unwrap();
     std::fs::write(root.join("plain.txt"), "plain").unwrap();
     std::fs::write(root.join("notes..txt"), "dots").unwrap();
+    std::fs::write(root.join("apiary"), "apiary-static").unwrap();
     std::fs::write(temp.join("secret.txt"), "TOP-SECRET").unwrap();
 
     let mut config = (*fixture.state.config).clone();
@@ -3043,6 +3044,7 @@ async fn static_assets_security_headers_csp_cache_and_path_traversal() {
         App::new()
             .wrap(qbotmessager::web::SecurityHeaders)
             .app_data(web::Data::from(state))
+            .configure(qbotmessager::api::configure)
             .configure(qbotmessager::web::configure),
     )
     .await;
@@ -3109,15 +3111,43 @@ async fn static_assets_security_headers_csp_cache_and_path_traversal() {
             .starts_with("text/html")
     );
 
-    // 扁平 HTML 与嵌套 index.html 回退。
-    let (status, headers, body) = fetch("/dashboard").await;
+    // 扁平 HTML、嵌套 index.html、尾斜杠、query 与直接 index.html 访问。
+    for uri in ["/dashboard", "/dashboard?x=1"] {
+        let (status, headers, body) = fetch(uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(body, b"<html>dashboard</html>");
+        assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-cache");
+        assert_security_headers(&headers, uri);
+    }
+    for uri in ["/about", "/about/"] {
+        let (status, headers, body) = fetch(uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(body, b"<html>about</html>");
+        assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-cache");
+        let csp = headers
+            .get(CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !csp.contains("'sha256-"),
+            "无内联脚本 HTML 不应生成脚本哈希：{uri} {csp}"
+        );
+        assert_security_headers(&headers, uri);
+    }
+    let (status, headers, body) = fetch("/index.html").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, b"<html>dashboard</html>");
+    assert_eq!(body, index_html.as_bytes());
     assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-cache");
-    let (status, headers, body) = fetch("/about").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, b"<html>about</html>");
-    assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-cache");
+    let csp = headers
+        .get(CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        csp.contains(&format!("script-src 'self' 'sha256-{expected_hash}'")),
+        "{csp}"
+    );
 
     // 内容哈希静态资源长期 immutable；普通静态文件缓存 1 小时。
     let (status, headers, body) = fetch("/_next/static/chunks/app.js").await;
@@ -3140,15 +3170,30 @@ async fn static_assets_security_headers_csp_cache_and_path_traversal() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "public, max-age=3600");
 
-    // 未匹配 API 路由返回 JSON 404，且强制 no-store。
-    let (status, headers, body) = fetch("/api/not-found").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_security_headers(&headers, "/api/not-found");
+    // 未匹配 API 路由、精确 `/api` 与 `/api/` 返回 JSON 404，且强制 no-store。
+    for uri in ["/api/not-found", "/api", "/api/"] {
+        let (status, headers, body) = fetch(uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert_security_headers(&headers, uri);
+        assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-store", "{uri}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"detail": "接口不存在"}),
+            "{uri}"
+        );
+    }
+
+    // 已注册 API 路由同样带安全头与 no-store。
+    let (status, headers, _) = fetch("/api/auth/me").await;
+    assert_ne!(status, StatusCode::NOT_FOUND);
+    assert_security_headers(&headers, "/api/auth/me");
     assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "no-store");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({"detail": "接口不存在"})
-    );
+
+    // `/apiary` 等前缀相同的普通静态路径不按 API 处理。
+    let (status, headers, body) = fetch("/apiary").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"apiary-static");
+    assert_eq!(headers.get(CACHE_CONTROL).unwrap(), "public, max-age=3600");
 
     // 其他未匹配路径返回 text/plain 404。
     let (status, headers, body) = fetch("/missing-page").await;
@@ -3171,6 +3216,12 @@ async fn static_assets_security_headers_csp_cache_and_path_traversal() {
         "/%2e%2e/secret.txt",
         "/about/../../secret.txt",
         "/notes..txt",
+        "/%5csecret.txt",
+        "/..%5csecret.txt",
+        "/%00",
+        "/%252e%252e/secret.txt",
+        "/%2E%2E/secret.txt",
+        "/about//../../secret.txt",
     ] {
         let (status, headers, body) = fetch(uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri} 应返回 404");

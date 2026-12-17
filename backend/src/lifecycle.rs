@@ -1,12 +1,23 @@
-//! 进程生命周期辅助：关停预算与 worker 等待。
+//! 进程生命周期辅助：端口绑定、关停预算与 worker 等待。
 
 use std::future::Future;
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::error::AppError;
 use crate::worker::WorkerError;
+
+/// 绑定监听端口并返回套接字与实际地址。
+///
+/// `PORT=0` 或 `WORKER_HEALTH_BIND=...:0` 时由内核选择端口，启动日志必须输出
+/// `local_addr` 得到的真实地址，而非配置里的 0。
+pub fn bind_listener(addr: impl ToSocketAddrs) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let listener = TcpListener::bind(addr)?;
+    let local = listener.local_addr()?;
+    Ok((listener, local))
+}
 
 /// worker 关停等待结果。
 #[derive(Debug)]
@@ -154,6 +165,13 @@ mod tests {
             Duration::from_secs(20),
         );
         assert_eq!(d3, started + Duration::from_secs(25));
+    }
+
+    #[test]
+    fn bind_listener_reports_actual_ephemeral_port_and_propagates_errors() {
+        let (_listener, addr) = bind_listener(("127.0.0.1", 0)).expect("绑定随机端口应成功");
+        assert_ne!(addr.port(), 0, "PORT=0 时应返回内核分配的真实端口");
+        assert!(bind_listener(addr).is_err(), "已占用端口必须返回绑定错误");
     }
 
     #[tokio::test]
