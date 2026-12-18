@@ -239,14 +239,12 @@ jobs:
         include:
           - name: mysql
             image: mysql:8.4
-            client: mysql
             collation: utf8mb4_0900_ai_ci
             health_options: >-
               --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -prootpw"
               --health-interval=10s --health-timeout=5s --health-retries=12
           - name: mariadb
             image: mariadb:11.8
-            client: mariadb
             collation: utf8mb4_unicode_ci
             health_options: >-
               --health-cmd="mariadb-admin ping -h 127.0.0.1 -uroot -prootpw"
@@ -275,7 +273,8 @@ jobs:
       # 每个集成测试套件使用独立数据库，避免全局表（设置、队列、引导）互相干扰。
       - name: Prepare test databases
         run: |
-          ${{ matrix.client }} -h 127.0.0.1 -uroot -prootpw -e "
+          mysql -h 127.0.0.1 -uroot -prootpw -e "
+            SET GLOBAL log_bin_trust_function_creators = 1;
             ALTER DATABASE qbot_test_auth CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             CREATE DATABASE IF NOT EXISTS qbot_test_admin CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
