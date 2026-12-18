@@ -580,7 +580,7 @@ jobs:
               gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" --input - >/dev/null
           fi
 
-          gh workflow run release.yml --ref "$TAG"
+          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "$TAG"
 
   # 聚合门禁：branch protection 只需要这一个 required check。
   ci-gate:
