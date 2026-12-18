@@ -70,6 +70,10 @@ fn database_url() -> String {
 }
 
 async fn test_pool() -> MySqlPool {
+    // 仅调试构建：测试进程把生产路径的默认 PBKDF2 轮数降到 1000，避免未优化
+    // 构建下每次 600k 轮派生耗时数秒；release 测试构建退回默认轮数。
+    #[cfg(debug_assertions)]
+    qbotmessager::auth::passwords::set_rounds_for_tests(1_000);
     MIGRATED
         .get_or_init(|| async {
             let pool = MySqlPoolOptions::new()
