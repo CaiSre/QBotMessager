@@ -215,6 +215,19 @@ where
     Ok(result.rows_affected())
 }
 
+/// 删除刚创建、尚未交付给用户的绑定会话（如分享链接生成失败）。
+pub async fn delete_pending_by_id<'e, E>(executor: E, id: i64) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result =
+        sqlx::query("DELETE FROM recipient_bind_sessions WHERE id = ? AND status = 'pending'")
+            .bind(id)
+            .execute(executor)
+            .await?;
+    Ok(result.rows_affected())
+}
+
 /// 解绑时取消仍在等待的绑定会话。
 pub async fn cancel_for_recipient_account_provider<'e, E>(
     executor: E,
@@ -263,6 +276,36 @@ where
     .bind(now)
     .bind(now)
     .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// 未知绑定码到达时，累计该账号/provider 下所有未完成会话的失败次数。
+pub async fn increment_pending_failures_for_account<'e, E>(
+    executor: E,
+    delivery_account_id: i64,
+    provider: &str,
+    now: NaiveDateTime,
+    max_failures: i32,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        "UPDATE recipient_bind_sessions SET \
+         status = CASE WHEN attempts + 1 >= ? THEN 'invalidated' ELSE status END, \
+         completed_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE completed_at END, \
+         attempts = attempts + 1, \
+         updated_at = ? \
+         WHERE delivery_account_id = ? AND provider = ? AND status = 'pending'",
+    )
+    .bind(max_failures)
+    .bind(max_failures)
+    .bind(now)
+    .bind(now)
+    .bind(delivery_account_id)
+    .bind(provider)
     .execute(executor)
     .await?;
     Ok(result.rows_affected())

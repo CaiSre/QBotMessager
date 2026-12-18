@@ -126,6 +126,7 @@ export type WechatLoginStatus =
   | "expired"
   | "verify_code_blocked"
   | "binded_redirect"
+  | "need_owner_confirm"
   | "login_expired"
   | "error";
 
@@ -430,7 +431,7 @@ export interface SecuritySettings {
   register_enabled_source: "database" | "env";
 }
 
-export type SettingKind = "bool" | "int" | "float" | "string" | "select";
+export type SettingKind = "bool" | "int" | "float" | "str" | "select";
 
 export interface SettingItem {
   key: string;
@@ -467,8 +468,9 @@ export interface Passkey {
 
 export interface Stats {
   scope: "mine" | "all";
-  /** 保留用于响应形状兼容；概览页业务指标只读取 business/operations。 */
+  /** 与 business 今日 delivery 口径一致：今日 delivery 总数与完全送达数。 */
   today: { total: number; success: number };
+  /** 与 business.success_rate 一致，分母只含 delivered/partial/failed/expired。 */
   success_rate: number;
   by_source: { source: string; count: number }[];
   trend: { date: string; count: number }[];
@@ -505,7 +507,10 @@ export interface Stats {
     targets_delivered_unconfirmed?: number;
     targets_failed?: number;
     targets_expired?: number;
+    legs_success_rate?: number;
+    targets_success_rate?: number;
     fallback_count?: number;
+    fallback_succeeded?: number;
     fallback_rate?: number;
     unconfirmed_count?: number;
     unconfirmed_rate?: number;

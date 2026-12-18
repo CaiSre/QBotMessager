@@ -110,7 +110,7 @@ pub enum AppMode {
     All,
     /// 仅提供 HTTP，推送由独立 worker 进程消费。
     Web,
-    /// 仅消费推送队列，不绑定端口。
+    /// 仅消费推送队列，不绑定业务 HTTP 端口（仅提供回环健康探针）。
     Worker,
 }
 
@@ -591,7 +591,7 @@ fn parse_static_dir(mode: AppMode) -> PathBuf {
 /// 解析 worker-only 本地健康探针地址。
 ///
 /// 缺省绑定 `127.0.0.1:$PORT`，让镜像内建 `HEALTHCHECK` 继续生效；
-/// host network 多进程部署可用 `WORKER_HEALTH_BIND` 指定独立地址。
+/// host network 多进程部署可用 `WORKER_HEALTH_BIND` 在回环地址上指定独立端口。
 fn parse_worker_health_addr(
     mode: AppMode,
     http_port: u16,
@@ -617,9 +617,16 @@ fn worker_health_addr_from_raw(
                     "仅在 APP_MODE=worker 时允许配置".to_string(),
                 ));
             }
-            value.trim().parse::<SocketAddr>().map(Some).map_err(|err| {
+            let address = value.trim().parse::<SocketAddr>().map_err(|err| {
                 ConfigError::Invalid("WORKER_HEALTH_BIND", format!("{value}（{err}）"))
-            })
+            })?;
+            if !address.ip().is_loopback() {
+                return Err(ConfigError::Invalid(
+                    "WORKER_HEALTH_BIND",
+                    format!("{value}（只能绑定回环地址）"),
+                ));
+            }
+            Ok(Some(address))
         }
         _ if mode == AppMode::Worker => Ok(Some(([127, 0, 0, 1], http_port).into())),
         _ => Ok(None),
@@ -811,7 +818,21 @@ mod tests {
             Some("127.0.0.1:3100".parse::<SocketAddr>().unwrap())
         );
 
+        assert_eq!(
+            worker_health_addr_from_raw(AppMode::Worker, 3000, Some("[::1]:3001"))
+                .expect("IPv6 回环地址应解析成功"),
+            Some("[::1]:3001".parse::<SocketAddr>().unwrap())
+        );
         assert!(worker_health_addr_from_raw(AppMode::Worker, 3000, Some("bad")).is_err());
+        for non_loopback in ["0.0.0.0:3001", "[::]:3001", "192.168.1.10:3001"] {
+            assert!(
+                matches!(
+                    worker_health_addr_from_raw(AppMode::Worker, 3000, Some(non_loopback)),
+                    Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))
+                ),
+                "非回环地址必须拒绝: {non_loopback}"
+            );
+        }
         assert!(matches!(
             worker_health_addr_from_raw(AppMode::All, 3000, Some("127.0.0.1:3001")),
             Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))
@@ -820,5 +841,312 @@ mod tests {
             worker_health_addr_from_raw(AppMode::All, 3000, None).unwrap(),
             None
         );
+    }
+
+    /// 环境变量测试串行锁：`Config::from_env` 读取进程级环境变量。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `Config::from_env` 读取的全部环境变量。
+    ///
+    /// 测试开始前统一清空并记录原值，避免宿主环境（例如 CI 导出的 `PORT`）
+    /// 影响默认值断言，也避免用例之间互相污染。
+    const CONFIG_ENV_KEYS: &[&str] = &[
+        "MYSQL_URL",
+        "APP_SECRET_KEY",
+        "ALLOW_PLAINTEXT_SECRETS",
+        "APP_NAME",
+        "COOKIE_NAME",
+        "BOOTSTRAP_ADMIN_EMAIL",
+        "BOOTSTRAP_ADMIN_PASSWORD",
+        "QQ_ALLOWED_HOSTS",
+        "DB_POOL_SIZE",
+        "DB_MAX_OVERFLOW",
+        "DB_POOL_TIMEOUT",
+        "PUSH_QUEUE_MAX",
+        "PUSH_QUEUE_MAX_PER_USER",
+        "APP_MODE",
+        "WORKER_SHARDS",
+        "WORKER_SHARD_INDEX",
+        "RETENTION_SESSIONS_DAYS",
+        "RETENTION_EMAIL_CODES_DAYS",
+        "RETENTION_EMAIL_GUARDS_DAYS",
+        "RETENTION_AUDIT_DAYS",
+        "RETENTION_PUSH_LOGS_DAYS",
+        "RETENTION_PUSH_PREVIEW_DAYS",
+        "RETENTION_DELIVERY_NOTICE_DAYS",
+        "RETENTION_SYSTEM_ALERT_DAYS",
+        "RETENTION_WECHAT_PENDING_DAYS",
+        "RETENTION_INTERVAL_HOURS",
+        "TRUST_PROXY",
+        "TRUSTED_PROXIES",
+        "STATIC_DIR",
+        "PORT",
+        "WORKER_HEALTH_BIND",
+        "WORKERS",
+    ];
+
+    /// 环境变量 RAII 守卫：清空托管键，析构时按原值恢复（含 panic 展开）。
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn clear() -> Self {
+            let saved = CONFIG_ENV_KEYS
+                .iter()
+                .map(|key| (*key, env::var_os(key)))
+                .collect();
+            for key in CONFIG_ENV_KEYS {
+                // SAFETY: 所有环境变量用例都持有 ENV_LOCK，串行读写进程环境。
+                unsafe { env::remove_var(key) };
+            }
+            Self { saved }
+        }
+
+        fn set(&self, key: &'static str, value: &str) {
+            debug_assert!(CONFIG_ENV_KEYS.contains(&key), "未登记的环境变量 {key}");
+            // SAFETY: 调用方持有 ENV_LOCK。
+            unsafe { env::set_var(key, value) };
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                // SAFETY: 调用方持有 ENV_LOCK，恢复原始环境变量。
+                match value {
+                    Some(value) => unsafe { env::set_var(key, value) },
+                    None => unsafe { env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    /// 在干净环境中装载 `Config`；默认注入最小可启动配置，`pairs` 逐项覆盖。
+    fn config_from_env(pairs: &[(&'static str, &str)]) -> Result<Config, ConfigError> {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let env = EnvGuard::clear();
+        env.set(
+            "MYSQL_URL",
+            "mysql://user:password@127.0.0.1:3306/qbot_test",
+        );
+        env.set("ALLOW_PLAINTEXT_SECRETS", "true");
+        for (key, value) in pairs {
+            env.set(key, value);
+        }
+        Config::from_env()
+    }
+
+    #[test]
+    fn config_defaults_match_documented_values() {
+        let config = config_from_env(&[]).expect("默认配置应装载成功");
+        assert_eq!(DEFAULT_STATIC_DIR, "./web/out");
+        assert_eq!(DEFAULT_APP_NAME, "QBotMessager");
+        assert_eq!(DEFAULT_COOKIE_NAME, "sid");
+        assert_eq!(DEFAULT_QQ_ALLOWED_HOSTS, "api.bot.qq.com");
+        assert_eq!(DEFAULT_PORT, 3000);
+
+        assert_eq!(config.app_secret_key, None);
+        assert_eq!(config.app_name, DEFAULT_APP_NAME);
+        assert_eq!(config.cookie_name, DEFAULT_COOKIE_NAME);
+        assert!(config.bootstrap_admin_email.is_empty());
+        assert!(config.bootstrap_admin_password.is_empty());
+        assert_eq!(config.qq_allowed_hosts, vec![DEFAULT_QQ_ALLOWED_HOSTS]);
+        assert_eq!(config.db_pool_size, 10);
+        assert_eq!(config.db_max_overflow, 20);
+        assert_eq!(config.db_pool_timeout, 10);
+        assert_eq!(config.push_queue_max, 200);
+        assert_eq!(
+            config.push_queue_max_per_user,
+            crate::services::queue::DEFAULT_MAX_PENDING_PER_USER
+        );
+        assert_eq!(config.app_mode, AppMode::All);
+        assert_eq!(config.worker_shards, 1);
+        assert_eq!(config.worker_shard_indices, vec![0]);
+        assert!(!config.trust_proxy);
+        assert!(config.trusted_proxies.is_empty());
+        assert_eq!(config.static_dir, PathBuf::from(DEFAULT_STATIC_DIR));
+        assert_eq!(config.http_port, DEFAULT_PORT);
+        assert_eq!(config.worker_health_addr, None);
+        assert_eq!(config.actix_workers, default_actix_workers());
+
+        let retention = RetentionPolicy::default();
+        assert_eq!(config.retention.sessions_days, retention.sessions_days);
+        assert_eq!(
+            config.retention.email_codes_days,
+            retention.email_codes_days
+        );
+        assert_eq!(
+            config.retention.email_guards_days,
+            retention.email_guards_days
+        );
+        assert_eq!(config.retention.audit_days, retention.audit_days);
+        assert_eq!(config.retention.push_logs_days, retention.push_logs_days);
+        assert_eq!(
+            config.retention.push_preview_days,
+            retention.push_preview_days
+        );
+        assert_eq!(
+            config.retention.delivery_notice_days,
+            retention.delivery_notice_days
+        );
+        assert_eq!(
+            config.retention.system_alert_days,
+            retention.system_alert_days
+        );
+        assert_eq!(
+            config.retention.wechat_pending_days,
+            retention.wechat_pending_days
+        );
+        assert_eq!(config.retention.interval_hours, retention.interval_hours);
+    }
+
+    #[test]
+    fn port_defaults_and_invalid_values_fall_back_to_3000() {
+        assert_eq!(config_from_env(&[]).unwrap().http_port, DEFAULT_PORT);
+        for raw in ["abc", "65536", "-1", "  "] {
+            let config = config_from_env(&[("PORT", raw)]).expect("非法端口应回退默认值");
+            assert_eq!(config.http_port, DEFAULT_PORT, "PORT={raw}");
+        }
+        assert_eq!(config_from_env(&[("PORT", "0")]).unwrap().http_port, 0);
+        assert_eq!(
+            config_from_env(&[("PORT", " 8080 ")]).unwrap().http_port,
+            8080
+        );
+    }
+
+    #[test]
+    fn static_dir_and_worker_health_defaults_follow_app_mode() {
+        for mode in ["all", "web"] {
+            let config = config_from_env(&[("APP_MODE", mode)]).unwrap();
+            assert_eq!(config.app_mode, app_mode_from_str(mode).unwrap());
+            assert_eq!(config.static_dir, PathBuf::from(DEFAULT_STATIC_DIR));
+            assert_eq!(config.worker_health_addr, None);
+        }
+
+        let worker = config_from_env(&[("APP_MODE", "worker")]).unwrap();
+        assert_eq!(worker.app_mode, AppMode::Worker);
+        assert_eq!(worker.static_dir, PathBuf::new());
+        assert_eq!(
+            worker.worker_health_addr,
+            Some("127.0.0.1:3000".parse::<SocketAddr>().unwrap())
+        );
+
+        let worker_custom = config_from_env(&[
+            ("APP_MODE", "worker"),
+            ("STATIC_DIR", " /srv/qbot/out "),
+            ("PORT", "0"),
+            ("WORKER_HEALTH_BIND", "127.0.0.1:3100"),
+        ])
+        .unwrap();
+        assert_eq!(worker_custom.static_dir, PathBuf::from("/srv/qbot/out"));
+        assert_eq!(worker_custom.http_port, 0);
+        assert_eq!(
+            worker_custom.worker_health_addr,
+            Some("127.0.0.1:3100".parse::<SocketAddr>().unwrap())
+        );
+
+        let all_custom =
+            config_from_env(&[("APP_MODE", "all"), ("STATIC_DIR", "/srv/qbot/out")]).unwrap();
+        assert_eq!(all_custom.static_dir, PathBuf::from("/srv/qbot/out"));
+    }
+
+    #[test]
+    fn qq_allowed_hosts_defaults_and_overrides() {
+        assert_eq!(
+            config_from_env(&[]).unwrap().qq_allowed_hosts,
+            vec!["api.bot.qq.com"]
+        );
+        assert_eq!(
+            config_from_env(&[("QQ_ALLOWED_HOSTS", " api.bot.qq.com, qq.example.com ,, ")])
+                .unwrap()
+                .qq_allowed_hosts,
+            vec!["api.bot.qq.com", "qq.example.com"]
+        );
+    }
+
+    #[test]
+    fn workers_invalid_or_zero_fall_back_to_cpu_default() {
+        let fallback = default_actix_workers();
+        assert_eq!(config_from_env(&[]).unwrap().actix_workers, fallback);
+        for raw in ["abc", "0", "-2", "  "] {
+            let config = config_from_env(&[("WORKERS", raw)]).expect("非法 WORKERS 应回退默认值");
+            assert_eq!(config.actix_workers, fallback, "WORKERS={raw}");
+        }
+        assert_eq!(
+            config_from_env(&[("WORKERS", "4")]).unwrap().actix_workers,
+            4
+        );
+    }
+
+    #[test]
+    fn worker_shards_and_indices_validate_boundaries_from_env() {
+        let default = config_from_env(&[]).unwrap();
+        assert_eq!(default.worker_shards, 1);
+        assert_eq!(default.worker_shard_indices, vec![0]);
+
+        // 多分片但未显式设置索引时默认只消费分片 0。
+        let implicit = config_from_env(&[("WORKER_SHARDS", "2")]).unwrap();
+        assert_eq!(implicit.worker_shards, 2);
+        assert_eq!(implicit.worker_shard_indices, vec![0]);
+
+        let max = MAX_WORKER_SHARDS.to_string();
+        let last = (MAX_WORKER_SHARDS - 1).to_string();
+        let at_max =
+            config_from_env(&[("WORKER_SHARDS", &max), ("WORKER_SHARD_INDEX", &last)]).unwrap();
+        assert_eq!(at_max.worker_shards, MAX_WORKER_SHARDS);
+        assert_eq!(at_max.worker_shard_indices, vec![MAX_WORKER_SHARDS - 1]);
+
+        for invalid_shards in ["0".to_string(), (MAX_WORKER_SHARDS + 1).to_string()] {
+            assert!(
+                matches!(
+                    config_from_env(&[("WORKER_SHARDS", &invalid_shards)]),
+                    Err(ConfigError::Invalid("WORKER_SHARDS", _))
+                ),
+                "WORKER_SHARDS={invalid_shards} 应被拒绝"
+            );
+        }
+        for invalid_index in ["2", "-1", "x", "0,0", "0,"] {
+            assert!(
+                matches!(
+                    config_from_env(&[
+                        ("WORKER_SHARDS", "2"),
+                        ("WORKER_SHARD_INDEX", invalid_index),
+                    ]),
+                    Err(ConfigError::Invalid("WORKER_SHARD_INDEX", _))
+                ),
+                "WORKER_SHARD_INDEX={invalid_index} 应被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_health_bind_and_proxy_and_mode_validation_from_env() {
+        assert!(matches!(
+            config_from_env(&[
+                ("APP_MODE", "worker"),
+                ("WORKER_HEALTH_BIND", "0.0.0.0:3100"),
+            ]),
+            Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))
+        ));
+        assert!(matches!(
+            config_from_env(&[
+                ("APP_MODE", "all"),
+                ("WORKER_HEALTH_BIND", "127.0.0.1:3100"),
+            ]),
+            Err(ConfigError::Invalid("WORKER_HEALTH_BIND", _))
+        ));
+        assert!(matches!(
+            config_from_env(&[("APP_MODE", "server")]),
+            Err(ConfigError::Invalid("APP_MODE", _))
+        ));
+
+        let proxied = config_from_env(&[("TRUST_PROXY", "true")]).unwrap();
+        assert!(proxied.trust_proxy);
+        assert!(!proxied.trusted_proxies.is_empty());
+        assert!(matches!(
+            config_from_env(&[("TRUST_PROXY", "false"), ("TRUSTED_PROXIES", "127.0.0.1")]),
+            Err(ConfigError::Invalid("TRUSTED_PROXIES", _))
+        ));
     }
 }

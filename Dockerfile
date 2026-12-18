@@ -74,7 +74,9 @@ COPY backend/src ./src
 RUN touch src/main.rs src/lib.rs \
  && cargo build --release --locked \
  && strip target/release/qbotmessager \
- && test -x target/release/qbotmessager
+ && test -x target/release/qbotmessager \
+ && readelf -l target/release/qbotmessager > /tmp/qbot-program-headers.txt \
+ && ! grep -q 'INTERP' /tmp/qbot-program-headers.txt
 
 # ------------------------------------------------ 运行时
 FROM alpine:${ALPINE_VERSION}

@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use sqlx::MySqlPool;
 
 use crate::db::models::{
@@ -13,7 +15,7 @@ use crate::db::models::{
 use crate::db::queries;
 use crate::services::delivery::domain::{
     AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
-    Provider, RecipientSnapshot, TargetKind, TargetProvider,
+    DeliveryPlan, Provider, RecipientSnapshot, TargetKind, TargetProvider,
 };
 
 /// 快照加载失败。
@@ -68,6 +70,7 @@ pub async fn load_channel(
     if !state.enabled {
         return Err(SnapshotError::Unavailable);
     }
+    let channel_owner = state.owner_user_id;
     let config = queries::channels::find_delivery_config(pool, channel_id)
         .await?
         .ok_or(SnapshotError::Unavailable)?;
@@ -95,7 +98,6 @@ pub async fn load_channel(
 
     let mut accounts = HashMap::with_capacity(destinations.len());
     let mut account_snapshots = Vec::with_capacity(destinations.len());
-    let mut owner_user_id = None;
     for destination in destinations {
         let provider = destination
             .provider
@@ -109,14 +111,10 @@ pub async fn load_channel(
                 "通道 destination 与投递账号 provider 不一致".to_string(),
             ));
         }
-        match owner_user_id {
-            Some(existing) if existing != account.owner_user_id => {
-                return Err(SnapshotError::Invalid(
-                    "通道引用的投递账号属于不同所有者".to_string(),
-                ));
-            }
-            Some(_) => {}
-            None => owner_user_id = Some(account.owner_user_id),
+        if account.owner_user_id != channel_owner {
+            return Err(SnapshotError::Invalid(
+                "通道引用的投递账号不属于通道所有者".to_string(),
+            ));
         }
 
         let (qq, wechat, identity) = match provider {
@@ -168,9 +166,15 @@ pub async fn load_channel(
         .collect();
     let mut recipients = HashMap::with_capacity(recipient_ids.len());
     for recipient_id in recipient_ids {
-        if let Some(recipient) = queries::recipients::find_by_id(pool, recipient_id).await? {
-            recipients.insert(recipient_id, recipient);
+        let Some(recipient) = queries::recipients::find_by_id(pool, recipient_id).await? else {
+            return Err(SnapshotError::Invalid("通道目标的接收人不存在".to_string()));
+        };
+        if recipient.owner_user_id != channel_owner {
+            return Err(SnapshotError::Invalid(
+                "通道目标的接收人不属于通道所有者".to_string(),
+            ));
         }
+        recipients.insert(recipient_id, recipient);
     }
 
     let account_providers: HashMap<i64, Provider> = account_snapshots
@@ -191,6 +195,14 @@ pub async fn load_channel(
             else {
                 continue;
             };
+            if binding.recipient_id != *recipient_id
+                || binding.delivery_account_id != *account_id
+                || binding.provider != provider.as_str()
+            {
+                return Err(SnapshotError::Invalid(
+                    "接收人绑定与通道账号或接收人不匹配".to_string(),
+                ));
+            }
             binding_snapshots.push(BindingSnapshot {
                 id: binding.id,
                 recipient_id: binding.recipient_id,
@@ -203,10 +215,9 @@ pub async fn load_channel(
         }
     }
 
-    let owner_user_id = owner_user_id.ok_or(SnapshotError::NoAccounts)?;
     let snapshot = ChannelSnapshot {
         channel_id,
-        owner_user_id,
+        owner_user_id: channel_owner,
         mode,
         legacy_parallel,
         primary_provider,
@@ -243,6 +254,16 @@ fn channel_target_snapshot(target: ChannelTarget) -> Result<ChannelTargetSnapsho
             return Err(SnapshotError::Invalid(format!("未知通道目标类型：{other}")));
         }
     };
+    if kind == TargetKind::QqGroup
+        && !target
+            .qq_group_openid
+            .as_deref()
+            .is_some_and(crate::services::qq::is_valid_target)
+    {
+        return Err(SnapshotError::Invalid(
+            "QQ 群 group_openid 只能包含字母、数字、下划线与连字符，且不超过 128 字符".to_string(),
+        ));
+    }
     Ok(ChannelTargetSnapshot {
         id: target.id,
         kind,
@@ -250,4 +271,232 @@ fn channel_target_snapshot(target: ChannelTarget) -> Result<ChannelTargetSnapsho
         recipient_id: target.recipient_id,
         qq_group_id: target.qq_group_openid,
     })
+}
+
+/// delivery 创建时持久化的备用侧投递快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryFallbackSnapshot {
+    /// 通道所有者。
+    pub owner_user_id: i64,
+    /// 备用投递账号 ID。
+    pub delivery_account_id: i64,
+    /// 备用 provider。
+    pub provider: String,
+    /// 具备备用绑定的逻辑目标快照。
+    pub targets: Vec<FallbackTargetSnapshot>,
+}
+
+/// 单个逻辑目标在备用侧的投递快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackTargetSnapshot {
+    /// 通道目标 ID，同一 delivery 内的逻辑键。
+    pub channel_target_id: i64,
+    /// 逻辑接收人。
+    pub recipient_id: i64,
+    /// 备用账号下的绑定。
+    pub recipient_binding_id: i64,
+    /// 创建时加密的平台目标。
+    pub platform_target: String,
+    /// 创建时平台目标哈希。
+    pub target_hash: String,
+    /// 接收人展示标签。
+    pub target_label: String,
+}
+
+/// 从创建时的通道快照构造备用侧快照；非 failover 返回 `None`。
+///
+/// `binding_ciphers` 提供绑定 ID 对应的加密平台身份，`recipient_labels`
+/// 提供接收人展示名；缺失的绑定不会进入备用快照。
+pub fn build_fallback_snapshot(
+    snapshot: &ChannelSnapshot,
+    plan: &DeliveryPlan,
+    binding_ciphers: &HashMap<i64, String>,
+    recipient_labels: &HashMap<i64, String>,
+) -> Option<DeliveryFallbackSnapshot> {
+    if plan.mode != ChannelMode::Failover {
+        return None;
+    }
+    let primary_provider = plan.primary_provider?;
+    let fallback_account = snapshot
+        .accounts
+        .iter()
+        .find(|account| account.provider != primary_provider)?;
+    let bindings: HashMap<i64, &BindingSnapshot> = snapshot
+        .bindings
+        .iter()
+        .filter(|binding| {
+            binding.enabled
+                && binding.provider == fallback_account.provider
+                && binding.delivery_account_id == fallback_account.id
+        })
+        .map(|binding| (binding.recipient_id, binding))
+        .collect();
+    let mut targets = Vec::new();
+    for target in &snapshot.targets {
+        if target.kind != TargetKind::Recipient {
+            continue;
+        }
+        let Some(recipient_id) = target.recipient_id else {
+            continue;
+        };
+        let Some(binding) = bindings.get(&recipient_id) else {
+            continue;
+        };
+        let Some(platform_target) = binding_ciphers.get(&binding.id) else {
+            continue;
+        };
+        let label = recipient_labels
+            .get(&recipient_id)
+            .cloned()
+            .unwrap_or_else(|| "接收人".to_string());
+        targets.push(FallbackTargetSnapshot {
+            channel_target_id: target.id,
+            recipient_id,
+            recipient_binding_id: binding.id,
+            platform_target: platform_target.clone(),
+            target_hash: binding.platform_identity_hash.clone(),
+            target_label: label,
+        });
+    }
+    targets.sort_by_key(|target| target.channel_target_id);
+    Some(DeliveryFallbackSnapshot {
+        owner_user_id: snapshot.owner_user_id,
+        delivery_account_id: fallback_account.id,
+        provider: fallback_account.provider.as_str().to_string(),
+        targets,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::delivery::domain::{DeliveryPlan, LegPlan, LegRole};
+
+    fn failover_snapshot() -> ChannelSnapshot {
+        ChannelSnapshot {
+            channel_id: 10,
+            owner_user_id: 7,
+            mode: ChannelMode::Failover,
+            legacy_parallel: false,
+            primary_provider: Some(Provider::Qq),
+            accounts: vec![
+                AccountSnapshot {
+                    id: 1,
+                    owner_user_id: 7,
+                    provider: Provider::Qq,
+                    public_identity: "app-1".to_string(),
+                    enabled: true,
+                },
+                AccountSnapshot {
+                    id: 2,
+                    owner_user_id: 7,
+                    provider: Provider::WechatIlink,
+                    public_identity: "bot-1".to_string(),
+                    enabled: true,
+                },
+            ],
+            recipients: vec![
+                RecipientSnapshot {
+                    id: 11,
+                    owner_user_id: 7,
+                    enabled: true,
+                },
+                RecipientSnapshot {
+                    id: 12,
+                    owner_user_id: 7,
+                    enabled: true,
+                },
+            ],
+            targets: vec![
+                ChannelTargetSnapshot {
+                    id: 101,
+                    kind: TargetKind::Recipient,
+                    provider: TargetProvider::Both,
+                    recipient_id: Some(11),
+                    qq_group_id: None,
+                },
+                ChannelTargetSnapshot {
+                    id: 102,
+                    kind: TargetKind::Recipient,
+                    provider: TargetProvider::Both,
+                    recipient_id: Some(12),
+                    qq_group_id: None,
+                },
+                ChannelTargetSnapshot {
+                    id: 103,
+                    kind: TargetKind::QqGroup,
+                    provider: TargetProvider::Qq,
+                    recipient_id: None,
+                    qq_group_id: Some("group-1".to_string()),
+                },
+            ],
+            bindings: vec![
+                BindingSnapshot {
+                    id: 201,
+                    recipient_id: 11,
+                    delivery_account_id: 2,
+                    provider: Provider::WechatIlink,
+                    platform_identity_hash: "hash-11".to_string(),
+                    enabled: true,
+                },
+                BindingSnapshot {
+                    id: 202,
+                    recipient_id: 12,
+                    delivery_account_id: 2,
+                    provider: Provider::WechatIlink,
+                    platform_identity_hash: "hash-12".to_string(),
+                    enabled: false,
+                },
+                BindingSnapshot {
+                    id: 203,
+                    recipient_id: 11,
+                    delivery_account_id: 1,
+                    provider: Provider::Qq,
+                    platform_identity_hash: "qq-hash-11".to_string(),
+                    enabled: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn fallback_snapshot_copies_primary_fallback_and_filters_targets() {
+        let snapshot = failover_snapshot();
+        let plan = DeliveryPlan {
+            mode: ChannelMode::Failover,
+            primary_provider: Some(Provider::Qq),
+            legs: vec![LegPlan {
+                provider: Provider::Qq,
+                delivery_account_id: 1,
+                role: LegRole::Primary,
+                targets: Vec::new(),
+            }],
+        };
+        let ciphers = HashMap::from([(201_i64, "enc-11".to_string()), (202, "enc-12".to_string())]);
+        let labels = HashMap::from([
+            (11_i64, "接收人 A".to_string()),
+            (12, "接收人 B".to_string()),
+        ]);
+
+        let fallback = build_fallback_snapshot(&snapshot, &plan, &ciphers, &labels)
+            .expect("failover 应生成备用快照");
+        assert_eq!(fallback.owner_user_id, 7);
+        assert_eq!(fallback.delivery_account_id, 2);
+        assert_eq!(fallback.provider, "wechat_ilink");
+        assert_eq!(fallback.targets.len(), 1);
+        let target = &fallback.targets[0];
+        assert_eq!(target.channel_target_id, 101);
+        assert_eq!(target.recipient_id, 11);
+        assert_eq!(target.recipient_binding_id, 201);
+        assert_eq!(target.platform_target, "enc-11");
+        assert_eq!(target.target_hash, "hash-11");
+        assert_eq!(target.target_label, "接收人 A");
+
+        let single = DeliveryPlan {
+            mode: ChannelMode::Single,
+            primary_provider: None,
+            legs: Vec::new(),
+        };
+        assert!(build_fallback_snapshot(&snapshot, &single, &ciphers, &labels).is_none());
+    }
 }

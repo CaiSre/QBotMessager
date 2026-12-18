@@ -49,8 +49,11 @@ impl ProviderFailure {
 /// 单个 target 的 provider 发送结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderSendOutcome {
-    /// provider 已确认送达。
-    Delivered,
+    /// provider 已确认送达，并携带平台请求标识（可能缺失）。
+    Delivered {
+        /// QQ 响应 `id` 或微信 `message_id`。
+        provider_request_id: Option<String>,
+    },
     /// provider 返回成功但没有消息 ID。
     DeliveredUnconfirmed,
     /// 发送失败。
@@ -60,7 +63,17 @@ pub enum ProviderSendOutcome {
 impl ProviderSendOutcome {
     /// 是否计入送达。
     pub const fn is_delivered(&self) -> bool {
-        matches!(self, Self::Delivered | Self::DeliveredUnconfirmed)
+        matches!(self, Self::Delivered { .. } | Self::DeliveredUnconfirmed)
+    }
+
+    /// provider 请求标识；仅确认送达且平台返回标识时存在。
+    pub fn provider_request_id(&self) -> Option<&str> {
+        match self {
+            Self::Delivered {
+                provider_request_id,
+            } => provider_request_id.as_deref(),
+            _ => None,
+        }
     }
 
     /// 是否允许重试。
@@ -137,10 +150,25 @@ pub fn qq_send_outcome(
     _target: &QqTarget,
 ) -> ProviderSendOutcome {
     match result {
-        Ok(_) => ProviderSendOutcome::Delivered,
+        Ok(value) => ProviderSendOutcome::Delivered {
+            provider_request_id: qq_response_request_id(&value),
+        },
         Err(err) if err.retryable => ProviderSendOutcome::retryable(err.code, err.message),
         Err(err) => ProviderSendOutcome::terminal(err.code, err.message),
     }
+}
+
+/// 从 QQ 发送响应提取请求标识；兼容数字与字符串形式。
+fn qq_response_request_id(value: &serde_json::Value) -> Option<String> {
+    ["id", "message_id", "msg_id"]
+        .iter()
+        .find_map(|key| value.get(*key))
+        .and_then(|raw| match raw {
+            serde_json::Value::String(text) => Some(text.trim().to_string()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+        .filter(|value| !value.is_empty())
 }
 
 /// 把微信客户端结果映射为 provider 结果。
@@ -148,8 +176,12 @@ pub fn wechat_send_outcome(
     result: Result<crate::services::wechat::SendReceipt, WechatError>,
 ) -> ProviderSendOutcome {
     match result {
-        Ok(crate::services::wechat::SendReceipt::Delivered { .. }) => {
-            ProviderSendOutcome::Delivered
+        Ok(crate::services::wechat::SendReceipt::Delivered { message_id }) => {
+            let provider_request_id =
+                Some(message_id.trim().to_string()).filter(|value| !value.is_empty());
+            ProviderSendOutcome::Delivered {
+                provider_request_id,
+            }
         }
         Ok(crate::services::wechat::SendReceipt::DeliveredUnconfirmed) => {
             ProviderSendOutcome::DeliveredUnconfirmed
@@ -191,8 +223,14 @@ mod tests {
             Ok(serde_json::json!({ "id": "message-1" })),
             &QqTarget::user("user-1"),
         );
-        assert_eq!(outcome, ProviderSendOutcome::Delivered);
+        assert_eq!(
+            outcome,
+            ProviderSendOutcome::Delivered {
+                provider_request_id: Some("message-1".to_string())
+            }
+        );
         assert!(outcome.is_delivered());
+        assert_eq!(outcome.provider_request_id(), Some("message-1"));
     }
 
     #[test]
@@ -265,7 +303,9 @@ mod tests {
             wechat_send_outcome(Ok(crate::services::wechat::SendReceipt::Delivered {
                 message_id: "m1".to_string(),
             })),
-            ProviderSendOutcome::Delivered
+            ProviderSendOutcome::Delivered {
+                provider_request_id: Some("m1".to_string())
+            }
         );
         assert!(
             wechat_send_outcome(Err(error(WechatErrorKind::Network, None, true))).is_retryable()

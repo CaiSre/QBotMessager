@@ -14,13 +14,14 @@ use crate::db::models::{
 };
 use crate::db::queries;
 use crate::services::delivery::domain::{
-    DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetResultSnapshot,
-    TargetStatus, select_fallback_targets, summarize_delivery,
+    AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
+    DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetProvider,
+    TargetResultSnapshot, TargetStatus, select_fallback_targets, summarize_delivery,
 };
 use crate::services::delivery::execution::{LegTargetResult, execute_leg_targets};
 use crate::services::delivery::job::DeliveryLegJob;
 use crate::services::delivery::provider::{ProviderFailureKind, ProviderSendOutcome};
-use crate::services::delivery::snapshot::load_channel;
+use crate::services::delivery::snapshot::DeliveryFallbackSnapshot;
 use crate::services::push::{ContentPreview, send_qq_target, send_wechat_target};
 use crate::services::qq::QqTarget;
 use crate::services::queue::{JOB_EXPIRES_SECONDS, JOB_RETRIES};
@@ -131,9 +132,10 @@ pub async fn execute_leg(
     let content = job.content.clone();
     let sender = match prepare_sender(state, &account, &settings).await {
         Ok(sender) => sender,
-        Err(block) => {
-            return block_leg(state, job, &delivery, &leg, block.0, block.1, now).await;
+        Err(SenderError::Block(code, message)) => {
+            return block_leg(state, job, &delivery, &leg, code, message, now).await;
         }
+        Err(SenderError::Database(error)) => return Err(RunError::Database(error)),
     };
     let quota_policy = crate::services::wechat::WechatQuotaPolicy {
         send_limit: settings.wechat_context_token_send_limit(),
@@ -240,7 +242,7 @@ pub async fn execute_leg(
                             )
                             .await;
                             match &outcome {
-                                ProviderSendOutcome::Delivered
+                                ProviderSendOutcome::Delivered { .. }
                                 | ProviderSendOutcome::DeliveredUnconfirmed => {
                                     if let Some(claim) = pre_expiry.as_ref()
                                         && let Err(error) =
@@ -323,7 +325,16 @@ pub async fn execute_leg(
 
     let login_expired = report.login_expired();
     for result in &report.targets {
-        persist_target_result(state, result, last_attempt, now).await?;
+        // 规格要求结果写入失败只记错误，不改变 provider 已完成的投递结果。
+        if let Err(error) = persist_target_result(state, result, last_attempt, now).await {
+            tracing::warn!(
+                error = %error,
+                delivery_id = delivery.id,
+                leg_id = leg.id,
+                target_id = result.target_id,
+                "写入投递目标结果失败，保留 provider 投递结果"
+            );
+        }
     }
     if leg.provider == "wechat_ilink" {
         let pending =
@@ -488,33 +499,79 @@ async fn create_or_keep_fallback_leg(
     let Some(channel_id) = delivery.channel_id else {
         return Ok(None);
     };
-    let loaded = match load_channel(&state.pool, channel_id).await {
-        Ok(loaded) => loaded,
-        Err(crate::services::delivery::snapshot::SnapshotError::Database(error)) => {
-            return Err(RunError::Database(error));
-        }
+    let Some(raw_snapshot) =
+        queries::deliveries::find_fallback_snapshot(&state.pool, delivery.id).await?
+    else {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            "delivery 缺少备用侧快照，不创建备用 leg"
+        );
+        return Ok(None);
+    };
+    let fallback: DeliveryFallbackSnapshot = match serde_json::from_value(raw_snapshot) {
+        Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 delivery_id = delivery.id,
-                "主备切换时无法加载通道快照，不创建备用 leg"
+                "备用侧快照解析失败，不创建备用 leg"
             );
             return Ok(None);
         }
     };
-    let Some(fallback_account) = loaded
-        .snapshot
-        .accounts
-        .iter()
-        .find(|account| account.provider != primary_provider)
-        .cloned()
+    let fallback_provider = match fallback.provider.parse::<Provider>() {
+        Ok(provider) => provider,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                delivery_id = delivery.id,
+                "备用侧快照 provider 无效，不创建备用 leg"
+            );
+            return Ok(None);
+        }
+    };
+    if fallback_provider == primary_provider || fallback.owner_user_id != delivery.owner_user_id {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            "备用侧快照与 delivery 不匹配，不创建备用 leg"
+        );
+        return Ok(None);
+    }
+    let channel = match queries::channels::find_runtime_state(&state.pool, channel_id).await? {
+        Some(channel) if channel.enabled && channel.owner_user_id == delivery.owner_user_id => {
+            channel
+        }
+        _ => {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                channel_id,
+                "通道已删除、停用或归属变化，不创建备用 leg"
+            );
+            return Ok(None);
+        }
+    };
+    let Some(_account) =
+        queries::delivery_accounts::find_by_id(&state.pool, fallback.delivery_account_id).await?
     else {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            delivery_account_id = fallback.delivery_account_id,
+            "备用投递账号已删除，不创建备用 leg"
+        );
         return Ok(None);
     };
+    if _account.provider != fallback.provider || _account.owner_user_id != channel.owner_user_id {
+        tracing::warn!(
+            delivery_id = delivery.id,
+            delivery_account_id = fallback.delivery_account_id,
+            "备用投递账号 provider 或归属不一致，不创建备用 leg"
+        );
+        return Ok(None);
+    }
     if queries::delivery_legs::find_by_delivery_provider_role(
         &state.pool,
         delivery.id,
-        fallback_account.provider.as_str(),
+        fallback_provider.as_str(),
         "fallback",
     )
     .await?
@@ -542,12 +599,108 @@ async fn create_or_keep_fallback_leg(
             })
         })
         .collect();
+
+    // 用创建时快照构造备用侧视图；仅保留运行期仍存在、启用且归属一致的
+    // 账号、接收人与绑定，避免回读实时通道配置改变旧 delivery 的目标。
+    let mut live_targets = Vec::new();
+    let mut fallback_target_by_logical = HashMap::new();
+    for snapshot_target in &fallback.targets {
+        let Some(recipient) =
+            queries::recipients::find_by_id(&state.pool, snapshot_target.recipient_id).await?
+        else {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_id = snapshot_target.recipient_id,
+                "备用接收人已删除，跳过备用目标"
+            );
+            continue;
+        };
+        if !recipient.enabled || recipient.owner_user_id != fallback.owner_user_id {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_id = snapshot_target.recipient_id,
+                "备用接收人已停用或归属变化，跳过备用目标"
+            );
+            continue;
+        }
+        let Some(binding) = queries::recipient_bindings::find_by_id(
+            &state.pool,
+            snapshot_target.recipient_binding_id,
+        )
+        .await?
+        else {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_binding_id = snapshot_target.recipient_binding_id,
+                "备用绑定已删除，跳过备用目标"
+            );
+            continue;
+        };
+        if binding.recipient_id != snapshot_target.recipient_id
+            || binding.delivery_account_id != fallback.delivery_account_id
+            || binding.provider != fallback.provider
+        {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                recipient_binding_id = snapshot_target.recipient_binding_id,
+                "备用绑定与快照不匹配，跳过备用目标"
+            );
+            continue;
+        }
+        fallback_target_by_logical.insert(snapshot_target.channel_target_id, snapshot_target);
+        live_targets.push(ChannelTargetSnapshot {
+            id: snapshot_target.channel_target_id,
+            kind: TargetKind::Recipient,
+            provider: TargetProvider::Both,
+            recipient_id: Some(snapshot_target.recipient_id),
+            qq_group_id: None,
+        });
+    }
+    let live_snapshot = ChannelSnapshot {
+        channel_id,
+        owner_user_id: channel.owner_user_id,
+        mode: ChannelMode::Failover,
+        legacy_parallel: false,
+        primary_provider: Some(primary_provider),
+        accounts: vec![AccountSnapshot {
+            id: _account.id,
+            owner_user_id: _account.owner_user_id,
+            provider: fallback_provider,
+            public_identity: String::new(),
+            enabled: _account.enabled,
+        }],
+        recipients: Vec::new(),
+        targets: live_targets,
+        bindings: fallback
+            .targets
+            .iter()
+            .map(|target| BindingSnapshot {
+                id: target.recipient_binding_id,
+                recipient_id: target.recipient_id,
+                delivery_account_id: fallback.delivery_account_id,
+                provider: fallback_provider,
+                platform_identity_hash: target.target_hash.clone(),
+                enabled: true,
+            })
+            .collect(),
+    };
     let candidates = select_fallback_targets(
-        &loaded.snapshot,
+        &live_snapshot,
         primary_provider,
-        fallback_account.provider,
+        fallback_provider,
         &results,
     );
+    let primary_needs_fallback = results.iter().any(|result| {
+        result.provider == primary_provider
+            && result.leg_role == LegRole::Primary
+            && (result.status == TargetStatus::Failed
+                || result.status == TargetStatus::Expired
+                || (result.status == TargetStatus::Pending && result.context_expired))
+    });
+    if candidates.is_empty() && primary_needs_fallback {
+        // 存在失败接收人但没有可用备用绑定：不创建无目标的 fallback leg。
+        return Ok(None);
+    }
     let now = Utc::now().naive_utc();
     let mut transaction = state.pool.begin().await?;
     if candidates.is_empty() {
@@ -557,8 +710,8 @@ async fn create_or_keep_fallback_leg(
             &queries::delivery_legs::NewDeliveryLeg {
                 delivery_id: delivery.id,
                 owner_user_id: delivery.owner_user_id,
-                provider: fallback_account.provider.as_str(),
-                delivery_account_id: Some(fallback_account.id),
+                provider: fallback_provider.as_str(),
+                delivery_account_id: Some(_account.id),
                 leg_role: "fallback",
                 target_count: 0,
                 status,
@@ -588,8 +741,8 @@ async fn create_or_keep_fallback_leg(
         &queries::delivery_legs::NewDeliveryLeg {
             delivery_id: delivery.id,
             owner_user_id: delivery.owner_user_id,
-            provider: fallback_account.provider.as_str(),
-            delivery_account_id: Some(fallback_account.id),
+            provider: fallback_provider.as_str(),
+            delivery_account_id: Some(_account.id),
             leg_role: "fallback",
             target_count: candidates.len() as i32,
             status: "pending",
@@ -609,21 +762,11 @@ async fn create_or_keep_fallback_leg(
         }
         Err(error) => return Err(error.into()),
     };
-    let target_by_id: HashMap<i64, &DeliveryLegTarget> =
-        targets.iter().map(|target| (target.id, target)).collect();
     for candidate in &candidates {
-        let Some(source) = target_by_id.get(&candidate.source_target_id) else {
-            return Err(RunError::Internal(
-                "主 leg 失败 target 在快照中不存在".to_string(),
-            ));
-        };
-        let Some(binding) = loaded.bindings.get(&candidate.binding_id) else {
-            return Err(RunError::Internal("备用绑定在通道快照中不存在".to_string()));
-        };
-        let label = loaded.recipients.get(&candidate.recipient_id).map_or_else(
-            || source.target_label.clone(),
-            |recipient| recipient.name.clone(),
-        );
+        let snapshot_target = fallback_target_by_logical
+            .get(&candidate.logical_target_id)
+            .copied()
+            .ok_or_else(|| RunError::Internal("备用目标在创建时快照中不存在".to_string()))?;
         queries::delivery_leg_targets::insert(
             &mut *transaction,
             &queries::delivery_leg_targets::NewDeliveryLegTarget {
@@ -631,11 +774,11 @@ async fn create_or_keep_fallback_leg(
                 delivery_leg_id: fallback_id,
                 channel_target_id: Some(candidate.logical_target_id),
                 recipient_id: Some(candidate.recipient_id),
-                recipient_binding_id: Some(binding.id),
+                recipient_binding_id: Some(snapshot_target.recipient_binding_id),
                 target_kind: TargetKind::Recipient.as_str(),
-                platform_target: Some(binding.platform_user_id.as_str()),
-                target_hash: &binding.platform_user_hash,
-                target_label: &label,
+                platform_target: Some(snapshot_target.platform_target.as_str()),
+                target_hash: &snapshot_target.target_hash,
+                target_label: &snapshot_target.target_label,
                 created_at: now,
             },
         )
@@ -840,6 +983,16 @@ async fn prepare_targets(
             }
             match provider {
                 Provider::Qq => {
+                    if !crate::services::qq::is_valid_target(&platform_target) {
+                        prepared.insert(
+                            target.id,
+                            PreparedTarget::Blocked(ProviderSendOutcome::terminal(
+                                "platform_target_invalid",
+                                "QQ 平台用户 ID 非法",
+                            )),
+                        );
+                        continue;
+                    }
                     prepared.insert(
                         target.id,
                         PreparedTarget::Ready(SendTarget::Qq {
@@ -885,6 +1038,16 @@ async fn prepare_targets(
                 }
             }
         } else {
+            if !crate::services::qq::is_valid_target(&platform_target) {
+                prepared.insert(
+                    target.id,
+                    PreparedTarget::Blocked(ProviderSendOutcome::terminal(
+                        "platform_target_invalid",
+                        "QQ 群 openid 非法",
+                    )),
+                );
+                continue;
+            }
             prepared.insert(
                 target.id,
                 PreparedTarget::Ready(SendTarget::Qq {
@@ -952,22 +1115,37 @@ fn wechat_context(
     })
 }
 
+/// 准备发送器失败：数据库错误可重试，账号缺失/密钥损坏等配置终态阻断 target。
+enum SenderError {
+    Block(&'static str, &'static str),
+    Database(sqlx::Error),
+}
+
+impl SenderError {
+    fn block(code: &'static str, message: &'static str) -> Self {
+        Self::Block(code, message)
+    }
+}
+
 async fn prepare_sender(
     state: &AppState,
     account: &DeliveryAccount,
     settings: &crate::services::runtime_settings::RuntimeSettings,
-) -> Result<Sender, (&'static str, &'static str)> {
+) -> Result<Sender, SenderError> {
     match account.provider.as_str() {
         "qq" => {
             let Some(qq) =
                 queries::qq_accounts::find_by_delivery_account_id(&state.pool, account.id)
                     .await
-                    .map_err(|_| ("context_unavailable", "读取 QQ 账号配置失败"))?
+                    .map_err(SenderError::Database)?
             else {
-                return Err(("account_missing", "QQ 投递账号配置已删除"));
+                return Err(SenderError::block(
+                    "account_missing",
+                    "QQ 投递账号配置已删除",
+                ));
             };
             let app_secret = decrypt_secret(&qq.qq_app_secret, settings.secret_key())
-                .map_err(|_| ("credentials_invalid", "QQ 账号密钥无法解密"))?;
+                .map_err(|_| SenderError::block("credentials_invalid", "QQ 账号密钥无法解密"))?;
             let host = if qq.qq_host.trim().is_empty() {
                 settings.qq_host().to_string()
             } else {
@@ -989,29 +1167,36 @@ async fn prepare_sender(
                 account.id,
             )
             .await
-            .map_err(|_| ("context_unavailable", "读取微信账号配置失败"))?
+            .map_err(SenderError::Database)?
             else {
-                return Err(("account_missing", "微信投递账号配置已删除"));
+                return Err(SenderError::block(
+                    "account_missing",
+                    "微信投递账号配置已删除",
+                ));
             };
             if wechat.login_state != "active" {
-                return Err(("login_expired", "微信机器人登录已失效"));
+                return Err(SenderError::block("login_expired", "微信机器人登录已失效"));
             }
-            let token = decrypt_secret(&wechat.bot_token, settings.secret_key())
-                .map_err(|_| ("credentials_invalid", "微信机器人 token 无法解密"))?;
+            let token = decrypt_secret(&wechat.bot_token, settings.secret_key()).map_err(|_| {
+                SenderError::block("credentials_invalid", "微信机器人 token 无法解密")
+            })?;
             let token = BotToken::new(token)
-                .map_err(|_| ("credentials_invalid", "微信机器人 token 非法"))?;
+                .map_err(|_| SenderError::block("credentials_invalid", "微信机器人 token 非法"))?;
             let api_base = ApiBase::parse(&wechat.base_url)
-                .map_err(|_| ("credentials_invalid", "微信 API 地址不合法"))?;
+                .map_err(|_| SenderError::block("credentials_invalid", "微信 API 地址不合法"))?;
             Ok(Sender::Wechat {
                 client: WechatClient::new(
                     state.http.clone(),
                     state.http.clone(),
-                    ClientSettings::default(),
+                    ClientSettings::from_setting(settings.wechat_ilink_channel_version()),
                 ),
                 credentials: BotCredentials { token, api_base },
             })
         }
-        _ => Err(("provider_mismatch", "投递账号 provider 与 leg 不一致")),
+        _ => Err(SenderError::block(
+            "provider_mismatch",
+            "投递账号 provider 与 leg 不一致",
+        )),
     }
 }
 
@@ -1021,7 +1206,7 @@ async fn persist_target_result(
     last_attempt: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<(), RunError> {
-    let (status, error_code, error_message, sent_at, completed_at) =
+    let (status, error_code, error_message, provider_request_id, sent_at, completed_at) =
         classify_result(&result.result, last_attempt, now);
     queries::delivery_leg_targets::update_result(
         &state.pool,
@@ -1030,7 +1215,7 @@ async fn persist_target_result(
         error_code,
         error_message,
         result.duration_ms,
-        None,
+        provider_request_id,
         sent_at,
         completed_at,
         now,
@@ -1039,28 +1224,45 @@ async fn persist_target_result(
     Ok(())
 }
 
-fn classify_result(
-    result: &LegTargetResult,
+type ClassifiedResult<'a> = (
+    &'static str,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<chrono::NaiveDateTime>,
+    Option<chrono::NaiveDateTime>,
+);
+
+fn classify_result<'a>(
+    result: &'a LegTargetResult,
     last_attempt: bool,
     now: chrono::NaiveDateTime,
-) -> (
-    &'static str,
-    Option<&str>,
-    Option<&str>,
-    Option<chrono::NaiveDateTime>,
-    Option<chrono::NaiveDateTime>,
-) {
+) -> ClassifiedResult<'a> {
     match result {
-        LegTargetResult::Delivered | LegTargetResult::SkippedByGuard => {
-            ("delivered", None, None, Some(now), Some(now))
-        }
-        LegTargetResult::DeliveredUnconfirmed => {
-            ("delivered_unconfirmed", None, None, Some(now), Some(now))
-        }
+        LegTargetResult::Delivered {
+            provider_request_id,
+        } => (
+            "delivered",
+            None,
+            None,
+            provider_request_id.as_deref(),
+            Some(now),
+            Some(now),
+        ),
+        LegTargetResult::SkippedByGuard => ("delivered", None, None, None, Some(now), Some(now)),
+        LegTargetResult::DeliveredUnconfirmed => (
+            "delivered_unconfirmed",
+            None,
+            None,
+            None,
+            Some(now),
+            Some(now),
+        ),
         LegTargetResult::WaitingToken(failure) => (
             "pending",
             Some("-2"),
             Some(failure.message.as_str()),
+            None,
             None,
             None,
         ),
@@ -1069,6 +1271,7 @@ fn classify_result(
             Some("context_missing"),
             Some(failure.message.as_str()),
             None,
+            None,
             Some(now),
         ),
         LegTargetResult::LoginExpired(failure) => (
@@ -1076,12 +1279,14 @@ fn classify_result(
             Some("-14"),
             Some(failure.message.as_str()),
             None,
+            None,
             Some(now),
         ),
         LegTargetResult::SkippedAfterLoginExpired => (
             "cancelled",
             Some("-14"),
             Some("账号登录失效后跳过"),
+            None,
             None,
             Some(now),
         ),
@@ -1093,12 +1298,14 @@ fn classify_result(
                     Some(failure.message.as_str()),
                     None,
                     None,
+                    None,
                 )
             } else {
                 (
                     "failed",
                     Some(failure.code.as_str()),
                     Some(failure.message.as_str()),
+                    None,
                     None,
                     Some(now),
                 )
@@ -1247,5 +1454,99 @@ fn parse_leg_role(raw: &str) -> LegRole {
     match raw {
         "fallback" => LegRole::Fallback,
         _ => LegRole::Primary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::services::runtime_settings::RuntimeSettings;
+    use sqlx::mysql::MySqlPoolOptions;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn test_config() -> Config {
+        Config {
+            mysql_url: "mysql://root@127.0.0.1:1/never".to_string(),
+            app_secret_key: None,
+            app_name: "QBotMessager".to_string(),
+            cookie_name: "sid".to_string(),
+            bootstrap_admin_email: String::new(),
+            bootstrap_admin_password: String::new(),
+            qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
+            db_pool_size: 1,
+            db_max_overflow: 1,
+            db_pool_timeout: 1,
+            push_queue_max: 1,
+            push_queue_max_per_user: 1,
+            app_mode: Default::default(),
+            worker_shards: 1,
+            worker_shard_indices: vec![0],
+            retention: Default::default(),
+            trust_proxy: false,
+            trusted_proxies: Vec::new(),
+            static_dir: PathBuf::from("./web/out"),
+            http_port: 3000,
+            worker_health_addr: None,
+            actix_workers: 1,
+        }
+    }
+
+    fn test_state(pool: MySqlPool) -> AppState {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        AppState::new(
+            pool,
+            std::sync::Arc::new(test_config()),
+            RuntimeSettings::new(None),
+            reqwest::Client::new(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn prepare_sender_maps_database_errors_to_retryable() {
+        let pool = MySqlPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("mysql://root@127.0.0.1:1/never")
+            .expect("构造不可用连接池失败");
+        pool.close().await;
+        let state = test_state(pool);
+        let now = Utc::now().naive_utc();
+        let account = DeliveryAccount {
+            id: 1,
+            owner_user_id: 1,
+            name: "test".to_string(),
+            provider: "qq".to_string(),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let settings = RuntimeSettings::new(None);
+        match prepare_sender(&state, &account, &settings).await {
+            Err(SenderError::Database(_)) => {}
+            _ => panic!("数据库不可用应映射为可重试的数据库错误"),
+        }
+    }
+
+    #[test]
+    fn classify_result_carries_provider_request_id() {
+        let now = Utc::now().naive_utc();
+        let result = LegTargetResult::Delivered {
+            provider_request_id: Some("msg-1".to_string()),
+        };
+        let (status, code, message, request_id, sent_at, completed_at) =
+            classify_result(&result, true, now);
+        assert_eq!(status, "delivered");
+        assert_eq!(code, None);
+        assert_eq!(message, None);
+        assert_eq!(request_id, Some("msg-1"));
+        assert!(sent_at.is_some());
+        assert!(completed_at.is_some());
+
+        let skipped = LegTargetResult::SkippedByGuard;
+        let (status, _, _, request_id, _, _) = classify_result(&skipped, true, now);
+        assert_eq!(status, "delivered");
+        assert_eq!(request_id, None);
     }
 }

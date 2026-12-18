@@ -2,7 +2,8 @@
 //!
 //! 语义：
 //! - `BOOTSTRAP_ADMIN_EMAIL` 与 `BOOTSTRAP_ADMIN_PASSWORD` 同时非空才创建；
-//! - 邮箱已存在时不改密码；仅当系统没有任何启用的超管时把该账号提升为超管；
+//! - 邮箱已存在且已是启用的超管时不改密码、不重复写入；
+//! - 仅当系统没有其他启用的超管且密码匹配时，把该账号提升为超管并恢复为启用；
 //! - 不创建投递账号、逻辑接收人、绑定或通道，这些资源登录后在控制台创建。
 
 use chrono::Utc;
@@ -47,14 +48,14 @@ pub async fn run(
         })?;
 
         match queries::users::find_by_email(pool, &email).await? {
-            Some(user) if is_super_admin(&user) => {}
+            Some(user) if is_super_admin(&user) && user.status == STATUS_ACTIVE => {}
             Some(user) => {
                 let other_admins =
                     queries::users::count_other_active_super_admins(pool, user.id).await?;
                 if other_admins > 0 {
                     tracing::warn!(
                         email = %email,
-                        "已存在其他启用的超级管理员，跳过角色提升"
+                        "已存在其他启用的超级管理员，跳过角色提升或恢复"
                     );
                 } else {
                     // 提升靠邮箱匹配还不够：必须证明持有该账号的密码，
@@ -68,17 +69,20 @@ pub async fn run(
                     if !password_matches {
                         tracing::warn!(
                             email = %email,
-                            "既有账号的密码与 BOOTSTRAP_ADMIN_PASSWORD 不匹配，跳过角色提升"
+                            "既有账号的密码与 BOOTSTRAP_ADMIN_PASSWORD 不匹配，跳过角色提升或恢复"
                         );
                     } else {
-                        sqlx::query("UPDATE users SET role = ? WHERE id = ?")
+                        // 同邮箱账号可能是被停用的超管，也可能只是被停用的普通账号；
+                        // 两种情况都要同时恢复启用，否则系统仍没有可用超管。
+                        sqlx::query("UPDATE users SET role = ?, status = ? WHERE id = ?")
                             .bind(ROLE_SUPER_ADMIN)
+                            .bind(STATUS_ACTIVE)
                             .bind(user.id)
                             .execute(pool)
                             .await?;
                         tracing::warn!(
                             email = %email,
-                            "系统中没有可用超级管理员，已将该账号提升为超级管理员"
+                            "系统中没有可用超级管理员，已将该账号提升或恢复为启用的超级管理员"
                         );
                         summary.admin_promoted = Some(email.clone());
                     }

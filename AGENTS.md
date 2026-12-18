@@ -108,6 +108,7 @@ cargo run
 
 ```bash
 bun install
+bun run test
 bun run typecheck
 bun run build     # 静态导出到 web/out
 bun run dev       # 仅调试 UI；不代理 /api 与 /webhook
@@ -126,7 +127,7 @@ docker compose up -d --build
 
 ### 启动与进程
 
-- 启动顺序固定：`dotenvy` → tracing → 安装 rustls ring provider → `Config::from_env` → 连接池 → 迁移（历史迁移 → legacy 身份迁移 → cleanup 迁移）→（仅 HTTP 模式）安装插件 → 加载运行期设置 →（仅 HTTP 模式）`bootstrap::run` → 创建 HTTP 客户端 → 队列 → `AppState` → 微信 poller supervisor → 按 `APP_MODE` 启动。
+- 启动顺序固定：`dotenvy` → tracing → 安装 rustls ring provider → `Config::from_env` → 连接池 → 迁移（命名锁串行化，最长 600s；历史迁移 → legacy 身份迁移 → cleanup 及后续迁移）→（仅 HTTP 模式）安装插件 → 加载运行期设置（HTTP 全量 load，worker 只读 load_readonly）→（仅 HTTP 模式）`bootstrap::run` → 创建 HTTP 客户端 → 队列 → `AppState` → 微信 poller supervisor → 按 `APP_MODE` 启动。
 - **rustls provider 必须先于任何 reqwest / lettre 客户端安装**；依赖使用 `rustls-no-provider`，否则首次 TLS 握手会 panic。
 - worker 异常退出时进程以非零码退出；`/readyz` 同时检查数据库与 `workers` 心跳，避免“HTTP 还在、队列无人消费”。
 - 插件安装与首次引导只在 `all` / `web` 模式执行。
@@ -137,7 +138,7 @@ docker compose up -d --build
 
 - `backend/src/config.rs`：环境变量、启动后不可变。
 - `backend/src/services/runtime_settings.rs`：34 项运行配置存 `system_settings`，管理台修改即时生效；敏感项加密入库，缓存保留明文。同名环境变量只在库中尚无该项时一次性导入，之后以数据库为准。
-- 拆分 `worker` 收不到 PATCH，每 60s 重载并 `apply_side_effects` 重建限流器。
+- 拆分 `worker` 收不到 PATCH，每 60s 只读重载（`load_readonly`）并 `apply_side_effects` 重建限流器。
 - QQ AppSecret、微信机器人 token / iLink 用户 ID / 平台用户 ID / `context_token` / 待补发正文、OAuth Client Secret、SMTP 密码用 Fernet 加密；缺少 `APP_SECRET_KEY` 默认拒绝启动，`ALLOW_PLAINTEXT_SECRETS=true` 只用于本地调试。
 - Webhook token 只存 SHA-256 哈希，明文仅在创建/轮换时展示一次。
 
@@ -162,7 +163,7 @@ docker compose up -d --build
 ### 数据库
 
 - `sqlx::migrate!` 编译期内嵌，启动自动执行；记录表是 `_qbot_migrations`，不要与 apalis 的 `_sqlx_migrations` 合并。
-- legacy 回填位于 `backend/src/db/backfill.rs`，只在升级窗口把 `bot_profiles` / `channels` 映射到投递账号、接收人、绑定、destination 与 target；回填失败必须中止启动。`push_logs` 兼容投影已删除，由 cleanup 后的独立迁移删表。
+- legacy 回填位于 `backend/src/db/backfill.rs`，只在升级窗口把 `bot_profiles` / `channels` 映射到投递账号、接收人、绑定、destination 与 target；回填失败必须中止启动。`push_logs` 兼容投影已删除，由 cleanup 后的独立迁移删表；旧 `qq_bind_sessions` 在 legacy 迁移中读取后全部丢弃并统计。
 - MySQL 与 MariaDB 差异集中在初始迁移的用户名唯一索引；`db/mod.rs` 在 MariaDB 下改写为生成列 + 唯一索引，并用断言防止文本漂移。**不要重排/改格式初始迁移 SQL**。
 - 查询集中在 `db/queries/` 目录（`mod.rs` 放公共分页/匹配 helper 与 `pub mod` 声明，各领域在同目录独立文件）：`?` 绑定、动态过滤用 `QueryBuilder`、对 `Executor` 泛型以支持事务。
 - 分页统一用 `normalize_pagination`（默认 20，上限 200）。
@@ -200,7 +201,7 @@ docker compose up -d --build
 - 纯文档改动：无需跑代码检查，人工通读 diff。
 - 后端逻辑：先跑相关单元测试；涉及数据库、迁移、鉴权或队列时再跑对应集成套件。
 - 后端公共改动：`cargo fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --lib --all-features`。
-- 前端：`bun run typecheck`；改构建或路由时再 `bun run build`。
+- 前端：`bun run test`、`bun run typecheck`；改构建或路由时再 `bun run build`。
 - 无法运行验证时，说明原因、未覆盖范围与剩余风险；静态检查不替代真实运行。
 
 ## CI 与发布

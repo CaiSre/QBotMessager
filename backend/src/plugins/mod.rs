@@ -120,8 +120,12 @@ pub struct PluginMeta {
     pub description: Cow<'static, str>,
     /// 版本。
     pub version: Cow<'static, str>,
-    /// 凭据是否位于路径第二段。
+    /// 凭据是否必须位于路径第二段。
     pub token_in_path: bool,
+    /// 是否接受路径凭据；`token_in_path=false` 的插件也可为兼容旧地址而允许。
+    pub accepts_path_token: bool,
+    /// 是否允许从请求体读取推送目标；当前主流程统一拒绝请求体目标字段。
+    pub body_targets: bool,
     /// 是否启用进程内防重放。
     pub replay_guard: bool,
     /// 队列满时的行为。
@@ -196,14 +200,6 @@ pub trait HookPlugin: Send + Sync {
         None
     }
 
-    /// 是否允许用请求体顶层的 `openid` / `group_openid` 指定推送目标。
-    ///
-    /// 内置插件的回调格式由本仓库定义，按字段路由是既定行为；自定义插件收到的
-    /// 是第三方私有回调，同名字段只是巧合，读它会静默发到错误目标。
-    fn body_targets(&self) -> bool {
-        true
-    }
-
     /// 签名或 URL 校验。
     fn verify(&self, _ctx: &Inbound<'_>) -> Result<(), Reject> {
         Ok(())
@@ -230,11 +226,6 @@ pub trait HookPlugin: Send + Sync {
         format!("{base}/webhook/{}", self.meta().id)
     }
 
-    /// 是否接受旧版路径凭据形态；自定义插件兼容旧地址的路径形态。
-    fn accepts_path_token(&self) -> bool {
-        self.meta().token_in_path
-    }
-
     /// 创建通道时的附加数据。
     fn prepare_channel(
         &self,
@@ -252,7 +243,7 @@ pub trait HookPlugin: Send + Sync {
         auth_mode: ChannelAuthMode,
     ) -> Result<PreparedChannel, AppError> {
         if auth_mode != ChannelAuthMode::Signature {
-            return Err(AppError::bad_request("该插件不支持 token-only 模式"));
+            return Err(AppError::validation("该插件不支持 token-only 模式"));
         }
         self.prepare_channel(secret, secret_key)
     }
@@ -494,6 +485,8 @@ mod tests {
                 description: Cow::Borrowed(""),
                 version: Cow::Borrowed("0"),
                 token_in_path: false,
+                accepts_path_token: false,
+                body_targets: true,
                 replay_guard: false,
                 queue_full: QueueFullPolicy::Reject503,
                 default_enabled: true,

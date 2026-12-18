@@ -1,14 +1,16 @@
 //! 推送 worker：apalis + MySQL 队列，按频控节奏执行 Webhook 推送任务。
 //!
-//! 与 Web 进程共用 [`AppState`]。QQ 频控是机器人账号级的，因此按
-//! `bot_host + bot_appid` 分片：同一机器人只由一个分片（一个 worker）消费，
-//! 进程内限流器语义与单进程一致。`WORKER_SHARDS == 1` 时行为与旧版完全相同。
+//! 与 Web 进程共用 [`AppState`]。频控按投递账号稳定身份分片（QQ 为
+//! `qq:{host}:{appid}`，微信为 `wechat_ilink:{ilink_bot_id}`）：同一投递账号只由
+//! 一个分片（一个 worker）消费，进程内限流器语义与单进程一致。`WORKER_SHARDS == 1`
+//! 时行为与旧版完全相同。
 //!
 //! 设计要点：
 //! - 任务超时 180s、重试 2 次（最多 3 次尝试）、固定 5s 重试间隔；
 //! - 运行期设置：`all`/`web` 模式与 HTTP 共享同一份 `AppState`，管理端 PATCH
 //!   即时生效，worker 不做周期 reload（避免整体覆盖共享 `RwLock` 与 PATCH 竞争）；
-//!   `worker` 拆分模式进程收不到 PATCH，因此每 60s 重新 load 并重建限流器；
+//!   `worker` 拆分模式进程收不到 PATCH，因此每 60s 只读重载（`load_readonly`）
+//!   并重建限流器，不导入环境变量写库；
 //! - 定期清理 `sent_guards` 过期行、入队过期任务与 jobs 表终态行；
 //! - 启动时先校验数据库中的分片拓扑与活跃租约，未排空前拒绝切换；只清理历史
 //!   终态任务，并按租约回收崩溃残留的 worker 注册行与在跑任务。
@@ -43,9 +45,11 @@ use crate::services::queue::{
     vacuum_finished, worker_name,
 };
 use crate::services::retention;
+use crate::services::wechat::production::process_due_wechat_retries;
 use crate::services::wechat::{
-    ApiBase, BotCredentials, BotToken, ClientSettings, KeepaliveClaim, NoticeSendOutcome, UserId,
-    WechatClient, WechatNoticeService, WechatPendingStore, WechatQuotaPolicy, stable_client_id,
+    ApiBase, BotCredentials, BotToken, ClientSettings, KeepaliveClaim, NoticeSendOutcome,
+    PollerHealthUpdate, UserId, WechatClient, WechatHealthStore, WechatNoticeService,
+    WechatPendingStore, WechatQuotaPolicy, stable_client_id,
 };
 use crate::state::AppState;
 
@@ -373,9 +377,13 @@ pub async fn push_delivery_leg(job: DeliveryLegJob, state: WorkerData) -> Result
             delivery_id = job.delivery_id,
             leg_id = job.leg_id,
             job_version = job.job_version,
-            "忽略非当前版本的投递任务"
+            "拒绝执行非当前版本的投递任务，避免静默吞掉"
         );
-        return Ok(());
+        return Err(format!(
+            "投递任务版本不兼容：delivery={} leg={} job_version={}",
+            job.delivery_id, job.leg_id, job.job_version
+        )
+        .into());
     }
     let state = state.0.clone();
     let outcome = execute_leg(&state, &job, false)
@@ -450,7 +458,10 @@ pub async fn refresh_runtime_settings(state: WorkerData) -> Result<(), WorkerErr
     let state = state.0.clone();
     // 先读出副本再在锁外做数据库 IO，避免长时间占用共享写锁。
     let mut next = state.settings().clone();
-    if let Err(err) = next.load(&state.pool).await {
+    if let Err(err) = next
+        .load_readonly(&state.pool, &state.config.qq_allowed_hosts)
+        .await
+    {
         return Err(format!("同步系统设置失败：{err}").into());
     }
     next.apply_side_effects(&state.limiters, &state.login_limiter, &state.issue_limiter);
@@ -590,6 +601,16 @@ fn spawn_wechat_context_maintenance(state: Arc<AppState>) -> JoinHandle<()> {
         loop {
             ticker.tick().await;
             let now = Utc::now();
+            let notices = WechatNoticeService::new(state.pool.clone());
+            match notices.expire_stale_pre_expiry(now).await {
+                Ok(expired) if expired > 0 => {
+                    tracing::info!(expired, "已清理窗口结束的微信提前提醒")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "清理微信提前提醒窗口失败");
+                }
+            }
             let pending =
                 WechatPendingStore::new(state.pool.clone(), state.config.app_secret_key.clone());
             match pending.expire_due(now).await {
@@ -608,6 +629,15 @@ fn spawn_wechat_context_maintenance(state: Arc<AppState>) -> JoinHandle<()> {
                     tracing::warn!(error = %error, "处理微信待补发到期失败");
                 }
             }
+            match process_due_wechat_retries(&state, now, WECHAT_KEEPALIVE_BATCH_SIZE).await {
+                Ok(processed) if processed > 0 => {
+                    tracing::info!(processed, "已自动重试到期的微信待补发与恢复确认")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "自动重试微信待补发与恢复确认失败");
+                }
+            }
             process_due_wechat_keepalive(&state, now).await;
         }
     })
@@ -619,10 +649,12 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
         send_limit: settings.wechat_context_token_send_limit(),
         reminder_at: settings.wechat_context_token_reminder_at(),
     };
+    let client_settings = ClientSettings::from_setting(settings.wechat_ilink_channel_version());
     let notices = WechatNoticeService::new(state.pool.clone());
     let pool = state.pool.clone();
     let secret_key = state.config.app_secret_key.clone();
     let http = state.http.clone();
+    let state_ref = state;
     let result = notices
         .send_due_keepalive(
             now,
@@ -632,7 +664,17 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
                 let pool = pool.clone();
                 let secret_key = secret_key.clone();
                 let http = http.clone();
-                async move { send_keepalive_message(pool, secret_key, http, claim).await }
+                let client_settings = client_settings.clone();
+                let account_id = claim.delivery_account_id;
+                async move {
+                    let outcome =
+                        send_keepalive_message(pool, secret_key, http, client_settings, claim)
+                            .await;
+                    if outcome == NoticeSendOutcome::LoginExpired {
+                        handle_auxiliary_login_expired(state_ref, account_id, now).await;
+                    }
+                    outcome
+                }
             },
         )
         .await;
@@ -650,10 +692,35 @@ async fn process_due_wechat_keepalive(state: &AppState, now: chrono::DateTime<Ut
     }
 }
 
+async fn handle_auxiliary_login_expired(
+    state: &AppState,
+    account_id: i64,
+    now: chrono::DateTime<Utc>,
+) {
+    let health = WechatHealthStore::new(state.pool.clone()).with_runtime(state.runtime.clone());
+    if let Err(error) = health
+        .record(account_id, PollerHealthUpdate::LoginExpired { at: now })
+        .await
+    {
+        tracing::warn!(error = %error, account_id, "记录微信辅助发送登录失效失败");
+        if let Err(error) = queries::wechat_ilink_accounts::mark_login_expired(
+            &state.pool,
+            account_id,
+            now.naive_utc(),
+        )
+        .await
+        {
+            tracing::warn!(error = %error, account_id, "落库微信账号登录失效失败");
+        }
+    }
+    state.wechat.stop_account(account_id).await;
+}
+
 async fn send_keepalive_message(
     pool: MySqlPool,
     secret_key: Option<String>,
     http: reqwest::Client,
+    client_settings: ClientSettings,
     claim: KeepaliveClaim,
 ) -> NoticeSendOutcome {
     let Some(binding) = queries::recipient_bindings::find_by_id(&pool, claim.recipient_binding_id)
@@ -664,9 +731,33 @@ async fn send_keepalive_message(
         return NoticeSendOutcome::Failed;
     };
     if binding.provider != "wechat_ilink"
+        || !binding.keepalive_enabled
+        || binding.context_recovery_pending
         || binding.context_token_stale_at.is_some()
+        || binding.context_token_captured_at.is_none()
         || binding.context_token_hash.as_deref() != Some(claim.token_hash.as_str())
     {
+        return NoticeSendOutcome::Failed;
+    }
+    let Some(recipient) = queries::recipients::find_by_id(&pool, binding.recipient_id)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return NoticeSendOutcome::Failed;
+    };
+    if !recipient.enabled {
+        return NoticeSendOutcome::Failed;
+    }
+    let Some(delivery_account) =
+        queries::delivery_accounts::find_by_id(&pool, binding.delivery_account_id)
+            .await
+            .ok()
+            .flatten()
+    else {
+        return NoticeSendOutcome::Failed;
+    };
+    if !delivery_account.enabled || delivery_account.provider != "wechat_ilink" {
         return NoticeSendOutcome::Failed;
     }
     let Some(context_token) = binding.context_token.as_deref() else {
@@ -703,7 +794,7 @@ async fn send_keepalive_message(
         Ok(base) => base,
         Err(_) => return NoticeSendOutcome::Failed,
     };
-    let client = WechatClient::new(http.clone(), http, ClientSettings::default());
+    let client = WechatClient::new(http.clone(), http, client_settings);
     let client_id = stable_client_id(
         &format!("keepalive-{}", claim.recipient_binding_id),
         &claim.notice_id.to_string(),
@@ -769,4 +860,107 @@ pub async fn shutdown_signal() -> std::io::Result<()> {
         Err(err) => tracing::warn!(error = %err, "监听 Ctrl-C 失败，按关停处理"),
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use apalis::prelude::Data;
+    use sqlx::mysql::MySqlPoolOptions;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::services::runtime_settings::RuntimeSettings;
+
+    #[test]
+    fn settings_refresh_interval_is_sixty_seconds() {
+        assert_eq!(SETTINGS_REFRESH_SECONDS, 60);
+    }
+
+    #[tokio::test]
+    async fn refresh_runtime_settings_failure_keeps_previous_values_sources_and_limiters() {
+        // 已关闭的连接池让 SELECT 立即失败，模拟 worker 只读重载时的数据库故障。
+        let pool = MySqlPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("mysql://root@127.0.0.1:1/qbot_test_worker")
+            .expect("构造不可达连接池失败");
+        pool.close().await;
+        let config = Config {
+            mysql_url: "mysql://root@127.0.0.1:1/qbot_test_worker".to_string(),
+            app_secret_key: None,
+            app_name: "QBotMessager".to_string(),
+            cookie_name: "sid".to_string(),
+            bootstrap_admin_email: String::new(),
+            bootstrap_admin_password: String::new(),
+            qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
+            db_pool_size: 1,
+            db_max_overflow: 0,
+            db_pool_timeout: 1,
+            push_queue_max: 1,
+            push_queue_max_per_user: 1,
+            app_mode: AppMode::All,
+            worker_shards: 1,
+            worker_shard_indices: vec![0],
+            retention: Default::default(),
+            trust_proxy: false,
+            trusted_proxies: Vec::new(),
+            static_dir: PathBuf::new(),
+            http_port: 3000,
+            worker_health_addr: None,
+            actix_workers: 1,
+        };
+        let mut runtime = RuntimeSettings::new(None);
+        let changes = serde_json::json!({
+            "public_base_url": "https://old.example",
+            "qq_qps": 17,
+            "qq_qpm": 43,
+            "qq_min_interval": 0.5,
+            "login_max_failures": 7,
+        });
+        let values = runtime
+            .validate(changes.as_object().expect("预置设置必须是对象"))
+            .expect("预置运行期设置校验失败");
+        runtime.apply(&values);
+        let state = Arc::new(AppState::new(
+            pool,
+            Arc::new(config),
+            runtime,
+            reqwest::Client::new(),
+            None,
+        ));
+        let limiter = state.limiters.get("probe");
+        assert_eq!(limiter.qps(), 17);
+        assert_eq!(limiter.qpm(), 43);
+        assert_eq!(limiter.min_interval(), Duration::from_millis(500));
+
+        let err = refresh_runtime_settings(Data(state.clone()))
+            .await
+            .expect_err("数据库不可达时刷新应失败");
+        assert!(err.to_string().contains("同步系统设置失败"), "{err}");
+
+        {
+            let runtime = state.settings();
+            assert_eq!(runtime.public_base_url(), "https://old.example");
+            assert_eq!(runtime.qq_qps(), 17);
+            assert_eq!(runtime.qq_qpm(), 43);
+            assert_eq!(runtime.qq_min_interval(), 0.5);
+            assert_eq!(runtime.login_max_failures(), 7);
+            for key in [
+                "public_base_url",
+                "qq_qps",
+                "qq_qpm",
+                "qq_min_interval",
+                "login_max_failures",
+            ] {
+                assert_eq!(runtime.source_of(key).as_str(), "database", "{key}");
+            }
+        }
+        assert_eq!(state.limiters.get("probe").qps(), 17);
+        assert_eq!(state.limiters.get("probe").qpm(), 43);
+        assert_eq!(
+            state.limiters.get("probe").min_interval(),
+            Duration::from_millis(500)
+        );
+    }
 }

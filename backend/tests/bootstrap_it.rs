@@ -5,7 +5,8 @@
 //! - 新库迁移直接得到无 legacy 表/列的新 schema；
 //! - 旧库升级先完成一次性身份映射与核对，再执行 cleanup 迁移；
 //! - 不一致数据 fail-closed 中止且不执行后续破坏性 DDL；
-//! - 重复迁移与重复启动保持幂等。
+//! - 重复迁移与重复启动保持幂等；
+//! - 真实进程拒绝非法配置、SIGTERM/SIGINT 预算关停及 worker 租约释放/异常退出。
 //!
 //! 数据库为真实 MySQL/MariaDB（默认 `qbot_test_bootstrap`）。所有用例共享全局
 //! schema 与数据，因此用进程内互斥锁串行化。
@@ -13,6 +14,10 @@
 mod common;
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use base64::Engine;
@@ -33,8 +38,8 @@ use qbotmessager::db::{
 use qbotmessager::services::queue::{QueueError, ensure_no_legacy_active_jobs};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
 use serde_json::json;
-use sqlx::AssertSqlSafe;
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 
 /// 测试管理员密码。
 const ADMIN_PASSWORD: &str = "BootstrapPassw0rd!";
@@ -548,6 +553,7 @@ async fn promotes_existing_user_without_active_super_admin() {
         .expect("查询账号失败")
         .expect("账号丢失");
     assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.status, STATUS_ACTIVE);
     assert_eq!(user.password_hash.as_deref(), Some(original_hash.as_str()));
     assert!(verify_password_async(OLD_PASSWORD, &original_hash).await);
     assert!(!verify_password_async(ADMIN_PASSWORD, &original_hash).await);
@@ -619,6 +625,121 @@ async fn promotes_when_existing_super_admin_is_disabled() {
         .expect("查询账号失败")
         .expect("账号丢失");
     assert_eq!(user.role, ROLE_SUPER_ADMIN);
+}
+
+/// 引导邮箱本身是被停用的超管：没有其他启用超管时恢复启用，而不是提前跳过。
+#[tokio::test]
+async fn reactivates_same_email_disabled_super_admin() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let email = format!("root{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+
+    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
+    assert!(summary.admin_created.is_none());
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.status, STATUS_ACTIVE);
+}
+
+/// 停用的普通账号被提升时必须同时恢复启用，否则仍没有可用超管。
+#[tokio::test]
+async fn promotes_disabled_ordinary_user_and_reactivates_it() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let email = format!("boot{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+
+    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.status, STATUS_ACTIVE);
+}
+
+/// 同邮箱被停用超管在已有其他启用超管时保持原样；密码不匹配时也不恢复。
+#[tokio::test]
+async fn disabled_super_admin_stays_disabled_when_not_eligible() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let other_email = format!("active{}@example.com", suffix());
+    insert_user(&pool, &other_email, ROLE_SUPER_ADMIN, STATUS_ACTIVE).await;
+    let email = format!("root{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+    assert!(summary.admin_promoted.is_none());
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.status, STATUS_DISABLED);
+
+    reset(&pool).await;
+    let email = format!("root{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+    assert!(summary.admin_promoted.is_none());
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.status, STATUS_DISABLED);
 }
 
 /// 引导密码必须满足登录密码策略，弱口令直接拒绝启动引导。
@@ -1168,4 +1289,574 @@ async fn migrated_database_has_delivery_schema_and_unique_versions() {
     ] {
         assert!(table_exists(&pool, table).await, "迁移后缺少 {table}");
     }
+}
+
+/// 多实例同时启动时，迁移锁让后到者等待先到者完成全部三段迁移。
+#[tokio::test]
+async fn migration_lock_serializes_concurrent_startup() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    let mut lock_conn = pool
+        .connect_options()
+        .connect()
+        .await
+        .expect("连接迁移锁测试连接失败");
+    let database: String = sqlx::query_scalar("SELECT COALESCE(DATABASE(), '')")
+        .fetch_one(&mut lock_conn)
+        .await
+        .expect("读取当前测试库名失败");
+    let lock_name = qbotmessager::db::migration_lock_name(&database);
+    let acquired: Option<i64> = sqlx::query_scalar("SELECT GET_LOCK(?, 5)")
+        .bind(&lock_name)
+        .fetch_one(&mut lock_conn)
+        .await
+        .expect("获取测试迁移锁失败");
+    assert_eq!(acquired, Some(1));
+
+    let waiter = {
+        let pool = pool.clone();
+        tokio::spawn(async move { qbotmessager::db::run_migrations(&pool).await })
+    };
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    assert!(!waiter.is_finished(), "迁移锁被占用时后到者必须等待");
+
+    let released: Option<i64> = sqlx::query_scalar("SELECT RELEASE_LOCK(?)")
+        .bind(&lock_name)
+        .fetch_one(&mut lock_conn)
+        .await
+        .expect("释放测试迁移锁失败");
+    assert_eq!(released, Some(1));
+    lock_conn.close().await.expect("关闭测试迁移锁连接失败");
+
+    tokio::time::timeout(StdDuration::from_secs(10), waiter)
+        .await
+        .expect("锁释放后迁移应完成")
+        .expect("迁移任务不应 panic")
+        .expect("重复迁移应成功");
+}
+
+// --------------------------------------------------------------------------- 进程级启停
+
+/// 临时工作目录：避免真实二进制读取仓库根目录或测试目录中的 `.env`。
+struct TempCwd {
+    path: std::path::PathBuf,
+}
+
+impl TempCwd {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("qbot-process-{}", suffix()));
+        std::fs::create_dir_all(&path).expect("创建临时工作目录失败");
+        Self { path }
+    }
+}
+
+impl Drop for TempCwd {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// 与真实进程交互的测试句柄：捕获 stdout/stderr，析构时兜底终止子进程。
+struct SpawnedProcess {
+    child: Child,
+    stdout: Arc<Mutex<String>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl SpawnedProcess {
+    fn spawn(mode: &str, extra: &[(&str, &str)], cwd: &std::path::Path) -> Self {
+        let mysql_url = database_url();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_qbotmessager"));
+        command
+            .env_clear()
+            .current_dir(cwd)
+            .env("MYSQL_URL", mysql_url)
+            .env("ALLOW_PLAINTEXT_SECRETS", "true")
+            .env("APP_MODE", mode)
+            .env("WORKER_SHARDS", "1")
+            .env("WORKER_SHARD_INDEX", "0")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+
+        let mut child = command.spawn().expect("启动 qbotmessager 进程失败");
+        let stdout = Arc::new(Mutex::new(String::new()));
+        let stderr = Arc::new(Mutex::new(String::new()));
+        spawn_pipe_reader(
+            child.stdout.take().expect("缺少 stdout 管道"),
+            stdout.clone(),
+        );
+        spawn_pipe_reader(
+            child.stderr.take().expect("缺少 stderr 管道"),
+            stderr.clone(),
+        );
+        Self {
+            child,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn plain_output(&self) -> String {
+        let stdout = self
+            .stdout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let stderr = self
+            .stderr
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        strip_ansi(&format!("{stdout}\n{stderr}"))
+    }
+
+    async fn wait_for_output(&self, needle: &str, timeout: StdDuration) -> String {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(line) = self
+                .plain_output()
+                .lines()
+                .find(|line| line.contains(needle))
+                .map(str::to_string)
+            {
+                return line;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "等待进程输出「{needle}」超时（{:?}）；当前输出：\n{}",
+                    timeout,
+                    self.plain_output()
+                );
+            }
+            tokio::time::sleep(StdDuration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_exit(&mut self, timeout: StdDuration) -> std::process::ExitStatus {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("等待子进程退出失败") {
+                return status;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!(
+                    "子进程未在 {:?} 内退出；当前输出：\n{}",
+                    timeout,
+                    self.plain_output()
+                );
+            }
+            tokio::time::sleep(StdDuration::from_millis(25)).await;
+        }
+    }
+}
+
+impl Drop for SpawnedProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: R, buffer: Arc<Mutex<String>>) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { break };
+            let mut guard = buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push_str(&line);
+            guard.push('\n');
+        }
+    });
+}
+
+/// 去掉 tracing 可能输出的 ANSI 颜色序列，便于稳定匹配日志。
+fn strip_ansi(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        output.push(ch);
+    }
+    output
+}
+
+/// 从 `address=host:port` 日志字段解析实际端口。
+fn parse_address_port(line: &str) -> Option<u16> {
+    let clean = strip_ansi(line);
+    let start = clean.find("address=")? + "address=".len();
+    let value = clean[start..].split_whitespace().next()?;
+    let (_, port) = value.rsplit_once(':')?;
+    port.parse().ok()
+}
+
+fn send_process_signal(pid: u32, signal: &str) {
+    let status = Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg(pid.to_string())
+        .status()
+        .expect("执行 kill 失败");
+    assert!(status.success(), "向进程 {pid} 发送 SIG{signal} 失败");
+}
+
+fn try_http_get(port: u16, path: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(StdDuration::from_secs(5)))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+async fn wait_http_status(port: u16, path: &str, expected_prefix: &str, timeout: StdDuration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let last_error = match try_http_get(port, path) {
+            Ok(response) if response.starts_with(expected_prefix) => return,
+            Ok(response) => response.lines().next().unwrap_or_default().to_string(),
+            Err(err) => err.to_string(),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            panic!("等待 http://127.0.0.1:{port}{path} 返回 {expected_prefix} 超时：{last_error}");
+        }
+        tokio::time::sleep(StdDuration::from_millis(25)).await;
+    }
+}
+
+/// 清空队列运行态表，避免前序用例残留影响真实进程启动。
+async fn reset_queue_runtime_state(pool: &MySqlPool) {
+    apalis_mysql::MySqlStorage::<()>::setup(pool)
+        .await
+        .expect("初始化推送队列表失败");
+    for sql in [
+        "DELETE FROM jobs WHERE job_type LIKE 'push%'",
+        "DELETE FROM workers WHERE id LIKE 'push-worker%'",
+        "UPDATE push_topology SET shards = 1 WHERE id = 1",
+    ] {
+        sqlx::query(sql)
+            .execute(pool)
+            .await
+            .expect("清理队列运行态失败");
+    }
+}
+
+/// 非法 APP_MODE 与 WORKER_HEALTH_BIND 必须在连接数据库前直接拒绝启动。
+#[tokio::test]
+async fn process_rejects_invalid_app_mode_and_worker_health_bind() {
+    let _guard = TEST_LOCK.lock().await;
+    let cwd = TempCwd::new();
+    struct Case {
+        mode: &'static str,
+        extra: &'static [(&'static str, &'static str)],
+        needle: &'static str,
+    }
+    let cases = [
+        Case {
+            mode: "server",
+            extra: &[],
+            needle: "APP_MODE",
+        },
+        Case {
+            mode: "all",
+            extra: &[("WORKER_HEALTH_BIND", "127.0.0.1:3100")],
+            needle: "WORKER_HEALTH_BIND",
+        },
+        Case {
+            mode: "worker",
+            extra: &[("WORKER_HEALTH_BIND", "0.0.0.0:3100")],
+            needle: "WORKER_HEALTH_BIND",
+        },
+    ];
+    for case in cases {
+        let mut process = SpawnedProcess::spawn(case.mode, case.extra, &cwd.path);
+        let status = process.wait_exit(StdDuration::from_secs(10)).await;
+        let output = process.plain_output();
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "APP_MODE={} 应以配置错误退出；输出：\n{output}",
+            case.mode
+        );
+        assert!(
+            output.contains(case.needle),
+            "APP_MODE={} 错误输出缺少 {}：\n{output}",
+            case.mode,
+            case.needle
+        );
+    }
+}
+
+/// SIGTERM 与 SIGINT 都在 HTTP 关停预算内优雅退出，并输出 PORT=0 的真实监听端口。
+#[tokio::test]
+async fn process_http_shutdown_within_budget_on_sigterm_and_sigint() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_queue_runtime_state(&pool).await;
+    let cwd = TempCwd::new();
+
+    for signal in ["TERM", "INT"] {
+        let mut process = SpawnedProcess::spawn("web", &[("PORT", "0")], &cwd.path);
+        let line = process
+            .wait_for_output("HTTP 服务已监听", StdDuration::from_secs(20))
+            .await;
+        let port =
+            parse_address_port(&line).unwrap_or_else(|| panic!("无法从日志解析实际端口：{line}"));
+        assert_ne!(port, 0, "PORT=0 启动日志必须输出实际端口：{line}");
+        wait_http_status(port, "/healthz", "HTTP/1.1 200", StdDuration::from_secs(10)).await;
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+        let started = std::time::Instant::now();
+        send_process_signal(process.pid(), signal);
+        let status = process.wait_exit(StdDuration::from_secs(10)).await;
+        let elapsed = started.elapsed();
+        let output = process.plain_output();
+        assert!(
+            status.success(),
+            "SIG{signal} 后应正常退出，实际 {status:?}；输出：\n{output}"
+        );
+        assert!(
+            elapsed <= StdDuration::from_secs(8),
+            "SIG{signal} 关停耗时 {elapsed:?} 超出预算"
+        );
+        assert!(
+            output.contains("收到关停信号，正在优雅退出"),
+            "缺少关停信号日志：\n{output}"
+        );
+        assert!(
+            output.contains("QBotMessager 后端已停止"),
+            "缺少关停完成日志：\n{output}"
+        );
+    }
+}
+
+/// worker 模式收到 SIGTERM 后优雅退出，并把本进程分片租约回拨为可立即接管。
+#[tokio::test]
+async fn process_worker_graceful_shutdown_releases_lease() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_queue_runtime_state(&pool).await;
+    let cwd = TempCwd::new();
+
+    let mut process = SpawnedProcess::spawn(
+        "worker",
+        &[("WORKER_HEALTH_BIND", "127.0.0.1:0")],
+        &cwd.path,
+    );
+    let line = process
+        .wait_for_output("worker 本地健康服务已监听", StdDuration::from_secs(20))
+        .await;
+    let port = parse_address_port(&line)
+        .unwrap_or_else(|| panic!("无法从日志解析 worker 健康端口：{line}"));
+    assert_ne!(port, 0, "WORKER_HEALTH_BIND=...:0 必须输出实际端口：{line}");
+    wait_http_status(port, "/healthz", "HTTP/1.1 200", StdDuration::from_secs(10)).await;
+
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(20);
+    loop {
+        if let Some(status) = process.child.try_wait().expect("查询 worker 进程状态失败") {
+            panic!(
+                "worker 在就绪前退出（{status:?}）；输出：\n{}",
+                process.plain_output()
+            );
+        }
+        let registered: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM workers WHERE id = 'push-worker'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("查询 worker 注册失败");
+        if registered > 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("等待 worker 注册超时；输出：\n{}", process.plain_output());
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    send_process_signal(process.pid(), "TERM");
+    let status = process.wait_exit(StdDuration::from_secs(15)).await;
+    let output = process.plain_output();
+    assert!(
+        status.success(),
+        "worker SIGTERM 后应正常退出，实际 {status:?}；输出：\n{output}"
+    );
+    assert!(
+        output.contains("推送 worker 已停止"),
+        "缺少 worker 停止日志：\n{output}"
+    );
+
+    let lease = qbotmessager::services::queue::lease_seconds(
+        apalis_mysql::Config::default().heartbeat_interval.as_secs(),
+    );
+    let (age, has_started_at): (i64, bool) = sqlx::query_as(
+        "SELECT COALESCE(TIMESTAMPDIFF(SECOND, last_seen, NOW()), 0), \
+                started_at IS NOT NULL FROM workers WHERE id = 'push-worker'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("查询 worker 租约失败");
+    assert!(
+        age >= lease,
+        "优雅关停后 last_seen 应回拨至少一个租约窗口（lease={lease}s，实际 age={age}s）"
+    );
+    assert!(!has_started_at, "优雅关停后应清除 started_at 启动认领标记");
+
+    reset_queue_runtime_state(&pool).await;
+}
+
+/// worker 启动阶段发现活租约属于另一实例时必须异常退出（非零码）且不释放租约。
+#[tokio::test]
+async fn process_worker_abnormal_exit_returns_nonzero_and_keeps_lease() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_queue_runtime_state(&pool).await;
+    sqlx::query(
+        "INSERT INTO workers (id, worker_type, storage_name, layers, last_seen, started_at) \
+         VALUES ('push-worker', 'push', 'push', '', NOW(), NOW())",
+    )
+    .execute(&pool)
+    .await
+    .expect("插入活租约 worker 行失败");
+    let cwd = TempCwd::new();
+
+    let mut process = SpawnedProcess::spawn(
+        "worker",
+        &[("WORKER_HEALTH_BIND", "127.0.0.1:0")],
+        &cwd.path,
+    );
+    let status = process.wait_exit(StdDuration::from_secs(20)).await;
+    let output = process.plain_output();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "worker 异常退出应返回非零码；输出：\n{output}"
+    );
+    assert!(
+        output.contains("worker 租约仍有效"),
+        "缺少活租约拒绝日志：\n{output}"
+    );
+    assert!(
+        output.contains("推送 worker 已退出，进程跟随退出"),
+        "缺少 worker 监督退出日志：\n{output}"
+    );
+
+    let lease = qbotmessager::services::queue::lease_seconds(
+        apalis_mysql::Config::default().heartbeat_interval.as_secs(),
+    );
+    let (age, has_started_at): (i64, bool) = sqlx::query_as(
+        "SELECT COALESCE(TIMESTAMPDIFF(SECOND, last_seen, NOW()), 0), \
+                started_at IS NOT NULL FROM workers WHERE id = 'push-worker'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("查询 worker 租约失败");
+    assert!(
+        age < lease,
+        "异常退出不得释放租约（lease={lease}s，实际 age={age}s）"
+    );
+    assert!(has_started_at, "异常退出不得清除 started_at 启动认领标记");
+
+    reset_queue_runtime_state(&pool).await;
+}
+
+/// 多分片但未显式设置 WORKER_SHARD_INDEX 时，真实 worker 必须告警只消费分片 0。
+#[tokio::test]
+async fn process_multi_shard_worker_without_explicit_index_warns() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset_queue_runtime_state(&pool).await;
+    let cwd = TempCwd::new();
+
+    let mut process = SpawnedProcess::spawn(
+        "worker",
+        &[
+            ("WORKER_SHARDS", "2"),
+            ("WORKER_SHARD_INDEX", ""),
+            ("WORKER_HEALTH_BIND", "127.0.0.1:0"),
+        ],
+        &cwd.path,
+    );
+    let warning = process
+        .wait_for_output(
+            "WORKER_SHARDS > 1 但未显式设置 WORKER_SHARD_INDEX",
+            StdDuration::from_secs(20),
+        )
+        .await;
+    assert!(
+        warning.contains("只消费分片 0"),
+        "告警文案应说明默认只消费分片 0：{warning}"
+    );
+
+    let line = process
+        .wait_for_output("worker 本地健康服务已监听", StdDuration::from_secs(20))
+        .await;
+    let port = parse_address_port(&line)
+        .unwrap_or_else(|| panic!("无法从日志解析 worker 健康端口：{line}"));
+    wait_http_status(port, "/healthz", "HTTP/1.1 200", StdDuration::from_secs(10)).await;
+
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(20);
+    loop {
+        if let Some(status) = process.child.try_wait().expect("查询 worker 进程状态失败") {
+            panic!(
+                "worker 在就绪前退出（{status:?}）；输出：\n{}",
+                process.plain_output()
+            );
+        }
+        let registered: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM workers WHERE id = 'push-worker-2-0'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("查询多分片 worker 注册失败");
+        if registered > 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "等待多分片 worker 注册超时；输出：\n{}",
+                process.plain_output()
+            );
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+    send_process_signal(process.pid(), "TERM");
+    let status = process.wait_exit(StdDuration::from_secs(15)).await;
+    let output = process.plain_output();
+    assert!(
+        status.success(),
+        "多分片 worker SIGTERM 后应正常退出，实际 {status:?}；输出：\n{output}"
+    );
+    assert!(
+        output.contains("推送 worker 已停止"),
+        "缺少多分片 worker 停止日志：\n{output}"
+    );
+
+    reset_queue_runtime_state(&pool).await;
 }

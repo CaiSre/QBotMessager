@@ -97,7 +97,7 @@ where
     }
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
-        let no_store = req.path().starts_with("/api/");
+        let no_store = is_api_path(req.path());
         let future = self.service.call(req);
         Box::pin(async move {
             let mut response = future.await?;
@@ -122,6 +122,14 @@ where
     }
 }
 
+/// 请求路径是否属于 `/api` 路由命名空间。
+///
+/// 精确 `/api` 与 `/api/*` 都视为 API；`/apiary` 等前缀相同的普通路径不算，
+/// 避免静态资源被误判。中间件与 `serve_static` 共用同一判断。
+fn is_api_path(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
 /// 注册静态资源兜底处理器（应放在所有 API 路由之后）。
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.default_service(web::to(serve_static));
@@ -129,9 +137,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 /// 静态资源请求处理。
 pub async fn serve_static(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
-    // `/api/*` 未匹配到路由时返回 JSON，保持与其它 API 错误一致的 `detail` 结构；
+    // `/api` 与 `/api/*` 未匹配到路由时返回 JSON，保持与其它 API 错误一致的 `detail` 结构；
     // 不能让前端把 text/plain 404 当成页面回退。
-    if req.path() == "/api" || req.path().starts_with("/api/") {
+    if is_api_path(req.path()) {
         return HttpResponse::NotFound().json(json!({"detail": "接口不存在"}));
     }
 
@@ -191,10 +199,11 @@ pub async fn serve_static(req: HttpRequest, state: web::Data<AppState>) -> HttpR
 
 /// 按 SPA 回退顺序查找文件。
 fn resolve_file(root: &Path, requested: &str) -> Option<PathBuf> {
-    // 拒绝路径穿越与 Windows 分隔符；静态导出不会产生这类路径
+    // 拒绝路径穿越、Windows 分隔符与 NUL；任一请求段包含 `..` 即拒绝，
+    // 比文件系统规范化更严格，静态导出不会产生这类路径。
     if requested
         .split('/')
-        .any(|segment| segment == ".." || segment.contains('\\') || segment.contains('\0'))
+        .any(|segment| segment.contains("..") || segment.contains('\\') || segment.contains('\0'))
     {
         return None;
     }
@@ -330,8 +339,23 @@ mod tests {
             .and_then(|rest| rest.split(';').next())
             .expect("CSP 必须包含 script-src");
         assert!(script_src.contains(&format!("'sha256-{}'", hashes[0])));
+        assert!(script_src.contains(&format!("'sha256-{}'", hashes[1])));
         assert!(!script_src.contains("unsafe-inline"));
         assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+    }
+
+    #[test]
+    fn html_csp_without_inline_scripts_matches_baseline() {
+        let html = br#"<html><body><script src="/app.js"></script><script></script></body></html>"#;
+        assert!(inline_script_hashes(html).is_empty());
+
+        let baseline = SECURITY_HEADERS
+            .iter()
+            .find(|(name, _)| *name == "content-security-policy")
+            .map(|(_, value)| *value)
+            .expect("必须定义基线 CSP");
+        assert_eq!(content_security_policy(&[]), baseline);
+        assert!(!content_security_policy(&[]).contains("'sha256-"));
     }
 
     #[test]
@@ -342,6 +366,17 @@ mod tests {
         assert_eq!(hashes[0], STANDARD.encode(Sha256::digest(b"same()")));
     }
 
+    #[test]
+    fn api_path_matches_exact_api_and_subpaths_only() {
+        assert!(is_api_path("/api"));
+        assert!(is_api_path("/api/"));
+        assert!(is_api_path("/api/auth/me"));
+        assert!(!is_api_path("/apiary"));
+        assert!(!is_api_path("/api-v2"));
+        assert!(!is_api_path("/"));
+        assert!(!is_api_path(""));
+    }
+
     #[actix_web::test]
     async fn api_responses_are_not_cached() {
         use actix_web::{App, test};
@@ -349,15 +384,29 @@ mod tests {
         let app = test::init_service(
             App::new()
                 .wrap(SecurityHeaders)
-                .route("/api/auth/me", web::get().to(|| async { "ok" })),
+                .route("/api", web::get().to(|| async { "ok" }))
+                .route("/api/auth/me", web::get().to(|| async { "ok" }))
+                .route("/apiary", web::get().to(|| async { "ok" })),
         )
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get().uri("/api/auth/me").to_request(),
-        )
-        .await;
-        assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+
+        for uri in ["/api", "/api/", "/api/auth/me"] {
+            let response =
+                test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(
+                response.headers().get(CACHE_CONTROL).unwrap(),
+                "no-store",
+                "{uri} 应禁止缓存"
+            );
+        }
+
+        let response =
+            test::call_service(&app, test::TestRequest::get().uri("/apiary").to_request()).await;
+        assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+        assert!(
+            response.headers().get(CACHE_CONTROL).is_none(),
+            "/apiary 不应被误判为 API 路径"
+        );
     }
 
     #[test]
@@ -375,6 +424,7 @@ mod tests {
             Some(root.join("dashboard.html"))
         );
         assert_eq!(resolve_file(&root, "../etc/passwd"), None);
+        assert_eq!(resolve_file(&root, "notes..txt"), None);
         assert_eq!(resolve_file(&root, "a\\b"), None);
 
         // 没有扁平 HTML 时回退到目录下的 index.html
@@ -383,6 +433,25 @@ mod tests {
             resolve_file(&root, "dashboard"),
             Some(root.join("dashboard").join("index.html"))
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_file_rejects_nul_and_backslash_segments() {
+        let root = std::env::temp_dir().join("qbot-web-resolve-invalid-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Linux 允许文件名包含反斜杠；确保请求段里的反斜杠被拒绝，
+        // 而不是误命中根目录下同名文件。
+        std::fs::write(root.join("a\\b"), b"backslash").unwrap();
+
+        assert_eq!(resolve_file(&root, "a\\b"), None);
+        assert_eq!(resolve_file(&root, "dir\\file"), None);
+        assert_eq!(resolve_file(&root, "a/b\\c"), None);
+        assert_eq!(resolve_file(&root, "a\0b"), None);
+        assert_eq!(resolve_file(&root, "a/b\0c"), None);
+        assert_eq!(resolve_file(&root, "\0"), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

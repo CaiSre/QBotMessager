@@ -21,6 +21,7 @@ import {
   LEG_STATUS_LABELS,
   TARGET_STATUS_LABELS,
   formatDateTime,
+  parseUtcDateTime,
 } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import {
@@ -109,8 +110,13 @@ function LegTargets({
     <div className="flex flex-col gap-2">
       {targets.map((target) => {
         const superseded = isTakeoverTarget(target, showTakeover);
+        const pendingDate = parseUtcDateTime(target.pending_expires_at);
         const pendingExpiresAt =
-          target.status === "pending" ? target.pending_expires_at : null;
+          target.status === "pending" &&
+          pendingDate !== null &&
+          pendingDate.getTime() > Date.now()
+            ? target.pending_expires_at
+            : null;
         return (
           <div
             className="flex flex-col gap-2 rounded-2xl border bg-muted/20 px-3 py-2"

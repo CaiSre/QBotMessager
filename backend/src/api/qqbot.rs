@@ -9,7 +9,8 @@
 //! - `C2C_MESSAGE_CREATE`：已是好友的用户在单聊中发送绑定码。
 //!
 //! 绑定只消费接收人绑定会话，不再回退旧机器人配置或默认用户目标。
-//! 其余事件只回 ACK，由平台按需重试；未知 opcode 同样回 ACK，避免反复推送。
+//! 其余事件只回 ACK，由平台按需重试；已匹配启用 AppID 后的未知 opcode 同样回 ACK，
+//! 未知或停用 AppID 在按 op 分流前返回 404。
 
 use actix_web::{HttpRequest, HttpResponse, web};
 use chrono::Utc;
@@ -51,13 +52,15 @@ async fn handle_callback(
         .and_then(Value::as_u64)
         .unwrap_or_default();
 
-    if !matches!(op, 0 | 13) {
-        return Ok(ack());
-    }
-
+    // 先确认 AppID 对应启用的 QQ 账号，再按 op 分流：未知/停用 AppID
+    // 无论携带什么 op 都应返回 404，避免探测者用无关 op 得到 200。
     let accounts = enabled_qq_accounts_by_app_id(&state.pool, app_id).await?;
     if accounts.is_empty() {
         return Err(AppError::not_found("未找到对应的 QQ 投递账号"));
+    }
+
+    if !matches!(op, 0 | 13) {
+        return Ok(ack());
     }
     let secret_key = state.config.app_secret_key.as_deref();
 

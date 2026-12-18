@@ -18,26 +18,11 @@ use crate::state::AppState;
 /// `account_key`（token 缓存与频控键）与 `shard_of`（分片键）才不会因为
 /// 大小写或 `:443` 把同一个机器人拆成两份。
 fn validate_qq_host(value: &str, allowed_hosts: &[String]) -> Result<String, AppError> {
-    let value = value.trim().trim_end_matches('/');
-    if value.is_empty() {
-        return Ok(qq::DEFAULT_HOST.to_string());
-    }
-    qq::validate_host(value).map_err(AppError::validation)?;
-    let parsed = url::Url::parse(value)
-        .map_err(|_| AppError::validation("QQ 接口地址必须是以 https:// 开头的完整地址"))?;
-    let Some(hostname) = parsed.host_str() else {
-        return Err(AppError::validation(
-            "QQ 接口地址必须是以 https:// 开头的完整地址",
-        ));
-    };
-    let allowed = allowed_hosts
-        .iter()
-        .any(|item| item.trim().eq_ignore_ascii_case(hostname));
-    if !allowed {
+    let canonical = qq::canonical_host(value).map_err(AppError::validation)?;
+    if !qq::host_allowed(&canonical, allowed_hosts) {
         return Err(AppError::validation("QQ 接口地址不在允许的主机列表中"));
     }
-    // 上面的校验已限定 https、默认端口与根路径，规范形式只剩 scheme + 主机。
-    Ok(format!("https://{}", hostname.to_ascii_lowercase()))
+    Ok(canonical)
 }
 
 // --------------------------------------------------------------------- 系统设置
@@ -60,17 +45,21 @@ pub(super) async fn patch_settings(
     body: web::Json<Value>,
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
-    let Value::Object(changes) = body.into_inner() else {
-        return Err(AppError::validation("请求体必须是 JSON 对象"));
+    let Value::Object(mut changes) = body.into_inner() else {
+        return Err(AppError::bad_request("请求体必须是 JSON 对象"));
     };
     if let Some(Value::String(value)) = changes.get("qq_host") {
         if value.trim().is_empty() {
             return Err(AppError::bad_request("QQ API 域名不能为空"));
         }
-        validate_qq_host(value, &state.config.qq_allowed_hosts)
+        let canonical = validate_qq_host(value, &state.config.qq_allowed_hosts)
             .map_err(|err| AppError::bad_request(err.detail().to_string()))?;
+        changes.insert("qq_host".to_string(), Value::String(canonical));
     }
 
+    // 校验、落库和内存应用必须处于同一临界区：并发 PATCH 若基于同一份旧快照
+    // 分别通过校验，合并后的跨字段组合（如额度与提醒时机）可能非法。
+    let _gate = SETTINGS_PATCH_GATE.lock().await;
     let values = {
         let runtime = state.settings();
         runtime.validate(&changes)?
@@ -82,7 +71,6 @@ pub(super) async fn patch_settings(
 
     // persist 成功即数据库已正确；随后无论审计成败都要更新缓存，
     // 保证库与缓存一致优先，审计属旁路（失败只记日志）。
-    let _gate = SETTINGS_PATCH_GATE.lock().await;
     {
         let runtime = state.settings().clone();
         runtime.persist(&state.pool, &values).await?;
@@ -127,7 +115,7 @@ pub(super) async fn patch_settings(
     Ok(HttpResponse::Ok().json(settings_payload(&runtime)))
 }
 
-/// 管理端设置视图（`kind` 沿用前端契约的 `"string"` 拼写）。
+/// 管理端设置视图（`kind` 与规格一致，文本类型序列化为 `"str"`）。
 fn settings_payload(runtime: &RuntimeSettings) -> Value {
     let groups: Vec<Value> = runtime
         .describe_groups()
@@ -170,12 +158,8 @@ fn settings_payload(runtime: &RuntimeSettings) -> Value {
 /// 未显式设置时关闭注册，与系统设置目录的默认值一致。
 fn register_env_default() -> bool {
     std::env::var("REGISTER_ENABLED")
-        .map(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on" | "y" | "t"
-            )
-        })
+        .ok()
+        .and_then(|raw| runtime_settings::parse_bool_text(&raw))
         .unwrap_or(false)
 }
 
@@ -184,7 +168,7 @@ fn kind_name(kind: SettingKind) -> &'static str {
         SettingKind::Bool => "bool",
         SettingKind::Int => "int",
         SettingKind::Float => "float",
-        SettingKind::Str => "string",
+        SettingKind::Str => "str",
         SettingKind::Select => "select",
     }
 }

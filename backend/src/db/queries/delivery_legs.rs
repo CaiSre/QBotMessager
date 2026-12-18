@@ -272,6 +272,8 @@ pub struct DeliveryLegCounts {
     pub skipped: i64,
     /// 实际进入执行的 fallback leg 数。
     pub fallback: i64,
+    /// 实际进入执行且成功的 fallback leg 数。
+    pub fallback_succeeded: i64,
 }
 
 /// 指定交付创建时间区间内的 leg 统计。
@@ -291,7 +293,10 @@ where
          COALESCE(CAST(SUM(l.status IN ('skipped', 'not_needed')) AS SIGNED), 0) AS skipped, \
          COALESCE( \
            CAST(SUM(l.leg_role = 'fallback' AND l.status <> 'not_needed') AS SIGNED), 0 \
-         ) AS fallback \
+         ) AS fallback, \
+         COALESCE( \
+           CAST(SUM(l.leg_role = 'fallback' AND l.status = 'succeeded') AS SIGNED), 0 \
+         ) AS fallback_succeeded \
          FROM delivery_legs l JOIN deliveries d ON d.id = l.delivery_id \
          WHERE d.created_at >= ? AND d.created_at < ? \
          AND (? IS NULL OR l.owner_user_id = ?)",
@@ -308,5 +313,6 @@ where
         failed: row.try_get("failed")?,
         skipped: row.try_get("skipped")?,
         fallback: row.try_get("fallback")?,
+        fallback_succeeded: row.try_get("fallback_succeeded")?,
     })
 }

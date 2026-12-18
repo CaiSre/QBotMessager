@@ -13,6 +13,7 @@ use crate::db::queries;
 use crate::services::wechat::binding::{
     BIND_CODE_TTL_SECONDS, BindCode, BindingSession, MAX_BIND_FAILURES, MAX_UNUSED_BIND_CODES,
 };
+use crate::services::wechat::client::UserId;
 
 /// 新建绑定会话。
 #[derive(Debug, Clone)]
@@ -40,8 +41,10 @@ pub enum BindingConsumeOutcome {
         /// 已完成绑定 ID。
         binding_id: i64,
     },
-    /// 不存在、跨账号、过期、失效或身份冲突；对外统一不可用。
+    /// 不存在、跨账号、过期或失效；对外统一不可用。
     Unavailable,
+    /// 平台身份已绑定其他接收人，会话标记为冲突。
+    Conflict,
 }
 
 /// 绑定会话服务错误。
@@ -195,7 +198,6 @@ impl WechatBindingService {
     ///
     /// 微信消息必须同时提供非空 `context_token`。`platform_user_id` 只在这里
     /// 加密后落库；调用方不得把它写入日志。
-    #[allow(clippy::too_many_arguments)]
     pub async fn consume(
         &self,
         delivery_account_id: i64,
@@ -205,6 +207,34 @@ impl WechatBindingService {
         context_token: Option<&str>,
         now: DateTime<Utc>,
     ) -> ConsumeResult<BindingConsumeOutcome> {
+        self.consume_at(
+            delivery_account_id,
+            provider,
+            code,
+            platform_user_id,
+            context_token,
+            now,
+            now,
+        )
+        .await
+    }
+
+    /// 携带入站消息原始时间完成一次绑定。
+    ///
+    /// `context_captured_at` 用于持久化 `context_token_captured_at`（提醒窗口的
+    /// 起点），`now` 用于会话过期、绑定完成时间与更新审计时间。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consume_at(
+        &self,
+        delivery_account_id: i64,
+        provider: &str,
+        code: &BindCode,
+        platform_user_id: &str,
+        context_token: Option<&str>,
+        context_captured_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> ConsumeResult<BindingConsumeOutcome> {
+        let captured_at = context_captured_at.naive_utc();
         let now = now.naive_utc();
         let mut transaction = self.pool.begin().await?;
         let Some(account) = queries::delivery_accounts::find_by_id_for_update(
@@ -224,9 +254,28 @@ impl WechatBindingService {
         )
         .await?
         else {
+            // 未知绑定码同样计入该机器人未完成会话的失败次数，外部响应保持一致。
+            queries::recipient_bind_sessions::increment_pending_failures_for_account(
+                &mut *transaction,
+                delivery_account_id,
+                provider,
+                now,
+                i32::from(MAX_BIND_FAILURES),
+            )
+            .await?;
+            transaction.commit().await?;
             return Ok(BindingConsumeOutcome::Unavailable);
         };
         if session.delivery_account_id != delivery_account_id || session.provider != provider {
+            // 跨账号/跨 provider 的码仍累计到码所属会话，不在响应中区分归属。
+            queries::recipient_bind_sessions::record_failure(
+                &mut *transaction,
+                session.id,
+                now,
+                i32::from(MAX_BIND_FAILURES),
+            )
+            .await?;
+            transaction.commit().await?;
             return Ok(BindingConsumeOutcome::Unavailable);
         }
         if session.status == "bound" {
@@ -263,6 +312,16 @@ impl WechatBindingService {
         if provider == "wechat_ilink" && context_token.is_none() {
             return Err(BindingStoreError::ContextTokenMissing);
         }
+        // 微信平台用户 ID 在落库前按 iLink UserId 规则校验并规范化。
+        let platform_user_id = if provider == "wechat_ilink" {
+            match UserId::new(platform_user_id) {
+                Ok(user_id) => user_id.expose().to_string(),
+                Err(_) => return Ok(BindingConsumeOutcome::Unavailable),
+            }
+        } else {
+            platform_user_id.trim().to_string()
+        };
+        let platform_user_id = platform_user_id.as_str();
         let platform_user_hash = hash_token(platform_user_id);
         if let Some(existing) = queries::recipient_bindings::find_for_account_identity(
             &mut *transaction,
@@ -273,15 +332,16 @@ impl WechatBindingService {
         .await?
         {
             if existing.recipient_id != session.recipient_id {
-                queries::recipient_bind_sessions::record_failure(
+                queries::recipient_bind_sessions::set_status(
                     &mut *transaction,
                     session.id,
+                    "conflict",
+                    None,
                     now,
-                    i32::from(MAX_BIND_FAILURES),
                 )
                 .await?;
                 transaction.commit().await?;
-                return Ok(BindingConsumeOutcome::Unavailable);
+                return Ok(BindingConsumeOutcome::Conflict);
             }
             if let Some(token) = context_token {
                 let cipher = try_encrypt_secret(token, self.secret_key.as_deref())
@@ -291,7 +351,7 @@ impl WechatBindingService {
                     existing.id,
                     &cipher,
                     &hash_token(token),
-                    now,
+                    captured_at,
                     now,
                 )
                 .await?;
@@ -339,22 +399,23 @@ impl WechatBindingService {
             &platform_user_hash,
             context_cipher.as_deref(),
             context_hash.as_deref(),
-            context_token.map(|_| now),
+            context_token.map(|_| captured_at),
             now,
         )
         .await
         {
             Ok(id) => id,
             Err(sqlx::Error::Database(database)) if database.is_unique_violation() => {
-                queries::recipient_bind_sessions::record_failure(
+                queries::recipient_bind_sessions::set_status(
                     &mut *transaction,
                     session.id,
+                    "conflict",
+                    None,
                     now,
-                    i32::from(MAX_BIND_FAILURES),
                 )
                 .await?;
                 transaction.commit().await?;
-                return Ok(BindingConsumeOutcome::Unavailable);
+                return Ok(BindingConsumeOutcome::Conflict);
             }
             Err(error) => return Err(BindingStoreError::Database(error)),
         };
@@ -379,34 +440,6 @@ impl WechatBindingService {
             session_id: session.id,
             binding_id,
         })
-    }
-
-    /// 记录一次失败；第 5 次使会话失效。
-    pub async fn record_failure(
-        &self,
-        session_id: i64,
-        now: DateTime<Utc>,
-    ) -> Result<(), BindingStoreError> {
-        let now = now.naive_utc();
-        let mut transaction = self.pool.begin().await?;
-        let Some(session) =
-            queries::recipient_bind_sessions::find_by_id_for_update(&mut *transaction, session_id)
-                .await?
-        else {
-            return Ok(());
-        };
-        if session.status != "pending" {
-            return Ok(());
-        }
-        queries::recipient_bind_sessions::record_failure(
-            &mut *transaction,
-            session_id,
-            now,
-            i32::from(MAX_BIND_FAILURES),
-        )
-        .await?;
-        transaction.commit().await?;
-        Ok(())
     }
 }
 

@@ -8,8 +8,9 @@ pub mod queries;
 
 pub use models::*;
 
+use sha2::{Digest, Sha256};
 use sqlx::migrate::{Migration, Migrator};
-use sqlx::{AssertSqlSafe, MySqlPool, SqlSafeStr};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, MySqlPool, SqlSafeStr};
 use thiserror::Error;
 
 /// 初始迁移的版本号（`20260101000000_init.sql`）。
@@ -94,6 +95,22 @@ fn rewrite_init_migration_for_mariadb(migrator: &mut Migrator) {
     );
 }
 
+/// 跨实例迁移互斥锁的最长等待时间（秒）。
+const MIGRATION_LOCK_TIMEOUT_SECS: u64 = 600;
+
+/// 跨实例迁移互斥锁：按当前库隔离，避免同服务器不同库互相阻塞。
+const MIGRATION_LOCK_ACQUIRE_SQL: &str = "SELECT GET_LOCK(?, ?)";
+const MIGRATION_LOCK_RELEASE_SQL: &str = "SELECT RELEASE_LOCK(?)";
+
+/// 计算当前库使用的迁移锁名称。
+///
+/// 锁名在应用侧哈希，不依赖数据库内置哈希函数（部分版本无 `MD5`），
+/// 截断到 32 位十六进制并控制在 MySQL `GET_LOCK` 的 64 字符上限内。
+pub fn migration_lock_name(database: &str) -> String {
+    let digest = crate::crypto::hex_lower(&Sha256::digest(database.as_bytes()));
+    format!("qbotmessager:migrate:{}", &digest[..32])
+}
+
 /// 数据库迁移失败。
 #[derive(Debug, Error)]
 pub enum MigrationError {
@@ -106,6 +123,12 @@ pub enum MigrationError {
     /// 一次性 legacy 身份迁移失败。
     #[error(transparent)]
     Identity(#[from] backfill::LegacyIdentityMigrationError),
+    /// 等待其他实例释放迁移锁超时。
+    #[error("等待数据库迁移锁超时（{0} 秒），可能有其他实例正在执行迁移")]
+    LockTimeout(u64),
+    /// 数据库未返回迁移锁结果。
+    #[error("获取数据库迁移锁失败")]
+    LockFailed,
 }
 
 /// 按服务端方言执行全部迁移。
@@ -118,6 +141,11 @@ pub enum MigrationError {
 /// 2. 执行一次性的 legacy 身份迁移 adapter 并核对映射；
 /// 3. 仅在校验通过后应用 cleanup 边界及其后的迁移，删除旧表、旧列、旧完成标记
 ///    与已退役的兼容 `push_logs` 表。
+///
+/// 整个三段流程由 MySQL/MariaDB 会话级命名锁（`GET_LOCK`）串行化，锁持有在
+/// 池外的独立连接上（单次最多等待 600 秒，超时中止启动）：多实例同时启动时后到者等待先到者完成全部迁移，避免
+/// pre-cleanup 与 cleanup 之间出现并发写映射或 DDL 交叉窗口。锁随连接关闭自动
+/// 释放；显式 `RELEASE_LOCK` 失败也由关闭连接兜底。
 pub async fn run_migrations(pool: &MySqlPool) -> Result<(), MigrationError> {
     run_migrations_with_secret(pool, None).await
 }
@@ -127,6 +155,44 @@ pub async fn run_migrations(pool: &MySqlPool) -> Result<(), MigrationError> {
 /// legacy 默认 openid 必须在应用侧加密后才能写入 `recipient_bindings`，因此生产
 /// 启动入口应传入 `APP_SECRET_KEY`；未传密钥时仅适用于空库或测试环境。
 pub async fn run_migrations_with_secret(
+    pool: &MySqlPool,
+    secret_key: Option<&str>,
+) -> Result<(), MigrationError> {
+    // 锁连接独立于连接池，避免 max_connections=1 的测试池在迁移期间自锁。
+    let mut lock_conn = pool.connect_options().connect().await?;
+    let database: String = sqlx::query_scalar("SELECT COALESCE(DATABASE(), '')")
+        .fetch_one(&mut lock_conn)
+        .await?;
+    let lock_name = migration_lock_name(&database);
+    let acquired: Option<i64> = sqlx::query_scalar(MIGRATION_LOCK_ACQUIRE_SQL)
+        .bind(&lock_name)
+        .bind(MIGRATION_LOCK_TIMEOUT_SECS as i64)
+        .fetch_one(&mut lock_conn)
+        .await?;
+    match acquired {
+        Some(1) => {}
+        Some(_) => return Err(MigrationError::LockTimeout(MIGRATION_LOCK_TIMEOUT_SECS)),
+        None => return Err(MigrationError::LockFailed),
+    }
+
+    let result = run_migrations_locked(pool, secret_key).await;
+
+    match sqlx::query_scalar::<_, Option<i64>>(MIGRATION_LOCK_RELEASE_SQL)
+        .bind(&lock_name)
+        .fetch_one(&mut lock_conn)
+        .await
+    {
+        Ok(Some(1)) => {}
+        Ok(other) => tracing::warn!(released = ?other, "释放数据库迁移锁返回非预期结果"),
+        Err(error) => tracing::warn!(%error, "释放数据库迁移锁失败，将在关闭连接时兜底释放"),
+    }
+    if let Err(error) = lock_conn.close().await {
+        tracing::warn!(%error, "关闭数据库迁移锁连接失败");
+    }
+    result
+}
+
+async fn run_migrations_locked(
     pool: &MySqlPool,
     secret_key: Option<&str>,
 ) -> Result<(), MigrationError> {
@@ -302,6 +368,37 @@ mod tests {
                 "cleanup 迁移缺少预期语句片段 {fragment}"
             );
         }
+    }
+
+    #[test]
+    fn deprecated_keepalive_column_migration_is_embedded() {
+        let migrator = migrator(false);
+        let migration = migrator
+            .migrations
+            .iter()
+            .find(|migration| migration.version == 20261223000000)
+            .expect("废弃保活字段迁移应嵌入");
+        let sql = migration.sql.as_str();
+        assert!(
+            sql.contains("MODIFY COLUMN keepalive_interval_seconds")
+                && sql.contains("COMMENT '已废弃"),
+            "废弃保活字段迁移应保留列并标注废弃"
+        );
+    }
+
+    #[test]
+    fn fallback_snapshot_migration_is_embedded() {
+        let migrator = migrator(false);
+        let migration = migrator
+            .migrations
+            .iter()
+            .find(|migration| migration.version == 20261221000000)
+            .expect("备用快照迁移应嵌入");
+        let sql = migration.sql.as_str();
+        assert!(
+            sql.contains("ADD COLUMN fallback_snapshot JSON NULL"),
+            "备用快照迁移缺少列定义"
+        );
     }
 
     #[test]

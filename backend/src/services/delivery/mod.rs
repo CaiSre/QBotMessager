@@ -10,7 +10,6 @@ pub mod deidentify;
 pub mod domain;
 pub mod execution;
 pub mod identity;
-pub mod ingest;
 pub mod job;
 pub mod provider;
 pub mod queue_ops;
@@ -44,9 +43,6 @@ pub use identity::{
     enabled_qq_accounts_by_app_id, get_binding_session, get_wechat_login, list_accounts,
     list_recipients, owned_account, owned_recipient, start_wechat_login, submit_wechat_verify_code,
     update_account, update_binding_keepalive, update_recipient, wechat_account_by_bot_id,
-};
-pub use ingest::{
-    IngestDelivery, IngestError, IngestOutcome, ingest_delivery, load_channel_snapshot,
 };
 pub use job::{DeliveryLegJob, JobError, MAX_LEG_TARGETS, RenderedLegContent};
 pub use provider::{

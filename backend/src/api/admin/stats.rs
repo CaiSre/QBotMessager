@@ -78,7 +78,10 @@ struct StatsOperations {
     targets_delivered_unconfirmed: i64,
     targets_failed: i64,
     targets_expired: i64,
+    legs_success_rate: f64,
+    targets_success_rate: f64,
     fallback_count: i64,
+    fallback_succeeded: i64,
     fallback_rate: f64,
     unconfirmed_count: i64,
     unconfirmed_rate: f64,
@@ -112,10 +115,6 @@ pub(super) async fn get_stats(
     let start = local_midnight_utc(today, &timezone);
     let end = local_midnight_utc(today + ChronoDuration::days(1), &timezone);
 
-    let today_counts =
-        queries::delivery_stats::count_between(&state.pool, owner_user_id, start, end).await?;
-    let total_today = today_counts.total;
-    let success_today = today_counts.success;
     let recent_failures =
         queries::delivery_stats::recent_failures(&state.pool, owner_user_id, 5).await?;
     let by_source =
@@ -149,11 +148,6 @@ pub(super) async fn get_stats(
         });
     }
 
-    let success_rate = if total_today > 0 {
-        (success_today as f64 / total_today as f64 * 10_000.0).round() / 10_000.0
-    } else {
-        0.0
-    };
     let sources: Vec<StatsSource> = by_source
         .into_iter()
         .map(|(source, count)| StatsSource { source, count })
@@ -180,12 +174,23 @@ pub(super) async fn get_stats(
     } else {
         0.0
     };
+    let legs_success_rate = if leg_counts.total > 0 {
+        (leg_counts.succeeded as f64 / leg_counts.total as f64 * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
     let fallback_rate = if leg_counts.total > 0 {
         (leg_counts.fallback as f64 / leg_counts.total as f64 * 10_000.0).round() / 10_000.0
     } else {
         0.0
     };
     let delivered_with_unconfirmed = target_counts.delivered + target_counts.delivered_unconfirmed;
+    let targets_success_rate = if target_counts.total > 0 {
+        (delivered_with_unconfirmed as f64 / target_counts.total as f64 * 10_000.0).round()
+            / 10_000.0
+    } else {
+        0.0
+    };
     let unconfirmed_rate = if delivered_with_unconfirmed > 0 {
         (target_counts.delivered_unconfirmed as f64 / delivered_with_unconfirmed as f64 * 10_000.0)
             .round()
@@ -197,10 +202,10 @@ pub(super) async fn get_stats(
     Ok(HttpResponse::Ok().json(StatsView {
         scope: if super_admin { "all" } else { "mine" },
         today: StatsToday {
-            total: total_today,
-            success: success_today,
+            total: delivery_counts.total,
+            success: delivery_counts.delivered,
         },
-        success_rate,
+        success_rate: business_rate,
         by_source: sources,
         trend,
         recent_failures: failures,
@@ -226,7 +231,10 @@ pub(super) async fn get_stats(
             targets_delivered_unconfirmed: target_counts.delivered_unconfirmed,
             targets_failed: target_counts.failed,
             targets_expired: target_counts.expired,
+            legs_success_rate,
+            targets_success_rate,
             fallback_count: leg_counts.fallback,
+            fallback_succeeded: leg_counts.fallback_succeeded,
             fallback_rate,
             unconfirmed_count: target_counts.delivered_unconfirmed,
             unconfirmed_rate,
@@ -297,7 +305,10 @@ mod tests {
                 targets_delivered_unconfirmed: 0,
                 targets_failed: 0,
                 targets_expired: 0,
+                legs_success_rate: 0.0,
+                targets_success_rate: 0.0,
                 fallback_count: 0,
+                fallback_succeeded: 0,
                 fallback_rate: 0.0,
                 unconfirmed_count: 0,
                 unconfirmed_rate: 0.0,
@@ -359,7 +370,10 @@ mod tests {
                 "targets_delivered_unconfirmed",
                 "targets_failed",
                 "targets_expired",
+                "legs_success_rate",
+                "targets_success_rate",
                 "fallback_count",
+                "fallback_succeeded",
                 "fallback_rate",
                 "unconfirmed_count",
                 "unconfirmed_rate",

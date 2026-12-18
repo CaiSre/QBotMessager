@@ -500,7 +500,7 @@ fn release_message(payload: &Map<String, Value>) -> UnifiedMessage {
     if !notes.is_empty() {
         let chars: Vec<char> = notes.chars().collect();
         let notes = if chars.len() > RELEASE_NOTES_LIMIT {
-            let head: String = chars[..RELEASE_NOTES_LIMIT].iter().collect();
+            let head: String = chars[..RELEASE_NOTES_LIMIT - 1].iter().collect();
             format!("{}…", head.trim_end())
         } else {
             notes.to_string()
@@ -992,7 +992,7 @@ mod tests {
             message.body,
             format!(
                 "**alice** 发布：[v1.0.0](https://github.com/o/r/releases/tag/v1.0.0)\n\n{}…",
-                "a".repeat(500)
+                "a".repeat(499)
             )
         );
         assert_eq!(message.source_msgtype, "release.published");
@@ -1108,5 +1108,77 @@ mod tests {
             parse(json!([]), "ping").unwrap_err().to_string(),
             "负载必须是 JSON 对象"
         );
+    }
+
+    #[test]
+    fn non_http_url_is_ignored_and_falls_back_to_next_candidate() {
+        let message = parse(
+            json!({
+                "action": "created",
+                "deployment": {
+                    "environment": "production",
+                    "html_url": "javascript:alert(1)",
+                    "url": "https://api.github.com/repos/o/r/deployments/1",
+                    "target_url": "https://ci.example.com/run/1"
+                },
+                "repository": {"full_name": "o/r"},
+                "sender": {"login": "alice"}
+            }),
+            "deployment",
+        )
+        .expect("解析成功");
+        assert!(
+            message
+                .body
+                .contains("[production](https://ci.example.com/run/1)"),
+            "{}",
+            message.body
+        );
+        assert!(!message.body.contains("javascript:"), "{}", message.body);
+
+        let invalid_only = parse(
+            json!({
+                "action": "created",
+                "deployment": {
+                    "environment": "staging",
+                    "html_url": "javascript:alert(1)",
+                    "target_url": "ftp://example.com/x",
+                    "url": "not-a-url"
+                },
+                "repository": {"full_name": "o/r"},
+                "sender": {"login": "alice"}
+            }),
+            "deployment",
+        )
+        .expect("解析成功");
+        assert!(
+            invalid_only.body.contains("staging"),
+            "{}",
+            invalid_only.body
+        );
+        assert!(
+            !invalid_only.body.contains("javascript:")
+                && !invalid_only.body.contains("ftp://")
+                && !invalid_only.body.contains("not-a-url"),
+            "{}",
+            invalid_only.body
+        );
+    }
+
+    #[test]
+    fn event_header_is_trimmed_and_lowercased_before_dispatch() {
+        let ping = parse(
+            json!({"repository": {"full_name": "o/r"}, "sender": {"login": "alice"}}),
+            "  PING  ",
+        )
+        .expect("解析成功");
+        assert_eq!(ping.source_msgtype, "ping");
+
+        let generic = parse(
+            json!({"action": "created", "repository": {"full_name": "o/r"}}),
+            "  Deployment  ",
+        )
+        .expect("解析成功");
+        assert_eq!(generic.source_msgtype, "deployment.created");
     }
 }

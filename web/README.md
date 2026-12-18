@@ -4,18 +4,21 @@ Next.js 16 App Router 静态导出，构建产物输出到 `web/out`，由 Rust 
 
 ```bash
 bun install
+bun run test
 bun run typecheck
 bun run build
 ```
 
 静态导出不支持 headers、rewrites、Server Actions 或依赖请求的服务端 API。控制台页面均为客户端组件，浏览器直接请求 `/api/*`；推送调试页直接请求 `/webhook/*`。
 
+前端没有组件/DOM 测试框架，不引入额外依赖；纯函数（状态文案等）由内置 `bun run test` 覆盖，类型与构建由 `bun run typecheck` / `bun run build` 验证，组件交互回归仍依赖后端集成测试与人工验证。
+
 ## 投递中心
 
 `/bots` 分为三个 Tab：
 
 - **投递账号**：QQ 与微信 iLink 账号。微信扫码登录使用 `/api/delivery-accounts/{id}/wechat-login` 会话，并轮询登录状态。
-- **接收人**：逻辑接收人及其账号级 QQ/微信绑定。绑定会话只展示掩码身份；重新绑定会先解绑并要求确认。
+- **接收人**：逻辑接收人及其账号级 QQ/微信绑定。绑定会话只展示掩码身份；重新绑定会先解绑并要求确认；微信绑定支持每绑定保活提醒开关（默认关闭）。
 - **Webhook 通道**：配置 `single` 或 `failover` 模式、provider 账号与目标；历史 `parallel` 通道只读展示并提示迁移。
 
 命名契约：

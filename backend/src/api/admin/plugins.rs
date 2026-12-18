@@ -17,8 +17,8 @@ use crate::services::users;
 use crate::state::AppState;
 
 use super::{
-    WEBHOOK_TOKEN_PLACEHOLDER, audit_tx, default_true, ensure_max_length, ensure_min_length,
-    isoformat, webhook_base,
+    WEBHOOK_TOKEN_PLACEHOLDER, audit_best_effort, default_true, ensure_max_length,
+    ensure_min_length, isoformat, webhook_base,
 };
 
 /// 启停插件。
@@ -180,8 +180,9 @@ pub(super) async fn patch_plugin(
     if queries::plugins::set_enabled(&mut *tx, &id, enabled, now).await? == 0 {
         return Err(AppError::not_found("插件未安装"));
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         if enabled {
             "plugin.enable"
@@ -193,8 +194,7 @@ pub(super) async fn patch_plugin(
         Some(json!({"enabled": enabled})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     let row = queries::plugins::find(&state.pool, &id).await?;
     let channel_count = queries::plugins::channel_counts(&state.pool)
@@ -241,27 +241,29 @@ pub(super) async fn create_custom_plugin(
 
     let slug = data.slug.trim();
     if !plugins::custom::valid_slug(slug) {
-        return Err(AppError::validation(
+        return Err(AppError::bad_request(
             "slug 只能包含小写字母、数字与连字符，且长度不超过 64",
         ));
     }
     let name = data.name.trim();
-    ensure_min_length("插件名称", name, 1)?;
-    ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)?;
+    ensure_min_length("插件名称", name, 1).map_err(custom_bad_request)?;
+    ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)
+        .map_err(custom_bad_request)?;
     let description = data.description.trim();
     ensure_max_length(
         "插件说明",
         description,
         plugins::custom::DESCRIPTION_MAX_LEN,
-    )?;
+    )
+    .map_err(custom_bad_request)?;
     let delivery_headers = plugins::custom::normalize_delivery_headers(&data.delivery_headers)
-        .map_err(AppError::validation)?;
+        .map_err(AppError::bad_request)?;
     let message_rules = if data.message_rules.is_null() {
         json!({})
     } else {
         data.message_rules
     };
-    plugins::custom::validate_message_rules(&message_rules).map_err(AppError::validation)?;
+    plugins::custom::validate_message_rules(&message_rules).map_err(AppError::bad_request)?;
     let body_limit = validate_custom_body_limit(data.body_limit)?;
 
     if queries::custom_plugins::find_by_slug(&state.pool, slug)
@@ -305,8 +307,9 @@ pub(super) async fn create_custom_plugin(
     };
     let plugin_id = plugins::custom_plugin_id(slug);
     queries::plugins::insert_custom_if_missing(&mut *tx, &plugin_id, data.enabled, now).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "custom_plugin.create",
         "custom_plugin",
@@ -314,8 +317,7 @@ pub(super) async fn create_custom_plugin(
         Some(json!({"name": name})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     reload_custom_after_update(&state.pool, slug).await;
     let row = queries::custom_plugins::find_by_slug(&state.pool, slug)
@@ -348,8 +350,9 @@ pub(super) async fn patch_custom_plugin(
 
     let name = data.name.as_deref().map(str::trim);
     if let Some(name) = name {
-        ensure_min_length("插件名称", name, 1)?;
-        ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)?;
+        ensure_min_length("插件名称", name, 1).map_err(custom_bad_request)?;
+        ensure_max_length("插件名称", name, plugins::custom::NAME_MAX_LEN)
+            .map_err(custom_bad_request)?;
     }
     let description = data.description.as_deref().map(str::trim);
     if let Some(description) = description {
@@ -357,14 +360,15 @@ pub(super) async fn patch_custom_plugin(
             "插件说明",
             description,
             plugins::custom::DESCRIPTION_MAX_LEN,
-        )?;
+        )
+        .map_err(custom_bad_request)?;
     }
     let delivery_headers = data
         .delivery_headers
         .as_deref()
         .map(plugins::custom::normalize_delivery_headers)
         .transpose()
-        .map_err(AppError::validation)?;
+        .map_err(AppError::bad_request)?;
     let headers_json = delivery_headers.as_ref().map(|headers| {
         Value::Array(
             headers
@@ -374,7 +378,7 @@ pub(super) async fn patch_custom_plugin(
         )
     });
     if let Some(rules) = data.message_rules.as_ref() {
-        plugins::custom::validate_message_rules(rules).map_err(AppError::validation)?;
+        plugins::custom::validate_message_rules(rules).map_err(AppError::bad_request)?;
     }
     let body_limit = match data.body_limit {
         None => None,
@@ -405,8 +409,9 @@ pub(super) async fn patch_custom_plugin(
         queries::plugins::insert_custom_if_missing(&mut *tx, &plugin_id, enabled, now).await?;
         queries::plugins::set_enabled(&mut *tx, &plugin_id, enabled, now).await?;
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "custom_plugin.update",
         "custom_plugin",
@@ -414,8 +419,7 @@ pub(super) async fn patch_custom_plugin(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     reload_custom_after_update(&state.pool, &slug).await;
     let row = queries::custom_plugins::find_by_slug(&state.pool, &slug)
@@ -449,8 +453,9 @@ pub(super) async fn delete_custom_plugin(
     queries::plugins::delete(&mut *tx, &plugin_id).await?;
     // 保留通道数据但停用，避免重建同 slug 后旧通道与旧 token 自动复活。
     queries::channels::disable_for_hook_type(&mut *tx, &plugin_id).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "custom_plugin.delete",
         "custom_plugin",
@@ -458,8 +463,7 @@ pub(super) async fn delete_custom_plugin(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     reload_custom_after_update(&state.pool, &slug).await;
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
@@ -501,17 +505,43 @@ fn custom_plugin_view(row: &CustomPluginRow, base: &str) -> Value {
     })
 }
 
-/// 校验自定义请求体上限；`None` 表示使用全局值。
+/// 自定义插件字段校验错误统一映射为 400。
+fn custom_bad_request(err: AppError) -> AppError {
+    AppError::bad_request(err.detail().to_string())
+}
+
+/// 校验自定义请求体上限；`None` 表示使用全局值，`0` 表示清除覆盖。
 fn validate_custom_body_limit(value: Option<i64>) -> Result<Option<i32>, AppError> {
     let Some(value) = value else {
         return Ok(None);
     };
+    if value == 0 {
+        return Ok(None);
+    }
     if !(plugins::custom::BODY_LIMIT_MIN..=plugins::custom::BODY_LIMIT_MAX).contains(&value) {
-        return Err(AppError::validation(format!(
-            "请求体上限需在 {} 到 {} 字节之间",
+        return Err(AppError::bad_request(format!(
+            "请求体上限需在 {} 到 {} 字节之间；0 表示清除覆盖",
             plugins::custom::BODY_LIMIT_MIN,
             plugins::custom::BODY_LIMIT_MAX
         )));
     }
     Ok(Some(value as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::mysql::MySqlPoolOptions;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reload_custom_failure_is_logged_without_panicking_or_changing_builtins() {
+        let pool = MySqlPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("mysql://root@127.0.0.1:1/never")
+            .expect("构造惰性测试连接池失败");
+        // 数据库不可达时热加载失败只记录日志，不向管理端调用方传播错误。
+        reload_custom_after_update(&pool, "broken").await;
+        assert!(plugins::registry().get("dingtalk").is_some());
+    }
 }

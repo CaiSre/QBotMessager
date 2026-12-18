@@ -12,7 +12,9 @@ use crate::db::queries;
 use crate::error::AppError;
 use crate::state::AppState;
 
-use super::{audit_tx, default_true, ensure_max_length, ensure_min_length, ensure_optional_length};
+use super::{
+    audit_best_effort, default_true, ensure_max_length, ensure_min_length, ensure_optional_length,
+};
 
 /// GitHub OAuth 预设值。
 const GITHUB_PRESET_AUTHORIZATION_URL: &str = "https://github.com/login/oauth/authorize";
@@ -231,8 +233,9 @@ pub(super) async fn create_oauth_provider(
     .execute(&mut *tx)
     .await?;
     let provider_id = result.last_insert_id() as i64;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "oauth.create",
         "oauth_provider",
@@ -240,8 +243,7 @@ pub(super) async fn create_oauth_provider(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     Ok(HttpResponse::Created().json(json!({"id": provider_id, "key": data.key})))
 }
@@ -400,8 +402,9 @@ pub(super) async fn patch_oauth_provider(
         update.push(" WHERE id = ").push_bind(row.id);
         update.build().execute(&mut *tx).await?;
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "oauth.update",
         "oauth_provider",
@@ -409,8 +412,7 @@ pub(super) async fn patch_oauth_provider(
         Some(json!({"fields": fields})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     Ok(HttpResponse::Ok().json(json!({"id": row.id})))
 }
@@ -434,8 +436,9 @@ pub(super) async fn delete_oauth_provider(
         .bind(row.id)
         .execute(&mut *tx)
         .await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "oauth.delete",
         "oauth_provider",
@@ -443,8 +446,7 @@ pub(super) async fn delete_oauth_provider(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
 }
@@ -470,9 +472,7 @@ fn require_https(value: &str) -> Result<(), AppError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AppError::bad_request("提供方 URL 不能包含用户信息"));
     }
-    if parsed.query().is_some_and(|value| !value.is_empty())
-        || parsed.fragment().is_some_and(|value| !value.is_empty())
-    {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(AppError::bad_request("提供方 URL 不能包含查询参数或锚点"));
     }
     let local = parsed

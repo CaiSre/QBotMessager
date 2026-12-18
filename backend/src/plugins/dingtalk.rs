@@ -17,6 +17,8 @@ static META: PluginMeta = PluginMeta {
     description: Cow::Borrowed("接收钉钉自定义机器人消息，并按通道配置投递到 QQ 或微信。"),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
+    accepts_path_token: false,
+    body_targets: true,
     replay_guard: false,
     queue_full: QueueFullPolicy::Reject503,
     default_enabled: true,

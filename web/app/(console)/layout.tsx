@@ -55,6 +55,8 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
       setMe(await api<Me>("/api/auth/me"));
     } catch (err) {
       if (isUnauthorized(err)) {
+        // 会话失效与登出走同一清理路径，避免共享浏览器残留上一账号数据。
+        await clearApiCache();
         router.replace("/login");
         return;
       }

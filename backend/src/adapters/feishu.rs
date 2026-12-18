@@ -508,4 +508,49 @@ mod tests {
             "缺少 msg_type"
         );
     }
+
+    #[test]
+    fn interactive_card_prefers_top_level_and_falls_back_to_content_card() {
+        let preferred = parse(json!({
+            "msg_type": "interactive",
+            "card": {
+                "header": {"title": {"content": "顶层卡片"}},
+                "elements": [{"tag": "markdown", "content": "顶层正文"}]
+            },
+            "content": {
+                "card": {
+                    "header": {"title": {"content": "内层卡片"}},
+                    "elements": [{"tag": "markdown", "content": "内层正文"}]
+                }
+            }
+        }))
+        .expect("解析成功");
+        assert_eq!(preferred.title.as_deref(), Some("顶层卡片"));
+        assert_eq!(preferred.body, "顶层正文");
+
+        let fallback = parse(json!({
+            "msg_type": "interactive",
+            "card": {},
+            "content": {
+                "card": {
+                    "header": {"title": {"content": "内层卡片"}},
+                    "elements": [{"tag": "markdown", "content": "内层正文"}]
+                }
+            }
+        }))
+        .expect("解析成功");
+        assert_eq!(fallback.title.as_deref(), Some("内层卡片"));
+        assert_eq!(fallback.body, "内层正文");
+
+        let content_only = parse(json!({
+            "msg_type": "interactive",
+            "content": {
+                "header": {"title": {"content": "仅 content 卡片"}},
+                "elements": [{"tag": "markdown", "content": "正文"}]
+            }
+        }))
+        .expect("解析成功");
+        assert_eq!(content_only.title.as_deref(), Some("仅 content 卡片"));
+        assert_eq!(content_only.body, "正文");
+    }
 }

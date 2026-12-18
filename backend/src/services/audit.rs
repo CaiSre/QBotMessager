@@ -103,6 +103,14 @@ pub async fn record_audit(pool: &MySqlPool, entry: AuditEntry<'_>) -> Result<(),
     record_audit_on(pool, entry).await
 }
 
+/// 业务事务提交后写入审计；失败只记录告警，不阻断业务响应。
+pub async fn record_audit_best_effort(pool: &MySqlPool, entry: AuditEntry<'_>) {
+    let action = entry.action;
+    if let Err(error) = record_audit(pool, entry).await {
+        tracing::warn!(error = %error, action, "写入审计日志失败");
+    }
+}
+
 /// 在指定执行器（连接池或事务）上写入审计记录。
 ///
 /// 管理端修改账号时需要与业务更新同一事务提交，因此单独暴露该变体。
@@ -125,8 +133,8 @@ where
 
 /// 分页查询审计日志。
 pub async fn list_audits(pool: &MySqlPool, query: &AuditQuery) -> Result<AuditPage, AppError> {
-    let (page_size, offset) = normalize_pagination(query.page, query.page_size);
-    let page = query.page.max(1);
+    let page = query.page.clamp(1, queries::MAX_PAGE);
+    let (page_size, offset) = normalize_pagination(page, query.page_size);
 
     let filter = queries::audit::AuditFilter {
         action: optional_text(query.action.as_deref()),

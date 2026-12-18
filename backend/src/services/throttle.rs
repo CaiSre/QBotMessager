@@ -1,6 +1,6 @@
 //! 进程内限速器：滑动窗口 QPS/QPM + 最小发送间隔，以及登录失败计数限速。
 //!
-//! QQ 主动消息频控是账号级（按机器人 AppID）的，因此必须单 worker、单副本运行。
+//! QQ 主动消息频控是账号级的：同一账号落单分片（单进程限流器），`all` 模式要求单副本；水平扩容前需重新设计。
 //!
 //! 频控（内存令牌桶）：
 //! - `RateLimiter`：只有记账在锁内完成，等待在锁外进行；
@@ -174,7 +174,7 @@ impl LimiterRegistry {
 /// 后者拦大范围撞库；因为按组合计数，攻击者无法只靠一个来源锁死他人账号。
 /// 客户端地址无法区分来源时只启用前一个维度。
 ///
-/// 计数保存在进程内，与 QQ 频控一样要求单 worker、单副本运行。
+/// 计数保存在进程内；`all` 模式要求单副本，水平扩容前需重新设计。
 #[derive(Debug)]
 pub struct AttemptLimiter {
     state: Mutex<AttemptState>,
@@ -271,7 +271,7 @@ impl AttemptLimiter {
 /// 一个窗口内最多发起 `limit` 次发码请求，超出直接拒绝。
 ///
 /// 取许可与计数在同一把锁内完成，并发请求无法绕过上限。
-/// 计数保存在进程内，与 QQ 频控一样要求单 worker、单副本运行。
+/// 计数保存在进程内；`all` 模式要求单副本，水平扩容前需重新设计。
 #[derive(Debug)]
 pub struct IssueLimiter {
     state: Mutex<IssueState>,

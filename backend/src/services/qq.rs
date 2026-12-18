@@ -72,12 +72,47 @@ pub fn validate_host(value: &str) -> Result<(), String> {
     if !matches!(parsed.path(), "" | "/") {
         return Err("QQ 接口地址不能包含路径".to_string());
     }
-    if parsed.query().is_some_and(|value| !value.is_empty())
-        || parsed.fragment().is_some_and(|value| !value.is_empty())
-    {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err("QQ 接口地址不能包含查询参数或锚点".to_string());
     }
     Ok(())
+}
+
+/// 把通过校验的 QQ 接口地址规范成 `https://<小写主机>`。
+///
+/// 空值回落默认域名；结果写回设置与投递账号，避免大小写、`:443` 或尾斜杠
+/// 让同一个机器人在 token 缓存、频控与分片映射里被拆成不同身份。
+pub fn canonical_host(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(DEFAULT_HOST.to_string());
+    }
+    validate_host(value)?;
+    let parsed = url::Url::parse(value)
+        .map_err(|_| "QQ 接口地址必须是以 https:// 开头的完整地址".to_string())?;
+    let hostname = parsed
+        .host_str()
+        .ok_or_else(|| "QQ 接口地址必须是以 https:// 开头的完整地址".to_string())?;
+    Ok(format!("https://{}", hostname.to_ascii_lowercase()))
+}
+
+/// 规范 QQ 主机是否在允许的主机列表中（忽略大小写与尾点）。
+pub fn host_allowed(canonical: &str, allowed_hosts: &[String]) -> bool {
+    let hostname = canonical
+        .strip_prefix("https://")
+        .unwrap_or(canonical)
+        .trim_end_matches('.');
+    allowed_hosts.iter().any(|item| {
+        let item = item.trim().trim_end_matches('/');
+        let item = item.strip_prefix("https://").unwrap_or(item);
+        item.trim_end_matches('.').eq_ignore_ascii_case(hostname)
+    })
+}
+
+/// 账号键与分片身份共用的主机归一化：小写、去尾斜杠与默认端口 `:443`。
+pub fn normalize_host_key(value: &str) -> String {
+    let value = value.trim().trim_end_matches('/').to_ascii_lowercase();
+    value.strip_suffix(":443").unwrap_or(&value).to_string()
 }
 
 /// 一次推送的目标：群或用户。
@@ -203,11 +238,7 @@ impl QqError {
 /// QQ access_token 与调用额度都归属于 AppID，而不是本地机器人行；同一 AppID
 /// 被多个机器人复用时必须共享缓存与限流，否则会各自放大平台调用量。
 pub fn account_key(host: &str, app_id: &str) -> String {
-    format!(
-        "app:{}:{}",
-        host.trim().trim_end_matches('/').to_ascii_lowercase(),
-        app_id.trim()
-    )
+    format!("app:{}:{}", normalize_host_key(host), app_id.trim())
 }
 
 /// token 缓存键：频控键 + AppSecret 指纹。
@@ -454,6 +485,8 @@ impl QqClient {
     /// `callback_data` 会经 `FRIEND_ADD` 的 `scene_param` 原样回传，用于把扫码
     /// 用户与发起绑定的机器人、管理员关联起来。返回值必须是 qq.com 域名的
     /// HTTPS 链接，避免把平台异常响应渲染成可扫码的任意地址。
+    /// 与发消息共用同一账号级频控：先取 token 再取频控许可，避免冷启动抢占配额。
+    #[allow(clippy::too_many_arguments)]
     pub async fn generate_url_link(
         &self,
         key: &str,
@@ -461,10 +494,12 @@ impl QqClient {
         app_id: &str,
         app_secret: &str,
         callback_data: &str,
+        limiter: &RateLimiter,
     ) -> Result<String, QqError> {
         let mut token_refreshed = false;
         loop {
             let token = self.get_access_token(key, host, app_id, app_secret).await?;
+            limiter.acquire().await;
             let response = self
                 .client
                 .post(format!("{host}/v2/generate_url_link"))
@@ -723,10 +758,32 @@ mod tests {
             "https://api.bot.qq.com:8443",
             "https://api.bot.qq.com/v2",
             "https://api.bot.qq.com/?token=1",
+            "https://api.bot.qq.com?",
+            "https://api.bot.qq.com#",
             "https://user:pass@api.bot.qq.com",
         ] {
             assert!(validate_host(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn canonical_host_and_account_key_share_normalization() {
+        for input in [
+            " HTTPS://API.BOT.QQ.COM ",
+            "https://api.bot.qq.com/",
+            "https://API.BOT.QQ.COM:443/",
+        ] {
+            assert_eq!(canonical_host(input).unwrap(), "https://api.bot.qq.com");
+        }
+        assert_eq!(canonical_host("").unwrap(), DEFAULT_HOST);
+        assert_eq!(
+            normalize_host_key("HTTPS://API.BOT.QQ.COM:443/"),
+            "https://api.bot.qq.com"
+        );
+        assert_eq!(
+            account_key("https://API.BOT.QQ.COM:443/", " app-1 "),
+            "app:https://api.bot.qq.com:app-1"
+        );
     }
 
     #[test]

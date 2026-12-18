@@ -6,8 +6,9 @@ import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
-// 固定中文提示，不渲染 URL 中的任意文本；后端失败页只携带通用 message。
-const DEFAULT_MESSAGE = "第三方授权未完成，请返回登录页重试。";
+// 固定中文提示，不渲染 URL 中的任意文本。OAuth 回调失败现直接返回真实状态码
+// 与 JSON detail；本页保留为静态兜底入口，只展示通用提示。
+const DEFAULT_MESSAGE = "第三方授权未完成或登录状态已失效，请返回登录页重新发起授权。";
 
 export default function OAuthFailurePage() {
   return (

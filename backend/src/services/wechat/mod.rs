@@ -33,8 +33,8 @@ pub use account::{
     ConfirmedLoginAccount, LoginAccountOutcome, WechatAccountError, WechatAccountService,
 };
 pub use binding::{
-    BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, BindCode, BindingAttempt, BindingError, BindingSession,
-    BindingStatus, MAX_BIND_FAILURES, MAX_UNUSED_BIND_CODES, ensure_can_issue,
+    BIND_CODE_LEN, BIND_CODE_TTL_SECONDS, BindCode, BindingSession, MAX_BIND_FAILURES,
+    MAX_UNUSED_BIND_CODES,
 };
 pub use binding_store::{
     BindingConsumeOutcome, BindingStoreError, IssuedBindingSession, WechatBindingService,
@@ -49,10 +49,7 @@ pub use health_store::{
     poller_alert_key,
 };
 pub use inbound::{InboundError, InboundOutcome, WechatInboundService};
-pub use login::{
-    ExistingWechatAccount, LoginCredentials, LoginFailure, LoginMachine, LoginPhase,
-    LoginReconcile, reconcile_login,
-};
+pub use login::{ExistingWechatAccount, LoginCredentials, LoginReconcile, reconcile_login};
 pub use notice_store::{
     KeepaliveClaim, KeepaliveReport, NoticeError, NoticeSendOutcome, PreExpiryClaim,
     RecoveryNoticeOutcome, WechatNoticeService,
@@ -69,7 +66,6 @@ pub use production::{POLLER_SYNC_SECONDS, spawn_poller_supervisor, sync_active_a
 pub use quota::WechatQuotaPolicy;
 pub use runtime::{CancellationToken, PollerAccount, RuntimeReport, WechatRuntime};
 pub use token::{
-    ContextToken, NoticeLedger, NoticeType, PendingBook, PendingCancelReason, PendingMessage,
-    PendingStageOutcome, PendingStatus, RecoveryAction, StoredContextToken, TokenError,
-    TokenPolicy, delayed_body, pre_expiry_reminder, pre_expiry_text, recovery_confirmation,
+    ContextToken, NoticeType, PendingCancelReason, StoredContextToken, TokenError, TokenPolicy,
+    delayed_body,
 };

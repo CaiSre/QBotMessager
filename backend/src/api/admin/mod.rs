@@ -31,7 +31,6 @@ use actix_web::middleware::from_fn;
 use actix_web::web;
 use chrono::NaiveDateTime;
 use serde_json::Value;
-use sqlx::MySql;
 
 use super::{require_super_admin_step_up_mw, require_user_mw};
 
@@ -126,6 +125,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             )
             .service(
                 web::resource("/settings")
+                    .app_data(settings_json_config())
                     .route(web::get().to(settings::get_settings))
                     .route(web::patch().to(settings::patch_settings)),
             )
@@ -143,6 +143,13 @@ fn json_config() -> web::JsonConfig {
         // 管理端配置有明确字段上限，128 KiB 足够覆盖批量填写（与认证端 64 KiB 不同）。
         .limit(128 * 1024)
         .error_handler(|err, _req| crate::error::json_payload_error(err).into())
+}
+
+/// 系统设置 PATCH 的解析错误统一为 400：设置接口把请求体格式问题视为业务校验失败。
+fn settings_json_config() -> web::JsonConfig {
+    web::JsonConfig::default()
+        .limit(128 * 1024)
+        .error_handler(|_err, _req| AppError::bad_request("请求体必须是 JSON 对象").into())
 }
 
 // ----------------------------------------------------------------------- 通用
@@ -177,18 +184,18 @@ pub(crate) fn ensure_optional_length(
     ensure_max_length(label, value, max)
 }
 
-/// 写入审计记录（同事务）。
-pub(crate) async fn audit_tx(
-    tx: &mut sqlx::Transaction<'_, MySql>,
+/// 业务事务提交后 best-effort 写入审计记录。
+pub(crate) async fn audit_best_effort(
+    pool: &sqlx::MySqlPool,
     actor: &User,
     action: &str,
     target_type: &str,
     target_id: Option<String>,
     detail: Option<Value>,
     ip: Option<&str>,
-) -> Result<(), AppError> {
-    audit_service::record_audit_on(
-        &mut **tx,
+) {
+    audit_service::record_audit_best_effort(
+        pool,
         AuditEntry {
             actor_user_id: Some(actor.id),
             action,

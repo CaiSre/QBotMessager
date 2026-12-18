@@ -40,6 +40,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Self-test release-only checker
+        run: python3 .github/scripts/release_only_check.py --self-test
+
+      - name: Self-test workflow checks
+        run: python3 .github/scripts/workflow_checks_test.py --self-test
+
       - name: Detect code changes
         id: scope
         shell: bash
@@ -88,78 +94,12 @@ jobs:
           RELEASE_VERSION=
           if [ "$EVENT_NAME" = "push" ] && [[ "$(git log -1 --format=%s "$HEAD_SHA")" =~ ^chore\(release\)(!:|:)[[:space:]] ]]; then
             RELEASE_BUMP=true
-            if [ "$RELEASE_BUMP" = "true" ]; then
-              INVALID_VERSION_CHANGE="$(
-                git diff --unified=0 "$BEFORE" "$HEAD_SHA" \
-                  -- backend/Cargo.toml backend/Cargo.lock web/package.json |
-                awk '
-                  /^diff --git / { next }
-                  /^index / { next }
-                  /^@@ / { next }
-                  /^(---|\+\+\+) / { next }
-                  /^[-+]version = "[^"]+"$/ { next }
-                  /^[-+][[:space:]]*"version": "[^"]+",?$/ { next }
-                  { print; exit }
-                '
-              )"
-              OLD_CARGO_VERSION="$(
-                git show "${BEFORE}:backend/Cargo.toml" 2>/dev/null |
-                sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1
-              )" || true
-              OLD_LOCK_VERSION="$(
-                git show "${BEFORE}:backend/Cargo.lock" 2>/dev/null |
-                awk '
-                  $0 == "name = \"qbotmessager\"" { found = 1; next }
-                  found && /^version = "/ {
-                    sub(/^version = "/, "")
-                    sub(/"$/, "")
-                    print
-                    exit
-                  }
-                '
-              )" || true
-              OLD_PACKAGE_VERSION="$(
-                git show "${BEFORE}:web/package.json" 2>/dev/null | jq -r '.version // empty'
-              )" || true
-              CARGO_VERSION="$(
-                git show "${HEAD_SHA}:backend/Cargo.toml" 2>/dev/null |
-                sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1
-              )" || true
-              LOCK_VERSION="$(
-                git show "${HEAD_SHA}:backend/Cargo.lock" 2>/dev/null |
-                awk '
-                  $0 == "name = \"qbotmessager\"" { found = 1; next }
-                  found && /^version = "/ {
-                    sub(/^version = "/, "")
-                    sub(/"$/, "")
-                    print
-                    exit
-                  }
-                '
-              )" || true
-              PACKAGE_VERSION="$(
-                git show "${HEAD_SHA}:web/package.json" 2>/dev/null | jq -r '.version // empty'
-              )" || true
-              if [ -n "$INVALID_VERSION_CHANGE" ] ||
-                 [ -z "$CARGO_VERSION" ] ||
-                 [ -z "$LOCK_VERSION" ] ||
-                 [ -z "$PACKAGE_VERSION" ] ||
-                 [ -z "$OLD_CARGO_VERSION" ] ||
-                 [ -z "$OLD_LOCK_VERSION" ] ||
-                 [ -z "$OLD_PACKAGE_VERSION" ] ||
-                 [ "$CARGO_VERSION" = "$OLD_CARGO_VERSION" ] ||
-                 [ "$LOCK_VERSION" = "$OLD_LOCK_VERSION" ] ||
-                 [ "$PACKAGE_VERSION" = "$OLD_PACKAGE_VERSION" ] ||
-                 [ "$CARGO_VERSION" != "$LOCK_VERSION" ] ||
-                 [ "$CARGO_VERSION" != "$PACKAGE_VERSION" ]; then
-                RELEASE_BUMP=false
-              fi
-              RELEASE_VERSION="$CARGO_VERSION"
-              if [ "$RELEASE_BUMP" = "true" ] &&
-                 ! [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-                RELEASE_BUMP=false
-                RELEASE_VERSION=
-              fi
+            if CHECK_OUTPUT="$(python3 .github/scripts/release_only_check.py --before "$BEFORE" --head "$HEAD_SHA" 2>&1)"; then
+              RELEASE_VERSION="$CHECK_OUTPUT"
+            else
+              echo "$CHECK_OUTPUT" >&2
+              RELEASE_BUMP=false
+              RELEASE_VERSION=
             fi
           fi
 
@@ -334,6 +274,7 @@ jobs:
       - name: Prepare test databases
         run: |
           mysql -h 127.0.0.1 -uroot -prootpw -e "
+            SET GLOBAL log_bin_trust_function_creators = 1;
             ALTER DATABASE qbot_test_auth CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             CREATE DATABASE IF NOT EXISTS qbot_test_admin CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
             CREATE DATABASE IF NOT EXISTS qbot_test_webhook CHARACTER SET utf8mb4 COLLATE ${{ matrix.collation }};
@@ -395,6 +336,10 @@ jobs:
         working-directory: web
         run: bun run typecheck
 
+      - name: Frontend test
+        working-directory: web
+        run: bun run test
+
       - name: Frontend build
         working-directory: web
         run: bun run build
@@ -416,8 +361,28 @@ jobs:
         with:
           context: .
           push: false
+          load: true
+          tags: qbotmessager:ci-smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify runtime image contract
+        run: |
+          set -euo pipefail
+          IMAGE=qbotmessager:ci-smoke
+          test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = "10001"
+          test "$(docker run --rm --entrypoint id "$IMAGE" -un)" = "qbot"
+          docker run --rm --entrypoint sh "$IMAGE" -c \
+            'test -x /app/qbotmessager && test -f /app/web/index.html && command -v wget >/dev/null'
+          HEALTHCHECK_CMD="$(docker inspect --format '{{join .Config.Healthcheck.Test " "}}' "$IMAGE")"
+          echo "HEALTHCHECK: $HEALTHCHECK_CMD"
+          case "$HEALTHCHECK_CMD" in
+            *"wget"*"/readyz"*) ;;
+            *)
+              echo "HEALTHCHECK 未请求 /readyz" >&2
+              exit 1
+              ;;
+          esac
 
   # 测试类任务的聚合门禁；未触发的组件允许 skipped。
   quality-gate:

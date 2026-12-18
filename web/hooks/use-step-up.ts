@@ -96,6 +96,8 @@ export function useStepUp() {
   };
 
   return {
+    // 整页跳转等无法捕获 403 的场景可显式预检；取消时抛错由调用方提示。
+    verify,
     withStepUp: <T>(run: () => Promise<T>) => runWithStepUp(verify, run),
     dialogProps,
   };

@@ -8,14 +8,16 @@ use std::collections::HashSet;
 use chrono::Utc;
 use serde_json::Value;
 
-use crate::crypto::{hash_token, mask_secret, try_encrypt_secret};
+use crate::crypto::{decrypt_secret, hash_token, mask_secret, try_encrypt_secret};
 use crate::db::queries;
 use crate::services::delivery::domain::{
     DeliveryPlan, LegPlan, PlannedTarget, Provider, TargetKind, plan_delivery,
 };
 use crate::services::delivery::job::RenderedLegContent;
 use crate::services::delivery::queue_ops::{self, DispatchError, LegDispatch};
-use crate::services::delivery::snapshot::{LoadedChannel, SnapshotError, load_channel};
+use crate::services::delivery::snapshot::{
+    LoadedChannel, SnapshotError, build_fallback_snapshot, load_channel,
+};
 use crate::services::queue::sync_fallback_allowed;
 use crate::state::AppState;
 
@@ -83,7 +85,7 @@ pub enum SubmitError {
     #[error("{0}")]
     Unavailable(String),
     /// 数据库不可用，映射 503。
-    #[error("投递服务暂不可用，请稍后重试")]
+    #[error("数据库繁忙，请稍后重试")]
     Database,
 }
 
@@ -92,7 +94,9 @@ impl From<SnapshotError> for SubmitError {
         match error {
             SnapshotError::Unavailable => Self::Unavailable("投递配置不可用".to_string()),
             SnapshotError::NoAccounts => Self::Invalid("通道没有可用的投递目标".to_string()),
-            SnapshotError::Invalid(message) => Self::Unavailable(message),
+            SnapshotError::Invalid(message) => {
+                Self::Unavailable(format!("投递配置不可用：{message}"))
+            }
             SnapshotError::Database(err) => {
                 tracing::error!(error = %err, "加载投递通道快照失败");
                 Self::Database
@@ -137,6 +141,7 @@ pub async fn submit_delivery(
     }
 
     let loaded = load_channel(&state.pool, submission.channel_id).await?;
+    preflight_credentials(&loaded, state.config.app_secret_key.as_deref())?;
     let plan = plan_delivery(&loaded.snapshot).map_err(|error| {
         if matches!(
             error,
@@ -149,6 +154,24 @@ pub async fn submit_delivery(
         }
     })?;
     let content_text = submission.content.text().to_string();
+    let binding_ciphers = loaded
+        .bindings
+        .iter()
+        .map(|(id, binding)| (*id, binding.platform_user_id.clone()))
+        .collect();
+    let recipient_labels = loaded
+        .recipients
+        .iter()
+        .map(|(id, recipient)| (*id, recipient.name.clone()))
+        .collect();
+    let fallback_snapshot =
+        build_fallback_snapshot(&loaded.snapshot, &plan, &binding_ciphers, &recipient_labels)
+            .map(|snapshot| {
+                serde_json::to_value(&snapshot).map_err(|err| {
+                    SubmitError::Unavailable(format!("备用投递快照序列化失败：{err}"))
+                })
+            })
+            .transpose()?;
     let created_at = Utc::now().naive_utc();
     let mut transaction = state.pool.begin().await?;
     let delivery_id = match queries::deliveries::insert(
@@ -162,6 +185,7 @@ pub async fn submit_delivery(
             retry_of_delivery_id: None,
             mode: plan.mode.as_str(),
             primary_provider: plan.primary_provider.map(Provider::as_str),
+            fallback_snapshot: fallback_snapshot.as_ref(),
             hook_type: &submission.hook_type,
             push_source: &submission.push_source,
             source_msgtype: &submission.source_msgtype,
@@ -410,6 +434,12 @@ fn target_snapshot(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| SubmitError::Invalid("QQ 群目标为空".to_string()))?;
+            if !crate::services::qq::is_valid_target(group_id) {
+                return Err(SubmitError::Invalid(
+                    "QQ 群 group_openid 只能包含字母、数字、下划线与连字符，且不超过 128 字符"
+                        .to_string(),
+                ));
+            }
             Ok(TargetSnapshot {
                 binding_id: None,
                 platform_target: Some(
@@ -421,6 +451,53 @@ fn target_snapshot(
             })
         }
     }
+}
+
+/// 提交前确认快照内全部账号凭据可解密，避免请求成功后才在 worker 中失败。
+fn preflight_credentials(
+    loaded: &LoadedChannel,
+    secret_key: Option<&str>,
+) -> Result<(), SubmitError> {
+    for account in loaded.accounts.values() {
+        match account.account.provider.as_str() {
+            "qq" => {
+                let Some(qq) = account.qq.as_ref() else {
+                    tracing::warn!(account_id = account.account.id, "QQ 投递账号缺少私有配置");
+                    return Err(SubmitError::Unavailable("投递配置不可用".to_string()));
+                };
+                if decrypt_secret(&qq.qq_app_secret, secret_key).is_err() {
+                    tracing::warn!(account_id = account.account.id, "QQ 投递账号密钥无法解密");
+                    return Err(SubmitError::Unavailable("投递配置不可用".to_string()));
+                }
+            }
+            "wechat_ilink" => {
+                let Some(wechat) = account.wechat.as_ref() else {
+                    tracing::warn!(account_id = account.account.id, "微信投递账号缺少私有配置");
+                    return Err(SubmitError::Unavailable("投递配置不可用".to_string()));
+                };
+                if decrypt_secret(&wechat.bot_token, secret_key).is_err() {
+                    tracing::warn!(account_id = account.account.id, "微信机器人 token 无法解密");
+                    return Err(SubmitError::Unavailable("投递配置不可用".to_string()));
+                }
+                if let Some(owner) = wechat.ilink_user_id.as_deref()
+                    && !owner.is_empty()
+                    && decrypt_secret(owner, secret_key).is_err()
+                {
+                    tracing::warn!(account_id = account.account.id, "微信扫码用户 ID 无法解密");
+                    return Err(SubmitError::Unavailable("投递配置不可用".to_string()));
+                }
+            }
+            _ => {
+                tracing::warn!(
+                    account_id = account.account.id,
+                    provider = %account.account.provider,
+                    "投递账号 provider 不受支持"
+                );
+                return Err(SubmitError::Unavailable("投递配置不可用".to_string()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn logical_target_count(plan: &DeliveryPlan) -> i32 {

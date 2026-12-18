@@ -28,7 +28,7 @@ impl AccountShardIdentity {
         match self {
             Self::Qq { host, app_id } => format!(
                 "qq:{}:{}",
-                host.trim().trim_end_matches('/').to_ascii_lowercase(),
+                crate::services::qq::normalize_host_key(host),
                 app_id.trim()
             ),
             Self::WechatIlink { ilink_bot_id } => {

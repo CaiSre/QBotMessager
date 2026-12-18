@@ -13,7 +13,9 @@ use thiserror::Error;
 
 use crate::crypto::{decrypt_secret, try_encrypt_secret};
 use crate::db::queries;
-use crate::services::wechat::notice_store::{NoticeError, WechatNoticeService};
+use crate::services::wechat::notice_store::{
+    MAX_NOTICE_ATTEMPTS, NOTICE_RETRY_DELAY_SECONDS, NoticeError, WechatNoticeService,
+};
 use crate::services::wechat::token::{
     PendingCancelReason, TokenError, append_reminder, delayed_body,
 };
@@ -64,6 +66,10 @@ pub struct ClaimedPending {
     pub delivery_leg_target_id: i64,
     /// 原始消息时间。
     pub original_created_at: DateTime<Utc>,
+    /// 待补发窗口截止时间。
+    pub expires_at: DateTime<Utc>,
+    /// 已开始的补发尝试次数。
+    pub replay_attempts: i32,
     body: String,
 }
 
@@ -84,6 +90,8 @@ impl fmt::Debug for ClaimedPending {
             .field("delivery_leg_id", &self.delivery_leg_id)
             .field("delivery_leg_target_id", &self.delivery_leg_target_id)
             .field("original_created_at", &self.original_created_at)
+            .field("expires_at", &self.expires_at)
+            .field("replay_attempts", &self.replay_attempts)
             .field("has_body", &!self.body.is_empty())
             .finish()
     }
@@ -125,6 +133,8 @@ pub enum PendingReplayOutcome {
     Retryable,
     /// provider 返回 `ret=-2`；记录释放回 `pending`，等待下一次入站 token。
     ContextExpired,
+    /// provider 返回 `ret=-14`；账号标记登录失效并停止本轮补发。
+    LoginExpired,
     /// 不可重试失败；记录释放回 `pending`，停止本轮补发。
     Failed,
 }
@@ -140,6 +150,8 @@ pub struct PendingReplayReport {
     pub failed: usize,
     /// 当前 token 再次过期的数量；失败后停止本轮补发。
     pub context_expired: usize,
+    /// 遇到登录失效的数量；失败后停止本轮补发。
+    pub login_expired: usize,
 }
 
 /// 微信待补发存储服务。
@@ -245,7 +257,10 @@ impl WechatPendingStore {
     /// 把所有到期待补发标记为过期。
     pub async fn expire_due(&self, now: DateTime<Utc>) -> Result<Vec<i64>, sqlx::Error> {
         let now = now.naive_utc();
+        let stale_before = now - Duration::seconds(REPLAY_LEASE_SECONDS);
         let mut transaction = self.pool.begin().await?;
+        queries::wechat_pending::release_stale_replaying(&mut *transaction, stale_before, now)
+            .await?;
         let delivery_ids =
             queries::wechat_pending::delivery_ids_needing_expire(&mut *transaction, now).await?;
         if delivery_ids.is_empty() {
@@ -331,6 +346,8 @@ impl WechatPendingStore {
             delivery_leg_id: pending.delivery_leg_id,
             delivery_leg_target_id: pending.delivery_leg_target_id,
             original_created_at: pending.original_created_at.and_utc(),
+            expires_at: pending.expires_at.and_utc(),
+            replay_attempts: pending.replay_attempts,
             body,
         }))
     }
@@ -385,6 +402,35 @@ impl WechatPendingStore {
                 report.failed += 1;
                 break;
             };
+            let Some(recipient) =
+                queries::recipients::find_by_id(&self.pool, binding.recipient_id).await?
+            else {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            };
+            if !recipient.enabled {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            }
+            let Some(account) =
+                queries::delivery_accounts::find_by_id(&self.pool, binding.delivery_account_id)
+                    .await?
+            else {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            };
+            if !account.enabled || account.provider != "wechat_ilink" {
+                queries::wechat_pending::release_replaying(&self.pool, pending.id, now.naive_utc())
+                    .await?;
+                report.failed += 1;
+                break;
+            }
             let Some(token_hash) = binding
                 .context_token_hash
                 .clone()
@@ -505,9 +551,19 @@ impl WechatPendingStore {
                     report.unconfirmed += 1;
                 }
                 PendingReplayOutcome::Retryable => {
-                    queries::wechat_pending::release_replaying(
+                    // `replay_attempts` 是领取前的次数，本次领取已由 SQL 加一；
+                    // 按“首次 + 最多两次重试”判定是否耗尽。
+                    let current_attempt = pending.replay_attempts.saturating_add(1);
+                    let next_retry_at = if current_attempt >= MAX_NOTICE_ATTEMPTS {
+                        // 次数耗尽后不再自动重领，保留 pending 直到窗口自然到期。
+                        pending.expires_at.naive_utc()
+                    } else {
+                        (now + Duration::seconds(NOTICE_RETRY_DELAY_SECONDS)).naive_utc()
+                    };
+                    queries::wechat_pending::schedule_replay_retry(
                         &self.pool,
                         pending.id,
+                        next_retry_at,
                         now.naive_utc(),
                     )
                     .await?;
@@ -538,6 +594,29 @@ impl WechatPendingStore {
                         .await
                         .map_err(notice_error)?;
                     report.context_expired += 1;
+                    break;
+                }
+                PendingReplayOutcome::LoginExpired => {
+                    queries::wechat_ilink_accounts::mark_login_expired(
+                        &self.pool,
+                        binding.delivery_account_id,
+                        now.naive_utc(),
+                    )
+                    .await?;
+                    queries::wechat_pending::release_replaying(
+                        &self.pool,
+                        pending.id,
+                        now.naive_utc(),
+                    )
+                    .await?;
+                    if let Some(claim) = pre_expiry.as_ref() {
+                        notices
+                            .fail_pre_expiry(claim, "补发遇到登录失效", now)
+                            .await
+                            .map_err(notice_error)?;
+                    }
+                    report.failed += 1;
+                    report.login_expired += 1;
                     break;
                 }
                 PendingReplayOutcome::Failed => {

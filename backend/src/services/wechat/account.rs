@@ -103,28 +103,78 @@ impl WechatAccountService {
             if account.provider != "wechat_ilink" {
                 return Err(WechatAccountError::AccountUnavailable);
             }
-            let Some(existing) =
-                queries::wechat_ilink_accounts::find_by_delivery_account_id_for_update(
-                    &mut *transaction,
-                    linked_account_id,
-                )
-                .await?
-            else {
-                return Err(WechatAccountError::AccountUnavailable);
+            let existing = queries::wechat_ilink_accounts::find_by_delivery_account_id_for_update(
+                &mut *transaction,
+                linked_account_id,
+            )
+            .await?;
+            let result = match existing {
+                Some(existing) => {
+                    self.reconcile_existing(
+                        &mut transaction,
+                        &account,
+                        &existing,
+                        owner_user_id,
+                        credentials,
+                        &bot_token,
+                        &ilink_user_id,
+                        owner_change_confirmed,
+                        now,
+                    )
+                    .await?
+                }
+                None => {
+                    // 新创建的微信投递账号尚无私有配置：确认机器人未被其他账号占用
+                    // 且所有者变化已确认后，为该账号写入首次登录配置。
+                    if account.owner_user_id != owner_user_id && !owner_change_confirmed {
+                        return Err(WechatAccountError::OwnerChangeRequiresConfirmation);
+                    }
+                    if queries::wechat_ilink_accounts::find_by_bot_id_for_update(
+                        &mut *transaction,
+                        &credentials.ilink_bot_id,
+                    )
+                    .await?
+                    .is_some()
+                    {
+                        return Err(WechatAccountError::DifferentBot);
+                    }
+                    queries::delivery_accounts::update_owner_and_enabled(
+                        &mut *transaction,
+                        account.id,
+                        owner_user_id,
+                        true,
+                        now,
+                    )
+                    .await
+                    .map_err(map_unique_violation)?;
+                    queries::wechat_ilink_accounts::insert(
+                        &mut *transaction,
+                        &queries::wechat_ilink_accounts::NewWechatIlinkAccount {
+                            delivery_account_id: account.id,
+                            ilink_bot_id: &credentials.ilink_bot_id,
+                            ilink_user_id: Some(&ilink_user_id),
+                            bot_token: &bot_token,
+                            base_url: credentials.api_base.as_str(),
+                            login_state: "active",
+                            created_at: now,
+                            updated_at: now,
+                        },
+                    )
+                    .await
+                    .map_err(map_unique_violation)?;
+                    let staled_bindings =
+                        queries::recipient_bindings::mark_context_stale_for_account(
+                            &mut *transaction,
+                            account.id,
+                            now,
+                        )
+                        .await?;
+                    ConfirmedLoginAccount {
+                        delivery_account_id: account.id,
+                        outcome: LoginAccountOutcome::Updated { staled_bindings },
+                    }
+                }
             };
-            let result = self
-                .reconcile_existing(
-                    &mut transaction,
-                    &account,
-                    &existing,
-                    owner_user_id,
-                    credentials,
-                    &bot_token,
-                    &ilink_user_id,
-                    owner_change_confirmed,
-                    now,
-                )
-                .await?;
             transaction.commit().await?;
             return Ok(result);
         }

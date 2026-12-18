@@ -37,6 +37,7 @@ function isTerminalStatus(status: string): boolean {
     "expired",
     "verify_code_blocked",
     "binded_redirect",
+    "need_owner_confirm",
     "login_expired",
     "error",
   ].includes(status);
@@ -75,6 +76,8 @@ function statusText(session: WechatLoginSession): string {
       return "验证码错误次数过多，请重新获取二维码。";
     case "binded_redirect":
       return "该微信已绑定过机器人，但本次扫码没有返回新的可用 token；账号不会标记为正常，请重新扫码或在微信内解除后重试。";
+    case "need_owner_confirm":
+      return "微信机器人所有者已变化，需要二次确认是否将账号归属转移给当前登录用户并完成登录。";
     case "login_expired":
       return "微信登录已失效，请重新扫码。";
     default:
@@ -98,6 +101,7 @@ export function WechatLoginDialog({
   const [error, setError] = useState<string | null>(null);
   const [verifyCode, setVerifyCode] = useState("");
   const [verifying, setVerifying] = useState(false);
+  const [confirmingOwner, setConfirmingOwner] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [qrImage, setQrImage] = useState<string | null>(null);
   const [polling, setPolling] = useState(false);
@@ -122,6 +126,7 @@ export function WechatLoginDialog({
     setStarting(true);
     setError(null);
     setVerifyCode("");
+    setConfirmingOwner(false);
     setQrImage(null);
     setPolling(false);
 
@@ -206,11 +211,35 @@ export function WechatLoginDialog({
     }
   }
 
+  async function confirmOwnerChange() {
+    if (!latest) return;
+    setConfirmingOwner(true);
+    setError(null);
+    try {
+      const updated = await api<WechatLoginSession>(
+        `/api/wechat-login-sessions/${latest.id}/confirm-owner-change`,
+        { method: "POST" },
+      );
+      setSession(updated);
+      await live.reload();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setConfirmingOwner(false);
+    }
+  }
+
   const terminal = latest ? isTerminalStatus(latest.status) : false;
+  const ownerConfirmation = latest?.status === "need_owner_confirm";
   const canRetry = latest
-    ? ["expired", "verify_code_blocked", "binded_redirect", "login_expired", "error"].includes(
-        latest.status,
-      )
+    ? [
+        "expired",
+        "verify_code_blocked",
+        "binded_redirect",
+        "need_owner_confirm",
+        "login_expired",
+        "error",
+      ].includes(latest.status)
     : Boolean(error);
 
   return (
@@ -246,17 +275,21 @@ export function WechatLoginDialog({
                 variant={
                   latest.status === "confirmed"
                     ? "default"
-                    : canRetry
-                      ? "destructive"
-                      : "default"
+                    : ownerConfirmation
+                      ? "default"
+                      : canRetry
+                        ? "destructive"
+                        : "default"
                 }
               >
                 <AlertTitle>
                   {latest.status === "confirmed"
                     ? "登录成功"
-                    : canRetry
-                      ? "登录未完成"
-                      : "登录进行中"}
+                    : ownerConfirmation
+                      ? "需要二次确认"
+                      : canRetry
+                        ? "登录未完成"
+                        : "登录进行中"}
                 </AlertTitle>
                 <AlertDescription>{statusText(latest)}</AlertDescription>
               </Alert>
@@ -334,8 +367,21 @@ export function WechatLoginDialog({
               重新检查状态
             </Button>
           ) : null}
+          {ownerConfirmation ? (
+            <Button
+              disabled={confirmingOwner}
+              onClick={() => void confirmOwnerChange()}
+            >
+              {confirmingOwner ? "确认中…" : "确认并完成登录"}
+            </Button>
+          ) : null}
           {canRetry ? (
-            <Button onClick={() => setAttempt((value) => value + 1)}>重新获取二维码</Button>
+            <Button
+              variant={ownerConfirmation ? "outline" : "default"}
+              onClick={() => setAttempt((value) => value + 1)}
+            >
+              重新获取二维码
+            </Button>
           ) : null}
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             {terminal && latest?.status === "confirmed" ? "完成" : "关闭"}

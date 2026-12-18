@@ -1,8 +1,9 @@
 //! RustFS 入站插件：Authorization 凭据、内容哈希去重与桶事件推送。
 //!
 //! RustFS 的桶通知没有签名能力，只会在请求里带上配置好的 Authorization 头；
-//! 凭据因此复用 Webhook 主流程的 token 提取（Authorization: Bearer），本插件不做
-//! 签名校验。事件类型与对象筛选全部在 RustFS 侧配置，插件侧不再二次过滤。
+//! 凭据复用 Webhook 主流程的 token 提取（路径、`X-Webhook-Token`、`Authorization:
+//! Bearer` 与受全局开关控制的查询参数），本插件不做签名校验。事件类型与对象筛选
+//! 全部在 RustFS 侧配置，插件侧不再二次过滤。
 //!
 //! RustFS 也不发送投递 ID，去重改用原始请求体哈希：存储转发重投的字节一致，
 //! 哈希因此稳定。
@@ -26,6 +27,9 @@ static META: PluginMeta = PluginMeta {
     ),
     version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
     token_in_path: false,
+    // 复用主流程全部凭据来源，兼容把 token 放在旧路径中的地址。
+    accepts_path_token: true,
+    body_targets: false,
     replay_guard: true,
     queue_full: QueueFullPolicy::Reject503,
     default_enabled: true,
@@ -39,11 +43,6 @@ pub struct RustFSPlugin;
 impl HookPlugin for RustFSPlugin {
     fn meta(&self) -> &PluginMeta {
         &META
-    }
-
-    /// 事件负载里的 openid 等字段只是对象内容，不是推送目标。
-    fn body_targets(&self) -> bool {
-        false
     }
 
     fn parse(&self, payload: &Value, event: &str) -> Result<UnifiedMessage, AdapterError> {
@@ -93,6 +92,7 @@ mod tests {
         assert!(meta.replay_guard);
         assert_eq!(meta.queue_full, QueueFullPolicy::Reject503);
         assert!(meta.channel_fields.is_empty());
-        assert!(!plugin.body_targets());
+        assert!(!plugin.meta().body_targets);
+        assert!(plugin.meta().accepts_path_token);
     }
 }

@@ -6,6 +6,7 @@ import type {
   DeliveryProvider,
   Recipient,
   RecipientBinding,
+  RecipientBindingSession,
 } from "./types";
 
 export function deliveryAccountState(account: DeliveryAccount): DeliveryAccountState {
@@ -72,4 +73,38 @@ export function channelDestination(
   provider: DeliveryProvider,
 ): ChannelDestination | undefined {
   return channel.destinations?.find((destination) => destination.provider === provider);
+}
+
+export function tokenStateLabel(binding: {
+  provider: string;
+  token_state?: string | null;
+  status?: string | null;
+}): string | null {
+  if (binding.provider !== "wechat") return null;
+  const state = (binding.token_state ?? binding.status ?? "").toLowerCase();
+  if (state.includes("stale") || state.includes("expired")) return "上下文失效";
+  if (state.includes("missing") || state.includes("pending")) return "待激活";
+  if (state.includes("near")) return "临近失效";
+  return null;
+}
+
+export function bindingStatusText(session: RecipientBindingSession): string {
+  switch (session.status) {
+    case "pending":
+      return session.provider === "qq"
+        ? "等待扫码并添加机器人，或在 QQ 单聊中发送绑定码。"
+        : "等待目标微信私聊机器人并发送绑定码。";
+    case "bound":
+      return "绑定成功。";
+    case "expired":
+      return "绑定会话已过期，请重新生成。";
+    case "conflict":
+      return session.message || "该平台账号已绑定其他接收人，请先解除原绑定。";
+    case "blocked":
+      return session.message || "绑定错误次数过多，会话已失效，请重新生成。";
+    case "invalidated":
+      return session.message || "绑定失败次数过多，绑定码已失效，请重新生成。";
+    default:
+      return session.message || `绑定状态：${session.status}`;
+  }
 }

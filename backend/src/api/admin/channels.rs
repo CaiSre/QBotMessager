@@ -23,7 +23,7 @@ use crate::services::delivery::{
 use crate::services::users;
 use crate::state::AppState;
 
-use super::{WEBHOOK_TOKEN_PLACEHOLDER, audit_tx, default_true, webhook_base};
+use super::{WEBHOOK_TOKEN_PLACEHOLDER, audit_best_effort, default_true, webhook_base};
 
 /// 新建通道。
 #[derive(Debug, Deserialize)]
@@ -369,8 +369,9 @@ pub(super) async fn create_channel(
     )
     .await?;
     insert_channel_configuration(&mut tx, channel_id, &validated, now).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "channel.create",
         "channel",
@@ -378,8 +379,7 @@ pub(super) async fn create_channel(
         Some(json!({"hook_type": data.hook_type, "push_source": push_source})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
@@ -504,8 +504,9 @@ pub(super) async fn patch_channel(
         insert_channel_configuration(&mut tx, channel.id, validated, Utc::now().naive_utc())
             .await?;
     }
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "channel.update",
         "channel",
@@ -513,8 +514,7 @@ pub(super) async fn patch_channel(
         Some(json!({"fields": fields})),
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     Ok(HttpResponse::Ok().json(json!({
         "id": channel.id,
@@ -553,8 +553,9 @@ pub(super) async fn rotate_channel(
         .bind(channel.id)
         .execute(&mut *tx)
         .await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "channel.rotate_token",
         "channel",
@@ -562,8 +563,7 @@ pub(super) async fn rotate_channel(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
@@ -589,8 +589,9 @@ pub(super) async fn delete_channel(
 
     let mut tx = state.pool.begin().await?;
     queries::channels::delete(&mut *tx, channel.id).await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "channel.delete",
         "channel",
@@ -598,8 +599,7 @@ pub(super) async fn delete_channel(
         None,
         ip.as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
 }

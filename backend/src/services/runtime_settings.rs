@@ -209,7 +209,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         group: GROUP_SITE,
         kind: SettingKind::Str,
         default: SettingDefault::Str(""),
-        description: "用于生成 Webhook 地址、OAuth 回调与通行密钥校验；OAuth 与通行密钥必须填写（留空返回 503），Webhook 地址留空时按请求头推导",
+        description: "用于生成 Webhook 地址、OAuth 回调与通行密钥校验；OAuth 与通行密钥必须填写（留空返回 503），未配置时 Webhook 地址仅返回相对路径",
         minimum: None,
         maximum: None,
         options: &[],
@@ -728,7 +728,33 @@ impl RuntimeSettings {
     ///
     /// 数据库读取或落库失败时返回错误；单个值非法或密文损坏只告警并退回默认值，
     /// 单项坏数据只告警并回退默认值，避免拖垮整个服务。
-    pub async fn load(&mut self, pool: &MySqlPool) -> Result<(), AppError> {
+    pub async fn load(
+        &mut self,
+        pool: &MySqlPool,
+        qq_allowed_hosts: &[String],
+    ) -> Result<(), AppError> {
+        self.load_with_env_import(pool, qq_allowed_hosts, true)
+            .await
+    }
+
+    /// 只读加载数据库中的运行期设置，不执行环境变量默认值导入写库。
+    ///
+    /// 供 `worker` 拆分模式启动与周期重载使用：默认值导入只允许 HTTP 模式执行。
+    pub async fn load_readonly(
+        &mut self,
+        pool: &MySqlPool,
+        qq_allowed_hosts: &[String],
+    ) -> Result<(), AppError> {
+        self.load_with_env_import(pool, qq_allowed_hosts, false)
+            .await
+    }
+
+    async fn load_with_env_import(
+        &mut self,
+        pool: &MySqlPool,
+        qq_allowed_hosts: &[String],
+        import_env: bool,
+    ) -> Result<(), AppError> {
         self.reset_to_defaults();
 
         let rows: Vec<(String, String)> =
@@ -738,6 +764,9 @@ impl RuntimeSettings {
         let rows: BTreeMap<String, String> = rows.into_iter().collect();
 
         for item in CATALOG.iter() {
+            if !import_env {
+                break;
+            }
             if rows.contains_key(item.key) {
                 continue;
             }
@@ -763,6 +792,14 @@ impl RuntimeSettings {
                     continue;
                 }
             };
+            if item.key == "qq_host" && !qq::host_allowed(value.as_str(), qq_allowed_hosts) {
+                tracing::warn!(
+                    "环境变量 {} 不在 QQ_ALLOWED_HOSTS 白名单中，忽略：{}",
+                    item.key.to_uppercase(),
+                    value.as_str()
+                );
+                continue;
+            }
             if value == item.default.to_value() {
                 continue;
             }
@@ -798,6 +835,18 @@ impl RuntimeSettings {
                 raw.clone()
             };
             match coerce_text(item, &raw) {
+                Ok(value)
+                    if item.key == "qq_host"
+                        && !qq::host_allowed(value.as_str(), qq_allowed_hosts) =>
+                {
+                    tracing::warn!(
+                        key = item.key,
+                        value = value.as_str(),
+                        "系统设置的 QQ 主机不在 QQ_ALLOWED_HOSTS 白名单中，改用默认值"
+                    );
+                    self.sources
+                        .insert(item.key.to_string(), SettingSource::Database);
+                }
                 Ok(value) => {
                     self.values.insert(item.key.to_string(), value);
                     self.sources
@@ -809,14 +858,18 @@ impl RuntimeSettings {
                         error = %message,
                         "系统设置的值非法，改用默认值"
                     );
+                    // 规格要求库中存在的 key 来源仍记为 database，即使值非法被忽略。
+                    self.sources
+                        .insert(item.key.to_string(), SettingSource::Database);
                 }
             }
         }
 
-        if self
-            .sources
-            .values()
-            .any(|source| *source == SettingSource::Environment)
+        if import_env
+            && self
+                .sources
+                .values()
+                .any(|source| *source == SettingSource::Environment)
         {
             tracing::info!("已将环境变量中的非默认系统设置导入数据库");
         }
@@ -1245,18 +1298,21 @@ impl RuntimeSettings {
     }
 }
 
-/// 判断文本是否表示真。
-fn truthy(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+/// 解析布尔文本；无法识别时返回 `None`，供加载路径告警保留默认值。
+pub(crate) fn parse_bool_text(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "y" | "t" => Some(true),
+        "0" | "false" | "no" | "off" | "n" | "f" => Some(false),
+        _ => None,
+    }
 }
 
 /// 把库内/环境变量字符串转换为声明类型。
 fn coerce_text(item: &SettingSpec, raw: &str) -> Result<SettingValue, String> {
     match item.kind {
-        SettingKind::Bool => Ok(SettingValue::Bool(truthy(raw))),
+        SettingKind::Bool => parse_bool_text(raw)
+            .map(SettingValue::Bool)
+            .ok_or_else(|| format!("「{}」必须是布尔值", item.label)),
         SettingKind::Int => {
             let value = raw
                 .trim()
@@ -1282,7 +1338,9 @@ fn coerce_json(item: &SettingSpec, raw: &Value) -> Result<SettingValue, String> 
     match item.kind {
         SettingKind::Bool => match raw {
             Value::Bool(value) => Ok(SettingValue::Bool(*value)),
-            Value::String(value) => Ok(SettingValue::Bool(truthy(value))),
+            Value::String(value) => parse_bool_text(value)
+                .map(SettingValue::Bool)
+                .ok_or_else(|| format!("「{}」必须是布尔值", item.label)),
             _ => Err(format!("「{}」必须是布尔值", item.label)),
         },
         SettingKind::Int => {
@@ -1341,7 +1399,9 @@ fn coerce_string(item: &SettingSpec, raw: &str) -> Result<SettingValue, String> 
         if value.is_empty() {
             return Err(format!("「{}」不能为空", item.label));
         }
-        qq::validate_host(value).map_err(|err| format!("「{}」{err}", item.label))?;
+        let canonical =
+            qq::canonical_host(value).map_err(|err| format!("「{}」{err}", item.label))?;
+        return Ok(SettingValue::Str(canonical));
     }
     Ok(SettingValue::Str(value.to_string()))
 }
@@ -1358,7 +1418,7 @@ fn validate_semantics(item: &SettingSpec, value: &SettingValue) -> Result<(), St
     }
     match item.key {
         "public_base_url" => validate_public_base_url(raw),
-        "wechat_ilink_channel_version" if ChannelVersion::parse(raw).is_none() => {
+        "wechat_ilink_channel_version" if !is_strict_channel_version(raw) => {
             Err(format!("「{}」必须是三段数字版本，例如 2.4.10", item.label))
         }
         "timezone" if !is_known_timezone(raw) => Err(format!(
@@ -1367,6 +1427,22 @@ fn validate_semantics(item: &SettingSpec, value: &SettingValue) -> Result<(), St
         )),
         _ => Ok(()),
     }
+}
+
+/// 渠道版本必须是三段数字，允许 `v`/`V` 前缀与首尾空白，不接受后缀。
+fn is_strict_channel_version(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    let mut parts = body.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [major, minor, patch]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && ChannelVersion::parse(trimmed).is_some()
 }
 
 /// 对外访问地址只接受 `scheme://host[:port]`。
@@ -1387,9 +1463,7 @@ fn validate_public_base_url(value: &str) -> Result<(), String> {
     if !matches!(parsed.path(), "" | "/") {
         return Err(format!("「{label}」不能包含路径，只填协议与主机名"));
     }
-    if parsed.query().is_some_and(|value| !value.is_empty())
-        || parsed.fragment().is_some_and(|value| !value.is_empty())
-    {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(format!("「{label}」不能包含查询参数或锚点"));
     }
     Ok(())
@@ -1488,6 +1562,8 @@ mod tests {
             "https://example.com/app/",
             "https://example.com/?a=1",
             "https://example.com/#x",
+            "https://example.com?",
+            "https://example.com#",
             "https://user:pw@example.com",
             "ftp://example.com",
             "example.com",
@@ -1518,6 +1594,18 @@ mod tests {
         assert!(validate_json(&settings, r#"{"timezone": "Mars/Olympus"}"#).is_err());
         assert!(validate_json(&settings, r#"{"wechat_ilink_channel_version": "2.4"}"#).is_err());
         assert!(validate_json(&settings, r#"{"wechat_ilink_channel_version": "v2.4.10"}"#).is_ok());
+        assert!(validate_json(&settings, r#"{"wechat_ilink_channel_version": "V2.5.1"}"#).is_ok());
+        for invalid in [
+            "3.0.1/hermes-1.2.0",
+            "v3.0.1-rc.1",
+            "2.4.10.1",
+            "2.4.x",
+            "256.0.1",
+        ] {
+            let body = format!(r#"{{"wechat_ilink_channel_version": "{invalid}"}}"#);
+            assert!(validate_json(&settings, &body).is_err(), "{invalid}");
+        }
+        assert!(validate_json(&settings, r#"{"register_enabled": "maybe"}"#).is_err());
         assert!(
             validate_json(
                 &settings,
@@ -1562,6 +1650,63 @@ mod tests {
             )
             .is_err()
         );
+
+        // 单字段更新也必须与当前另一字段交叉校验。
+        let defaults = RuntimeSettings::new(None);
+        assert!(
+            validate_json(&defaults, r#"{"wechat_context_token_send_limit": 9}"#).is_err(),
+            "只改 send_limit 为 9 会与默认 reminder_at=9 冲突"
+        );
+        assert!(
+            validate_json(&defaults, r#"{"wechat_context_token_reminder_at": 10}"#).is_err(),
+            "只改 reminder_at 为 10 会与默认 send_limit=10 冲突"
+        );
+        assert!(validate_json(&defaults, r#"{"wechat_context_token_send_limit": 11}"#).is_ok());
+
+        let values =
+            validate_json(&settings, r#"{"wechat_context_token_send_limit": 15}"#).unwrap();
+        let mut forward = settings.clone();
+        forward.apply(&values);
+        assert!(
+            validate_json(&forward, r#"{"wechat_context_token_reminder_at": 15}"#).is_err(),
+            "reminder_at 必须严格小于当前 send_limit"
+        );
+        let values =
+            validate_json(&forward, r#"{"wechat_context_token_reminder_at": 14}"#).unwrap();
+        forward.apply(&values);
+        assert_eq!(forward.wechat_context_token_send_limit(), 15);
+        assert_eq!(forward.wechat_context_token_reminder_at(), 14);
+
+        let values = validate_json(&forward, r#"{"wechat_context_token_send_limit": 14}"#);
+        assert!(
+            values.is_err(),
+            "只改 send_limit 为 14 会与当前 reminder_at=14 冲突"
+        );
+        assert!(validate_json(&forward, r#"{"wechat_context_token_send_limit": 15}"#).is_ok());
+    }
+
+    #[test]
+    fn boolean_text_accepts_common_truthy_and_falsy_spellings() {
+        for raw in ["1", "true", "TRUE", "yes", "on", "y", "t", " true "] {
+            assert_eq!(parse_bool_text(raw), Some(true), "{raw}");
+        }
+        for raw in ["0", "false", "FALSE", "no", "off", "n", "f", " false "] {
+            assert_eq!(parse_bool_text(raw), Some(false), "{raw}");
+        }
+        for raw in ["", "2", "maybe", "enabled"] {
+            assert_eq!(parse_bool_text(raw), None, "{raw}");
+        }
+        let item = spec("passkey_require_uv").unwrap();
+        assert!(coerce_text(item, "maybe").is_err());
+        assert_eq!(item.default.to_value(), SettingValue::Bool(true));
+        assert_eq!(coerce_text(item, "no").unwrap(), SettingValue::Bool(false));
+    }
+
+    #[test]
+    fn catalog_public_base_url_description_mentions_relative_fallback() {
+        let item = spec("public_base_url").unwrap();
+        assert!(item.description.contains("相对路径"));
+        assert!(!item.description.contains("Host 推导"));
     }
 
     #[test]
@@ -1604,6 +1749,91 @@ mod tests {
             "",
         ] {
             assert!(!is_known_timezone(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn catalog_has_34_unique_keys_and_expected_group_counts() {
+        assert_eq!(CATALOG.len(), 34);
+        let mut keys = std::collections::BTreeSet::new();
+        for item in CATALOG.iter() {
+            assert!(keys.insert(item.key), "重复设置键：{}", item.key);
+        }
+        let expected = [
+            (GROUP_SITE, 5usize),
+            (GROUP_ACCOUNT, 6),
+            (GROUP_LOGIN, 3),
+            (GROUP_MAIL, 11),
+            (GROUP_QQ, 6),
+            (GROUP_WECHAT, 3),
+        ];
+        for &(group, count) in &expected {
+            assert_eq!(
+                CATALOG.iter().filter(|item| item.group == group).count(),
+                count,
+                "分组数量不匹配：{group}"
+            );
+        }
+        assert_eq!(
+            CATALOG
+                .iter()
+                .map(|item| item.group)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            expected.len()
+        );
+    }
+
+    #[test]
+    fn wechat_settings_catalog_defaults_bounds_and_version_length() {
+        let version = spec("wechat_ilink_channel_version").unwrap();
+        assert_eq!(version.kind, SettingKind::Str);
+        assert_eq!(version.default, SettingDefault::Str("2.4.10"));
+        assert_eq!(version.max_length, 32);
+
+        let limit = spec("wechat_context_token_send_limit").unwrap();
+        assert_eq!(limit.default, SettingDefault::Int(10));
+        assert_eq!(limit.minimum, Some(1.0));
+        assert_eq!(limit.maximum, Some(100.0));
+
+        let reminder = spec("wechat_context_token_reminder_at").unwrap();
+        assert_eq!(reminder.default, SettingDefault::Int(9));
+        assert_eq!(reminder.minimum, Some(1.0));
+        assert_eq!(reminder.maximum, Some(100.0));
+    }
+
+    #[test]
+    fn wechat_channel_version_length_boundary_and_empty_values() {
+        let settings = RuntimeSettings::new(None);
+        let boundary = "0000000002.0000000004.0000000010";
+        assert_eq!(boundary.chars().count(), 32);
+        assert!(
+            validate_json(
+                &settings,
+                &format!(r#"{{"wechat_ilink_channel_version":"{boundary}"}}"#)
+            )
+            .is_ok()
+        );
+
+        let too_long = format!("{boundary}0");
+        assert_eq!(too_long.chars().count(), 33);
+        let err = validate_json(
+            &settings,
+            &format!(r#"{{"wechat_ilink_channel_version":"{too_long}"}}"#),
+        )
+        .unwrap_err();
+        assert!(err.detail().contains("不能超过 32"), "{}", err.detail());
+
+        for raw in ["", "   "] {
+            let values = validate_json(
+                &settings,
+                &format!(r#"{{"wechat_ilink_channel_version":"{raw}"}}"#),
+            )
+            .expect("空白或空渠道版本允许清空");
+            assert_eq!(
+                values.get("wechat_ilink_channel_version").unwrap().as_str(),
+                ""
+            );
         }
     }
 }

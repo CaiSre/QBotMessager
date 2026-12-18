@@ -4,24 +4,26 @@
 //! 统一处理；这里只做请求解析、响应映射与投递记录查询。所有响应中的敏感
 //! 凭据只返回掩码。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use actix_web::middleware::from_fn;
 use actix_web::{HttpRequest, HttpResponse, web};
 use chrono::{NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::MySql;
 
 use super::{AuthUser, require_super_admin_mw, require_user_mw};
 
-use crate::crypto::hash_token;
 use crate::db::models::{
     ACCOUNT_PROVIDER_QQ, ACCOUNT_PROVIDER_WECHAT_ILINK, BIND_STATUS_PENDING, Delivery, User,
 };
 use crate::db::queries;
 use crate::error::{AppError, json_payload_error};
 use crate::services::audit::{self, AuditEntry};
+use crate::services::delivery::domain::{
+    ChannelMode, ChannelSnapshot, DeliveryStatus, LegRole, PlanError, Provider, RetryError,
+    TargetResultSnapshot, TargetStatus, plan_retry,
+};
 use crate::services::delivery::identity::{
     self, AccountDetails, BindingDetails, IdentityActor, RecipientDetails, WechatLoginDetails,
 };
@@ -58,6 +60,10 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .service(
                 web::resource("/{session_id}/verify-code")
                     .route(web::post().to(submit_wechat_verify_code)),
+            )
+            .service(
+                web::resource("/{session_id}/confirm-owner-change")
+                    .route(web::post().to(confirm_wechat_owner_change)),
             ),
     )
     .service(
@@ -105,7 +111,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 fn json_config() -> web::JsonConfig {
     web::JsonConfig::default()
-        .limit(1024 * 1024)
+        // 投递中心与管理端统一上限 128 KiB，避免单个 JSON 请求占用过量内存。
+        .limit(128 * 1024)
         .error_handler(|err, _| json_payload_error(err).into())
 }
 
@@ -452,6 +459,16 @@ async fn submit_wechat_verify_code(
     Ok(HttpResponse::Ok().json(wechat_login_view(&details)))
 }
 
+async fn confirm_wechat_owner_change(
+    actor: AuthUser,
+    state: web::Data<AppState>,
+    path: web::Path<i64>,
+) -> Result<HttpResponse, AppError> {
+    let details =
+        identity::confirm_wechat_owner_change(&state, &actor.0, path.into_inner()).await?;
+    Ok(HttpResponse::Ok().json(wechat_login_view(&details)))
+}
+
 fn wechat_login_view(details: &WechatLoginDetails) -> WechatLoginView {
     let session = &details.session;
     let redirect_host = session.base_url.as_deref().and_then(|value| {
@@ -639,6 +656,7 @@ async fn get_binding_session(
     let message = match details.session.status.as_str() {
         "conflict" => Some("该平台账号已绑定其他接收人".to_string()),
         "blocked" => Some("绑定失败次数过多或链接不可用".to_string()),
+        "invalidated" => Some("绑定失败次数过多，请重新生成绑定码".to_string()),
         "expired" => Some("绑定会话已过期".to_string()),
         _ => None,
     };
@@ -715,15 +733,7 @@ async fn list_deliveries(
     let params = query_params(&req);
     let page = query_i64(&params, "page", 1)?;
     let page_size = query_i64(&params, "page_size", 20)?;
-    if !(1..=queries::MAX_PAGE).contains(&page) {
-        return Err(AppError::validation(format!(
-            "page 需在 1 到 {} 之间",
-            queries::MAX_PAGE
-        )));
-    }
-    if !(1..=queries::MAX_PAGE_SIZE).contains(&page_size) {
-        return Err(AppError::validation("page_size 需在 1 到 200 之间"));
-    }
+    let page = page.clamp(1, queries::MAX_PAGE);
     let (page_size, offset) = queries::normalize_pagination(page, page_size);
     let owner = if users::is_super_admin(&actor) {
         None
@@ -785,9 +795,11 @@ async fn get_delivery(
     let legs = queries::delivery_legs::list_detail_for_delivery(&state.pool, delivery.id).await?;
     let targets =
         queries::delivery_leg_targets::list_detail_for_delivery(&state.pool, delivery.id).await?;
+    let now = Utc::now().naive_utc();
     let target_items: Vec<Value> = targets
         .into_iter()
         .map(|(target, provider, recipient_name, pending_expires_at)| {
+            let pending_expires_at = pending_expires_at.filter(|expires_at| *expires_at > now);
             json!({
                 "id": target.id,
                 "delivery_leg_id": target.delivery_leg_id,
@@ -895,46 +907,155 @@ async fn retry_delivery(
 
     let source_targets =
         queries::delivery_leg_targets::list_detail_for_delivery(&state.pool, source.id).await?;
+    let source_legs = queries::delivery_legs::list_for_delivery(&state.pool, source.id).await?;
+    let leg_roles: HashMap<i64, (Provider, LegRole)> = source_legs
+        .iter()
+        .filter_map(|leg| {
+            let provider = leg.provider.parse::<Provider>().ok()?;
+            let role = if leg.leg_role == LegRole::Fallback.as_str() {
+                LegRole::Fallback
+            } else {
+                LegRole::Primary
+            };
+            Some((leg.id, (provider, role)))
+        })
+        .collect();
+    let target_results: Vec<TargetResultSnapshot> = source_targets
+        .iter()
+        .filter_map(|(target, provider, _, _)| {
+            let provider = provider.parse::<Provider>().ok()?;
+            let (_, leg_role) = leg_roles.get(&target.delivery_leg_id)?;
+            let status = match target.status.as_str() {
+                "pending" => TargetStatus::Pending,
+                "running" => TargetStatus::Running,
+                "delivered" => TargetStatus::Delivered,
+                "delivered_unconfirmed" => TargetStatus::DeliveredUnconfirmed,
+                "cancelled" => TargetStatus::Cancelled,
+                "expired" => TargetStatus::Expired,
+                _ => TargetStatus::Failed,
+            };
+            Some(TargetResultSnapshot {
+                target_id: target.id,
+                logical_target_id: target.channel_target_id.unwrap_or(target.id),
+                provider,
+                leg_role: *leg_role,
+                status,
+                context_expired: target.status == "pending"
+                    && target.error_code.as_deref() == Some("-2"),
+            })
+        })
+        .collect();
+    let source_status = match source.status.as_str() {
+        "partial" => DeliveryStatus::Partial,
+        "failed" => DeliveryStatus::Failed,
+        "expired" => DeliveryStatus::Expired,
+        other => {
+            return Err(AppError::Internal(format!(
+                "重试来源处于未预期状态：{other}"
+            )));
+        }
+    };
+    // 重试只依赖源 delivery 的模式标记与 target 结果；不复用当前通道实时配置，
+    // 避免通道在 delivery 创建后被修改时改变重试规划。
+    let retry_scope = ChannelSnapshot {
+        channel_id: source.channel_id.unwrap_or_default(),
+        owner_user_id: source.owner_user_id,
+        mode: ChannelMode::Single,
+        legacy_parallel: source.mode == "parallel",
+        primary_provider: None,
+        accounts: Vec::new(),
+        recipients: Vec::new(),
+        targets: Vec::new(),
+        bindings: Vec::new(),
+    };
+    let selection = match plan_retry(&retry_scope, source_status, &target_results) {
+        Ok(selection) => selection,
+        Err(RetryError::Plan(PlanError::ParallelModeRemoved)) => {
+            return Err(AppError::conflict(
+                "历史并行 delivery 不支持重试，请先迁移原通道",
+            ));
+        }
+        Err(RetryError::NotRetryable(_)) => {
+            return Err(AppError::conflict(
+                "只有部分送达、失败或过期的 delivery 可以重试",
+            ));
+        }
+        Err(RetryError::NothingToRetry) => {
+            return Err(AppError::conflict(
+                "该 delivery 没有失败或过期的 target 可重试",
+            ));
+        }
+        Err(RetryError::Plan(error)) => {
+            return Err(AppError::conflict(format!("重试规划失败：{error}")));
+        }
+    };
+    let selected: HashSet<i64> = selection.source_target_ids.into_iter().collect();
     let retryable: Vec<_> = source_targets
         .into_iter()
-        .filter(|(target, _, _, _)| matches!(target.status.as_str(), "failed" | "expired"))
+        .filter(|(target, _, _, _)| selected.contains(&target.id))
         .collect();
     if retryable.is_empty() {
         return Err(AppError::conflict(
             "该 delivery 没有失败或过期的 target 可重试",
         ));
     }
+    let retry_logical_count: HashSet<i64> = retryable
+        .iter()
+        .map(|(target, _, _, _)| target.channel_target_id.unwrap_or(target.id))
+        .collect();
+    let total_targets = retry_logical_count.len() as i32;
     let source_content = source
         .content_text
         .as_deref()
         .ok_or_else(|| AppError::conflict("来源正文已清理，无法重试"))?;
+    let fallback_snapshot =
+        queries::deliveries::find_fallback_snapshot(&state.pool, source.id).await?;
     let now = Utc::now().naive_utc();
     let mut tx = state.pool.begin().await?;
-    let delivery_id = queries::deliveries::insert(
-        &mut *tx,
-        &queries::deliveries::NewDelivery {
-            owner_user_id: source.owner_user_id,
-            channel_id: source.channel_id,
-            request_id: &request_id,
-            provider_delivery_id: None,
-            provider_delivery_hash: None,
-            retry_of_delivery_id: Some(source.id),
-            mode: &source.mode,
-            primary_provider: source.primary_provider.as_deref(),
-            hook_type: &source.hook_type,
-            push_source: &source.push_source,
-            source_msgtype: &source.source_msgtype,
-            payload: source.payload.as_ref(),
-            content_text: source_content,
-            content_msg_type: source.content_msg_type,
-            content_markdown: source.content_markdown.as_deref(),
-            content_len: source.content_len,
-            total_targets: retryable.len() as i32,
-            created_at: now,
-            updated_at: now,
-        },
-    )
-    .await?;
+    let new_delivery = queries::deliveries::NewDelivery {
+        owner_user_id: source.owner_user_id,
+        channel_id: source.channel_id,
+        request_id: &request_id,
+        provider_delivery_id: None,
+        provider_delivery_hash: None,
+        retry_of_delivery_id: Some(source.id),
+        mode: &source.mode,
+        primary_provider: source.primary_provider.as_deref(),
+        fallback_snapshot: fallback_snapshot.as_ref(),
+        hook_type: &source.hook_type,
+        push_source: &source.push_source,
+        source_msgtype: &source.source_msgtype,
+        payload: source.payload.as_ref(),
+        content_text: source_content,
+        content_msg_type: source.content_msg_type,
+        content_markdown: source.content_markdown.as_deref(),
+        content_len: source.content_len,
+        total_targets,
+        created_at: now,
+        updated_at: now,
+    };
+    let delivery_id = match queries::deliveries::insert(&mut *tx, &new_delivery).await {
+        Ok(id) => id,
+        Err(error)
+            if error
+                .as_database_error()
+                .is_some_and(|err| err.is_unique_violation()) =>
+        {
+            tx.rollback().await.ok();
+            let existing =
+                queries::deliveries::find_by_request_id(&state.pool, &request_id).await?;
+            return match existing {
+                Some(existing) => Ok(HttpResponse::Ok().json(json!({
+                    "id": existing.id,
+                    "request_id": existing.request_id,
+                    "retry_of_delivery_id": existing.retry_of_delivery_id,
+                    "idempotent": true,
+                }))),
+                None => Err(AppError::conflict("重试请求冲突，请重试")),
+            };
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut legs: HashMap<i64, i64> = HashMap::new();
     for (target, provider, _, _) in &retryable {
         let source_leg = queries::delivery_legs::find_by_id(&mut *tx, target.delivery_leg_id)
@@ -975,10 +1096,7 @@ async fn retry_delivery(
                 recipient_binding_id: target.recipient_binding_id,
                 target_kind: &target.target_kind,
                 platform_target: target.platform_target.as_deref(),
-                target_hash: &hash_token(&format!(
-                    "retry:{}:{}:{}",
-                    source.id, target.id, target.target_hash
-                )),
+                target_hash: &target.target_hash,
                 target_label: &target.target_label,
                 created_at: now,
             },
@@ -997,17 +1115,39 @@ async fn retry_delivery(
     .bind(delivery_id)
     .execute(&mut *tx)
     .await?;
-    audit_tx(
-        &mut tx,
+    tx.commit().await?;
+    audit_best_effort(
+        &state.pool,
         &actor,
         "delivery.retry",
         "delivery",
         Some(source.id.to_string()),
-        Some(json!({"retry_delivery_id": delivery_id, "target_count": retryable.len()})),
+        Some(json!({"retry_delivery_id": delivery_id, "target_count": total_targets})),
         state.client_ip(&req).as_deref(),
     )
-    .await?;
-    tx.commit().await?;
+    .await;
+    let rendered = crate::services::delivery::job::RenderedLegContent {
+        msg_type: source.content_msg_type,
+        content: source_content.to_string(),
+        markdown: source.content_markdown.clone(),
+    };
+    for leg_id in legs.values() {
+        if let Err(error) = crate::services::delivery::queue_ops::dispatch_leg(
+            &state,
+            delivery_id,
+            *leg_id,
+            rendered.clone(),
+        )
+        .await
+        {
+            tracing::warn!(
+                error = %error,
+                delivery_id,
+                leg_id = *leg_id,
+                "重试 delivery 首次入队失败，等待维护补派"
+            );
+        }
+    }
     Ok(HttpResponse::Created().json(json!({
         "id": delivery_id,
         "request_id": request_id,
@@ -1124,17 +1264,17 @@ async fn owner_labels(state: &AppState, user_id: i64) -> Result<(String, String)
         .unwrap_or_default())
 }
 
-async fn audit_tx(
-    tx: &mut sqlx::Transaction<'_, MySql>,
+async fn audit_best_effort(
+    pool: &sqlx::MySqlPool,
     actor: &User,
     action: &str,
     target_type: &str,
     target_id: Option<String>,
     detail: Option<Value>,
     ip: Option<&str>,
-) -> Result<(), AppError> {
-    audit::record_audit_on(
-        &mut **tx,
+) {
+    audit::record_audit_best_effort(
+        pool,
         AuditEntry {
             actor_user_id: Some(actor.id),
             action,

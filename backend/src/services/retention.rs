@@ -238,8 +238,9 @@ async fn clear_delivery_payloads(pool: &MySqlPool, cutoff: NaiveDateTime) -> Res
     let mut cleared = 0_u64;
     loop {
         let result = sqlx::query(
-            "UPDATE deliveries SET payload = NULL, content_text = NULL \
-             WHERE created_at < ? AND (payload IS NOT NULL OR content_text IS NOT NULL) LIMIT ?",
+            "UPDATE deliveries SET payload = NULL, content_text = NULL, content_markdown = NULL \
+             WHERE created_at < ? AND (payload IS NOT NULL OR content_text IS NOT NULL \
+               OR content_markdown IS NOT NULL) LIMIT ?",
         )
         .bind(cutoff)
         .bind(BATCH_SIZE as i64)
@@ -278,6 +279,8 @@ async fn delete_short_sessions(
 }
 
 /// 分批清空超过 30 天未刷新的微信 context token，保留绑定与 stale 标记。
+///
+/// 以最后捕获/刷新时间为准，`stale_at` 只标记失效不延长保留窗口。
 async fn clear_stale_context_tokens(
     pool: &MySqlPool,
     cutoff: NaiveDateTime,
@@ -291,7 +294,7 @@ async fn clear_stale_context_tokens(
                  context_token_captured_at = NULL, \
                  context_token_stale_at = COALESCE(context_token_stale_at, ?) \
              WHERE (context_token IS NOT NULL OR context_token_hash IS NOT NULL) \
-               AND COALESCE(context_token_stale_at, context_token_captured_at, updated_at) < ? \
+               AND COALESCE(context_token_captured_at, updated_at) < ? \
              LIMIT ?",
         )
         .bind(now)
@@ -328,6 +331,15 @@ pub async fn run(pool: MySqlPool, policy: RetentionPolicy) {
                 email_codes = report.email_codes,
                 email_guards = report.email_guards,
                 audit_logs = report.audit_logs,
+                deliveries = report.deliveries,
+                delivery_payloads_cleared = report.delivery_payloads_cleared,
+                delivery_notices = report.delivery_notices,
+                system_alerts = report.system_alerts,
+                wechat_pending = report.wechat_pending,
+                wechat_login_sessions = report.wechat_login_sessions,
+                recipient_bind_sessions = report.recipient_bind_sessions,
+                stale_context_tokens = report.stale_context_tokens,
+                total = report.total(),
                 "已清理过期数据"
             ),
             Ok(_) => {}

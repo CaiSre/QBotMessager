@@ -35,10 +35,28 @@ const OAUTH_NOTICES: Record<"ok" | "fail", OAuthNotice> = {
   fail: { ok: false, message: "第三方账号绑定失败，请重新验证身份或稍后重试" },
 };
 
+// 只识别后端固定下发的提示文案；URL 中其它 message 一律忽略。
+const OAUTH_WHITELIST_NOTICES: Record<string, OAuthNotice> = {
+  "该账号已绑定，无需重复操作": {
+    ok: true,
+    message: "该账号已绑定，无需重复操作",
+  },
+  "请重新验证身份后再绑定第三方账号": {
+    ok: false,
+    message: "请重新验证身份后再绑定第三方账号",
+  },
+};
+
 function readOAuthNotice(params: { get(key: string): string | null }): OAuthNotice | null {
   const result = params.get("oauth");
   if (result === "ok") return OAUTH_NOTICES.ok;
-  if (result === "fail") return OAUTH_NOTICES.fail;
+  if (result === "fail") {
+    const message = params.get("message");
+    if (message && Object.prototype.hasOwnProperty.call(OAUTH_WHITELIST_NOTICES, message)) {
+      return OAUTH_WHITELIST_NOTICES[message] ?? OAUTH_NOTICES.fail;
+    }
+    return OAUTH_NOTICES.fail;
+  }
   return null;
 }
 
@@ -187,10 +205,10 @@ function SecurityPageInner() {
     setError(null);
     setNotice(null);
     try {
-      // 绑定是整页跳转，拿不到重定向响应里的 403；快照仅用于提前触发验证，
-      // 服务端在 step-up 失效时仍会回跳 ?oauth=fail。
+      // 绑定是整页跳转，拿不到重定向响应里的 403，必须在跳转前真正完成
+      // step-up；服务端在 step-up 失效时仍会回跳 ?oauth=fail 兜底。
       if (!me.step_up_valid) {
-        await stepUp.withStepUp(async () => undefined);
+        await stepUp.verify();
       }
       window.location.href = `/api/auth/oauth/${providerKey}/start`;
     } catch (err) {

@@ -84,6 +84,10 @@ impl CustomPlugin {
             description: Cow::Owned(row.description),
             version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
             token_in_path: false,
+            // 兼容旧地址的路径凭据形态；新地址只通过请求头传递 token。
+            accepts_path_token: true,
+            // 第三方回调里的 openid 不代表 QQ 目标。
+            body_targets: false,
             // nonce 与投递请求头都会进入 HMAC；任一项都能承担防重放键。
             replay_guard: true,
             queue_full: QueueFullPolicy::Reject503,
@@ -133,12 +137,15 @@ impl HookPlugin for CustomPlugin {
     }
 
     fn parse(&self, payload: &Value, _event: &str) -> Result<UnifiedMessage, AdapterError> {
-        let Some(rules) = self.message_rules.as_object() else {
-            return Ok(UnifiedMessage::text(payload.to_string()));
+        let Some(rules) = self
+            .message_rules
+            .as_object()
+            .filter(|rules| !rules.is_empty())
+        else {
+            let mut message = UnifiedMessage::text(payload.to_string());
+            message.source_msgtype = "custom".to_string();
+            return Ok(message);
         };
-        if rules.is_empty() {
-            return Ok(UnifiedMessage::text(payload.to_string()));
-        }
 
         let title = rule_text(payload, rules, "title");
         let content = rule_text(payload, rules, "content");
@@ -175,19 +182,10 @@ impl HookPlugin for CustomPlugin {
         true
     }
 
-    /// 第三方回调里的 openid 不代表 QQ 目标，一律使用机器人默认目标。
-    fn body_targets(&self) -> bool {
-        false
-    }
-
     /// 自定义插件凭据位于路径第二段，必须覆盖默认实现（默认实现不含 token）。
     fn webhook_url(&self, base: &str, token: &str) -> String {
         let _ = token;
         format!("{base}/webhook/{}", self.meta.id)
-    }
-
-    fn accepts_path_token(&self) -> bool {
-        true
     }
 
     fn supports_token_only(&self) -> bool {
@@ -343,9 +341,6 @@ pub fn valid_header_name(name: &str) -> bool {
 
 /// 规范化投递请求头数组：去空白、校验名称、忽略大小写去重、限制数量。
 pub fn normalize_delivery_headers(headers: &[String]) -> Result<Vec<String>, String> {
-    if headers.len() > DELIVERY_HEADERS_MAX {
-        return Err(format!("识别请求头最多 {DELIVERY_HEADERS_MAX} 个"));
-    }
     let mut result: Vec<String> = Vec::with_capacity(headers.len());
     let mut seen = std::collections::HashSet::new();
     for header in headers {
@@ -359,6 +354,10 @@ pub fn normalize_delivery_headers(headers: &[String]) -> Result<Vec<String>, Str
         if seen.insert(header.to_ascii_lowercase()) {
             result.push(header.to_string());
         }
+    }
+    // 数量上限按规范化后的有效请求头计数，空项与大小写重复不占名额。
+    if result.len() > DELIVERY_HEADERS_MAX {
+        return Err(format!("识别请求头最多 {DELIVERY_HEADERS_MAX} 个"));
     }
     Ok(result)
 }
@@ -378,7 +377,7 @@ pub fn validate_message_rules(rules: &Value) -> Result<(), String> {
         let Some(path) = value.as_str() else {
             return Err(format!("字段映射 {key} 的值必须是字符串"));
         };
-        if !path.trim().is_empty() && json_pointer(path.trim()).is_none() {
+        if json_pointer(path.trim()).is_none() {
             return Err(format!("字段映射 {key} 的路径不合法，应形如 $.a.b"));
         }
     }
@@ -589,6 +588,20 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(headers, ["X-Delivery", "X-Request-Id"]);
+        let mut normalized = vec!["X-Dup".to_string(), "x-dup".to_string(), " ".to_string()];
+        for index in 0..14 {
+            normalized.push(format!("X-Header-{index}"));
+        }
+        assert_eq!(
+            normalize_delivery_headers(&normalized).unwrap().len(),
+            15,
+            "空项与重复项不应计入口径"
+        );
+        let mut overflow: Vec<String> = (0..=DELIVERY_HEADERS_MAX)
+            .map(|index| format!("X-Header-{index}"))
+            .collect();
+        overflow.truncate(DELIVERY_HEADERS_MAX + 1);
+        assert!(normalize_delivery_headers(&overflow).is_err());
     }
 
     #[test]
@@ -626,6 +639,8 @@ mod tests {
         assert!(validate_message_rules(&json!([])).is_err());
         assert!(validate_message_rules(&json!({"title": 1})).is_err());
         assert!(validate_message_rules(&json!({"title": "a.b"})).is_err());
+        assert!(validate_message_rules(&json!({"title": ""})).is_err());
+        assert!(validate_message_rules(&json!({"title": "   "})).is_err());
 
         let plugin = CustomPlugin::new(CustomPluginRow {
             id: 1,
@@ -642,6 +657,8 @@ mod tests {
         });
         assert_eq!(plugin.meta().id, "custom-demo");
         assert!(!plugin.meta().token_in_path);
+        assert!(plugin.meta().accepts_path_token);
+        assert!(!plugin.meta().body_targets);
         assert!(plugin.meta().replay_guard);
         // 新地址不含凭据；token 通过请求头传递，避免进入访问日志。
         assert_eq!(
@@ -666,6 +683,7 @@ mod tests {
         let payload = json!({"hello": "world"});
         let message = plugin.parse(&payload, "").unwrap();
         assert_eq!(message.body, payload.to_string());
+        assert_eq!(message.source_msgtype, "custom");
         assert!(message.title.is_none());
         // 缺失字段留空，不报错。
         let empty = CustomPlugin::new(CustomPluginRow {
@@ -733,7 +751,7 @@ mod tests {
         });
         assert!(plugin.meta().replay_guard);
         // 自定义插件不按请求体字段路由，避免第三方回调里的 openid 把消息发错目标。
-        assert!(!plugin.body_targets());
+        assert!(!plugin.meta().body_targets);
         let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
         assert_eq!(plugin.body_limit(&settings), 4096);
     }
@@ -882,6 +900,139 @@ mod tests {
         let request = signed_request(&timestamp, nonce, &raw, &signature);
         let context = inbound(&request, &raw, &rotated_channel, &settings, None);
         assert!(plugin.verify(&context).is_ok());
+    }
+
+    #[test]
+    fn signature_rejects_missing_headers_and_invalid_nonce_or_timestamp() {
+        let plugin = CustomPlugin::for_test("demo", "示例", vec!["X-Delivery-Id".to_string()]);
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let channel = custom_channel(Some(json!({"secret_cipher": "plain1:hmac-secret"})));
+        let raw = r#"{"title":"标题"}"#.as_bytes().to_vec();
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let nonce = "nonce-0123456789abcdef";
+
+        let base = || {
+            actix_web::test::TestRequest::default()
+                .method(actix_web::http::Method::POST)
+                .uri("/webhook/custom-demo")
+                .insert_header(("X-Delivery-Id", "delivery-1"))
+                .set_payload(raw.clone())
+        };
+        let check = |request: actix_web::HttpRequest| {
+            let context = inbound(&request, &raw, &channel, &settings, None);
+            plugin.verify(&context).expect_err("缺少签名头必须拒绝")
+        };
+
+        let missing_timestamp = base()
+            .insert_header((NONCE_HEADER, nonce))
+            .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+            .to_http_request();
+        assert_eq!(
+            check(missing_timestamp).message,
+            "缺少 X-QBot-Timestamp 签名头"
+        );
+
+        let missing_nonce = base()
+            .insert_header((TIMESTAMP_HEADER, timestamp.as_str()))
+            .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+            .to_http_request();
+        assert_eq!(check(missing_nonce).message, "缺少 X-QBot-Nonce 签名头");
+
+        let missing_signature = base()
+            .insert_header((TIMESTAMP_HEADER, timestamp.as_str()))
+            .insert_header((NONCE_HEADER, nonce))
+            .to_http_request();
+        assert_eq!(
+            check(missing_signature).message,
+            "缺少 X-QBot-Signature 签名头"
+        );
+
+        for bad_nonce in ["short", "bad nonce 0123456789", &"a".repeat(129)] {
+            let request = base()
+                .insert_header((TIMESTAMP_HEADER, timestamp.as_str()))
+                .insert_header((NONCE_HEADER, bad_nonce))
+                .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+                .to_http_request();
+            assert_eq!(check(request).message, "nonce 格式非法");
+        }
+
+        let bad_timestamp = base()
+            .insert_header((TIMESTAMP_HEADER, "not-a-timestamp"))
+            .insert_header((NONCE_HEADER, nonce))
+            .insert_header((SIGNATURE_HEADER, "sha256=placeholder"))
+            .to_http_request();
+        assert_eq!(check(bad_timestamp).message, "签名时间戳格式非法");
+    }
+
+    #[test]
+    fn message_rules_size_boundary_and_empty_object() {
+        assert!(validate_message_rules(&json!({})).is_ok());
+        let mut segments = 0usize;
+        loop {
+            let candidate = json!({"title": format!("${}", ".a".repeat(segments + 1))});
+            if serde_json::to_vec(&candidate).unwrap().len() > MESSAGE_RULES_MAX_BYTES {
+                break;
+            }
+            segments += 1;
+        }
+        let ok = json!({"title": format!("${}", ".a".repeat(segments))});
+        assert!(serde_json::to_vec(&ok).unwrap().len() <= MESSAGE_RULES_MAX_BYTES);
+        assert!(validate_message_rules(&ok).is_ok());
+        let too_big = json!({"title": format!("${}", ".a".repeat(segments + 1))});
+        assert_eq!(
+            validate_message_rules(&too_big).unwrap_err(),
+            "字段映射不能超过 8 KiB"
+        );
+    }
+
+    #[test]
+    fn header_name_boundaries_and_body_limit_storage_fallback() {
+        assert!(valid_header_name(&format!("X-{}", "A".repeat(126))));
+        assert!(!valid_header_name(&format!("X-{}", "A".repeat(127))));
+        assert!(!valid_header_name("bad header"));
+        assert!(!valid_header_name("bad:header"));
+
+        let mut headers: Vec<String> = (0..DELIVERY_HEADERS_MAX)
+            .map(|index| format!("X-H{index}"))
+            .collect();
+        headers.push("x-h0".to_string());
+        headers.push(" ".to_string());
+        assert_eq!(
+            normalize_delivery_headers(&headers).unwrap().len(),
+            DELIVERY_HEADERS_MAX
+        );
+
+        let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
+        let row = |body_limit: Option<i32>| CustomPluginRow {
+            id: 1,
+            slug: "demo".to_string(),
+            name: "示例".to_string(),
+            description: String::new(),
+            enabled: true,
+            body_limit,
+            delivery_headers: json!([]),
+            message_rules: json!({}),
+            created_by: 1,
+            created_at: chrono::Utc::now().naive_utc(),
+            updated_at: chrono::Utc::now().naive_utc(),
+        };
+        assert_eq!(
+            CustomPlugin::new(row(Some(500))).body_limit(&settings),
+            settings.max_body_bytes(),
+            "库中越界 body_limit 回退全局上限"
+        );
+        assert_eq!(
+            CustomPlugin::new(row(Some(1024))).body_limit(&settings),
+            1024
+        );
+        assert_eq!(
+            CustomPlugin::new(row(Some(10_485_760))).body_limit(&settings),
+            10_485_760
+        );
+        assert_eq!(
+            CustomPlugin::new(row(None)).body_limit(&settings),
+            settings.max_body_bytes()
+        );
     }
 
     #[test]
