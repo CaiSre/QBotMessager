@@ -84,7 +84,18 @@ pub async fn dispatch_leg(
             "推送队列未配置".to_string(),
         )));
     };
-    match queue.enqueue(job, &key).await {
+    // 仅复制当前上限快照，释放读锁后再进入异步入队流程。
+    let (max_pending, max_pending_per_user) = {
+        let settings = state.settings();
+        (
+            settings.push_queue_max(),
+            settings.push_queue_max_per_user(),
+        )
+    };
+    match queue
+        .enqueue(job, &key, max_pending, max_pending_per_user)
+        .await
+    {
         Ok(written) => {
             record_dispatch(state, leg_id, true, None, None).await?;
             Ok(if written {

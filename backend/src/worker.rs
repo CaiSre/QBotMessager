@@ -586,10 +586,9 @@ fn spawn_jobs_vacuum(state: Arc<AppState>) -> JoinHandle<()> {
     })
 }
 
-/// 启动数据保留清理定时任务（首个 tick 立即执行一次）。
+/// 启动数据保留清理定时任务（首轮立即执行，之后按运行期设置调度）。
 fn spawn_retention(state: Arc<AppState>) -> JoinHandle<()> {
-    let policy = state.config.retention;
-    tokio::spawn(retention::run(state.pool.clone(), policy))
+    tokio::spawn(retention::run(state.pool.clone(), state.runtime.clone()))
 }
 
 /// 定期收敛待补发到期状态，并重新汇总受影响的 delivery。
@@ -889,22 +888,15 @@ mod tests {
         let config = Config {
             mysql_url: "mysql://root@127.0.0.1:1/qbot_test_worker".to_string(),
             app_secret_key: None,
-            app_name: "QBotMessager".to_string(),
-            cookie_name: "sid".to_string(),
             bootstrap_admin_email: String::new(),
             bootstrap_admin_password: String::new(),
             qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
             db_pool_size: 1,
             db_max_overflow: 0,
             db_pool_timeout: 1,
-            push_queue_max: 1,
-            push_queue_max_per_user: 1,
             app_mode: AppMode::All,
             worker_shards: 1,
             worker_shard_indices: vec![0],
-            retention: Default::default(),
-            trust_proxy: false,
-            trusted_proxies: Vec::new(),
             static_dir: PathBuf::new(),
             http_port: 3000,
             worker_health_addr: None,

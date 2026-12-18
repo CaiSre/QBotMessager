@@ -1748,10 +1748,11 @@ async fn retention_run_logs_complete_report_fields() {
     .await
     .expect("插入日志测试过期会话失败");
 
+    let runtime = Arc::new(std::sync::RwLock::new(RuntimeSettings::new(None)));
     let (logs, _capture) = capture_logs();
     let timeout = tokio::time::timeout(
         StdDuration::from_millis(500),
-        retention::run(pool.clone(), RetentionPolicy::default()),
+        retention::run(pool.clone(), runtime),
     )
     .await;
     assert!(timeout.is_err(), "retention::run 应持续循环而非自行返回");
@@ -1784,6 +1785,69 @@ async fn retention_run_logs_complete_report_fields() {
         sum,
         "total 字段必须等于全部报告字段之和：{text}"
     );
+}
+
+#[tokio::test]
+async fn retention_run_reads_shared_runtime_policy_immediately() {
+    let _cleanup = CLEANUP_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now().naive_utc();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let owner = sqlx::query(
+        "INSERT INTO users (email, name, password_hash, role, status, created_at) \
+         VALUES (?, ?, NULL, 'user', 'active', ?)",
+    )
+    .bind(format!("retention-runtime-{suffix}@example.com"))
+    .bind(format!("retention-runtime-{suffix}"))
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("插入测试用户失败")
+    .last_insert_id() as i64;
+    let token_hash = format!("runtime-policy-{suffix}");
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at, revoked_at, created_at) \
+         VALUES (?, ?, ?, NULL, ?)",
+    )
+    .bind(&token_hash)
+    .bind(owner)
+    .bind(now - Duration::days(2))
+    .bind(now - Duration::days(3))
+    .execute(&pool)
+    .await
+    .expect("插入过期会话失败");
+
+    let mut settings = RuntimeSettings::new(None);
+    let changes = serde_json::json!({
+        "retention_sessions_days": 1,
+        "retention_interval_hours": 24,
+    });
+    let values = settings
+        .validate(changes.as_object().expect("设置必须是对象"))
+        .expect("保留策略设置必须合法");
+    settings.apply(&values);
+    let runtime = Arc::new(std::sync::RwLock::new(settings));
+
+    // 间隔为 24 小时，首轮清理必须立即执行并采用共享运行期策略中的 1 天窗口。
+    let handle = tokio::spawn(retention::run(pool.clone(), runtime));
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(5);
+    loop {
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = ?")
+                .bind(&token_hash)
+                .fetch_one(&pool)
+                .await
+                .expect("查询清理结果失败");
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retention::run 首轮未按运行期策略清理过期会话"
+        );
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    handle.abort();
 }
 
 /// 队列表由 apalis 管理，集成测试需要先建表再验证 worker 租约回收。
@@ -1845,22 +1909,15 @@ async fn recovery_state(pool: &MySqlPool) -> Arc<AppState> {
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: None,
-        app_name: "QBotMessager".to_string(),
-        cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 5,
         db_max_overflow: 5,
         db_pool_timeout: 10,
-        push_queue_max: 20,
-        push_queue_max_per_user: 20,
         app_mode: Default::default(),
         worker_shards: 1,
         worker_shard_indices: vec![0],
-        retention: RetentionPolicy::default(),
-        trust_proxy: false,
-        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         worker_health_addr: None,
@@ -1871,7 +1928,7 @@ async fn recovery_state(pool: &MySqlPool) -> Arc<AppState> {
         .build()
         .expect("构造 HTTP 客户端失败");
     let queue = Arc::new(
-        PushQueue::connect(pool.clone(), 20, 20, 1)
+        PushQueue::connect(pool.clone(), 1)
             .await
             .expect("连接补派测试队列失败"),
     );
@@ -2482,7 +2539,7 @@ async fn push_queue_rejects_old_web_after_topology_commit() {
     let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
     let pool = queue_pool().await;
     set_push_topology(&pool, 1).await;
-    let old_queue = PushQueue::connect(pool.clone(), 10, 10, 1)
+    let old_queue = PushQueue::connect(pool.clone(), 1)
         .await
         .expect("旧 Web 队列应连接成功");
 
@@ -2494,7 +2551,7 @@ async fn push_queue_rejects_old_web_after_topology_commit() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let job_id = format!("it-fence-{}", &suffix[..19]);
     let err = old_queue
-        .enqueue(topology_push_job(&job_id), &job_id)
+        .enqueue(topology_push_job(&job_id), &job_id, 200, 20)
         .await
         .expect_err("旧 Web 进程在拓扑切换后不应继续写入旧队列");
     assert!(matches!(err, QueueError::TopologyChanged), "实际 {err:?}");
@@ -2513,14 +2570,14 @@ async fn push_queue_topology_fence_serializes_commit_and_enqueue() {
     let _guard = TOPOLOGY_TEST_MUTEX.lock().await;
     let pool = queue_pool().await;
     set_push_topology(&pool, 1).await;
-    let old_queue = PushQueue::connect(pool.clone(), 10, 10, 1)
+    let old_queue = PushQueue::connect(pool.clone(), 1)
         .await
         .expect("旧 Web 队列应连接成功");
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let job_id = format!("it-lock-{}", &suffix[..20]);
     let (enqueue, activation) = tokio::join!(
-        old_queue.enqueue(topology_push_job(&job_id), &job_id),
+        old_queue.enqueue(topology_push_job(&job_id), &job_id, 200, 20),
         queue::activate_push_topology(&pool, 4, 30),
     );
     match (enqueue, activation) {

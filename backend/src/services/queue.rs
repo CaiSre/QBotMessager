@@ -38,8 +38,6 @@ pub const WORKER_NAME: &str = "push-worker";
 /// 最大 worker 分片数。
 pub const MAX_SHARDS: u32 = 64;
 
-/// 单用户队列积压默认上限。
-pub const DEFAULT_MAX_PENDING_PER_USER: usize = 20;
 /// 入队超过该秒数仍未开始的任务直接丢弃。
 pub const JOB_EXPIRES_SECONDS: u64 = 900;
 /// 单个任务的执行上限（秒）。
@@ -177,8 +175,6 @@ pub struct PushQueue {
     /// 连接时激活的拓扑代数；入队前用于数据库侧 fencing。
     topology_generation: u64,
     pool: MySqlPool,
-    max_pending: usize,
-    max_pending_per_user: usize,
     /// 入队通知：Webhook 入队成功后立刻唤醒空闲 worker 拾取，
     /// 间隔轮询只作为通知丢失时的兜底。
     wake_tx: tokio::sync::broadcast::Sender<()>,
@@ -191,12 +187,7 @@ pub struct PushQueue {
 
 impl PushQueue {
     /// 连接队列：建表并构造全部分片的后端。
-    pub async fn connect(
-        pool: MySqlPool,
-        max_pending: usize,
-        max_pending_per_user: usize,
-        shards: u32,
-    ) -> Result<Self, QueueError> {
+    pub async fn connect(pool: MySqlPool, shards: u32) -> Result<Self, QueueError> {
         MySqlStorage::<()>::setup(&pool)
             .await
             .map_err(|err| QueueError::Backend(err.to_string()))?;
@@ -226,8 +217,6 @@ impl PushQueue {
             shards,
             topology_generation: topology.generation,
             pool,
-            max_pending,
-            max_pending_per_user,
             wake_tx,
             enqueue_gate: tokio::sync::Mutex::new(()),
         })
@@ -290,7 +279,16 @@ impl PushQueue {
     }
 
     /// 入队；返回 `false` 表示同一 leg 仍在队列中（重复派发）。
-    pub async fn enqueue(&self, job: DeliveryLegJob, job_id: &str) -> Result<bool, QueueError> {
+    ///
+    /// `max_pending` 与 `max_pending_per_user` 由调用方从当前运行期系统设置
+    /// 复制快照后传入，保证修改上限后下一次入队立即生效。
+    pub async fn enqueue(
+        &self,
+        job: DeliveryLegJob,
+        job_id: &str,
+        max_pending: usize,
+        max_pending_per_user: usize,
+    ) -> Result<bool, QueueError> {
         // 同一投递账号只由一个分片消费：入队前从 provider 子表读取公开稳定身份。
         let identity =
             account_shard_identity(&self.pool, job.delivery_account_id, job.provider).await?;
@@ -306,11 +304,11 @@ impl PushQueue {
             .await
             .map_err(|err| QueueError::Backend(err.to_string()))?;
 
-        if self.pending().await? >= self.max_pending {
-            return Err(QueueError::Full(self.max_pending));
+        if self.pending().await? >= max_pending {
+            return Err(QueueError::Full(max_pending));
         }
-        if self.pending_for_user(job.owner_user_id).await? >= self.max_pending_per_user {
-            return Err(QueueError::OwnerFull(self.max_pending_per_user));
+        if self.pending_for_user(job.owner_user_id).await? >= max_pending_per_user {
+            return Err(QueueError::OwnerFull(max_pending_per_user));
         }
 
         // `Done` 行保留到每小时 vacuum：它就是已完成 leg 派发的幂等记录，期间同一

@@ -157,22 +157,15 @@ async fn setup() -> Fixture {
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fernet_key.clone()),
-        app_name: "QBotMessager".to_string(),
-        cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
         db_pool_timeout: 10,
-        push_queue_max: 20,
-        push_queue_max_per_user: 20,
         app_mode: Default::default(),
         worker_shards: 1,
         worker_shard_indices: vec![0],
-        retention: Default::default(),
-        trust_proxy: false,
-        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         worker_health_addr: None,
@@ -850,6 +843,126 @@ async fn secure_cookie_on_https() {
     // 无前缀旧名不再参与认证：否则同站子域可写入同名 Cookie 绕过 __Host- 约束。
     let legacy = send!(app, get_with("/api/auth/me", &[("sid", sid.as_str())]));
     assert_status!(legacy, StatusCode::UNAUTHORIZED);
+}
+
+#[actix_web::test]
+async fn providers_exposes_app_name_default_and_updated() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+
+    // 公开接口无需登录即可读取应用名称，默认回退 QBotMessager。
+    let providers = send!(app, get("/api/auth/providers"));
+    let providers = assert_status!(providers, StatusCode::OK);
+    assert_eq!(providers.json()["app_name"], json!("QBotMessager"));
+
+    fixture.apply_settings(json!({"app_name": "我的推送台"}));
+    let providers = send!(app, get("/api/auth/providers"));
+    let providers = assert_status!(providers, StatusCode::OK);
+    assert_eq!(providers.json()["app_name"], json!("我的推送台"));
+}
+
+#[actix_web::test]
+async fn cookie_name_patch_validates_and_takes_effect_immediately() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "cookieadmin").await;
+    let account = make_account(
+        &fixture,
+        "cookieuser",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+
+    let login = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": PASSWORD})
+        )
+    );
+    let login = assert_status!(login, StatusCode::OK);
+    let sid = login.cookie("sid").expect("默认会话 Cookie 名为 sid");
+
+    // 非法 Cookie 名走真实 PATCH 校验并返回中文 detail。
+    let bad = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"cookie_name": "bad name"}),
+            &[("sid", admin_token.as_str())]
+        )
+    );
+    let bad = assert_status!(bad, StatusCode::BAD_REQUEST);
+    assert!(!bad.detail().is_empty());
+
+    // 改名生效后旧 Cookie 立即失效。
+    let patched = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"cookie_name": "qbot_sid"}),
+            &[("sid", admin_token.as_str())]
+        )
+    );
+    let patched = assert_status!(patched, StatusCode::OK);
+    assert_eq!(
+        find_setting(&patched.json(), "cookie_name")["value"],
+        json!("qbot_sid")
+    );
+    let old = send!(app, get_with("/api/auth/me", &[("sid", sid.as_str())]));
+    let old = assert_status!(old, StatusCode::UNAUTHORIZED);
+    assert_eq!(old.detail(), "未登录");
+
+    // 新登录只签发新名称，旧名称不再写入页面也不被认证。
+    let login = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": PASSWORD})
+        )
+    );
+    let login = assert_status!(login, StatusCode::OK);
+    assert!(login.cookie("sid").is_none());
+    let qbot_sid = login.cookie("qbot_sid").expect("新会话必须使用 qbot_sid");
+    let me = send!(
+        app,
+        get_with("/api/auth/me", &[("qbot_sid", qbot_sid.as_str())])
+    );
+    assert_status!(me, StatusCode::OK);
+
+    // HTTPS 下自定义名称加 __Host- 前缀，且只认前缀后的规范名。
+    fixture.apply_settings(json!({"public_base_url": "https://app.example.com"}));
+    let login = send!(
+        app,
+        post_json(
+            "/api/auth/login",
+            &json!({"account": account.email, "password": PASSWORD})
+        )
+    );
+    let login = assert_status!(login, StatusCode::OK);
+    assert!(login.cookie("qbot_sid").is_none());
+    let raw = login
+        .raw_cookie("__Host-qbot_sid")
+        .expect("HTTPS 下自定义 Cookie 名必须带 __Host- 前缀");
+    assert!(raw.contains("Secure"), "{raw}");
+    let secure_token = login.cookie("__Host-qbot_sid").unwrap();
+    let me = send!(
+        app,
+        get_with(
+            "/api/auth/me",
+            &[("__Host-qbot_sid", secure_token.as_str())]
+        )
+    );
+    assert_status!(me, StatusCode::OK);
+    let unprefixed = send!(
+        app,
+        get_with("/api/auth/me", &[("qbot_sid", secure_token.as_str())])
+    );
+    assert_status!(unprefixed, StatusCode::UNAUTHORIZED);
 }
 
 #[actix_web::test]

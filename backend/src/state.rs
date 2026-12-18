@@ -115,11 +115,11 @@ impl AppState {
     /// 外网直连伪造 `X-Forwarded-For` 不会影响来源限流。
     pub fn client_ip(&self, req: &HttpRequest) -> Option<String> {
         let peer = req.peer_addr().map(|addr| addr.ip().to_string());
-        let proxy = ProxyTrust::from_config(&self.config, req);
+        let proxy = self.proxy_trust(req);
         if let Some(client) = proxy.forwarded_client_ip(req.headers()) {
             return Some(client);
         }
-        if self.config.trust_proxy
+        if proxy.enabled
             && !proxy.is_trusted()
             && let Some(peer) = peer.as_deref()
             && is_private_peer(peer)
@@ -131,12 +131,18 @@ impl AppState {
 
     /// 直连对端是否属于可信代理 CIDR。
     pub fn trusted_proxy(&self, req: &HttpRequest) -> bool {
-        ProxyTrust::from_config(&self.config, req).is_trusted()
+        self.proxy_trust(req).is_trusted()
     }
 
     /// 仅从可信代理读取 `X-Forwarded-Proto`，防止外网直连伪造 HTTPS。
     pub fn forwarded_https(&self, req: &HttpRequest) -> bool {
-        ProxyTrust::from_config(&self.config, req).forwarded_https(req.headers())
+        self.proxy_trust(req).forwarded_https(req.headers())
+    }
+
+    /// 按当前运行期设置构造本次请求的代理信任判定。
+    fn proxy_trust(&self, req: &HttpRequest) -> ProxyTrust {
+        let settings = self.settings();
+        ProxyTrust::from_settings(&settings, req)
     }
 
     /// 当前请求应使用的 Cookie `Secure` 属性。
@@ -146,17 +152,17 @@ impl AppState {
 }
 
 /// 一次请求的代理信任判定结果。
-struct ProxyTrust<'a> {
+struct ProxyTrust {
     enabled: bool,
-    proxies: &'a [IpCidr],
+    proxies: Vec<IpCidr>,
     peer: Option<IpAddr>,
 }
 
-impl<'a> ProxyTrust<'a> {
-    fn from_config(config: &'a Config, req: &HttpRequest) -> Self {
+impl ProxyTrust {
+    fn from_settings(settings: &RuntimeSettings, req: &HttpRequest) -> Self {
         Self {
-            enabled: config.trust_proxy,
-            proxies: &config.trusted_proxies,
+            enabled: settings.trust_proxy(),
+            proxies: settings.trusted_proxy_cidrs(),
             peer: req.peer_addr().map(|addr| addr.ip()),
         }
     }
@@ -223,7 +229,9 @@ fn warn_untrusted_private_proxy(peer: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{IpCidr, ProxyTrust, X_FORWARDED_FOR, X_FORWARDED_PROTO, is_private_peer};
+    use super::{
+        IpCidr, ProxyTrust, RuntimeSettings, X_FORWARDED_FOR, X_FORWARDED_PROTO, is_private_peer,
+    };
     use actix_web::test::TestRequest;
     use std::net::SocketAddr;
 
@@ -239,7 +247,7 @@ mod tests {
         let request = forged_proxy_request();
         let trust = ProxyTrust {
             enabled: true,
-            proxies: &[IpCidr::parse("127.0.0.0/8").unwrap()],
+            proxies: vec![IpCidr::parse("127.0.0.0/8").unwrap()],
             peer: Some("127.0.0.1:60000".parse::<SocketAddr>().unwrap().ip()),
         };
 
@@ -255,7 +263,7 @@ mod tests {
         let request = forged_proxy_request();
         let trust = ProxyTrust {
             enabled: true,
-            proxies: &[IpCidr::parse("127.0.0.0/8").unwrap()],
+            proxies: vec![IpCidr::parse("127.0.0.0/8").unwrap()],
             peer: Some("8.8.8.8:60000".parse::<SocketAddr>().unwrap().ip()),
         };
 
@@ -268,10 +276,45 @@ mod tests {
         let request = forged_proxy_request();
         let trust = ProxyTrust {
             enabled: false,
-            proxies: &[IpCidr::parse("127.0.0.0/8").unwrap()],
+            proxies: vec![IpCidr::parse("127.0.0.0/8").unwrap()],
             peer: Some("127.0.0.1:60000".parse::<SocketAddr>().unwrap().ip()),
         };
 
+        assert!(!trust.is_trusted());
+        assert_eq!(trust.forwarded_client_ip(request.headers()), None);
+        assert!(!trust.forwarded_https(request.headers()));
+    }
+
+    #[test]
+    fn proxy_trust_follows_runtime_settings_immediately() {
+        let mut settings = RuntimeSettings::new(None);
+        let request = TestRequest::default()
+            .peer_addr("127.0.0.1:60000".parse().unwrap())
+            .insert_header((X_FORWARDED_FOR, "203.0.113.9"))
+            .insert_header((X_FORWARDED_PROTO, "https"))
+            .to_http_request();
+
+        assert!(!ProxyTrust::from_settings(&settings, &request).is_trusted());
+
+        let raw: serde_json::Value = serde_json::from_str(r#"{"trust_proxy": true}"#).unwrap();
+        let values = settings.validate(raw.as_object().unwrap()).unwrap();
+        settings.apply(&values);
+        let trust = ProxyTrust::from_settings(&settings, &request);
+        assert!(trust.is_trusted(), "启用且列表为空时应信任回环默认列表");
+        assert_eq!(
+            trust.forwarded_client_ip(request.headers()),
+            Some("203.0.113.9".to_string())
+        );
+        assert!(trust.forwarded_https(request.headers()));
+
+        // 关闭信任时保留非空列表但不生效，转发头被忽略。
+        let raw: serde_json::Value =
+            serde_json::from_str(r#"{"trust_proxy": false, "trusted_proxies": "127.0.0.0/8"}"#)
+                .unwrap();
+        let values = settings.validate(raw.as_object().unwrap()).unwrap();
+        settings.apply(&values);
+        assert_eq!(settings.trusted_proxies(), "127.0.0.0/8");
+        let trust = ProxyTrust::from_settings(&settings, &request);
         assert!(!trust.is_trusted());
         assert_eq!(trust.forwarded_client_ip(request.headers()), None);
         assert!(!trust.forwarded_https(request.headers()));

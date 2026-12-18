@@ -224,6 +224,7 @@ async fn list_providers(state: web::Data<AppState>) -> Result<HttpResponse, AppE
         rp_id.is_some() && passkey::resolve_origin(settings.public_base_url()).is_some();
 
     Ok(HttpResponse::Ok().json(json!({
+        "app_name": settings.app_name(),
         "registration_enabled": settings.register_enabled(),
         "password_enabled": true,
         "passkey_enabled": passkey_enabled,
@@ -586,7 +587,7 @@ async fn login(
     .await;
 
     let cookie = sessions::session_cookie(
-        &state.config,
+        settings.cookie_name(),
         &session.token,
         settings.session_ttl_hours(),
         state.cookie_secure(&req),
@@ -618,8 +619,10 @@ async fn logout(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
         ip.as_deref(),
     )
     .await;
+    let cookie_name = state.settings().cookie_name().to_string();
+    let secure = state.cookie_secure(&req);
     let mut response = HttpResponse::Ok();
-    for cookie in sessions::clear_session_cookies(&state.config, state.cookie_secure(&req)) {
+    for cookie in sessions::clear_session_cookies(&cookie_name, secure) {
         response.cookie(cookie);
     }
     Ok(response.json(json!({ "ok": true })))
@@ -677,7 +680,7 @@ async fn register(
     .await;
 
     let cookie = sessions::session_cookie(
-        &state.config,
+        settings.cookie_name(),
         &session.token,
         settings.session_ttl_hours(),
         state.cookie_secure(&req),
@@ -1089,7 +1092,7 @@ async fn oauth_callback_inner(
     )
     .await?;
     let cookie = sessions::session_cookie(
-        &state.config,
+        settings.cookie_name(),
         &token,
         settings.session_ttl_hours(),
         state.cookie_secure(req),
@@ -1579,7 +1582,7 @@ async fn passkey_login_finish_inner(
     )
     .await?;
     let cookie = sessions::session_cookie(
-        &state.config,
+        settings.cookie_name(),
         &token,
         settings.session_ttl_hours(),
         state.cookie_secure(req),
@@ -1664,9 +1667,10 @@ async fn audit_auth(
     }
 }
 
-/// 从请求中读取会话 token（Cookie 名来自环境变量配置）。
+/// 从请求中读取会话 token（Cookie 名来自系统设置）。
 fn session_token(state: &AppState, req: &HttpRequest) -> String {
-    sessions::read_session_token(req, &state.config, state.cookie_secure(req))
+    let cookie_name = state.settings().cookie_name().to_string();
+    sessions::read_session_token(req, &cookie_name, state.cookie_secure(req))
 }
 
 /// 请求头中的 User-Agent。

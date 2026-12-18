@@ -35,6 +35,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
+import { useAppName } from "@/hooks/use-app-name";
 import { useHighlightedCode } from "@/hooks/use-highlighted-code";
 import { useApi } from "@/lib/hooks";
 import {
@@ -261,13 +262,16 @@ function buildPayload(form: {
 export default function DebugPage() {
   const channels = useApi<Channel[]>("/api/channels");
   const channelList = channels.data ?? [];
+  const appName = useAppName();
+  const defaultTitle = `${appName} 调试消息`;
+  const defaultContent = `这是一条来自 ${appName} 的调试消息。`;
 
   const [hookType, setHookType] = useState<DebugHookType>("dingtalk");
   const [channelId, setChannelId] = useState("");
   const [token, setToken] = useState("");
   const [msgType, setMsgType] = useState("text");
-  const [title, setTitle] = useState("QBotMessager 调试消息");
-  const [content, setContent] = useState("这是一条来自 QBotMessager 的调试消息。");
+  const [title, setTitle] = useState(defaultTitle);
+  const [content, setContent] = useState(defaultContent);
   const [url, setUrl] = useState("https://example.com");
   const [atAll, setAtAll] = useState(false);
 
@@ -286,6 +290,17 @@ export default function DebugPage() {
   useEffect(() => {
     setOrigin(window.location.origin);
   }, []);
+
+  // 应用名称异步到达时，仅同步用户尚未改动的默认标题与正文。
+  const previousDefaults = useRef({ title: defaultTitle, content: defaultContent });
+  useEffect(() => {
+    const previous = previousDefaults.current;
+    setTitle((current) => (current === previous.title ? defaultTitle : current));
+    setContent((current) =>
+      current === previous.content ? defaultContent : current,
+    );
+    previousDefaults.current = { title: defaultTitle, content: defaultContent };
+  }, [defaultTitle, defaultContent]);
 
   useEffect(() => {
     mountedRef.current = true;

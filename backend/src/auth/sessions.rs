@@ -18,7 +18,6 @@ use rand::Rng;
 use sqlx::MySqlPool;
 
 use crate::auth::cookies;
-use crate::config::Config;
 use crate::db::models::{Session, User};
 use crate::error::AppError;
 
@@ -53,13 +52,13 @@ pub fn step_up_valid(verified_at: Option<NaiveDateTime>, now: NaiveDateTime) -> 
 
 /// 当前设置下应写入的会话 Cookie 名。
 ///
-/// HTTPS 使用 `__Host-` 前缀，浏览器会强制该 Cookie 必须 `Secure`、`Path=/`
-/// 且不带 `Domain`，降低子域覆盖风险。
-pub fn session_cookie_name(config: &Config, secure: bool) -> String {
-    if secure && !config.cookie_name.starts_with(cookies::HOST_PREFIX) {
-        format!("{}{}", cookies::HOST_PREFIX, config.cookie_name)
+/// `cookie_name` 来自系统设置（已校验为合法 token 基础名）；HTTPS 使用 `__Host-`
+/// 前缀，浏览器会强制该 Cookie 必须 `Secure`、`Path=/` 且不带 `Domain`，降低子域覆盖风险。
+pub fn session_cookie_name(cookie_name: &str, secure: bool) -> String {
+    if secure && !cookie_name.starts_with(cookies::HOST_PREFIX) {
+        format!("{}{}", cookies::HOST_PREFIX, cookie_name)
     } else {
-        config.cookie_name.clone()
+        cookie_name.to_string()
     }
 }
 
@@ -67,32 +66,32 @@ pub fn session_cookie_name(config: &Config, secure: bool) -> String {
 ///
 /// 覆盖开启/关闭 HTTPS 前后的旧 Cookie：登出时两者都清理，避免残留；
 /// 读取只认签发时的规范名（见 [`read_session_token`]）。
-pub fn session_cookie_names(config: &Config, secure: bool) -> Vec<String> {
-    let primary = session_cookie_name(config, secure);
-    if primary == config.cookie_name {
+pub fn session_cookie_names(cookie_name: &str, secure: bool) -> Vec<String> {
+    let primary = session_cookie_name(cookie_name, secure);
+    if primary == cookie_name {
         vec![primary]
     } else {
-        vec![primary, config.cookie_name.clone()]
+        vec![primary, cookie_name.to_string()]
     }
 }
 
 /// 从请求中读取会话 token；没有 Cookie 时返回空串。
-pub fn read_session_token(req: &HttpRequest, config: &Config, secure: bool) -> String {
+pub fn read_session_token(req: &HttpRequest, cookie_name: &str, secure: bool) -> String {
     // 只读规范名：HTTPS 下即 `__Host-` 名。旧无前缀名仍会被清理，但不再参与认证，
     // 否则同站子域可投毒旧名，绕过 `__Host-` 的 Secure/Path/无 Domain 约束。
-    req.cookie(&session_cookie_name(config, secure))
+    req.cookie(&session_cookie_name(cookie_name, secure))
         .map(|cookie| cookie.value().to_string())
         .unwrap_or_default()
 }
 
 /// 构造会话 Cookie。
 pub fn session_cookie(
-    config: &Config,
+    cookie_name: &str,
     token: &str,
     ttl_hours: i64,
     secure: bool,
 ) -> Cookie<'static> {
-    Cookie::build(session_cookie_name(config, secure), token.to_string())
+    Cookie::build(session_cookie_name(cookie_name, secure), token.to_string())
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -102,16 +101,16 @@ pub fn session_cookie(
 }
 
 /// 构造删除当前会话 Cookie 的指令（过期时间设为 0，属性与签发时保持一致）。
-pub fn clear_session_cookie(config: &Config, secure: bool) -> Cookie<'static> {
-    clear_cookie_named(session_cookie_name(config, secure), secure)
+pub fn clear_session_cookie(cookie_name: &str, secure: bool) -> Cookie<'static> {
+    clear_cookie_named(session_cookie_name(cookie_name, secure), secure)
 }
 
 /// 删除当前与旧命名的会话 Cookie。
 ///
 /// 从 HTTP 切到 HTTPS（或反向）后，浏览器里可能同时存在 `sid` 与 `__Host-sid`；
 /// 退出登录必须都清掉，避免遗留 Cookie 继续被服务端接受。
-pub fn clear_session_cookies(config: &Config, secure: bool) -> Vec<Cookie<'static>> {
-    session_cookie_names(config, secure)
+pub fn clear_session_cookies(cookie_name: &str, secure: bool) -> Vec<Cookie<'static>> {
+    session_cookie_names(cookie_name, secure)
         .into_iter()
         .map(|name| clear_cookie_named(name, secure))
         .collect()
@@ -334,49 +333,26 @@ mod tests {
         ));
     }
 
-    fn config() -> Config {
-        Config {
-            mysql_url: String::new(),
-            app_secret_key: None,
-            app_name: "test".to_string(),
-            cookie_name: "sid".to_string(),
-            bootstrap_admin_email: String::new(),
-            bootstrap_admin_password: String::new(),
-            qq_allowed_hosts: Vec::new(),
-            db_pool_size: 1,
-            db_max_overflow: 1,
-            db_pool_timeout: 1,
-            push_queue_max: 1,
-            push_queue_max_per_user: 1,
-            app_mode: Default::default(),
-            worker_shards: 1,
-            worker_shard_indices: vec![0],
-            retention: Default::default(),
-            trust_proxy: false,
-            trusted_proxies: Vec::new(),
-            static_dir: std::path::PathBuf::new(),
-            http_port: 3000,
-            worker_health_addr: None,
-            actix_workers: 1,
-        }
-    }
-
     #[test]
-    fn secure_session_cookie_uses_host_prefix() {
-        let config = config();
-        assert_eq!(session_cookie_name(&config, false), "sid");
-        assert_eq!(session_cookie_name(&config, true), "__Host-sid");
+    fn secure_session_cookie_uses_host_prefix_from_settings_name() {
+        assert_eq!(session_cookie_name("sid", false), "sid");
+        assert_eq!(session_cookie_name("sid", true), "__Host-sid");
+        assert_eq!(session_cookie_name("qbot_sid", true), "__Host-qbot_sid");
         assert_eq!(
-            session_cookie_names(&config, true),
+            session_cookie_names("sid", true),
             vec!["__Host-sid".to_string(), "sid".to_string()]
         );
-        let cookie = session_cookie(&config, "token", 1, true);
+        assert_eq!(
+            session_cookie_names("qbot_sid", false),
+            vec!["qbot_sid".to_string()]
+        );
+        let cookie = session_cookie("sid", "token", 1, true);
         assert_eq!(cookie.name(), "__Host-sid");
         assert_eq!(cookie.path(), Some("/"));
         assert!(cookie.secure().unwrap_or(false));
         assert!(cookie.http_only().unwrap_or(false));
-        assert_eq!(clear_session_cookie(&config, true).name(), "__Host-sid");
-        let cleared: Vec<String> = clear_session_cookies(&config, true)
+        assert_eq!(clear_session_cookie("sid", true).name(), "__Host-sid");
+        let cleared: Vec<String> = clear_session_cookies("sid", true)
             .into_iter()
             .map(|cookie| cookie.name().to_string())
             .collect();
