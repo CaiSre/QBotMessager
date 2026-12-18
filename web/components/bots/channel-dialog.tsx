@@ -23,6 +23,7 @@ import { Label } from "@/components/ui/label";
 import { SelectField, type SelectOption } from "@/components/select-field";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { ChevronDown } from "lucide-react";
 import { api, messageOf } from "@/lib/api";
 import {
   channelDestination,
@@ -177,6 +178,7 @@ export function ChannelDialog({
 
   const [hookType, setHookType] = useState("");
   const [authMode, setAuthMode] = useState<"signature" | "token">("signature");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [pushSource, setPushSource] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [mode, setMode] = useState<ModeSelection>("single");
@@ -214,8 +216,13 @@ export function ChannelDialog({
     const targetList = channel?.targets ?? [];
     const groupTarget = targetList.find((target) => target.target_kind === "qq_group");
 
-    setHookType(channel?.hook_type ?? selectablePlugins[0]?.id ?? "");
-    setAuthMode(channel?.auth_mode ?? "signature");
+    const initialHookType = channel?.hook_type ?? selectablePlugins[0]?.id ?? "";
+    const initialPlugin = selectablePlugins.find((plugin) => plugin.id === initialHookType);
+    setHookType(initialHookType);
+    setAuthMode(
+      channel?.auth_mode ?? (initialPlugin?.supports_token_only ? "token" : "signature"),
+    );
+    setAdvancedOpen(false);
     setPushSource(channel?.push_source ?? "");
     setEnabled(channel?.enabled ?? true);
     setMode(nextMode);
@@ -321,8 +328,8 @@ export function ChannelDialog({
     label: plugin.name,
   }));
   const authItems: SelectOption<"signature" | "token">[] = [
-    { value: "signature", label: "签名校验（推荐）" },
-    { value: "token", label: "仅 Token" },
+    { value: "token", label: "仅 Token（默认）" },
+    { value: "signature", label: "签名校验（高级）" },
   ];
   const accountItems: SelectOption[] = usableAccounts.map((account) => ({
     value: String(account.id),
@@ -541,7 +548,7 @@ export function ChannelDialog({
               <div>
                 <p className="font-heading text-base font-medium">1. Webhook 与认证</p>
                 <p className="text-sm text-muted-foreground">
-                  插件决定接入地址与签名方式，通道凭据只在创建或轮换时展示。
+                  插件决定接入地址与认证方式，通道凭据只在创建或轮换时展示。
                 </p>
               </div>
               <SelectField
@@ -551,24 +558,47 @@ export function ChannelDialog({
                 options={hookTypeItems}
                 value={hookType}
                 onChange={(value) => {
+                  const nextPlugin = plugins.find((plugin) => plugin.id === value);
                   setHookType(value);
-                  setAuthMode("signature");
+                  setAuthMode(
+                    nextPlugin?.supports_token_only ? "token" : "signature",
+                  );
                   setFieldValues({});
                 }}
               />
               {supportsTokenOnly && !channel ? (
-                <SelectField
-                  description={
-                    authMode === "signature"
-                      ? "请求需携带 X-QBot-Timestamp、X-QBot-Nonce 与 X-QBot-Signature。"
-                      : "只校验 Webhook Token；请求需提供投递 ID 请求头或 X-QBot-Nonce 以防重放。"
-                  }
-                  id="channel-auth-mode"
-                  label="认证方式"
-                  options={authItems}
-                  value={authMode}
-                  onChange={setAuthMode}
-                />
+                <div className="rounded-xl border">
+                  <button
+                    aria-expanded={advancedOpen}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-sm font-medium"
+                    type="button"
+                    onClick={() => setAdvancedOpen((open) => !open)}
+                  >
+                    高级选项
+                    <ChevronDown
+                      aria-hidden="true"
+                      className={`size-4 transition-transform ${
+                        advancedOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
+                  {advancedOpen ? (
+                    <div className="border-t px-3 py-3">
+                      <SelectField
+                        description={
+                          authMode === "signature"
+                            ? "请求需携带 X-QBot-Timestamp、X-QBot-Nonce 与 X-QBot-Signature。"
+                            : "只校验 Webhook Token（X-Webhook-Token 或 Authorization: Bearer），无需签名头或投递 ID 请求头；如携带投递 ID 请求头或 X-QBot-Nonce，将用于防重放去重。"
+                        }
+                        id="channel-auth-mode"
+                        label="认证方式"
+                        options={authItems}
+                        value={authMode}
+                        onChange={setAuthMode}
+                      />
+                    </div>
+                  ) : null}
+                </div>
               ) : null}
               {!channel ? (
                 <Field>

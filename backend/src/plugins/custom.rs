@@ -1,10 +1,12 @@
 //! 用户自定义入站插件：按管理台配置的请求头与字段映射接收 JSON 请求。
 //!
 //! 自定义插件与内置插件共用同一条 Webhook 主流程，ID 固定为 `custom-{slug}`：
-//! 凭据通过 `X-Webhook-Token` 传递；通道默认使用 HMAC 签名，也可显式选择
-//! token-only 模式。签名密钥保存在通道 `extra`；无显式 `auth_mode` 的旧通道
-//! 按签名模式处理，缺少密钥时返回 401，管理员轮换凭据后才恢复访问。投递 ID
-//! 优先取配置的请求头，缺失时回退 `X-QBot-Nonce`；两种鉴权模式均启用防重放。
+//! 凭据通过 `X-Webhook-Token` 传递；通道默认使用 token-only 模式（只校验
+//! Webhook Token，不强制签名或防重放请求头），也可显式选择 HMAC 签名模式。
+//! 签名密钥保存在通道 `extra`；无显式 `auth_mode` 的旧通道按签名模式处理，
+//! 缺少密钥时返回 401，管理员轮换凭据后才恢复访问。投递 ID 优先取配置的
+//! 请求头，缺失时回退 `X-QBot-Nonce`；token-only 模式仅在携带投递 ID 时
+//! 机会性启用防重放，签名模式始终启用防重放。
 
 use std::borrow::Cow;
 
@@ -88,7 +90,7 @@ impl CustomPlugin {
             accepts_path_token: true,
             // 第三方回调里的 openid 不代表 QQ 目标。
             body_targets: false,
-            // nonce 与投递请求头都会进入 HMAC；任一项都能承担防重放键。
+            // 声明具备防重放能力；实际是否启用由 `replay_guard()` 按请求判定。
             replay_guard: true,
             queue_full: QueueFullPolicy::Reject503,
             default_enabled: false,
@@ -177,8 +179,11 @@ impl HookPlugin for CustomPlugin {
             .or_else(|| header_value(ctx.req.headers(), NONCE_HEADER))
     }
 
-    /// 自定义插件始终启用防重放，投递 ID 缺失时由主流程统一返回 400。
-    fn replay_guard(&self, _ctx: &Inbound<'_>) -> bool {
+    /// 签名模式始终启用防重放；token-only 仅在请求携带投递 ID 时机会性启用。
+    fn replay_guard(&self, ctx: &Inbound<'_>) -> bool {
+        if effective_auth_mode(ctx.channel) == ChannelAuthMode::Token {
+            return self.delivery_id(ctx, &Value::Null).is_some();
+        }
         true
     }
 
@@ -1036,8 +1041,8 @@ mod tests {
     }
 
     #[test]
-    fn token_only_mode_skips_hmac_but_requires_delivery_id() {
-        let plugin = CustomPlugin::for_test("demo", "示例", Vec::new());
+    fn token_only_mode_skips_hmac_and_replays_only_with_delivery_id() {
+        let plugin = CustomPlugin::for_test("demo", "示例", vec!["X-Delivery-Id".to_string()]);
         let settings = crate::services::runtime_settings::RuntimeSettings::new(None);
         let channel = custom_channel(Some(json!({"auth_mode": "token"})));
         let request = actix_web::test::TestRequest::default()
@@ -1046,8 +1051,41 @@ mod tests {
             .to_http_request();
         let context = inbound(&request, &[], &channel, &settings, None);
         assert!(plugin.verify(&context).is_ok());
-        assert!(plugin.replay_guard(&context));
+        assert!(
+            !plugin.replay_guard(&context),
+            "缺少投递 ID 时不应要求防重放"
+        );
         assert_eq!(plugin.delivery_id(&context, &json!({})), None);
+
+        let request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::POST)
+            .uri("/webhook/custom-demo")
+            .insert_header(("X-Delivery-Id", "delivery-1"))
+            .to_http_request();
+        let context = inbound(&request, &[], &channel, &settings, None);
+        assert!(plugin.replay_guard(&context));
+        assert_eq!(
+            plugin.delivery_id(&context, &json!({})),
+            Some("delivery-1".to_string())
+        );
+
+        let request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::POST)
+            .uri("/webhook/custom-demo")
+            .insert_header((NONCE_HEADER, "nonce-0123456789abcdef"))
+            .to_http_request();
+        let context = inbound(&request, &[], &channel, &settings, None);
+        assert!(plugin.replay_guard(&context));
+
+        // 签名模式始终要求防重放，即使未带任何投递头。
+        let signature_channel =
+            custom_channel(Some(json!({"secret_cipher": "plain1:hmac-secret"})));
+        let request = actix_web::test::TestRequest::default()
+            .method(actix_web::http::Method::POST)
+            .uri("/webhook/custom-demo")
+            .to_http_request();
+        let context = inbound(&request, &[], &signature_channel, &settings, None);
+        assert!(plugin.replay_guard(&context));
 
         let prepared = plugin.rotate_channel(&channel, None).unwrap();
         assert!(prepared.secret_plain.is_none());

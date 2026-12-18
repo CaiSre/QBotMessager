@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { PuzzleIcon } from "lucide-react";
+import { ChevronDown, PuzzleIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -72,6 +72,7 @@ export default function PluginsPage() {
   const pluginConfirm = useConfirm(setError);
   const [customOpen, setCustomOpen] = useState(false);
   const [customForm, setCustomForm] = useState<CustomForm>(EMPTY_CUSTOM);
+  const [customAdvancedOpen, setCustomAdvancedOpen] = useState(false);
   const [customSaving, setCustomSaving] = useState(false);
   const customDeleteConfirm = useConfirm(setError);
   const stepUp = useStepUp();
@@ -116,6 +117,7 @@ export default function PluginsPage() {
       );
       setCustomOpen(false);
       setCustomForm(EMPTY_CUSTOM);
+      setCustomAdvancedOpen(false);
       await Promise.all([customPlugins.reload(), plugins.reload()]);
     } catch (err) {
       setError(messageOf(err));
@@ -275,11 +277,17 @@ export default function PluginsPage() {
           <CardHeader>
             <CardTitle>自定义插件</CardTitle>
             <CardDescription>
-              创建后到「投递中心」新增通道即可获得 Webhook Token；签名模式同时生成签名密钥并
-              要求携带 HMAC 签名头，token-only 模式仅校验 Webhook Token。
+              创建后到「投递中心」新增通道即可获得 Webhook Token；通道默认仅校验 Webhook
+              Token，如需 HMAC 签名校验可在新建通道的「高级选项」中选择签名模式。
             </CardDescription>
             <CardAction>
-              <Button size="sm" onClick={() => setCustomOpen(true)}>
+              <Button
+                size="sm"
+                onClick={() => {
+                  setCustomAdvancedOpen(false);
+                  setCustomOpen(true);
+                }}
+              >
                 新增自定义插件
               </Button>
             </CardAction>
@@ -375,20 +383,40 @@ export default function PluginsPage() {
                   小写字母、数字与连字符；最终插件 ID 为 custom-{"{slug}"}。
                 </FieldDescription>
               </Field>
-              <Field>
-                <FieldLabel htmlFor="custom-headers">识别请求头</FieldLabel>
-                <Textarea
-                  id="custom-headers"
-                  rows={3}
-                  placeholder="X-Delivery-Id, X-Request-Id"
-                  value={customForm.headers}
-                  onChange={(event) => setCustomField("headers", event.target.value)}
-                />
-                <FieldDescription>
-                  逗号或换行分隔；按顺序取第一个非空值作为投递 ID，缺失时回退 X-QBot-Nonce；
-                  两者都缺失时请求返回 400，无法防重放。
-                </FieldDescription>
-              </Field>
+              <div className="rounded-xl border">
+                <button
+                  aria-expanded={customAdvancedOpen}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-sm font-medium"
+                  type="button"
+                  onClick={() => setCustomAdvancedOpen((open) => !open)}
+                >
+                  高级选项
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={`size-4 transition-transform ${
+                      customAdvancedOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+                {customAdvancedOpen ? (
+                  <div className="border-t px-3 py-3">
+                    <Field>
+                      <FieldLabel htmlFor="custom-headers">识别请求头</FieldLabel>
+                      <Textarea
+                        id="custom-headers"
+                        rows={3}
+                        placeholder="X-Delivery-Id, X-Request-Id"
+                        value={customForm.headers}
+                        onChange={(event) => setCustomField("headers", event.target.value)}
+                      />
+                      <FieldDescription>
+                        可选；逗号或换行分隔，按顺序取第一个非空值作为投递 ID，缺失时回退
+                        X-QBot-Nonce；仅在请求携带投递 ID 时用于防重放去重，都未携带则不去重。
+                      </FieldDescription>
+                    </Field>
+                  </div>
+                ) : null}
+              </div>
 
               <p className="text-sm font-medium">字段映射（可选，JSON 路径）</p>
               <Field>
