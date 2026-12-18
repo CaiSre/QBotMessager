@@ -136,9 +136,10 @@ docker compose up -d --build
 
 ### 配置与密钥
 
-- `backend/src/config.rs`：环境变量、启动后不可变。
-- `backend/src/services/runtime_settings.rs`：34 项运行配置存 `system_settings`，管理台修改即时生效；敏感项加密入库，缓存保留明文。同名环境变量只在库中尚无该项时一次性导入，之后以数据库为准。
-- 拆分 `worker` 收不到 PATCH，每 60s 只读重载（`load_readonly`）并 `apply_side_effects` 重建限流器。
+- `backend/src/config.rs`：只保留环境变量边界（数据库连接与凭据、`APP_SECRET_KEY`/`ALLOW_PLAINTEXT_SECRETS`、引导超管、`APP_MODE`、分片、端口、静态目录、worker 线程数、连接池、`QQ_ALLOWED_HOSTS`、`RUST_LOG`、`TZ`），启动后不可变。
+- `backend/src/services/runtime_settings.rs`：50 项运行配置存 `system_settings`，按 8 个可编辑分类（站点与访问、网络与反向代理、账号与安全、邮件服务、QQ 推送、微信 iLink、推送队列、数据保留）组织，另有只读「启动与部署」信息由管理端从 `Config` 组装；管理台修改即时生效，敏感项加密入库、缓存保留明文。`APP_NAME`、`COOKIE_NAME`、`TRUST_PROXY`/`TRUSTED_PROXIES`、`PUSH_QUEUE_MAX*` 与 `RETENTION_*` 只由系统设置提供，同名环境变量仅在 HTTP 模式首次启动且库中尚无该项时一次性导入，之后以数据库为准。
+- 迁入项均在消费时读取共享运行期设置：代理信任下一请求生效，Cookie 名改名立即生效且旧 Cookie 不再认证，队列上限下一次入队读取快照，数据保留清理首轮立即执行、天数下一轮生效、间隔约 60 秒内按观察时刻重排且不立即补跑；`apply_side_effects` 仍负责重建限流器。
+- 拆分 `worker` 收不到 PATCH，每 60s 只读重载（`load_readonly`）并 `apply_side_effects` 重建限流器，不导入环境变量。
 - QQ AppSecret、微信机器人 token / iLink 用户 ID / 平台用户 ID / `context_token` / 待补发正文、OAuth Client Secret、SMTP 密码用 Fernet 加密；缺少 `APP_SECRET_KEY` 默认拒绝启动，`ALLOW_PLAINTEXT_SECRETS=true` 只用于本地调试。
 - Webhook token 只存 SHA-256 哈希，明文仅在创建/轮换时展示一次。
 

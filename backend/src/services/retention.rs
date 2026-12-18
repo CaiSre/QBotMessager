@@ -4,11 +4,15 @@
 //! 每张表按小批次删除并让出执行权，长时间运行的实例也能持续收敛。
 //! 天数配置为 0 表示关闭该类数据的清理。
 
+use std::sync::{Arc, RwLock};
+use std::time::{Duration as StdDuration, Instant};
+
 use chrono::{Duration, NaiveDateTime};
 use sqlx::MySqlPool;
 
 use crate::config::RetentionPolicy;
 use crate::error::AppError;
+use crate::services::runtime_settings::RuntimeSettings;
 
 /// 单批删除行数；批次越小，持有锁的时间越短。
 pub const BATCH_SIZE: u64 = 1000;
@@ -16,6 +20,8 @@ pub const BATCH_SIZE: u64 = 1000;
 pub const SHORT_SESSION_RETENTION_HOURS: i64 = 24;
 /// 微信 context token 未刷新时固定保留的天数。
 pub const STALE_CONTEXT_TOKEN_RETENTION_DAYS: i64 = 30;
+/// 检查运行期清理间隔变更的轮询周期（秒）。
+pub const RETENTION_POLL_SECONDS: u64 = 30;
 
 /// 一次清理的结果。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -311,39 +317,123 @@ async fn clear_stale_context_tokens(
     }
 }
 
-/// 启动保留清理循环；策略全部关闭时立即返回。
-pub async fn run(pool: MySqlPool, policy: RetentionPolicy) {
-    if !policy.enabled() {
+/// 清理间隔调度状态；独立成纯结构便于单元测试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionSchedule {
+    interval_hours: u32,
+    next_due: Instant,
+}
+
+impl RetentionSchedule {
+    /// 以当前间隔从 `now` 起计算下次到期时间。
+    pub fn new(now: Instant, interval_hours: u32) -> Self {
+        let interval_hours = interval_hours.max(1);
+        Self {
+            interval_hours,
+            next_due: now + interval_duration(interval_hours),
+        }
+    }
+
+    /// 当前采用的间隔小时数。
+    pub fn interval_hours(&self) -> u32 {
+        self.interval_hours
+    }
+
+    /// 下次清理到期时间。
+    pub fn next_due(&self) -> Instant {
+        self.next_due
+    }
+
+    /// 观察到新的间隔：只有变化时才从观察时刻重新排期，不立即补跑一次清理。
+    pub fn observe(&mut self, now: Instant, interval_hours: u32) -> bool {
+        let interval_hours = interval_hours.max(1);
+        if self.interval_hours == interval_hours {
+            return false;
+        }
+        self.interval_hours = interval_hours;
+        self.next_due = now + interval_duration(interval_hours);
+        true
+    }
+
+    /// 当前时间是否已到下次清理时间。
+    pub fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_due
+    }
+
+    /// 一次清理完成后，按当前间隔从完成时刻重新计算下次到期时间。
+    pub fn cleanup_finished(&mut self, now: Instant, interval_hours: u32) {
+        self.interval_hours = interval_hours.max(1);
+        self.next_due = now + interval_duration(self.interval_hours);
+    }
+}
+
+fn interval_duration(interval_hours: u32) -> StdDuration {
+    StdDuration::from_secs(u64::from(interval_hours.max(1)) * 3600)
+}
+
+fn current_policy(runtime: &Arc<RwLock<RuntimeSettings>>) -> RetentionPolicy {
+    runtime
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retention_policy()
+}
+
+async fn cleanup_and_log(pool: &MySqlPool, policy: &RetentionPolicy) {
+    match cleanup_once(pool, policy, chrono::Utc::now().naive_utc()).await {
+        Ok(report) if !report.is_empty() => tracing::info!(
+            sessions = report.sessions,
+            email_codes = report.email_codes,
+            email_guards = report.email_guards,
+            audit_logs = report.audit_logs,
+            deliveries = report.deliveries,
+            delivery_payloads_cleared = report.delivery_payloads_cleared,
+            delivery_notices = report.delivery_notices,
+            system_alerts = report.system_alerts,
+            wechat_pending = report.wechat_pending,
+            wechat_login_sessions = report.wechat_login_sessions,
+            recipient_bind_sessions = report.recipient_bind_sessions,
+            stale_context_tokens = report.stale_context_tokens,
+            total = report.total(),
+            "已清理过期数据"
+        ),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "清理过期数据失败"),
+    }
+}
+
+/// 启动保留清理循环：启动后首轮立即执行，之后按运行期设置中的间隔调度。
+///
+/// 每轮清理前读取一次共享 `RuntimeSettings` 快照，因此修改保留天数在下一轮生效；
+/// 轮询发现 `retention_interval_hours` 变更时从观察时刻重新排期，不因缩短间隔立即补跑。
+pub async fn run(pool: MySqlPool, runtime: Arc<RwLock<RuntimeSettings>>) {
+    let initial = current_policy(&runtime);
+    if !initial.enabled() {
         tracing::debug!("数据保留可配置项全部关闭，仅执行固定短时清理");
     }
 
-    let interval_hours = policy.interval_hours.max(1);
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-        u64::from(interval_hours) * 3600,
-    ));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    cleanup_and_log(&pool, &initial).await;
+
+    let after = current_policy(&runtime);
+    let mut schedule = RetentionSchedule::new(Instant::now(), after.interval_hours);
+    let mut poll = tokio::time::interval(StdDuration::from_secs(RETENTION_POLL_SECONDS));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 首个 tick 立即返回，避免进入循环后立刻做一次无意义检查。
+    poll.tick().await;
 
     loop {
-        ticker.tick().await;
-        match cleanup_once(&pool, &policy, chrono::Utc::now().naive_utc()).await {
-            Ok(report) if !report.is_empty() => tracing::info!(
-                sessions = report.sessions,
-                email_codes = report.email_codes,
-                email_guards = report.email_guards,
-                audit_logs = report.audit_logs,
-                deliveries = report.deliveries,
-                delivery_payloads_cleared = report.delivery_payloads_cleared,
-                delivery_notices = report.delivery_notices,
-                system_alerts = report.system_alerts,
-                wechat_pending = report.wechat_pending,
-                wechat_login_sessions = report.wechat_login_sessions,
-                recipient_bind_sessions = report.recipient_bind_sessions,
-                stale_context_tokens = report.stale_context_tokens,
-                total = report.total(),
-                "已清理过期数据"
-            ),
-            Ok(_) => {}
-            Err(err) => tracing::warn!(error = %err, "清理过期数据失败"),
+        poll.tick().await;
+        let now = Instant::now();
+        let policy = current_policy(&runtime);
+        if schedule.observe(now, policy.interval_hours) {
+            tracing::info!(
+                interval_hours = policy.interval_hours,
+                "数据保留清理间隔已更新，按新间隔重新排期"
+            );
+        }
+        if schedule.is_due(now) {
+            cleanup_and_log(&pool, &policy).await;
+            let after = current_policy(&runtime);
+            schedule.cleanup_finished(Instant::now(), after.interval_hours);
         }
     }
 }
@@ -379,5 +469,36 @@ mod tests {
             ..Default::default()
         };
         assert!(!report.is_empty());
+    }
+
+    #[test]
+    fn schedule_reschedules_interval_change_from_observation_without_catch_up() {
+        let start = Instant::now();
+        let mut schedule = RetentionSchedule::new(start, 24);
+        assert_eq!(schedule.interval_hours(), 24);
+        assert_eq!(
+            schedule.next_due(),
+            start + StdDuration::from_secs(24 * 3600)
+        );
+        assert!(!schedule.is_due(start + StdDuration::from_secs(23 * 3600)));
+
+        // 启动后 5 小时把间隔从 24 缩短到 1：应从观察时刻重排，不立即补跑。
+        let observed = start + StdDuration::from_secs(5 * 3600);
+        assert!(schedule.observe(observed, 1));
+        assert_eq!(schedule.interval_hours(), 1);
+        assert_eq!(schedule.next_due(), observed + StdDuration::from_secs(3600));
+        assert!(!schedule.is_due(observed));
+        assert!(schedule.is_due(observed + StdDuration::from_secs(3600)));
+
+        // 间隔未变化时不重排。
+        assert!(!schedule.observe(observed + StdDuration::from_secs(60), 1));
+
+        // 清理完成后按完成时刻与当前间隔排下一次。
+        let finished = observed + StdDuration::from_secs(3600);
+        schedule.cleanup_finished(finished, 2);
+        assert_eq!(
+            schedule.next_due(),
+            finished + StdDuration::from_secs(2 * 3600)
+        );
     }
 }

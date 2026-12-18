@@ -1,7 +1,7 @@
 //! 系统设置：非敏感运行配置持久化到数据库，并通过内存缓存即时生效。
 //!
 //! 运行期系统设置（库表持久化 + 环境变量首启导入）：
-//! - 34 项设置以 `system_settings` 表为准；
+//! - 50 项设置以 `system_settings` 表为准；
 //! - 启动时若库中缺少某项，而同名环境变量的值与默认值不同，则**一次性**写入库
 //!   （来源标记 `environment`），此后运行期只读数据库；
 //! - 敏感项（`smtp_password`）用 Fernet 密文入库，缓存里保留明文供服务使用；
@@ -18,24 +18,48 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::MySqlPool;
 
+use crate::config::RetentionPolicy;
 use crate::crypto::{decrypt_secret, encrypt_secret};
 use crate::error::AppError;
 use crate::services::qq;
 use crate::services::throttle::{AttemptLimiter, IssueLimiter, LimiterRegistry};
 use crate::services::wechat::client::{ChannelVersion, DEFAULT_CHANNEL_VERSION};
 
+/// 默认应用名。
+pub const DEFAULT_APP_NAME: &str = "QBotMessager";
+/// 默认会话 Cookie 名。
+pub const DEFAULT_COOKIE_NAME: &str = "sid";
+/// 默认推送队列全局上限。
+pub const DEFAULT_PUSH_QUEUE_MAX: i64 = 200;
+/// 默认推送队列单用户上限。
+pub const DEFAULT_PUSH_QUEUE_MAX_PER_USER: i64 = 20;
+
 /// 站点与访问。
 pub const GROUP_SITE: &str = "站点与访问";
-/// 注册与会话。
-pub const GROUP_ACCOUNT: &str = "注册与会话";
-/// 登录保护。
-pub const GROUP_LOGIN: &str = "登录保护";
+/// 网络与反向代理。
+pub const GROUP_NETWORK: &str = "网络与反向代理";
+/// 账号与安全。
+pub const GROUP_ACCOUNT: &str = "账号与安全";
 /// 邮件服务。
 pub const GROUP_MAIL: &str = "邮件服务";
 /// QQ 推送。
 pub const GROUP_QQ: &str = "QQ 推送";
 /// 微信 iLink。
 pub const GROUP_WECHAT: &str = "微信 iLink";
+/// 推送队列。
+pub const GROUP_QUEUE: &str = "推送队列";
+/// 数据保留。
+pub const GROUP_RETENTION: &str = "数据保留";
+
+/// 邮件服务「SMTP 连接」小节。
+pub const SECTION_SMTP: &str = "SMTP 连接";
+/// 邮件服务「验证码与发码限制」小节。
+pub const SECTION_EMAIL_CODES: &str = "验证码与发码限制";
+/// 数据保留「清理周期」小节。
+pub const SECTION_RETENTION_INTERVAL: &str = "清理周期";
+/// 数据保留「各数据保留天数」小节。
+pub const SECTION_RETENTION_DAYS: &str = "各数据保留天数";
+
 /// 单来源发码限流的窗口长度（秒）。
 pub const EMAIL_CODE_IP_WINDOW_SECONDS: u64 = 3600;
 
@@ -183,6 +207,8 @@ pub struct SettingSpec {
     pub label: &'static str,
     /// 分组。
     pub group: &'static str,
+    /// 小节；空串表示无小节。
+    pub section: &'static str,
     /// 类型。
     pub kind: SettingKind,
     /// 默认值。
@@ -202,7 +228,7 @@ pub struct SettingSpec {
 }
 
 /// 全部设置项，顺序即管理页展示顺序。
-pub static CATALOG: [SettingSpec; 34] = [
+pub static CATALOG: [SettingSpec; 50] = [
     SettingSpec {
         key: "public_base_url",
         label: "对外访问地址",
@@ -215,6 +241,21 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
+    },
+    SettingSpec {
+        key: "app_name",
+        label: "应用名称",
+        group: GROUP_SITE,
+        kind: SettingKind::Str,
+        default: SettingDefault::Str(DEFAULT_APP_NAME),
+        description: "用于浏览器标题、登录页、控制台侧栏与兜底/调试页默认文案；去首尾空白后不能为空，最多 64 字符",
+        minimum: None,
+        maximum: None,
+        options: &[],
+        max_length: 64,
+        secret: false,
+        section: "",
     },
     SettingSpec {
         key: "timezone",
@@ -228,6 +269,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 64,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "max_body_bytes",
@@ -237,23 +279,25 @@ pub static CATALOG: [SettingSpec; 34] = [
         default: SettingDefault::Int(65536),
         description: "Webhook 单次请求体上限（字节）",
         minimum: Some(1024.0),
-        maximum: Some(10_485_760.0),
+        maximum: Some(10485760.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "github_max_body_bytes",
         label: "GitHub 请求体上限",
         group: GROUP_SITE,
         kind: SettingKind::Int,
-        default: SettingDefault::Int(2_097_152),
+        default: SettingDefault::Int(2097152),
         description: "GitHub Webhook 单次请求体上限（字节）；GitHub 自身的负载上限为 25MB",
         minimum: Some(1024.0),
-        maximum: Some(26_214_400.0),
+        maximum: Some(26214400.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "webhook_allow_query_token",
@@ -267,6 +311,35 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
+    },
+    SettingSpec {
+        key: "trust_proxy",
+        label: "信任反向代理",
+        group: GROUP_NETWORK,
+        kind: SettingKind::Bool,
+        default: SettingDefault::Bool(false),
+        description: "启用后仅当直连对端命中可信代理列表时才读取 X-Forwarded-For 与 X-Forwarded-Proto；关闭时保留列表但不生效",
+        minimum: None,
+        maximum: None,
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: "",
+    },
+    SettingSpec {
+        key: "trusted_proxies",
+        label: "可信代理列表",
+        group: GROUP_NETWORK,
+        kind: SettingKind::Str,
+        default: SettingDefault::Str(""),
+        description: "逗号分隔的 IP/CIDR 列表；启用信任且留空时使用回环与常见私网默认列表，关闭信任时保留但不生效",
+        minimum: None,
+        maximum: None,
+        options: &[],
+        max_length: 2048,
+        secret: false,
+        section: "",
     },
     SettingSpec {
         key: "register_enabled",
@@ -280,6 +353,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "session_ttl_hours",
@@ -293,6 +367,21 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
+    },
+    SettingSpec {
+        key: "cookie_name",
+        label: "会话 Cookie 名称",
+        group: GROUP_ACCOUNT,
+        kind: SettingKind::Str,
+        default: SettingDefault::Str(DEFAULT_COOKIE_NAME),
+        description: "1~64 位 RFC 6265 token 字符，禁止以 __Host- 或 __Secure- 开头；HTTPS 下自动加 __Host- 前缀。修改后旧 Cookie 立即失效，现有用户需重新登录",
+        minimum: None,
+        maximum: None,
+        options: &[],
+        max_length: 64,
+        secret: false,
+        section: "",
     },
     SettingSpec {
         key: "cookie_secure",
@@ -306,6 +395,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "rp_id",
@@ -319,6 +409,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 255,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "rp_name",
@@ -332,6 +423,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 128,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "passkey_require_uv",
@@ -345,11 +437,12 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "login_max_failures",
         label: "单账号失败上限",
-        group: GROUP_LOGIN,
+        group: GROUP_ACCOUNT,
         kind: SettingKind::Int,
         default: SettingDefault::Int(5),
         description: "同一（IP, 账号）在统计窗口内的失败次数上限",
@@ -358,32 +451,35 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "login_ip_max_failures",
         label: "单 IP 失败上限",
-        group: GROUP_LOGIN,
+        group: GROUP_ACCOUNT,
         kind: SettingKind::Int,
         default: SettingDefault::Int(30),
         description: "同一 IP 在统计窗口内的失败次数上限",
         minimum: Some(1.0),
-        maximum: Some(10_000.0),
+        maximum: Some(10000.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "login_window_seconds",
         label: "统计窗口",
-        group: GROUP_LOGIN,
+        group: GROUP_ACCOUNT,
         kind: SettingKind::Int,
         default: SettingDefault::Int(900),
         description: "登录失败计数的统计窗口（秒）",
         minimum: Some(60.0),
-        maximum: Some(86_400.0),
+        maximum: Some(86400.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "smtp_host",
@@ -397,6 +493,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 255,
         secret: false,
+        section: SECTION_SMTP,
     },
     SettingSpec {
         key: "smtp_port",
@@ -406,10 +503,11 @@ pub static CATALOG: [SettingSpec; 34] = [
         default: SettingDefault::Int(587),
         description: "常用端口：587（STARTTLS）、465（SSL）、25（不加密）",
         minimum: Some(1.0),
-        maximum: Some(65_535.0),
+        maximum: Some(65535.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: SECTION_SMTP,
     },
     SettingSpec {
         key: "smtp_security",
@@ -423,6 +521,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &["starttls", "ssl", "none"],
         max_length: 512,
         secret: false,
+        section: SECTION_SMTP,
     },
     SettingSpec {
         key: "smtp_username",
@@ -436,6 +535,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 255,
         secret: false,
+        section: SECTION_SMTP,
     },
     SettingSpec {
         key: "smtp_password",
@@ -449,6 +549,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: true,
+        section: SECTION_SMTP,
     },
     SettingSpec {
         key: "smtp_from",
@@ -462,6 +563,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 255,
         secret: false,
+        section: SECTION_SMTP,
     },
     SettingSpec {
         key: "smtp_timeout",
@@ -475,6 +577,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: SECTION_SMTP,
     },
     SettingSpec {
         key: "email_code_ttl_minutes",
@@ -488,6 +591,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: SECTION_EMAIL_CODES,
     },
     SettingSpec {
         key: "email_code_resend_seconds",
@@ -501,6 +605,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: SECTION_EMAIL_CODES,
     },
     SettingSpec {
         key: "email_code_hourly_limit",
@@ -514,6 +619,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: SECTION_EMAIL_CODES,
     },
     SettingSpec {
         key: "email_code_ip_hourly_limit",
@@ -527,6 +633,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: SECTION_EMAIL_CODES,
     },
     SettingSpec {
         key: "qq_host",
@@ -540,6 +647,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 255,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "qq_qps",
@@ -553,6 +661,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "qq_qpm",
@@ -562,10 +671,11 @@ pub static CATALOG: [SettingSpec; 34] = [
         default: SettingDefault::Int(30),
         description: "单个机器人每分钟最多发送数",
         minimum: Some(1.0),
-        maximum: Some(100_000.0),
+        maximum: Some(100000.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "qq_min_interval",
@@ -579,6 +689,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "markdown_max_len",
@@ -588,10 +699,11 @@ pub static CATALOG: [SettingSpec; 34] = [
         default: SettingDefault::Int(4000),
         description: "Markdown 类型消息的长度上限",
         minimum: Some(1.0),
-        maximum: Some(100_000.0),
+        maximum: Some(100000.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "text_max_len",
@@ -601,10 +713,11 @@ pub static CATALOG: [SettingSpec; 34] = [
         default: SettingDefault::Int(2000),
         description: "纯文本类型消息的长度上限",
         minimum: Some(1.0),
-        maximum: Some(100_000.0),
+        maximum: Some(100000.0),
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "wechat_ilink_channel_version",
@@ -618,6 +731,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 32,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "wechat_context_token_send_limit",
@@ -631,6 +745,7 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
     },
     SettingSpec {
         key: "wechat_context_token_reminder_at",
@@ -644,6 +759,175 @@ pub static CATALOG: [SettingSpec; 34] = [
         options: &[],
         max_length: 512,
         secret: false,
+        section: "",
+    },
+    SettingSpec {
+        key: "push_queue_max",
+        label: "全局积压上限",
+        group: GROUP_QUEUE,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(200),
+        description: "全部分片待处理推送任务总数上限；修改后下一次入队立即生效",
+        minimum: Some(1.0),
+        maximum: Some(1000000.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: "",
+    },
+    SettingSpec {
+        key: "push_queue_max_per_user",
+        label: "单用户积压上限",
+        group: GROUP_QUEUE,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(20),
+        description: "同一用户可占用的待处理推送任务上限，不能大于全局上限；修改后下一次入队立即生效",
+        minimum: Some(1.0),
+        maximum: Some(1000000.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: "",
+    },
+    SettingSpec {
+        key: "retention_interval_hours",
+        label: "清理执行间隔（小时）",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(24),
+        description: "数据保留清理任务的执行间隔小时数；修改后约 60 秒内按新间隔重新排期，不立即补跑",
+        minimum: Some(1.0),
+        maximum: Some(8760.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_INTERVAL,
+    },
+    SettingSpec {
+        key: "retention_sessions_days",
+        label: "过期会话保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(30),
+        description: "已过期登录与绑定会话的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_email_codes_days",
+        label: "邮箱验证码保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(7),
+        description: "邮箱验证码记录的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_email_guards_days",
+        label: "发码守卫保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(7),
+        description: "邮箱发码守卫记录的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_audit_days",
+        label: "管理审计日志保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(180),
+        description: "管理审计日志的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_push_logs_days",
+        label: "投递明细保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(90),
+        description: "delivery、leg 与 target 明细的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_push_preview_days",
+        label: "投递正文保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(7),
+        description: "delivery 的 payload、纯文本与 Markdown 正文保留天数，到期后清空正文；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_delivery_notice_days",
+        label: "投递通知保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(30),
+        description: "delivery notice 的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_system_alert_days",
+        label: "系统告警保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(30),
+        description: "已解决系统告警的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
+    },
+    SettingSpec {
+        key: "retention_wechat_pending_days",
+        label: "微信待补发保留天数",
+        group: GROUP_RETENTION,
+        kind: SettingKind::Int,
+        default: SettingDefault::Int(7),
+        description: "终态微信待补发记录的保留天数；0 表示关闭清理",
+        minimum: Some(0.0),
+        maximum: Some(36500.0),
+        options: &[],
+        max_length: 512,
+        secret: false,
+        section: SECTION_RETENTION_DAYS,
     },
 ];
 
@@ -666,6 +950,8 @@ pub struct SettingItem {
     pub label: String,
     /// 说明。
     pub description: String,
+    /// 小节；空串表示无小节。
+    pub section: String,
     /// 类型。
     pub kind: SettingKind,
     /// 当前值（敏感项固定为空串）。
@@ -763,60 +1049,101 @@ impl RuntimeSettings {
                 .await?;
         let rows: BTreeMap<String, String> = rows.into_iter().collect();
 
-        for item in CATALOG.iter() {
-            if !import_env {
-                break;
-            }
-            if rows.contains_key(item.key) {
-                continue;
-            }
-            let Ok(raw) = env::var(item.key.to_ascii_uppercase()) else {
-                continue;
-            };
-            // 敏感项与 `coerce_string` 一致：保留首尾空白，避免一次性导入时改写密码。
-            let raw = if item.secret {
-                raw.as_str()
-            } else {
-                raw.trim()
-            };
-            if raw.is_empty() {
-                continue;
-            }
-            let value = match coerce_text(item, raw) {
-                Ok(value) => value,
-                Err(message) => {
+        if import_env {
+            // 先收集候选值并完成语义校验，再统一处理跨字段的队列上限组合，
+            // 避免把互不满足大小关系的候选值写入数据库。
+            let mut candidates: BTreeMap<String, SettingValue> = BTreeMap::new();
+            for item in CATALOG.iter() {
+                if rows.contains_key(item.key) {
+                    continue;
+                }
+                let Ok(raw) = env::var(item.key.to_ascii_uppercase()) else {
+                    continue;
+                };
+                // 敏感项与 `coerce_string` 一致：保留首尾空白，避免一次性导入时改写密码。
+                let raw = if item.secret {
+                    raw.as_str()
+                } else {
+                    raw.trim()
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let value = match coerce_text(item, raw) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        tracing::warn!(
+                            "环境变量 {} 的值非法，忽略：{message}",
+                            item.key.to_uppercase()
+                        );
+                        continue;
+                    }
+                };
+                let value = match normalize_semantic_value(item, value) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        tracing::warn!(
+                            "环境变量 {} 的值非法，忽略：{message}",
+                            item.key.to_uppercase()
+                        );
+                        continue;
+                    }
+                };
+                if item.key == "qq_host" && !qq::host_allowed(value.as_str(), qq_allowed_hosts) {
                     tracing::warn!(
-                        "环境变量 {} 的值非法，忽略：{message}",
-                        item.key.to_uppercase()
+                        "环境变量 {} 不在 QQ_ALLOWED_HOSTS 白名单中，忽略：{}",
+                        item.key.to_uppercase(),
+                        value.as_str()
                     );
                     continue;
                 }
-            };
-            if item.key == "qq_host" && !qq::host_allowed(value.as_str(), qq_allowed_hosts) {
-                tracing::warn!(
-                    "环境变量 {} 不在 QQ_ALLOWED_HOSTS 白名单中，忽略：{}",
-                    item.key.to_uppercase(),
-                    value.as_str()
+                if value == item.default.to_value() {
+                    continue;
+                }
+                candidates.insert(item.key.to_string(), value);
+            }
+
+            if candidates.contains_key("push_queue_max")
+                || candidates.contains_key("push_queue_max_per_user")
+            {
+                let total = effective_queue_value(
+                    "push_queue_max",
+                    &rows,
+                    &candidates,
+                    DEFAULT_PUSH_QUEUE_MAX,
                 );
-                continue;
+                let per_user = effective_queue_value(
+                    "push_queue_max_per_user",
+                    &rows,
+                    &candidates,
+                    DEFAULT_PUSH_QUEUE_MAX_PER_USER,
+                );
+                if let Err(message) = crate::config::validate_queue_limits(total, per_user) {
+                    tracing::warn!("环境变量中的推送队列上限组合非法，忽略并回退默认值：{message}");
+                    candidates.remove("push_queue_max");
+                    candidates.remove("push_queue_max_per_user");
+                }
             }
-            if value == item.default.to_value() {
-                continue;
+
+            for (key, value) in candidates {
+                let Some(item) = spec(&key) else {
+                    continue;
+                };
+                let stored = serialize_value(item, &value, self.secret_key.as_deref());
+                let now = Utc::now().naive_utc();
+                sqlx::query(
+                    "INSERT IGNORE INTO system_settings (`key`, `value`, `created_at`, `updated_at`) \
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(&key)
+                .bind(stored)
+                .bind(now)
+                .bind(now)
+                .execute(pool)
+                .await?;
+                self.values.insert(key.clone(), value);
+                self.sources.insert(key, SettingSource::Environment);
             }
-            let stored = serialize_value(item, &value, self.secret_key.as_deref());
-            sqlx::query(
-                "INSERT IGNORE INTO system_settings (`key`, `value`, `created_at`, `updated_at`) \
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(item.key)
-            .bind(stored)
-            .bind(Utc::now().naive_utc())
-            .bind(Utc::now().naive_utc())
-            .execute(pool)
-            .await?;
-            self.values.insert(item.key.to_string(), value);
-            self.sources
-                .insert(item.key.to_string(), SettingSource::Environment);
         }
 
         for item in CATALOG.iter() {
@@ -847,6 +1174,25 @@ impl RuntimeSettings {
                     self.sources
                         .insert(item.key.to_string(), SettingSource::Database);
                 }
+                Ok(value) if is_strict_load_key(item.key) => {
+                    match normalize_semantic_value(item, value) {
+                        Ok(value) => {
+                            self.values.insert(item.key.to_string(), value);
+                            self.sources
+                                .insert(item.key.to_string(), SettingSource::Database);
+                        }
+                        Err(message) => {
+                            tracing::warn!(
+                                key = item.key,
+                                error = %message,
+                                "系统设置的值非法，改用默认值"
+                            );
+                            // 规格要求库中存在的 key 来源仍记为 database，即使值非法被忽略。
+                            self.sources
+                                .insert(item.key.to_string(), SettingSource::Database);
+                        }
+                    }
+                }
                 Ok(value) => {
                     self.values.insert(item.key.to_string(), value);
                     self.sources
@@ -863,6 +1209,30 @@ impl RuntimeSettings {
                         .insert(item.key.to_string(), SettingSource::Database);
                 }
             }
+        }
+
+        // 数据库加载后的队列上限校验：非法组合（含与环境变量混合后）告警并回退默认值，
+        // 来源按各自加载结果保留。
+        let total = self
+            .values
+            .get("push_queue_max")
+            .map(SettingValue::as_i64)
+            .unwrap_or(DEFAULT_PUSH_QUEUE_MAX);
+        let per_user = self
+            .values
+            .get("push_queue_max_per_user")
+            .map(SettingValue::as_i64)
+            .unwrap_or(DEFAULT_PUSH_QUEUE_MAX_PER_USER);
+        if let Err(message) = crate::config::validate_queue_limits(total, per_user) {
+            tracing::warn!("推送队列上限组合非法，回退默认值：{message}");
+            self.values.insert(
+                "push_queue_max".to_string(),
+                SettingValue::Int(DEFAULT_PUSH_QUEUE_MAX),
+            );
+            self.values.insert(
+                "push_queue_max_per_user".to_string(),
+                SettingValue::Int(DEFAULT_PUSH_QUEUE_MAX_PER_USER),
+            );
         }
 
         if import_env
@@ -903,7 +1273,7 @@ impl RuntimeSettings {
             if item.secret && value.as_str().is_empty() {
                 continue;
             }
-            validate_semantics(item, &value).map_err(AppError::bad_request)?;
+            let value = normalize_semantic_value(item, value).map_err(AppError::bad_request)?;
             values.insert(key.clone(), value);
         }
         if values.contains_key("wechat_context_token_reminder_at")
@@ -924,6 +1294,19 @@ impl RuntimeSettings {
                     "「额度提醒时机」必须小于「context_token 推送额度」",
                 ));
             }
+        }
+        if values.contains_key("push_queue_max") || values.contains_key("push_queue_max_per_user") {
+            let total = values
+                .get("push_queue_max")
+                .or_else(|| self.values.get("push_queue_max"))
+                .map(SettingValue::as_i64)
+                .unwrap_or(DEFAULT_PUSH_QUEUE_MAX);
+            let per_user = values
+                .get("push_queue_max_per_user")
+                .or_else(|| self.values.get("push_queue_max_per_user"))
+                .map(SettingValue::as_i64)
+                .unwrap_or(DEFAULT_PUSH_QUEUE_MAX_PER_USER);
+            crate::config::validate_queue_limits(total, per_user).map_err(AppError::bad_request)?;
         }
         Ok(values)
     }
@@ -1016,6 +1399,7 @@ impl RuntimeSettings {
                 key: item.key.to_string(),
                 label: item.label.to_string(),
                 description: item.description.to_string(),
+                section: item.section.to_string(),
                 kind: item.kind,
                 value: if item.secret {
                     Value::String(String::new())
@@ -1055,6 +1439,11 @@ impl RuntimeSettings {
         self.str_value("public_base_url")
     }
 
+    /// 应用名称。
+    pub fn app_name(&self) -> &str {
+        self.str_value("app_name")
+    }
+
     /// 统计时区。
     pub fn timezone(&self) -> &str {
         self.str_value("timezone")
@@ -1075,6 +1464,32 @@ impl RuntimeSettings {
         self.bool_value("webhook_allow_query_token")
     }
 
+    /// 是否信任反向代理转发头。
+    pub fn trust_proxy(&self) -> bool {
+        self.bool_value("trust_proxy")
+    }
+
+    /// 可信代理 CIDR 原始文本。
+    pub fn trusted_proxies(&self) -> &str {
+        self.str_value("trusted_proxies")
+    }
+
+    /// 当前应参与匹配的可信代理 CIDR 列表；关闭信任时返回空列表，
+    /// 开启且未配置时使用内置回环与常见私网默认列表。
+    pub fn trusted_proxy_cidrs(&self) -> Vec<crate::config::IpCidr> {
+        if !self.trust_proxy() {
+            return Vec::new();
+        }
+        let raw = self.trusted_proxies();
+        if raw.trim().is_empty() {
+            return crate::config::default_trusted_proxy_cidrs();
+        }
+        crate::config::parse_trusted_proxy_list(raw).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "可信代理列表非法，忽略转发头");
+            Vec::new()
+        })
+    }
+
     /// 是否允许邀请注册。
     pub fn register_enabled(&self) -> bool {
         self.bool_value("register_enabled")
@@ -1083,6 +1498,11 @@ impl RuntimeSettings {
     /// 会话有效期（小时）。
     pub fn session_ttl_hours(&self) -> i64 {
         self.int_value("session_ttl_hours")
+    }
+
+    /// 会话 Cookie 基础名称（不含 `__Host-` 前缀）。
+    pub fn cookie_name(&self) -> &str {
+        self.str_value("cookie_name")
     }
 
     /// 是否强制 Cookie 仅限 HTTPS。
@@ -1232,6 +1652,45 @@ impl RuntimeSettings {
     /// 纯文本长度上限。
     pub fn text_max_len(&self) -> usize {
         self.int_value("text_max_len").max(1) as usize
+    }
+
+    /// 推送队列全局积压上限。
+    pub fn push_queue_max(&self) -> usize {
+        self.int_value("push_queue_max").clamp(
+            crate::config::QUEUE_LIMIT_MIN,
+            crate::config::QUEUE_LIMIT_MAX,
+        ) as usize
+    }
+
+    /// 推送队列单用户积压上限。
+    pub fn push_queue_max_per_user(&self) -> usize {
+        self.int_value("push_queue_max_per_user").clamp(
+            crate::config::QUEUE_LIMIT_MIN,
+            crate::config::QUEUE_LIMIT_MAX,
+        ) as usize
+    }
+
+    /// 当前数据保留策略。
+    pub fn retention_policy(&self) -> RetentionPolicy {
+        let days = |key: &str| {
+            self.int_value(key)
+                .clamp(0, crate::config::RETENTION_DAYS_MAX) as u32
+        };
+        RetentionPolicy {
+            sessions_days: days("retention_sessions_days"),
+            email_codes_days: days("retention_email_codes_days"),
+            email_guards_days: days("retention_email_guards_days"),
+            audit_days: days("retention_audit_days"),
+            push_logs_days: days("retention_push_logs_days"),
+            push_preview_days: days("retention_push_preview_days"),
+            delivery_notice_days: days("retention_delivery_notice_days"),
+            system_alert_days: days("retention_system_alert_days"),
+            wechat_pending_days: days("retention_wechat_pending_days"),
+            interval_hours: self.int_value("retention_interval_hours").clamp(
+                crate::config::RETENTION_INTERVAL_HOURS_MIN,
+                crate::config::RETENTION_INTERVAL_HOURS_MAX,
+            ) as u32,
+        }
     }
 
     /// 微信 iLink 渠道版本。
@@ -1406,27 +1865,125 @@ fn coerce_string(item: &SettingSpec, raw: &str) -> Result<SettingValue, String> 
     Ok(SettingValue::Str(value.to_string()))
 }
 
-/// 语义校验：只拦截管理端新提交的值。
+/// 语义校验：管理端新提交值与环境变量导入共用。
 ///
-/// 刻意不放进 `coerce_string`：那个函数同时用于加载库内既有值与环境变量，
+/// 刻意不放进 `coerce_string`：那个函数同时用于加载库内既有值，
 /// 老部署里已经存下的非法值只应告警，不能因为升级就悄悄退回默认值
 /// （退回空地址会让通行密钥与 OAuth 直接不可用）。
 fn validate_semantics(item: &SettingSpec, value: &SettingValue) -> Result<(), String> {
     let raw = value.as_str();
-    if raw.is_empty() {
-        return Ok(());
-    }
     match item.key {
-        "public_base_url" => validate_public_base_url(raw),
-        "wechat_ilink_channel_version" if !is_strict_channel_version(raw) => {
+        "app_name" => validate_app_name(raw),
+        "cookie_name" => validate_cookie_name(raw),
+        "trusted_proxies" => crate::config::parse_trusted_proxy_list(raw)
+            .map(|_| ())
+            .map_err(|message| format!("「{}」{message}", item.label)),
+        "public_base_url" if !raw.is_empty() => validate_public_base_url(raw),
+        "wechat_ilink_channel_version" if !raw.is_empty() && !is_strict_channel_version(raw) => {
             Err(format!("「{}」必须是三段数字版本，例如 2.4.10", item.label))
         }
-        "timezone" if !is_known_timezone(raw) => Err(format!(
+        "timezone" if !raw.is_empty() && !is_known_timezone(raw) => Err(format!(
             "「{}」不是可识别的时区，例如 Asia/Shanghai",
             item.label
         )),
+        "retention_interval_hours" => {
+            crate::config::validate_retention_interval_hours(value.as_i64())
+        }
+        key if key.starts_with("retention_") => {
+            crate::config::validate_retention_days(value.as_i64())
+        }
         _ => Ok(()),
     }
+}
+
+/// 语义校验并规范化：`trusted_proxies` 规范为去空白后逗号连接的列表。
+fn normalize_semantic_value(
+    item: &SettingSpec,
+    value: SettingValue,
+) -> Result<SettingValue, String> {
+    validate_semantics(item, &value)?;
+    if item.key != "trusted_proxies" {
+        return Ok(value);
+    }
+    let raw = value.as_str().trim();
+    if raw.is_empty() {
+        return Ok(SettingValue::Str(String::new()));
+    }
+    let normalized = raw.split(',').map(str::trim).collect::<Vec<_>>().join(",");
+    Ok(SettingValue::Str(normalized))
+}
+
+/// 数据库加载时对迁入字段执行语义校验与规范化，其余旧字段保持宽松兼容。
+fn is_strict_load_key(key: &str) -> bool {
+    matches!(key, "app_name" | "cookie_name" | "trusted_proxies")
+}
+
+/// 计算候选环境变量与库中已有值合并后的队列上限。
+fn effective_queue_value(
+    key: &str,
+    rows: &BTreeMap<String, String>,
+    candidates: &BTreeMap<String, SettingValue>,
+    default: i64,
+) -> i64 {
+    if let Some(value) = candidates.get(key) {
+        return value.as_i64();
+    }
+    if let Some(raw) = rows.get(key)
+        && let Some(item) = spec(key)
+        && let Ok(SettingValue::Int(value)) = coerce_text(item, raw)
+    {
+        return value;
+    }
+    default
+}
+
+/// 应用名称去除首尾空白后不能为空；长度由 `coerce_string` 限制。
+fn validate_app_name(raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err("「应用名称」不能为空".to_string());
+    }
+    Ok(())
+}
+
+/// 会话 Cookie 名：1..64 位 RFC 6265 token 字符，禁止 `__Host-`/`__Secure-` 前缀。
+fn validate_cookie_name(raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("「会话 Cookie 名称」不能为空".to_string());
+    }
+    if raw.chars().count() > 64 {
+        return Err("「会话 Cookie 名称」不能超过 64 个字符".to_string());
+    }
+    if !raw.bytes().all(is_cookie_token_byte) {
+        return Err(
+            "「会话 Cookie 名称」只能包含 RFC 6265 token 字符，不能含空白、分号等分隔符"
+                .to_string(),
+        );
+    }
+    if raw.starts_with("__Host-") || raw.starts_with("__Secure-") {
+        return Err("「会话 Cookie 名称」不能以 __Host- 或 __Secure- 开头".to_string());
+    }
+    Ok(())
+}
+
+fn is_cookie_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// 渠道版本必须是三段数字，允许 `v`/`V` 前缀与首尾空白，不接受后缀。
@@ -1753,19 +2310,21 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_34_unique_keys_and_expected_group_counts() {
-        assert_eq!(CATALOG.len(), 34);
+    fn catalog_has_50_unique_keys_and_expected_group_counts() {
+        assert_eq!(CATALOG.len(), 50);
         let mut keys = std::collections::BTreeSet::new();
         for item in CATALOG.iter() {
             assert!(keys.insert(item.key), "重复设置键：{}", item.key);
         }
         let expected = [
-            (GROUP_SITE, 5usize),
-            (GROUP_ACCOUNT, 6),
-            (GROUP_LOGIN, 3),
+            (GROUP_SITE, 6usize),
+            (GROUP_NETWORK, 2),
+            (GROUP_ACCOUNT, 10),
             (GROUP_MAIL, 11),
             (GROUP_QQ, 6),
             (GROUP_WECHAT, 3),
+            (GROUP_QUEUE, 2),
+            (GROUP_RETENTION, 10),
         ];
         for &(group, count) in &expected {
             assert_eq!(
@@ -1782,6 +2341,242 @@ mod tests {
                 .len(),
             expected.len()
         );
+        // 目录顺序即分组顺序：同一分组的设置必须连续出现。
+        let ordered: Vec<&str> =
+            CATALOG
+                .iter()
+                .map(|item| item.group)
+                .fold(Vec::new(), |mut groups, group| {
+                    if groups.last().copied() != Some(group) {
+                        groups.push(group);
+                    }
+                    groups
+                });
+        assert_eq!(
+            ordered,
+            expected.iter().map(|(group, _)| *group).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn migrated_catalog_defaults_sections_and_sensitive_items() {
+        let settings = RuntimeSettings::new(None);
+        assert_eq!(settings.app_name(), DEFAULT_APP_NAME);
+        assert_eq!(settings.cookie_name(), DEFAULT_COOKIE_NAME);
+        assert!(!settings.trust_proxy());
+        assert_eq!(settings.trusted_proxies(), "");
+        assert!(settings.trusted_proxy_cidrs().is_empty());
+        assert_eq!(settings.push_queue_max(), 200);
+        assert_eq!(settings.push_queue_max_per_user(), 20);
+        let policy = settings.retention_policy();
+        let defaults = RetentionPolicy::default();
+        assert_eq!(policy.sessions_days, defaults.sessions_days);
+        assert_eq!(policy.email_codes_days, defaults.email_codes_days);
+        assert_eq!(policy.email_guards_days, defaults.email_guards_days);
+        assert_eq!(policy.audit_days, defaults.audit_days);
+        assert_eq!(policy.push_logs_days, defaults.push_logs_days);
+        assert_eq!(policy.push_preview_days, defaults.push_preview_days);
+        assert_eq!(policy.delivery_notice_days, defaults.delivery_notice_days);
+        assert_eq!(policy.system_alert_days, defaults.system_alert_days);
+        assert_eq!(policy.wechat_pending_days, defaults.wechat_pending_days);
+        assert_eq!(policy.interval_hours, defaults.interval_hours);
+
+        assert_eq!(spec("app_name").unwrap().section, "");
+        assert_eq!(spec("smtp_host").unwrap().section, SECTION_SMTP);
+        assert_eq!(spec("smtp_timeout").unwrap().section, SECTION_SMTP);
+        assert_eq!(
+            spec("email_code_ttl_minutes").unwrap().section,
+            SECTION_EMAIL_CODES
+        );
+        assert_eq!(
+            spec("email_code_ip_hourly_limit").unwrap().section,
+            SECTION_EMAIL_CODES
+        );
+        assert_eq!(
+            spec("retention_interval_hours").unwrap().section,
+            SECTION_RETENTION_INTERVAL
+        );
+        assert_eq!(
+            spec("retention_sessions_days").unwrap().section,
+            SECTION_RETENTION_DAYS
+        );
+        assert_eq!(
+            spec("retention_wechat_pending_days").unwrap().section,
+            SECTION_RETENTION_DAYS
+        );
+
+        let secrets: Vec<&str> = CATALOG
+            .iter()
+            .filter(|item| item.secret)
+            .map(|item| item.key)
+            .collect();
+        assert_eq!(secrets, vec!["smtp_password"]);
+
+        let groups = settings.describe_groups();
+        assert_eq!(groups.len(), 8);
+        let mail = groups
+            .iter()
+            .find(|group| group.name == GROUP_MAIL)
+            .expect("缺少邮件服务分组");
+        assert_eq!(mail.items.len(), 11);
+        assert!(mail.items.iter().any(|item| item.section == SECTION_SMTP));
+        assert!(
+            mail.items
+                .iter()
+                .any(|item| item.section == SECTION_EMAIL_CODES)
+        );
+        let retention = groups
+            .iter()
+            .find(|group| group.name == GROUP_RETENTION)
+            .expect("缺少数据保留分组");
+        assert_eq!(retention.items.len(), 10);
+        assert_eq!(retention.items[0].section, SECTION_RETENTION_INTERVAL);
+        assert!(
+            retention.items[1..]
+                .iter()
+                .all(|item| item.section == SECTION_RETENTION_DAYS)
+        );
+    }
+
+    #[test]
+    fn migrated_settings_validate_semantics_and_normalize() {
+        let mut settings = RuntimeSettings::new(None);
+
+        for invalid in ["", "   ", &"x".repeat(65)] {
+            let body = serde_json::json!({"app_name": invalid});
+            assert!(
+                settings.validate(body.as_object().unwrap()).is_err(),
+                "app_name={invalid:?}"
+            );
+        }
+        let values = validate_json(&settings, r#"{"app_name": "  我的推送台  "}"#).unwrap();
+        assert_eq!(values["app_name"].as_str(), "我的推送台");
+
+        for invalid in [
+            "",
+            "   ",
+            "bad name",
+            "sid;evil",
+            "会话",
+            "__Host-sid",
+            "__Secure-sid",
+            &"x".repeat(65),
+        ] {
+            let body = serde_json::json!({"cookie_name": invalid});
+            assert!(
+                settings.validate(body.as_object().unwrap()).is_err(),
+                "cookie_name={invalid:?}"
+            );
+        }
+        for valid in ["sid", "qbot_sid", "Abc-_.123", "a!#$%&'*+^`|~"] {
+            let body = serde_json::json!({"cookie_name": valid});
+            assert!(
+                settings.validate(body.as_object().unwrap()).is_ok(),
+                "cookie_name={valid}"
+            );
+        }
+
+        for invalid in ["bad", "127.0.0.1,,10.0.0.0/8", "127.0.0.1/33"] {
+            let body = serde_json::json!({"trusted_proxies": invalid});
+            assert!(
+                settings.validate(body.as_object().unwrap()).is_err(),
+                "trusted_proxies={invalid}"
+            );
+        }
+        let values = validate_json(
+            &settings,
+            r#"{"trust_proxy": false, "trusted_proxies": " 127.0.0.1 , 10.0.0.0/8 "}"#,
+        )
+        .unwrap();
+        assert_eq!(values["trusted_proxies"].as_str(), "127.0.0.1,10.0.0.0/8");
+        settings.apply(&values);
+        assert!(!settings.trust_proxy());
+        assert!(settings.trusted_proxy_cidrs().is_empty());
+        assert_eq!(settings.trusted_proxies(), "127.0.0.1,10.0.0.0/8");
+
+        // 启用信任且列表为空时使用回环与常见私网默认列表。
+        let values =
+            validate_json(&settings, r#"{"trust_proxy": true, "trusted_proxies": ""}"#).unwrap();
+        settings.apply(&values);
+        let defaults = settings.trusted_proxy_cidrs();
+        assert_eq!(defaults.len(), 6);
+        assert!(
+            defaults
+                .iter()
+                .any(|cidr| cidr.contains("127.0.0.1".parse().unwrap()))
+        );
+        assert!(
+            settings
+                .trusted_proxy_cidrs()
+                .iter()
+                .any(|cidr| cidr.contains("10.1.2.3".parse().unwrap()))
+        );
+
+        let values = validate_json(&settings, r#"{"trusted_proxies": "192.168.1.0/24"}"#).unwrap();
+        settings.apply(&values);
+        assert_eq!(settings.trusted_proxy_cidrs().len(), 1);
+    }
+
+    #[test]
+    fn retention_and_queue_ranges_validate_and_apply() {
+        let mut settings = RuntimeSettings::new(None);
+        for (key, invalid) in [
+            ("retention_sessions_days", -1),
+            ("retention_audit_days", 36_501),
+            ("retention_interval_hours", 0),
+            ("retention_interval_hours", 8_761),
+        ] {
+            let body = serde_json::json!({ key: invalid });
+            assert!(
+                settings.validate(body.as_object().unwrap()).is_err(),
+                "{key}={invalid}"
+            );
+        }
+        assert!(validate_json(&settings, r#"{"retention_sessions_days": 0}"#).is_ok());
+        assert!(validate_json(&settings, r#"{"retention_audit_days": 36500}"#).is_ok());
+        assert!(validate_json(&settings, r#"{"retention_interval_hours": 8760}"#).is_ok());
+        let values = validate_json(
+            &settings,
+            r#"{"retention_sessions_days": 0, "retention_audit_days": 90, "retention_interval_hours": 1}"#,
+        )
+        .unwrap();
+        settings.apply(&values);
+        let policy = settings.retention_policy();
+        assert_eq!(policy.sessions_days, 0);
+        assert_eq!(policy.audit_days, 90);
+        assert_eq!(policy.interval_hours, 1);
+
+        for (total, per_user) in [(0, 1), (1, 0), (10, 11), (1_000_001, 1), (10, 1_000_001)] {
+            let body = serde_json::json!({
+                "push_queue_max": total,
+                "push_queue_max_per_user": per_user,
+            });
+            assert!(
+                settings.validate(body.as_object().unwrap()).is_err(),
+                "total={total} per_user={per_user}"
+            );
+        }
+        // 只改一项时与当前缓存值联合校验。
+        assert!(
+            validate_json(&settings, r#"{"push_queue_max_per_user": 201}"#).is_err(),
+            "默认全局上限 200 时单用户 201 非法"
+        );
+        assert!(
+            validate_json(&settings, r#"{"push_queue_max": 10}"#).is_err(),
+            "默认单用户上限 20 时全局 10 非法"
+        );
+        let values = validate_json(
+            &settings,
+            r#"{"push_queue_max": 10, "push_queue_max_per_user": 5}"#,
+        )
+        .unwrap();
+        settings.apply(&values);
+        assert_eq!(settings.push_queue_max(), 10);
+        assert_eq!(settings.push_queue_max_per_user(), 5);
+        assert!(validate_json(&settings, r#"{"push_queue_max_per_user": 11}"#).is_err());
+        assert!(validate_json(&settings, r#"{"push_queue_max": 4}"#).is_err());
+        assert!(validate_json(&settings, r#"{"push_queue_max": 5}"#).is_ok());
+        assert!(validate_json(&settings, r#"{"push_queue_max_per_user": 10}"#).is_ok());
     }
 
     #[test]

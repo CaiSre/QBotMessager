@@ -134,7 +134,7 @@ BOOTSTRAP_ADMIN_EMAIL=admin@example.com
 BOOTSTRAP_ADMIN_PASSWORD=请替换为至少8位的强密码
 ```
 
-> 对外地址、会话、限速与 QQ 推送等非敏感配置持久化在数据库中，登录后在「系统设置」修改，保存即生效，重建容器无需再提供 env。
+> 对外地址、应用名称、Cookie 名、代理信任、队列上限、数据保留、会话、限速与 QQ 推送等非敏感配置持久化在数据库中，登录后在「系统设置」修改，保存即生效，重建容器无需再提供 env。旧 `.env` 中同名变量只在 HTTP 模式首次启动且库中缺少该设置时一次性导入。
 
 生成 `APP_SECRET_KEY`（32 字节随机数的 base64url 形式）：
 
@@ -223,11 +223,7 @@ docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo stat
 | `APP_SECRET_KEY` | Fernet 主密钥，用于加密库内敏感字段；缺失时默认拒绝启动 | 空（必须设置） |
 | `ALLOW_PLAINTEXT_SECRETS` | 仅本地调试使用：设为 `true` 时允许缺少主密钥并以明文保存敏感字段 | `false` |
 | `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` | 初始超级管理员；账号已存在时仅在密码匹配且系统无启用的超管时提升，不改密码 | 空 |
-| `TRUST_PROXY` | 是否启用上游反向代理转发头；直连部署保持 `false`，由 Nginx/Caddy 转发时**必须**设 `true`，否则所有用户共用一个来源 IP 额度 | `false` |
-| `TRUSTED_PROXIES` | 允许提供转发头的直连代理 CIDR，逗号分隔；仅命中时读取 `X-Forwarded-For` 最右一跳与 `X-Forwarded-Proto`。`TRUST_PROXY=false` 时必须留空 | 留空且 `TRUST_PROXY=true` 时信任回环与常见私网 |
-| `PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER` | 推送队列总积压上限 / 单用户积压上限；单用户超额时仅该用户的新投递返回忙 | `200` / `20` |
-| `RETENTION_SESSIONS_DAYS` / `RETENTION_EMAIL_CODES_DAYS` / `RETENTION_EMAIL_GUARDS_DAYS` / `RETENTION_AUDIT_DAYS` / `RETENTION_PUSH_LOGS_DAYS` / `RETENTION_PUSH_PREVIEW_DAYS` / `RETENTION_DELIVERY_NOTICE_DAYS` / `RETENTION_SYSTEM_ALERT_DAYS` / `RETENTION_WECHAT_PENDING_DAYS` | 过期会话 / 验证码 / 发码守卫 / 审计日志 / 投递明细（`RETENTION_PUSH_LOGS_DAYS` 沿用历史键名）/ delivery 正文与 payload（`RETENTION_PUSH_PREVIEW_DAYS` 沿用历史键名）/ 投递提醒 / 系统告警 / 微信终态待补发的保留天数；`0` 关闭对应清理 | `30` / `7` / `7` / `180` / `90` / `7` / `30` / `30` / `7` |
-| `RETENTION_INTERVAL_HOURS` | 数据保留清理任务执行间隔（小时） | `24` |
+| `QQ_ALLOWED_HOSTS` | 允许的 QQ 接口主机白名单（逗号分隔）；`qq_host` 设置与 QQ 投递账号校验始终使用它，不从数据库读取 | `api.bot.qq.com` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
 | `WORKER_SHARDS` / `WORKER_SHARD_INDEX` | 消费分片数与本进程分片索引（1~64，索引可逗号分隔多个）；拆分部署时各 worker 分片数需一致，索引需全覆盖且不重叠 | `1` / `0` |
@@ -236,22 +232,29 @@ docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo stat
 | `PORT` / `APP_PORT` | 容器内监听端口 / 宿主机映射端口 | `3000` / `3000` |
 | `APP_BIND` | compose 发布端口时绑定的宿主机地址；默认只绑回环，需要从其他机器直连时设为 `0.0.0.0`（后端无 TLS，生产应前置 HTTPS 反代） | `127.0.0.1` |
 | `ALPINE_VERSION` / `BUN_VERSION` / `RUST_VERSION` | 构建阶段基础镜像版本（compose 构建参数） | `3.24` / `1.4.5` / `1.100` |
+| `RUST_LOG` / `TZ` | 日志级别与容器时区（仍由运行环境提供） | 默认日志级别 / 容器时区 |
 
+> 数据库连接池参数（`DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_TIMEOUT`）仍由环境变量提供，仅在「系统设置 → 启动与部署」只读展示。
 > QQ / 微信投递账号与逻辑接收人由登录后的用户在「投递中心」创建。
 
 ### 系统设置（数据库内持久化）
 
-以下配置在管理台「系统设置」页面修改，保存后立即生效。同名环境变量仅在首次启动、库内尚无该设置时作为初始值导入，之后以数据库为准。
+系统设置共 50 项，按 8 个可编辑分类（站点与访问、网络与反向代理、账号与安全、邮件服务、QQ 推送、微信 iLink、推送队列、数据保留）组织；管理台另有一个只读「启动与部署」分类，展示启动模式、分片、端口、静态目录、worker 线程数、连接池参数、`QQ_ALLOWED_HOSTS` 与数据库/主密钥/引导管理员是否已配置（不展示敏感原文）。以下配置在管理台「系统设置」页面修改，保存后立即生效；拆分部署的 worker 最多 60 秒内只读重载采用新值。同名环境变量仅在 HTTP 模式首次启动且库内尚无该设置时一次性导入，非法值告警忽略，之后以数据库为准；数据库连接、主密钥、引导管理员、进程与分片、端口、静态目录、worker 线程数与连接池参数不在可编辑目录中。
 
 | 设置项 | 说明 | 默认 |
 |---|---|---|
 | 对外访问地址（`PUBLIC_BASE_URL`） | 用于生成 Webhook URL 与 OAuth 回调；留空时 Webhook 地址只返回相对路径（不信任请求头推导），OAuth 与通行密钥必须填写该地址，留空会返回 503 | 空（Webhook 使用相对路径） |
+| 应用名称（`APP_NAME`） | 浏览器标题、登录页、控制台侧栏、错误页与调试页默认名称；通过公开 `/api/auth/providers` 返回 | `QBotMessager` |
+| 网络与反向代理（`TRUST_PROXY` / `TRUSTED_PROXIES`） | `trust_proxy` 是否信任上游转发头，`trusted_proxies` 为逗号分隔的允许代理 CIDR；`trust_proxy=false` 时允许保留列表但不生效，`true` 且留空时信任回环与常见私网；修改后下一请求立即生效。由 Nginx/Caddy 转发时**必须**启用，否则所有用户共用一个来源 IP 额度 | `false` / 空 |
+| 推送队列上限（`PUSH_QUEUE_MAX` / `PUSH_QUEUE_MAX_PER_USER`） | 全局积压上限 / 单用户积压上限，均 ≥1 且单用户不大于全局；下一次入队立即生效，单用户超额只阻塞该用户 | `200` / `20` |
+| 数据保留（`RETENTION_*`） | `RETENTION_SESSIONS_DAYS`（30）/ `EMAIL_CODES_DAYS`（7）/ `EMAIL_GUARDS_DAYS`（7）/ `AUDIT_DAYS`（180）/ `PUSH_LOGS_DAYS`（90，投递明细）/ `PUSH_PREVIEW_DAYS`（7，delivery 正文与 payload）/ `DELIVERY_NOTICE_DAYS`（30）/ `SYSTEM_ALERT_DAYS`（30）/ `WECHAT_PENDING_DAYS`（7）；天数范围 `0..36500`，`0` 关闭对应清理，修改后下一轮清理生效。`RETENTION_INTERVAL_HOURS`（24，范围 `1..8760`）为清理间隔，变更后约 60 秒内按观察时刻重新排期且不立即补跑 | 见说明 |
 | 统计时区（`TIMEZONE`） | 留空取容器 `TZ`，再退回本机时区 | 空 |
 | 请求体上限（`MAX_BODY_BYTES`） | Webhook 单次请求体上限（字节） | `65536` |
 | GitHub 请求体上限（`GITHUB_MAX_BODY_BYTES`） | GitHub Webhook 单次请求体上限（字节）；GitHub 自身负载上限为 25MB | `2097152` |
 | 允许 URL 传凭据（`WEBHOOK_ALLOW_QUERY_TOKEN`） | 是否允许 `?token=`（会落入访问日志） | `false` |
 | 允许邀请注册（`REGISTER_ENABLED`） | 也可在「安全设置」中切换 | `false` |
 | 会话有效期（`SESSION_TTL_HOURS`） | 对新登录生效 | `72` |
+| 会话 Cookie 名称（`COOKIE_NAME`） | 1..64 位 RFC 6265 token 字符，禁止 `__Host-`/`__Secure-` 前缀；修改后立即以新名称签发与读取，旧 Cookie 不再被认证（现有登录需重新登录），HTTPS 下自动加 `__Host-` 前缀 | `sid` |
 | Cookie 仅限 HTTPS（`COOKIE_SECURE`） | 对外地址为 https 时自动开启 | `false` |
 | 通行密钥 RP ID / 名称（`RP_ID` / `RP_NAME`） | WebAuthn 依赖方标识与展示名 | 空 / 项目名 |
 | 通行密钥强制 UV（`PASSKEY_REQUIRE_UV`） | 要求生物识别或设备 PIN；关闭后允许仅用户在场，历史 `required` 凭据仍按注册策略校验 | `true` |
@@ -436,8 +439,8 @@ bun run build
 
 - 生产环境务必设置 `APP_SECRET_KEY`（缺失时默认拒绝启动），密钥丢失将无法解密已入库的敏感字段。仅本地调试可显式设置 `ALLOW_PLAINTEXT_SECRETS=true` 降级明文。
 - 使用 HTTPS，并在「系统设置」中开启 Cookie 仅限 HTTPS、填写真实对外地址，保证 OAuth 回调与 Webhook 地址正确。HTTPS 下会话 Cookie 自动使用 `__Host-` 前缀；响应下发带 `includeSubDomains` 的 HSTS，并按页面内联脚本哈希生成 CSP，不使用 `script-src 'unsafe-inline'`。
-- 过期会话、验证码、审计、投递明细、投递提醒、系统告警与终态微信待补发由 worker 定期清理；delivery 正文与 payload 默认 7 天后清空，可通过 `RETENTION_*` 环境变量调整或关闭。
-- 部署在反向代理之后必须设置 `TRUST_PROXY=true`，并把代理 CIDR 写入 `TRUSTED_PROXIES`：后端只信任命中 CIDR 的直连对端提供的 `X-Forwarded-For` / `X-Forwarded-Proto`；不设时所有用户共用一个 IP 桶，一个人就能打满全站的登录失败与验证码发码额度。
+- 过期会话、验证码、审计、投递明细、投递提醒、系统告警与终态微信待补发由 worker 定期清理；delivery 正文与 payload 默认 7 天后清空，可在「系统设置 → 数据保留」调整或关闭（旧 `RETENTION_*` 环境变量仅首次导入）。
+- 部署在反向代理之后必须在「系统设置 → 网络与反向代理」启用 `trust_proxy`，并把代理 CIDR 写入「可信代理列表」：后端只信任命中 CIDR 的直连对端提供的 `X-Forwarded-For` / `X-Forwarded-Proto`；不设时所有用户共用一个 IP 桶，一个人就能打满全站的登录失败与验证码发码额度。
 - 应用容器只启用 HTTP/1.1；需要 HTTP/2 时由前置反向代理终止 TLS 并提供。
 - 只有在提供方确实验证过邮箱归属时才开启 OAuth2 提供方的「信任邮箱」，否则同邮箱的本地账号可能被冒名登录接管。
 - 不要将 MySQL 端口暴露到公网（compose 未映射 3306）。
@@ -445,7 +448,7 @@ bun run build
 - 添加/删除通行密钥、绑定/解绑第三方账号前，需要会话在最近 10 分钟内完成过身份验证；未设置密码的账号请退出后重新登录，再执行这些操作。
 - 邀请码限定邮箱、次数与有效期，注册入口用完即关。
 - 登录失败限速按 (来源地址, 账号) 计数；反向代理未透传真实地址时，多个用户会共享同一额度。
-- 验证码发码按来源地址限速（默认每小时 30 次）：同一来源超出后返回 429。反代未透传真实客户端地址时所有用户共享同一额度，用户较多时应调高「单来源发码上限」并设置 `TRUST_PROXY=true`。
+- 验证码发码按来源地址限速（默认每小时 30 次）：同一来源超出后返回 429。反代未透传真实客户端地址时所有用户共享同一额度，用户较多时应调高「单来源发码上限」并在系统设置中启用代理信任。
 
 ## 已知限制
 

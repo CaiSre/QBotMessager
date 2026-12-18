@@ -467,28 +467,21 @@ async fn make_app_state_with_http(
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fernet_key.to_string()),
-        app_name: "QBotMessager".to_string(),
-        cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 5,
         db_max_overflow: 5,
         db_pool_timeout: 10,
-        push_queue_max: 20,
-        push_queue_max_per_user: 20,
         app_mode: Default::default(),
         worker_shards: 1,
         worker_shard_indices: vec![0],
-        retention: Default::default(),
-        trust_proxy: false,
-        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         worker_health_addr: None,
         actix_workers: 1,
     };
-    let queue = PushQueue::connect(pool.clone(), 20, 20, 1)
+    let queue = PushQueue::connect(pool.clone(), 1)
         .await
         .expect("连接投递测试队列失败");
     Arc::new(AppState::new(

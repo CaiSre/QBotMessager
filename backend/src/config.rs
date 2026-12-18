@@ -11,16 +11,61 @@ use thiserror::Error;
 
 /// 静态资源目录默认值。
 pub const DEFAULT_STATIC_DIR: &str = "./web/out";
-/// 默认应用名。
-pub const DEFAULT_APP_NAME: &str = "QBotMessager";
-/// 默认会话 Cookie 名。
-pub const DEFAULT_COOKIE_NAME: &str = "sid";
 /// 默认允许的 QQ 接口主机白名单。
 pub const DEFAULT_QQ_ALLOWED_HOSTS: &str = "api.bot.qq.com";
 /// HTTP 监听端口默认值。
 pub const DEFAULT_PORT: u16 = 3000;
 /// 最大 worker 分片数。
 pub const MAX_WORKER_SHARDS: u32 = crate::services::queue::MAX_SHARDS;
+/// 数据保留天数上限（100 年）。
+pub const RETENTION_DAYS_MAX: i64 = 36_500;
+/// 数据清理间隔下限（小时）。
+pub const RETENTION_INTERVAL_HOURS_MIN: i64 = 1;
+/// 数据清理间隔上限（小时）。
+pub const RETENTION_INTERVAL_HOURS_MAX: i64 = 8_760;
+/// 推送队列上限下限。
+pub const QUEUE_LIMIT_MIN: i64 = 1;
+/// 推送队列上限上限。
+pub const QUEUE_LIMIT_MAX: i64 = 1_000_000;
+
+/// 校验收据保留天数（0 表示关闭对应清理）。
+pub(crate) fn validate_retention_days(value: i64) -> Result<(), String> {
+    if (0..=RETENTION_DAYS_MAX).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("保留天数取值范围 0~{}", RETENTION_DAYS_MAX))
+    }
+}
+
+/// 校验数据清理间隔小时数。
+pub(crate) fn validate_retention_interval_hours(value: i64) -> Result<(), String> {
+    if (RETENTION_INTERVAL_HOURS_MIN..=RETENTION_INTERVAL_HOURS_MAX).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "清理间隔取值范围 {}~{} 小时",
+            RETENTION_INTERVAL_HOURS_MIN, RETENTION_INTERVAL_HOURS_MAX
+        ))
+    }
+}
+
+/// 校验推送队列全局与单用户上限；两项均须为正数且单用户不大于全局。
+pub(crate) fn validate_queue_limits(total: i64, per_user: i64) -> Result<(), String> {
+    if !(QUEUE_LIMIT_MIN..=QUEUE_LIMIT_MAX).contains(&total) {
+        return Err(format!(
+            "「全局积压上限」必须在 {QUEUE_LIMIT_MIN}~{QUEUE_LIMIT_MAX} 之间"
+        ));
+    }
+    if !(QUEUE_LIMIT_MIN..=QUEUE_LIMIT_MAX).contains(&per_user) {
+        return Err(format!(
+            "「单用户积压上限」必须在 {QUEUE_LIMIT_MIN}~{QUEUE_LIMIT_MAX} 之间"
+        ));
+    }
+    if per_user > total {
+        return Err("「单用户积压上限」不能大于「全局积压上限」".to_string());
+    }
+    Ok(())
+}
 
 /// IP/CIDR；单 IP 会归一化为 `/32` 或 `/128`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,47 +228,6 @@ impl Default for RetentionPolicy {
 }
 
 impl RetentionPolicy {
-    /// 从环境变量装载；缺省值见 [`Default`]。
-    fn from_env() -> Result<Self, ConfigError> {
-        let defaults = Self::default();
-        Ok(Self {
-            sessions_days: parse_retention_days("RETENTION_SESSIONS_DAYS", defaults.sessions_days)?,
-            email_codes_days: parse_retention_days(
-                "RETENTION_EMAIL_CODES_DAYS",
-                defaults.email_codes_days,
-            )?,
-            email_guards_days: parse_retention_days(
-                "RETENTION_EMAIL_GUARDS_DAYS",
-                defaults.email_guards_days,
-            )?,
-            audit_days: parse_retention_days("RETENTION_AUDIT_DAYS", defaults.audit_days)?,
-            push_logs_days: parse_retention_days(
-                "RETENTION_PUSH_LOGS_DAYS",
-                defaults.push_logs_days,
-            )?,
-            push_preview_days: parse_retention_days(
-                "RETENTION_PUSH_PREVIEW_DAYS",
-                defaults.push_preview_days,
-            )?,
-            delivery_notice_days: parse_retention_days(
-                "RETENTION_DELIVERY_NOTICE_DAYS",
-                defaults.delivery_notice_days,
-            )?,
-            system_alert_days: parse_retention_days(
-                "RETENTION_SYSTEM_ALERT_DAYS",
-                defaults.system_alert_days,
-            )?,
-            wechat_pending_days: parse_retention_days(
-                "RETENTION_WECHAT_PENDING_DAYS",
-                defaults.wechat_pending_days,
-            )?,
-            interval_hours: parse_retention_hours(
-                "RETENTION_INTERVAL_HOURS",
-                defaults.interval_hours,
-            )?,
-        })
-    }
-
     /// 是否有任何清理项开启。
     pub fn enabled(&self) -> bool {
         self.sessions_days > 0
@@ -245,10 +249,6 @@ pub struct Config {
     pub mysql_url: String,
     /// Fernet 主密钥；`None` 表示未配置（敏感字段降级为明文）。
     pub app_secret_key: Option<String>,
-    /// 应用名。
-    pub app_name: String,
-    /// 会话 Cookie 名。
-    pub cookie_name: String,
     /// 引导用的超管邮箱（与密码同时非空才创建）。
     pub bootstrap_admin_email: String,
     /// 引导用的超管密码。
@@ -261,22 +261,12 @@ pub struct Config {
     pub db_max_overflow: u32,
     /// 数据库连接池等待超时（秒）。
     pub db_pool_timeout: u32,
-    /// 推送队列总积压上限。
-    pub push_queue_max: usize,
-    /// 单个用户可占用的推送队列积压上限。
-    pub push_queue_max_per_user: usize,
     /// 进程运行模式。
     pub app_mode: AppMode,
     /// 推送 worker 分片总数（1..=64）。
     pub worker_shards: u32,
     /// 本进程负责的分片序号；每项必须小于 [`Config::worker_shards`]。
     pub worker_shard_indices: Vec<u32>,
-    /// 过期数据保留策略。
-    pub retention: RetentionPolicy,
-    /// 是否信任 `X-Forwarded-For` 最右一跳。
-    pub trust_proxy: bool,
-    /// 允许提供转发头的直连代理 CIDR。
-    pub trusted_proxies: Vec<IpCidr>,
     /// 前端静态资源目录。
     pub static_dir: PathBuf,
     /// HTTP 监听端口；非法值告警后回退 3000。
@@ -307,8 +297,6 @@ impl Config {
             resolve_app_secret_key(env::var("APP_SECRET_KEY").ok().as_deref(), allow_plaintext)?;
 
         let app_mode = parse_app_mode("APP_MODE", AppMode::All)?;
-        let trust_proxy = parse_bool_env("TRUST_PROXY", false)?;
-        let trusted_proxies = parse_trusted_proxies(trust_proxy)?;
         let worker_shards = parse_worker_shards("WORKER_SHARDS")?;
         let worker_shard_indices = parse_worker_shard_indices("WORKER_SHARD_INDEX", worker_shards)?;
         let static_dir = parse_static_dir(app_mode);
@@ -318,25 +306,15 @@ impl Config {
         Ok(Self {
             mysql_url,
             app_secret_key,
-            app_name: env_or("APP_NAME", DEFAULT_APP_NAME),
-            cookie_name: env_or("COOKIE_NAME", DEFAULT_COOKIE_NAME),
             bootstrap_admin_email: env_or("BOOTSTRAP_ADMIN_EMAIL", ""),
             bootstrap_admin_password: env_or("BOOTSTRAP_ADMIN_PASSWORD", ""),
             qq_allowed_hosts: split_list(&env_or("QQ_ALLOWED_HOSTS", DEFAULT_QQ_ALLOWED_HOSTS)),
             db_pool_size: parse_positive_env("DB_POOL_SIZE", 10u32)?,
             db_max_overflow: parse_env("DB_MAX_OVERFLOW", 20)?,
             db_pool_timeout: parse_positive_env("DB_POOL_TIMEOUT", 10u32)?,
-            push_queue_max: parse_positive_env("PUSH_QUEUE_MAX", 200usize)?,
-            push_queue_max_per_user: parse_env(
-                "PUSH_QUEUE_MAX_PER_USER",
-                crate::services::queue::DEFAULT_MAX_PENDING_PER_USER,
-            )?,
             app_mode,
             worker_shards,
             worker_shard_indices,
-            retention: RetentionPolicy::from_env()?,
-            trust_proxy,
-            trusted_proxies,
             static_dir,
             http_port,
             worker_health_addr,
@@ -400,27 +378,6 @@ where
     let value = parse_env(key, default)?;
     if value == T::from(0) {
         return Err(ConfigError::Invalid(key, "必须大于 0".to_string()));
-    }
-    Ok(value)
-}
-
-/// 读取保留天数：最多 100 年，避免极端值在日期运算中溢出。
-fn parse_retention_days(key: &'static str, default: u32) -> Result<u32, ConfigError> {
-    let value = parse_env(key, default)?;
-    if value > 36_500 {
-        return Err(ConfigError::Invalid(key, "最多 36500 天".to_string()));
-    }
-    Ok(value)
-}
-
-/// 读取清理间隔小时数：最多一年。
-fn parse_retention_hours(key: &'static str, default: u32) -> Result<u32, ConfigError> {
-    let value = parse_env(key, default)?;
-    if value == 0 || value > 8_760 {
-        return Err(ConfigError::Invalid(
-            key,
-            "取值范围 1~8760 小时".to_string(),
-        ));
     }
     Ok(value)
 }
@@ -642,43 +599,36 @@ fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// 从环境变量读取并解析可信代理 CIDR。
-fn parse_trusted_proxies(trust_proxy: bool) -> Result<Vec<IpCidr>, ConfigError> {
-    let raw = env::var("TRUSTED_PROXIES").unwrap_or_default();
-    parse_trusted_proxy_list(trust_proxy, &raw)
-}
-
-/// 解析可信代理 CIDR；启用转发头时未配置则信任回环与常见私网代理地址，
-/// 关闭转发头时配置 CIDR 直接报错。
-fn parse_trusted_proxy_list(trust_proxy: bool, raw: &str) -> Result<Vec<IpCidr>, ConfigError> {
+/// 解析可信代理 CIDR 列表；空串合法并返回空列表。
+pub(crate) fn parse_trusted_proxy_list(raw: &str) -> Result<Vec<IpCidr>, String> {
     if raw.trim().is_empty() {
-        if !trust_proxy {
-            return Ok(Vec::new());
-        }
-        let defaults = [
-            "127.0.0.0/8",
-            "::1/128",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "fc00::/7",
-        ];
-        return defaults
-            .iter()
-            .map(|item| IpCidr::parse(item))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| ConfigError::Invalid("TRUSTED_PROXIES", err));
-    }
-    if !trust_proxy {
-        return Err(ConfigError::Invalid(
-            "TRUSTED_PROXIES",
-            "TRUST_PROXY=false 时必须留空 TRUSTED_PROXIES".to_string(),
-        ));
+        return Ok(Vec::new());
     }
     raw.split(',')
-        .map(IpCidr::parse)
+        .map(|item| {
+            let item = item.trim();
+            if item.is_empty() {
+                return Err("可信代理列表包含空项".to_string());
+            }
+            IpCidr::parse(item)
+        })
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| ConfigError::Invalid("TRUSTED_PROXIES", err))
+}
+
+/// 启用代理信任但未配置列表时使用的默认回环与常见私网代理 CIDR。
+pub(crate) fn default_trusted_proxy_cidrs() -> Vec<IpCidr> {
+    const DEFAULTS: [&str; 6] = [
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+    ];
+    DEFAULTS
+        .iter()
+        .map(|item| IpCidr::parse(item).expect("内置默认可信代理 CIDR 必须合法"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -686,15 +636,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trusted_proxy_list_fails_closed_when_proxy_disabled() {
-        assert!(parse_trusted_proxy_list(false, "").unwrap().is_empty());
-        assert!(parse_trusted_proxy_list(false, "127.0.0.1").is_err());
+    fn trusted_proxy_helpers_parse_defaults_and_validate_ranges() {
+        assert!(parse_trusted_proxy_list("").unwrap().is_empty());
+        assert!(parse_trusted_proxy_list("127.0.0.1,,10.0.0.0/8").is_err());
         assert_eq!(
-            parse_trusted_proxy_list(true, "127.0.0.1,10.0.0.0/8")
+            parse_trusted_proxy_list("127.0.0.1,10.0.0.0/8")
                 .unwrap()
                 .len(),
             2
         );
+        let defaults = default_trusted_proxy_cidrs();
+        assert_eq!(defaults.len(), 6);
+        assert!(
+            defaults
+                .iter()
+                .any(|cidr| cidr.contains("127.0.0.1".parse().unwrap()))
+        );
+
+        assert!(validate_queue_limits(10, 10).is_ok());
+        assert!(validate_queue_limits(10, 11).is_err());
+        assert!(validate_queue_limits(0, 0).is_err());
+        assert!(validate_retention_days(0).is_ok());
+        assert!(validate_retention_days(RETENTION_DAYS_MAX).is_ok());
+        assert!(validate_retention_days(RETENTION_DAYS_MAX + 1).is_err());
+        assert!(validate_retention_interval_hours(0).is_err());
+        assert!(validate_retention_interval_hours(RETENTION_INTERVAL_HOURS_MAX).is_ok());
     }
 
     #[test]
@@ -941,64 +907,23 @@ mod tests {
     fn config_defaults_match_documented_values() {
         let config = config_from_env(&[]).expect("默认配置应装载成功");
         assert_eq!(DEFAULT_STATIC_DIR, "./web/out");
-        assert_eq!(DEFAULT_APP_NAME, "QBotMessager");
-        assert_eq!(DEFAULT_COOKIE_NAME, "sid");
         assert_eq!(DEFAULT_QQ_ALLOWED_HOSTS, "api.bot.qq.com");
         assert_eq!(DEFAULT_PORT, 3000);
 
         assert_eq!(config.app_secret_key, None);
-        assert_eq!(config.app_name, DEFAULT_APP_NAME);
-        assert_eq!(config.cookie_name, DEFAULT_COOKIE_NAME);
         assert!(config.bootstrap_admin_email.is_empty());
         assert!(config.bootstrap_admin_password.is_empty());
         assert_eq!(config.qq_allowed_hosts, vec![DEFAULT_QQ_ALLOWED_HOSTS]);
         assert_eq!(config.db_pool_size, 10);
         assert_eq!(config.db_max_overflow, 20);
         assert_eq!(config.db_pool_timeout, 10);
-        assert_eq!(config.push_queue_max, 200);
-        assert_eq!(
-            config.push_queue_max_per_user,
-            crate::services::queue::DEFAULT_MAX_PENDING_PER_USER
-        );
         assert_eq!(config.app_mode, AppMode::All);
         assert_eq!(config.worker_shards, 1);
         assert_eq!(config.worker_shard_indices, vec![0]);
-        assert!(!config.trust_proxy);
-        assert!(config.trusted_proxies.is_empty());
         assert_eq!(config.static_dir, PathBuf::from(DEFAULT_STATIC_DIR));
         assert_eq!(config.http_port, DEFAULT_PORT);
         assert_eq!(config.worker_health_addr, None);
         assert_eq!(config.actix_workers, default_actix_workers());
-
-        let retention = RetentionPolicy::default();
-        assert_eq!(config.retention.sessions_days, retention.sessions_days);
-        assert_eq!(
-            config.retention.email_codes_days,
-            retention.email_codes_days
-        );
-        assert_eq!(
-            config.retention.email_guards_days,
-            retention.email_guards_days
-        );
-        assert_eq!(config.retention.audit_days, retention.audit_days);
-        assert_eq!(config.retention.push_logs_days, retention.push_logs_days);
-        assert_eq!(
-            config.retention.push_preview_days,
-            retention.push_preview_days
-        );
-        assert_eq!(
-            config.retention.delivery_notice_days,
-            retention.delivery_notice_days
-        );
-        assert_eq!(
-            config.retention.system_alert_days,
-            retention.system_alert_days
-        );
-        assert_eq!(
-            config.retention.wechat_pending_days,
-            retention.wechat_pending_days
-        );
-        assert_eq!(config.retention.interval_hours, retention.interval_hours);
     }
 
     #[test]
@@ -1121,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_health_bind_and_proxy_and_mode_validation_from_env() {
+    fn worker_health_bind_and_mode_validation_from_env() {
         assert!(matches!(
             config_from_env(&[
                 ("APP_MODE", "worker"),
@@ -1140,13 +1065,23 @@ mod tests {
             config_from_env(&[("APP_MODE", "server")]),
             Err(ConfigError::Invalid("APP_MODE", _))
         ));
+    }
 
-        let proxied = config_from_env(&[("TRUST_PROXY", "true")]).unwrap();
-        assert!(proxied.trust_proxy);
-        assert!(!proxied.trusted_proxies.is_empty());
-        assert!(matches!(
-            config_from_env(&[("TRUST_PROXY", "false"), ("TRUSTED_PROXIES", "127.0.0.1")]),
-            Err(ConfigError::Invalid("TRUSTED_PROXIES", _))
-        ));
+    #[test]
+    fn migrated_env_vars_are_ignored_by_startup_config() {
+        let config = config_from_env(&[
+            ("APP_NAME", "  MyConsole  "),
+            ("COOKIE_NAME", "bad name"),
+            ("TRUST_PROXY", "false"),
+            ("TRUSTED_PROXIES", "127.0.0.1"),
+            ("PUSH_QUEUE_MAX", "0"),
+            ("PUSH_QUEUE_MAX_PER_USER", "0"),
+            ("RETENTION_SESSIONS_DAYS", "not-a-number"),
+            ("RETENTION_INTERVAL_HOURS", "0"),
+        ])
+        .expect("迁移项旧环境变量不应阻止启动配置装载");
+        assert_eq!(config.qq_allowed_hosts, vec![DEFAULT_QQ_ALLOWED_HOSTS]);
+        assert_eq!(config.http_port, DEFAULT_PORT);
+        assert_eq!(config.db_pool_size, 10);
     }
 }

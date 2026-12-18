@@ -58,7 +58,8 @@ impl FromRequest for AuthUser {
 
 /// 解析会话；未登录 401，停用 403。
 async fn authenticate(state: &AppState, req: &HttpRequest) -> Result<User, AppError> {
-    let token = sessions::read_session_token(req, &state.config, state.cookie_secure(req));
+    let cookie_name = state.settings().cookie_name().to_string();
+    let token = sessions::read_session_token(req, &cookie_name, state.cookie_secure(req));
     match sessions::resolve_session(&state.pool, &token).await? {
         None => Err(AppError::unauthorized("未登录")),
         Some(user) if user.status != STATUS_ACTIVE => Err(AppError::forbidden("账号已停用")),
@@ -118,9 +119,10 @@ pub async fn require_super_admin_step_up_mw(
         return Ok(req.into_response(err.error_response().map_into_boxed_body()));
     }
     if !matches!(req.method().as_str(), "GET" | "HEAD") {
+        let cookie_name = state.settings().cookie_name().to_string();
         let token = sessions::read_session_token(
             req.request(),
-            &state.config,
+            &cookie_name,
             state.cookie_secure(req.request()),
         );
         let verified = sessions::verified_at(&state.pool, &token)

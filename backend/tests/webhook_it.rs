@@ -250,41 +250,44 @@ async fn setup_with_mode_and_queue(
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fernet_key.clone()),
-        app_name: "QBotMessager".to_string(),
-        cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
         db_pool_timeout: 10,
-        push_queue_max: 20,
-        push_queue_max_per_user: 20,
         app_mode,
         worker_shards: 1,
         worker_shard_indices: vec![0],
-        retention: Default::default(),
-        trust_proxy: false,
-        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         worker_health_addr: None,
         actix_workers: 2,
     };
-    let runtime = RuntimeSettings::new(Some(fernet_key.clone()));
+    let mut runtime = RuntimeSettings::new(Some(fernet_key.clone()));
+    let queue = match max_pending {
+        Some(max_pending) => {
+            let changes = json!({
+                "push_queue_max": max_pending,
+                "push_queue_max_per_user": max_pending_per_user,
+            });
+            let values = runtime
+                .validate(changes.as_object().expect("队列上限设置必须是对象"))
+                .expect("测试队列上限设置必须合法");
+            runtime.apply(&values);
+            Some(Arc::new(
+                PushQueue::connect(pool.clone(), 1)
+                    .await
+                    .expect("连接推送队列失败"),
+            ))
+        }
+        None => None,
+    };
     let http = reqwest::Client::builder()
         .timeout(StdDuration::from_secs(10))
         .build()
         .expect("构造 HTTP 客户端失败");
     let mock = MockQq::start();
-    let queue = match max_pending {
-        Some(max_pending) => Some(Arc::new(
-            PushQueue::connect(pool.clone(), max_pending, max_pending_per_user, 1)
-                .await
-                .expect("连接推送队列失败"),
-        )),
-        None => None,
-    };
     let state = Arc::new(AppState::new(
         pool.clone(),
         Arc::new(config),
@@ -3287,11 +3290,34 @@ async fn queue_dedupe_key_is_scoped_per_channel() {
 #[actix_web::test]
 async fn queue_full_asks_sender_to_retry() {
     let _guard = TEST_LOCK.lock().await;
-    let fixture = setup_with_queue(Some(0)).await;
+    let fixture = setup_with_queue_limits(Some(1), 1).await;
+    clear_push_jobs(&fixture.pool).await;
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
     let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+    let queue = fixture.state.queue.as_ref().expect("测试夹具必须配置队列");
+    let pending = DeliveryLegJob::new(
+        1,
+        1,
+        Provider::Qq,
+        bot_id.account_id,
+        owner,
+        vec![1],
+        qbotmessager::services::delivery::job::RenderedLegContent {
+            msg_type: 0,
+            content: "占用队列".to_string(),
+            markdown: None,
+        },
+        Utc::now().timestamp(),
+    )
+    .expect("队列任务必须有效");
+    assert!(
+        queue
+            .enqueue(pending, &uuid::Uuid::new_v4().simple().to_string(), 1, 1)
+            .await
+            .expect("预置任务应成功入队")
+    );
 
     let reply = send!(
         app,
@@ -3304,6 +3330,45 @@ async fn queue_full_asks_sender_to_retry() {
     let reply = assert_status!(reply, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["errcode"], json!(503));
     assert!(fixture.mock.calls().is_empty());
+}
+
+#[actix_web::test]
+async fn queue_limits_follow_runtime_settings_immediately() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup_with_queue_limits(Some(2), 2).await;
+    clear_push_jobs(&fixture.pool).await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-default"], None).await;
+    let (_channel_id, token, _) = make_channel(&fixture, bot_id, "dingtalk").await;
+
+    let send_text = |token: &str, text: &str| {
+        webhook_request(
+            "/webhook/dingtalk",
+            &json!({"msgtype": "text", "text": {"content": text}}),
+            token,
+        )
+    };
+    assert_status!(send!(app, send_text(&token, "一")), StatusCode::OK);
+    assert_status!(send!(app, send_text(&token, "二")), StatusCode::OK);
+
+    // 调低上限后下一次入队立即按新上限判定为满。
+    fixture.apply_settings(json!({
+        "push_queue_max": 1,
+        "push_queue_max_per_user": 1,
+    }));
+    let blocked = send!(app, send_text(&token, "三"));
+    let blocked = assert_status!(blocked, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(blocked.json()["errcode"], json!(503));
+
+    // 调高上限后无需重启，下一次入队立即通过。
+    fixture.apply_settings(json!({
+        "push_queue_max": 4,
+        "push_queue_max_per_user": 4,
+    }));
+    assert_status!(send!(app, send_text(&token, "四")), StatusCode::OK);
+
+    clear_push_jobs(&fixture.pool).await;
 }
 
 #[actix_web::test]
@@ -3455,20 +3520,20 @@ async fn queue_per_user_limit_does_not_block_other_users() {
         let id = key();
         assert!(
             queue
-                .enqueue(job(owner_a), &id)
+                .enqueue(job(owner_a), &id, 10, 2)
                 .await
                 .expect("用户 A 的前两条应入队")
         );
     }
     let over = key();
     assert!(matches!(
-        queue.enqueue(job(owner_a), &over).await,
+        queue.enqueue(job(owner_a), &over, 10, 2).await,
         Err(QueueError::OwnerFull(2))
     ));
     let other = key();
     assert!(
         queue
-            .enqueue(job(owner_b), &other)
+            .enqueue(job(owner_b), &other, 10, 2)
             .await
             .expect("其他用户不应被单用户配额阻塞")
     );

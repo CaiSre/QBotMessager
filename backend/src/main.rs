@@ -62,7 +62,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::from_env()?;
     tracing::info!(
-        app = %config.app_name,
         version = env!("CARGO_PKG_VERSION"),
         mode = ?config.app_mode,
         shards = config.worker_shards,
@@ -99,6 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .load_readonly(&pool, &config.qq_allowed_hosts)
             .await?;
     }
+    tracing::info!(app = %runtime.app_name(), "运行期系统设置已加载");
 
     // 首次启动引导：初始超级管理员（幂等）。
     // 只在 HTTP 模式执行，避免多个 worker 进程重复引导。
@@ -116,15 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http = qbotmessager::services::http::client()?;
 
     // Web 与 worker 共享同一份 AppState：队列、限流器与运行期设置都只有一份。
-    let queue = Arc::new(
-        PushQueue::connect(
-            pool.clone(),
-            config.push_queue_max,
-            config.push_queue_max_per_user,
-            config.worker_shards,
-        )
-        .await?,
-    );
+    let queue = Arc::new(PushQueue::connect(pool.clone(), config.worker_shards).await?);
     let mode = config.app_mode;
     let state = Arc::new(AppState::new(
         pool,

@@ -40,6 +40,7 @@ export interface OAuthProviderBrief {
 }
 
 export interface AuthMeta {
+  app_name: string;
   registration_enabled: boolean;
   password_enabled: boolean;
   passkey_enabled: boolean;
@@ -437,6 +438,8 @@ export interface SettingItem {
   key: string;
   label: string;
   description: string;
+  /** 小节标识；空串表示无小节。 */
+  section: string;
   kind: SettingKind;
   value: boolean | number | string;
   default: boolean | number | string;
@@ -453,8 +456,28 @@ export interface SettingGroup {
   items: SettingItem[];
 }
 
+/** 只读启动与部署信息：包含非敏感运行值与布尔配置状态，不含密钥原文。 */
+export interface DeploymentInfo {
+  app_mode: "all" | "web" | "worker";
+  worker_shards: number;
+  worker_shard_indices: number[];
+  http_port: number;
+  worker_health_bind: string | null;
+  actix_workers: number;
+  static_dir: string;
+  db_pool_size: number;
+  db_max_overflow: number;
+  db_pool_timeout: number;
+  qq_allowed_hosts: string[];
+  mysql_configured: boolean;
+  app_secret_key_configured: boolean;
+  plaintext_secrets: boolean;
+  bootstrap_admin_configured: boolean;
+}
+
 export interface SystemSettings extends SecuritySettings {
   groups: SettingGroup[];
+  deployment: DeploymentInfo;
 }
 
 export interface Passkey {

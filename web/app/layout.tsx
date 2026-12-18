@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import "./globals.css";
 import { Inter } from "next/font/google";
+import { AppTitleSync } from "@/components/app-title-sync";
 import { AuthThemeToggle } from "@/components/theme-toggle";
 import { ThemeProvider } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -27,6 +28,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       <body className="min-h-screen bg-background text-foreground antialiased">
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
         <ThemeProvider>
+          <AppTitleSync />
           {children}
           <AuthThemeToggle />
         </ThemeProvider>

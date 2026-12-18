@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { useAppName } from "@/hooks/use-app-name";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { getPasskey, passkeySupported } from "@/lib/passkey";
@@ -19,6 +20,7 @@ import type { AuthMeta, Me } from "@/lib/types";
 export default function LoginPage() {
   const router = useRouter();
   const meta = useApi<AuthMeta>("/api/auth/providers");
+  const appName = useAppName();
   const [account, setAccount] = useState("");
   const [password, setPassword] = useState("");
   const [inviteCode, setInviteCode] = useState("");
@@ -94,7 +96,7 @@ export default function LoginPage() {
     <main className="flex min-h-screen items-center justify-center px-4 py-10">
       <div className="w-full max-w-sm">
         <div className="mb-6 text-center">
-          <h1 className="font-heading text-2xl font-medium tracking-tight">QBotMessager</h1>
+          <h1 className="font-heading text-2xl font-medium tracking-tight">{appName}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             登录后管理投递账号、接收人与投递记录
           </p>

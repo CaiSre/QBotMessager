@@ -4,6 +4,7 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use serde_json::{Value, json};
 
 use crate::api::AuthUser;
+use crate::config::{AppMode, Config};
 use crate::error::AppError;
 use crate::services::audit::{self, AuditEntry};
 use crate::services::qq;
@@ -34,7 +35,7 @@ static SETTINGS_PATCH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 /// `GET /api/admin/settings`
 pub(super) async fn get_settings(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let runtime = state.settings();
-    Ok(HttpResponse::Ok().json(settings_payload(&runtime)))
+    Ok(HttpResponse::Ok().json(settings_payload(&state.config, &runtime)))
 }
 
 /// `PATCH /api/admin/settings`
@@ -66,7 +67,7 @@ pub(super) async fn patch_settings(
     };
     if values.is_empty() {
         let runtime = state.settings();
-        return Ok(HttpResponse::Ok().json(settings_payload(&runtime)));
+        return Ok(HttpResponse::Ok().json(settings_payload(&state.config, &runtime)));
     }
 
     // persist 成功即数据库已正确；随后无论审计成败都要更新缓存，
@@ -112,11 +113,11 @@ pub(super) async fn patch_settings(
     }
 
     let runtime = state.settings();
-    Ok(HttpResponse::Ok().json(settings_payload(&runtime)))
+    Ok(HttpResponse::Ok().json(settings_payload(&state.config, &runtime)))
 }
 
 /// 管理端设置视图（`kind` 与规格一致，文本类型序列化为 `"str"`）。
-fn settings_payload(runtime: &RuntimeSettings) -> Value {
+fn settings_payload(config: &Config, runtime: &RuntimeSettings) -> Value {
     let groups: Vec<Value> = runtime
         .describe_groups()
         .into_iter()
@@ -129,6 +130,7 @@ fn settings_payload(runtime: &RuntimeSettings) -> Value {
                         "key": item.key,
                         "label": item.label,
                         "description": item.description,
+                        "section": item.section,
                         "kind": kind_name(item.kind),
                         "value": item.value,
                         "default": item.default,
@@ -152,6 +154,35 @@ fn settings_payload(runtime: &RuntimeSettings) -> Value {
         },
         "env_default": register_env_default(),
         "groups": groups,
+        "deployment": deployment_payload(config),
+    })
+}
+
+/// 只读启动与部署信息：仅返回非敏感运行值与布尔配置状态，
+/// 绝不包含数据库连接串、主密钥、引导邮箱或密码原文。
+fn deployment_payload(config: &Config) -> Value {
+    let app_mode = match config.app_mode {
+        AppMode::All => "all",
+        AppMode::Web => "web",
+        AppMode::Worker => "worker",
+    };
+    json!({
+        "app_mode": app_mode,
+        "worker_shards": config.worker_shards,
+        "worker_shard_indices": config.worker_shard_indices,
+        "http_port": config.http_port,
+        "worker_health_bind": config.worker_health_addr.map(|addr| addr.to_string()),
+        "actix_workers": config.actix_workers,
+        "static_dir": config.static_dir.to_string_lossy().to_string(),
+        "db_pool_size": config.db_pool_size,
+        "db_max_overflow": config.db_max_overflow,
+        "db_pool_timeout": config.db_pool_timeout,
+        "qq_allowed_hosts": config.qq_allowed_hosts,
+        "mysql_configured": !config.mysql_url.trim().is_empty(),
+        "app_secret_key_configured": config.app_secret_key.is_some(),
+        "plaintext_secrets": config.app_secret_key.is_none(),
+        "bootstrap_admin_configured": !config.bootstrap_admin_email.trim().is_empty()
+            && !config.bootstrap_admin_password.is_empty(),
     })
 }
 

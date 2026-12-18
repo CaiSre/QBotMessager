@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 
 import { ThemeToggle } from "@/components/theme-toggle";
+import { useAppName } from "@/hooks/use-app-name";
 import { ErrorAlert } from "@/components/ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,6 +45,7 @@ const ADMIN_NAV = [
 export default function ConsoleLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
+  const appName = useAppName();
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
@@ -112,7 +114,12 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
         <aside className="flex shrink-0 flex-col gap-4 border-b bg-sidebar px-4 py-4 text-sidebar-foreground lg:h-full lg:w-60 lg:overflow-y-auto lg:border-r lg:border-b-0 lg:px-3 lg:py-6">
           <div className="flex items-start justify-between gap-2 px-2">
             <div className="min-w-0">
-              <p className="font-heading text-base leading-snug font-medium tracking-tight">QBotMessager</p>
+              <p
+                className="font-heading text-base leading-snug font-medium tracking-tight break-words"
+                title={appName}
+              >
+                {appName}
+              </p>
               <div className="mt-2 flex items-center gap-2">
                 <span className="truncate text-sm text-muted-foreground">{me.email}</span>
                 <Badge variant="secondary">{ROLE_LABELS[me.role]}</Badge>

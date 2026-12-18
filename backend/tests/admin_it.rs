@@ -30,14 +30,15 @@ use base64::engine::general_purpose::URL_SAFE;
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Timelike, Utc};
 use hmac::{Hmac, Mac};
 use qbotmessager::auth::{passwords, sessions};
-use qbotmessager::config::Config;
+use qbotmessager::config::{AppMode, Config};
 use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
 use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::plugins::custom;
 use qbotmessager::services::runtime_settings::{
-    CATALOG, GROUP_ACCOUNT, GROUP_LOGIN, GROUP_MAIL, GROUP_QQ, GROUP_SITE, GROUP_WECHAT,
-    RuntimeSettings,
+    CATALOG, GROUP_ACCOUNT, GROUP_MAIL, GROUP_NETWORK, GROUP_QQ, GROUP_QUEUE, GROUP_RETENTION,
+    GROUP_SITE, GROUP_WECHAT, RuntimeSettings, SECTION_EMAIL_CODES, SECTION_RETENTION_DAYS,
+    SECTION_RETENTION_INTERVAL, SECTION_SMTP,
 };
 use qbotmessager::state::AppState;
 use serde_json::{Value, json};
@@ -116,22 +117,15 @@ async fn setup() -> Fixture {
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fernet_key.clone()),
-        app_name: "QBotMessager".to_string(),
-        cookie_name: "sid".to_string(),
         bootstrap_admin_email: String::new(),
         bootstrap_admin_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
         db_pool_timeout: 10,
-        push_queue_max: 20,
-        push_queue_max_per_user: 20,
         app_mode: Default::default(),
         worker_shards: 1,
         worker_shard_indices: vec![0],
-        retention: Default::default(),
-        trust_proxy: false,
-        trusted_proxies: Vec::new(),
         static_dir: PathBuf::from("./web/out"),
         http_port: 3000,
         worker_health_addr: None,
@@ -2370,18 +2364,20 @@ async fn settings_catalog_patch_and_secret() {
         group_names,
         vec![
             GROUP_SITE,
+            GROUP_NETWORK,
             GROUP_ACCOUNT,
-            GROUP_LOGIN,
             GROUP_MAIL,
             GROUP_QQ,
-            GROUP_WECHAT
+            GROUP_WECHAT,
+            GROUP_QUEUE,
+            GROUP_RETENTION
         ]
     );
     let items: Vec<&Value> = groups
         .iter()
         .flat_map(|group| group["items"].as_array().expect("分组缺少 items"))
         .collect();
-    assert_eq!(items.len(), 34);
+    assert_eq!(items.len(), 50);
     let expected_keys: std::collections::BTreeSet<&str> =
         CATALOG.iter().map(|item| item.key).collect();
     let actual_keys: std::collections::BTreeSet<&str> = items
@@ -2389,7 +2385,7 @@ async fn settings_catalog_patch_and_secret() {
         .map(|item| item["key"].as_str().expect("设置项缺少 key"))
         .collect();
     assert_eq!(actual_keys, expected_keys);
-    assert_eq!(actual_keys.len(), 34);
+    assert_eq!(actual_keys.len(), 50);
     let qps = find_setting(&payload, "qq_qps");
     assert_eq!(qps["kind"], json!("int"));
     assert_eq!(qps["value"], json!(5));
@@ -2539,27 +2535,39 @@ async fn settings_readonly_load_never_imports_env_or_writes_db() {
 async fn worker_settings_refresh_loads_db_without_importing_env() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
+    let snapshot = snapshot_settings(
+        &fixture.pool,
+        &[
+            "public_base_url",
+            "retention_audit_days",
+            "retention_interval_hours",
+        ],
+    )
+    .await;
     let now = Utc::now().naive_utc();
-    sqlx::query("DELETE FROM system_settings WHERE `key` = 'public_base_url'")
+    for (key, value) in [
+        ("public_base_url", "https://db-worker-refresh.example"),
+        ("retention_audit_days", "90"),
+    ] {
+        sqlx::query(
+            "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .bind(now)
         .execute(&fixture.pool)
         .await
-        .expect("清理旧设置失败");
-    sqlx::query(
-        "INSERT INTO system_settings (`key`, `value`, created_at, updated_at) \
-         VALUES ('public_base_url', ?, ?, ?)",
-    )
-    .bind("https://db-worker-refresh.example")
-    .bind(now)
-    .bind(now)
-    .execute(&fixture.pool)
-    .await
-    .expect("写入数据库设置失败");
+        .expect("写入数据库设置失败");
+    }
     // 持 TEST_LOCK 串行执行，避免与其他环境变量用例并发。
     unsafe {
         std::env::set_var(
             "PUBLIC_BASE_URL",
             "https://env-worker-refresh-should-not-import.example",
         );
+        std::env::set_var("RETENTION_INTERVAL_HOURS", "3");
     }
     let refreshed = qbotmessager::worker::refresh_runtime_settings(apalis::prelude::Data(
         fixture.state.clone(),
@@ -2567,6 +2575,7 @@ async fn worker_settings_refresh_loads_db_without_importing_env() {
     .await;
     unsafe {
         std::env::remove_var("PUBLIC_BASE_URL");
+        std::env::remove_var("RETENTION_INTERVAL_HOURS");
     }
     refreshed.expect("worker 刷新运行期设置失败");
 
@@ -2577,6 +2586,17 @@ async fn worker_settings_refresh_loads_db_without_importing_env() {
             "https://db-worker-refresh.example"
         );
         assert_eq!(runtime.source_of("public_base_url").as_str(), "database");
+        assert_eq!(runtime.retention_policy().audit_days, 90);
+        assert_eq!(
+            runtime.source_of("retention_audit_days").as_str(),
+            "database"
+        );
+        assert_eq!(runtime.retention_policy().interval_hours, 24);
+        assert_eq!(
+            runtime.source_of("retention_interval_hours").as_str(),
+            "default",
+            "worker 只读重载不得导入迁入环境变量"
+        );
     }
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM system_settings WHERE `key` = 'public_base_url'")
@@ -2590,11 +2610,13 @@ async fn worker_settings_refresh_loads_db_without_importing_env() {
             .await
             .unwrap();
     assert_eq!(stored, "https://db-worker-refresh.example");
+    assert_eq!(
+        system_setting_value(&fixture.pool, "retention_interval_hours").await,
+        None,
+        "worker 不得导入 RETENTION_INTERVAL_HOURS"
+    );
 
-    sqlx::query("DELETE FROM system_settings WHERE `key` = 'public_base_url'")
-        .execute(&fixture.pool)
-        .await
-        .expect("清理设置失败");
+    restore_settings(&fixture.pool, &snapshot).await;
 }
 
 #[actix_web::test]
@@ -2633,6 +2655,519 @@ async fn settings_invalid_values_are_rejected() {
         "{}",
         unknown.detail()
     );
+}
+
+/// 保存并清理一组设置行，供测试结束后恢复数据库全局状态。
+async fn snapshot_settings(
+    pool: &MySqlPool,
+    keys: &[&'static str],
+) -> Vec<(&'static str, Option<String>)> {
+    let mut snapshot = Vec::with_capacity(keys.len());
+    for &key in keys {
+        snapshot.push((key, system_setting_value(pool, key).await));
+        sqlx::query("DELETE FROM system_settings WHERE `key` = ?")
+            .bind(key)
+            .execute(pool)
+            .await
+            .expect("清理系统设置失败");
+    }
+    snapshot
+}
+
+async fn restore_settings(pool: &MySqlPool, snapshot: &[(&'static str, Option<String>)]) {
+    for (key, value) in snapshot {
+        restore_system_setting(pool, key, value.as_deref()).await;
+    }
+}
+
+#[actix_web::test]
+async fn settings_env_import_migrated_keys_and_db_precedence() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let migrated_keys = [
+        "app_name",
+        "cookie_name",
+        "trust_proxy",
+        "trusted_proxies",
+        "push_queue_max",
+        "push_queue_max_per_user",
+        "retention_sessions_days",
+        "retention_email_codes_days",
+        "retention_email_guards_days",
+        "retention_audit_days",
+        "retention_push_logs_days",
+        "retention_push_preview_days",
+        "retention_delivery_notice_days",
+        "retention_system_alert_days",
+        "retention_wechat_pending_days",
+        "retention_interval_hours",
+    ];
+    let snapshot = snapshot_settings(&fixture.pool, &migrated_keys).await;
+
+    let envs = [
+        ("APP_NAME", "  我的推送台  "),
+        ("COOKIE_NAME", "qbot_sid"),
+        ("TRUST_PROXY", "false"),
+        ("TRUSTED_PROXIES", " 127.0.0.1 , 10.0.0.0/8 "),
+        ("PUSH_QUEUE_MAX", "50"),
+        ("PUSH_QUEUE_MAX_PER_USER", "5"),
+        ("RETENTION_AUDIT_DAYS", "90"),
+        ("RETENTION_INTERVAL_HOURS", "8"),
+        ("RETENTION_SESSIONS_DAYS", "45"),
+        ("RETENTION_EMAIL_CODES_DAYS", "7"),
+        // 环境变量专属项即便存在也不得进入 system_settings。
+        ("QQ_ALLOWED_HOSTS", "api.bot.qq.com"),
+        ("DB_POOL_SIZE", "12"),
+    ];
+    for (key, value) in envs {
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+    let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    let loaded = runtime
+        .load(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await;
+    for (key, _) in envs {
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
+    loaded.expect("环境变量导入迁入设置失败");
+
+    assert_eq!(runtime.app_name(), "我的推送台");
+    assert_eq!(runtime.cookie_name(), "qbot_sid");
+    assert!(!runtime.trust_proxy());
+    assert_eq!(runtime.trusted_proxies(), "127.0.0.1,10.0.0.0/8");
+    assert!(
+        runtime.trusted_proxy_cidrs().is_empty(),
+        "关闭代理信任时保留列表不得生效"
+    );
+    assert_eq!(runtime.push_queue_max(), 50);
+    assert_eq!(runtime.push_queue_max_per_user(), 5);
+    let policy = runtime.retention_policy();
+    assert_eq!(policy.sessions_days, 45);
+    assert_eq!(policy.audit_days, 90);
+    assert_eq!(policy.interval_hours, 8);
+    assert_eq!(policy.email_codes_days, 7, "默认值不入库但有效值仍为默认");
+
+    for key in [
+        "app_name",
+        "cookie_name",
+        "trusted_proxies",
+        "push_queue_max",
+        "push_queue_max_per_user",
+        "retention_sessions_days",
+        "retention_audit_days",
+        "retention_interval_hours",
+    ] {
+        assert_eq!(
+            runtime.source_of(key).as_str(),
+            "environment",
+            "{key} 来源应为 environment"
+        );
+    }
+    assert_eq!(runtime.source_of("trust_proxy").as_str(), "default");
+    assert_eq!(
+        runtime.source_of("retention_email_codes_days").as_str(),
+        "default"
+    );
+
+    for (key, expected) in [
+        ("app_name", "我的推送台"),
+        ("cookie_name", "qbot_sid"),
+        ("trusted_proxies", "127.0.0.1,10.0.0.0/8"),
+        ("push_queue_max", "50"),
+        ("push_queue_max_per_user", "5"),
+        ("retention_sessions_days", "45"),
+        ("retention_audit_days", "90"),
+        ("retention_interval_hours", "8"),
+    ] {
+        assert_eq!(
+            system_setting_value(&fixture.pool, key).await.as_deref(),
+            Some(expected),
+            "{key} 未按预期写入数据库"
+        );
+    }
+    assert_eq!(
+        system_setting_value(&fixture.pool, "trust_proxy").await,
+        None,
+        "等于默认值的布尔项不入库"
+    );
+    assert_eq!(
+        system_setting_value(&fixture.pool, "retention_email_codes_days").await,
+        None,
+        "等于默认值的整数项不入库"
+    );
+    for key in ["qq_allowed_hosts", "db_pool_size"] {
+        assert_eq!(
+            system_setting_value(&fixture.pool, key).await,
+            None,
+            "环境变量专属项不得写入 system_settings：{key}"
+        );
+    }
+
+    // 数据库已有值后，环境变量不再覆盖。
+    unsafe {
+        std::env::set_var("APP_NAME", "不应覆盖数据库");
+    }
+    let mut reloaded = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    let result = reloaded
+        .load(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await;
+    unsafe {
+        std::env::remove_var("APP_NAME");
+    }
+    result.expect("重新加载设置失败");
+    assert_eq!(reloaded.app_name(), "我的推送台");
+    assert_eq!(reloaded.source_of("app_name").as_str(), "database");
+
+    restore_settings(&fixture.pool, &snapshot).await;
+}
+
+#[actix_web::test]
+async fn settings_env_import_ignores_invalid_migrated_values() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let migrated_keys = [
+        "app_name",
+        "cookie_name",
+        "trust_proxy",
+        "trusted_proxies",
+        "push_queue_max",
+        "push_queue_max_per_user",
+        "retention_audit_days",
+        "retention_interval_hours",
+    ];
+    let snapshot = snapshot_settings(&fixture.pool, &migrated_keys).await;
+
+    let envs = [
+        ("APP_NAME", "   "),
+        ("COOKIE_NAME", "bad name"),
+        ("TRUST_PROXY", "false"),
+        ("TRUSTED_PROXIES", "not-a-cidr"),
+        ("PUSH_QUEUE_MAX", "10"),
+        ("PUSH_QUEUE_MAX_PER_USER", "20"),
+        ("RETENTION_AUDIT_DAYS", "36501"),
+        ("RETENTION_INTERVAL_HOURS", "0"),
+    ];
+    for (key, value) in envs {
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+    let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    let loaded = runtime
+        .load(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await;
+    for (key, _) in envs {
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
+    loaded.expect("非法迁入环境变量不得阻止启动");
+
+    assert_eq!(runtime.app_name(), "QBotMessager");
+    assert_eq!(runtime.cookie_name(), "sid");
+    assert!(!runtime.trust_proxy());
+    assert_eq!(runtime.trusted_proxies(), "");
+    assert_eq!(runtime.push_queue_max(), 200);
+    assert_eq!(runtime.push_queue_max_per_user(), 20);
+    assert_eq!(runtime.retention_policy().audit_days, 180);
+    assert_eq!(runtime.retention_policy().interval_hours, 24);
+    for key in [
+        "app_name",
+        "cookie_name",
+        "trusted_proxies",
+        "push_queue_max",
+        "push_queue_max_per_user",
+        "retention_audit_days",
+        "retention_interval_hours",
+    ] {
+        assert_eq!(
+            runtime.source_of(key).as_str(),
+            "default",
+            "{key} 非法环境变量不得导入"
+        );
+        assert_eq!(
+            system_setting_value(&fixture.pool, key).await,
+            None,
+            "{key} 非法环境变量不得写入数据库"
+        );
+    }
+
+    restore_settings(&fixture.pool, &snapshot).await;
+}
+
+#[actix_web::test]
+async fn settings_db_invalid_migrated_values_and_queue_pair_fallback() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let keys = [
+        "app_name",
+        "cookie_name",
+        "trusted_proxies",
+        "push_queue_max",
+        "push_queue_max_per_user",
+        "retention_audit_days",
+    ];
+    let snapshot = snapshot_settings(&fixture.pool, &keys).await;
+    let now = Utc::now().naive_utc();
+    for (key, value) in [
+        ("app_name", "   "),
+        ("cookie_name", "bad name"),
+        ("trusted_proxies", "nope"),
+        ("push_queue_max", "5"),
+        ("push_queue_max_per_user", "20"),
+        ("retention_audit_days", "-1"),
+    ] {
+        sqlx::query(
+            "INSERT INTO system_settings (`key`, `value`, created_at, updated_at)              VALUES (?, ?, ?, ?)",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("写入非法设置行失败");
+    }
+
+    let mut runtime = RuntimeSettings::new(Some(fixture.fernet_key.clone()));
+    runtime
+        .load_readonly(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await
+        .expect("库中非法迁入值不得阻止加载");
+
+    assert_eq!(runtime.app_name(), "QBotMessager");
+    assert_eq!(runtime.cookie_name(), "sid");
+    assert_eq!(runtime.trusted_proxies(), "");
+    assert_eq!(runtime.push_queue_max(), 200);
+    assert_eq!(runtime.push_queue_max_per_user(), 20);
+    assert_eq!(runtime.retention_policy().audit_days, 180);
+    for key in keys {
+        assert_eq!(
+            runtime.source_of(key).as_str(),
+            "database",
+            "{key} 来源应保持 database"
+        );
+    }
+
+    restore_settings(&fixture.pool, &snapshot).await;
+}
+
+#[actix_web::test]
+async fn settings_response_exposes_sections_and_readonly_deployment() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setdeploy").await;
+    let auth = cookies(&admin_token);
+
+    let reply = send!(app, get_with("/api/admin/settings", &auth));
+    let payload = assert_status!(reply, StatusCode::OK).json();
+
+    assert_eq!(
+        find_setting(&payload, "smtp_host")["section"],
+        json!(SECTION_SMTP)
+    );
+    assert_eq!(
+        find_setting(&payload, "smtp_password")["section"],
+        json!(SECTION_SMTP)
+    );
+    assert_eq!(
+        find_setting(&payload, "email_code_ttl_minutes")["section"],
+        json!(SECTION_EMAIL_CODES)
+    );
+    assert_eq!(
+        find_setting(&payload, "retention_interval_hours")["section"],
+        json!(SECTION_RETENTION_INTERVAL)
+    );
+    assert_eq!(
+        find_setting(&payload, "retention_audit_days")["section"],
+        json!(SECTION_RETENTION_DAYS)
+    );
+    assert_eq!(find_setting(&payload, "app_name")["section"], json!(""));
+
+    let deployment = &payload["deployment"];
+    assert_eq!(deployment["app_mode"], json!("all"));
+    assert_eq!(deployment["worker_shards"], json!(1));
+    assert_eq!(deployment["worker_shard_indices"], json!([0]));
+    assert_eq!(deployment["http_port"], json!(3000));
+    assert_eq!(deployment["worker_health_bind"], Value::Null);
+    assert_eq!(deployment["actix_workers"], json!(2));
+    assert_eq!(deployment["static_dir"], json!("./web/out"));
+    assert_eq!(deployment["db_pool_size"], json!(10));
+    assert_eq!(deployment["db_max_overflow"], json!(20));
+    assert_eq!(deployment["db_pool_timeout"], json!(10));
+    assert_eq!(deployment["qq_allowed_hosts"], json!(["api.bot.qq.com"]));
+    assert_eq!(deployment["mysql_configured"], json!(true));
+    assert_eq!(deployment["app_secret_key_configured"], json!(true));
+    assert_eq!(deployment["plaintext_secrets"], json!(false));
+    assert_eq!(deployment["bootstrap_admin_configured"], json!(false));
+
+    let text = payload.to_string();
+    assert!(!text.contains(&database_url()), "响应不得包含数据库连接串");
+    assert!(!text.contains(&fixture.fernet_key), "响应不得包含主密钥");
+    assert!(deployment.get("mysql_url").is_none());
+    assert!(deployment.get("app_secret_key").is_none());
+    assert!(deployment.get("bootstrap_admin_email").is_none());
+    assert!(deployment.get("bootstrap_admin_password").is_none());
+
+    // PATCH 只接受目录 key，deployment 与环境变量专属项都按未知 key 拒绝。
+    for body in [
+        json!({"deployment": {}}),
+        json!({"app_mode": "web"}),
+        json!({"worker_shards": 2}),
+        json!({"db_pool_size": 20}),
+        json!({"qq_allowed_hosts": ["evil.example"]}),
+    ] {
+        let reply = send!(app, patch_json_with("/api/admin/settings", &body, &auth));
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert!(reply.detail().contains("未知设置项"), "{body}");
+    }
+
+    // 使用带引导管理员与无主密钥的配置时只暴露布尔状态，不泄露原文。
+    let mut config = (*fixture.state.config).clone();
+    config.app_secret_key = None;
+    config.mysql_url =
+        "mysql://privacy_user:{{PASSWORD_8qtm9yve}}@127.0.0.1:3306/secret_db".to_string();
+    config.bootstrap_admin_email = "bootstrap-admin@example.com".to_string();
+    config.bootstrap_admin_password = "bootstrap-secret-pw".to_string();
+    config.app_mode = AppMode::Worker;
+    config.worker_shards = 4;
+    config.worker_shard_indices = vec![1, 3];
+    config.worker_health_addr = Some("127.0.0.1:9090".parse().unwrap());
+    config.static_dir = PathBuf::from("/srv/static");
+    let privacy_state = Arc::new(AppState::new(
+        fixture.pool.clone(),
+        Arc::new(config),
+        RuntimeSettings::new(None),
+        reqwest::Client::new(),
+        None,
+    ));
+    let privacy_app = app!(privacy_state);
+    let reply = send!(privacy_app, get_with("/api/admin/settings", &auth));
+    let payload = assert_status!(reply, StatusCode::OK).json();
+    let deployment = &payload["deployment"];
+    assert_eq!(deployment["app_mode"], json!("worker"));
+    assert_eq!(deployment["worker_shards"], json!(4));
+    assert_eq!(deployment["worker_shard_indices"], json!([1, 3]));
+    assert_eq!(deployment["worker_health_bind"], json!("127.0.0.1:9090"));
+    assert_eq!(deployment["static_dir"], json!("/srv/static"));
+    assert_eq!(deployment["mysql_configured"], json!(true));
+    assert_eq!(deployment["app_secret_key_configured"], json!(false));
+    assert_eq!(deployment["plaintext_secrets"], json!(true));
+    assert_eq!(deployment["bootstrap_admin_configured"], json!(true));
+    let text = payload.to_string();
+    for secret in [
+        "privacy_user",
+        "{{PASSWORD_8qtm9yve}}",
+        "secret_db",
+        "bootstrap-admin@example.com",
+        "bootstrap-secret-pw",
+        "mysql://",
+    ] {
+        assert!(!text.contains(secret), "只读启动信息泄露：{secret}");
+    }
+}
+
+#[actix_web::test]
+async fn settings_migrated_patch_validates_and_applies_to_runtime() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "setmigrate").await;
+    let auth = cookies(&admin_token);
+    let keys = [
+        "app_name",
+        "cookie_name",
+        "trust_proxy",
+        "trusted_proxies",
+        "push_queue_max",
+        "push_queue_max_per_user",
+        "retention_audit_days",
+        "retention_interval_hours",
+    ];
+    let snapshot = snapshot_settings(&fixture.pool, &keys).await;
+
+    for body in [
+        json!({"trusted_proxies": "127.0.0.1,,10.0.0.0/8"}),
+        json!({"trusted_proxies": "127.0.0.1/33"}),
+        json!({"push_queue_max_per_user": 201}),
+        json!({"push_queue_max_per_user": 0}),
+        json!({"push_queue_max": 10}),
+        json!({"push_queue_max": 1_000_001}),
+        json!({"retention_audit_days": -1}),
+        json!({"retention_audit_days": 36_501}),
+        json!({"retention_interval_hours": 0}),
+        json!({"retention_interval_hours": 8_761}),
+        json!({"cookie_name": "__Host-sid"}),
+        json!({"app_name": "   "}),
+    ] {
+        let reply = send!(app, patch_json_with("/api/admin/settings", &body, &auth));
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert!(!reply.detail().is_empty(), "{body}");
+    }
+
+    let patched = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({
+                "app_name": "  运营推送台  ",
+                "cookie_name": "qbot_sid",
+                "trust_proxy": true,
+                "trusted_proxies": " 127.0.0.1 , 10.0.0.0/8 ",
+                "push_queue_max": 50,
+                "push_queue_max_per_user": 5,
+                "retention_audit_days": 90,
+                "retention_interval_hours": 8,
+            }),
+            &auth
+        )
+    );
+    let patched = assert_status!(patched, StatusCode::OK);
+    let patched = patched.json();
+    assert_eq!(
+        find_setting(&patched, "app_name")["value"],
+        json!("运营推送台")
+    );
+    assert_eq!(
+        find_setting(&patched, "trusted_proxies")["value"],
+        json!("127.0.0.1,10.0.0.0/8")
+    );
+    {
+        let runtime = fixture.state.settings();
+        assert_eq!(runtime.app_name(), "运营推送台");
+        assert_eq!(runtime.cookie_name(), "qbot_sid");
+        assert!(runtime.trust_proxy());
+        assert_eq!(runtime.trusted_proxy_cidrs().len(), 2);
+        assert_eq!(runtime.push_queue_max(), 50);
+        assert_eq!(runtime.push_queue_max_per_user(), 5);
+        let policy = runtime.retention_policy();
+        assert_eq!(policy.audit_days, 90);
+        assert_eq!(policy.interval_hours, 8);
+    }
+
+    // 关闭信任后列表保留但不再生效；Cookie 名已切换为新名称。
+    let auth = vec![("qbot_sid", admin_token.as_str())];
+    let patched = send!(
+        app,
+        patch_json_with("/api/admin/settings", &json!({"trust_proxy": false}), &auth)
+    );
+    let patched = assert_status!(patched, StatusCode::OK).json();
+    assert_eq!(
+        find_setting(&patched, "trusted_proxies")["value"],
+        json!("127.0.0.1,10.0.0.0/8")
+    );
+    {
+        let runtime = fixture.state.settings();
+        assert!(!runtime.trust_proxy());
+        assert!(runtime.trusted_proxy_cidrs().is_empty());
+    }
+
+    restore_settings(&fixture.pool, &snapshot).await;
 }
 
 #[actix_web::test]
@@ -5337,7 +5872,7 @@ async fn health_readyz_reports_database_failure_in_chinese() {
 async fn health_readyz_requires_every_shard_heartbeat_fresh() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
-    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 1)
         .await
         .expect("初始化队列 workers 表失败");
     let names = qbotmessager::services::queue::all_worker_names(2);
@@ -5400,7 +5935,7 @@ async fn health_readyz_requires_every_shard_heartbeat_fresh() {
 async fn worker_readyz_only_checks_own_shards() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
-    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 1)
         .await
         .expect("初始化队列 workers 表失败");
     let names = qbotmessager::services::queue::all_worker_names(2);
@@ -5549,7 +6084,7 @@ async fn worker_readyz_reports_heartbeat_query_failure_in_chinese() {
 async fn worker_readyz_checks_all_owned_shards() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
-    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 1)
         .await
         .expect("初始化队列 workers 表失败");
     let names = qbotmessager::services::queue::all_worker_names(3);
@@ -5625,7 +6160,7 @@ async fn worker_readyz_checks_all_owned_shards() {
 async fn health_readyz_heartbeat_window_boundary() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
-    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 20, 20, 1)
+    let _queue = qbotmessager::services::queue::PushQueue::connect(fixture.pool.clone(), 1)
         .await
         .expect("初始化队列 workers 表失败");
     let names = qbotmessager::services::queue::all_worker_names(1);
