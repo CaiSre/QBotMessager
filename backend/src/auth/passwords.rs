@@ -12,7 +12,9 @@
 //! （回环/共享 IP）时登录限速只按 `(来源, 账号)` 计数，若不限制并发哈希数量，
 //! 攻击者可不断更换账号触发 CPU 耗尽。
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -33,10 +35,43 @@ pub const SALT_LEN: usize = 16;
 /// digest 字节数。
 pub const DIGEST_LEN: usize = 32;
 
+/// 测试轮数覆盖值；0 表示未覆盖，使用 `DEFAULT_ROUNDS`。
+#[cfg(debug_assertions)]
+static TEST_ROUNDS: AtomicU32 = AtomicU32::new(0);
+
+/// 当前默认迭代轮数。
+///
+/// release 构建固定返回 `DEFAULT_ROUNDS`；debug 构建可被测试钩子覆盖，
+/// 让集成测试经生产路径触发的 PBKDF2 不必在未优化构建下等待数百毫秒到数秒。
+fn active_rounds() -> u32 {
+    #[cfg(debug_assertions)]
+    {
+        let rounds = TEST_ROUNDS.load(Ordering::Relaxed);
+        if rounds != 0 { rounds } else { DEFAULT_ROUNDS }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        DEFAULT_ROUNDS
+    }
+}
+
+/// 仅 debug 构建可用的测试钩子：覆盖默认 PBKDF2 轮数。
+///
+/// `rounds == 0` 恢复默认；合法覆盖范围为 1..=`DEFAULT_ROUNDS`。
+/// release 构建不包含该入口，生产默认轮数 `DEFAULT_ROUNDS` 不受影响。
+#[cfg(debug_assertions)]
+pub fn set_rounds_for_tests(rounds: u32) {
+    assert!(
+        rounds <= DEFAULT_ROUNDS,
+        "测试轮数不得超过默认轮数：{rounds}"
+    );
+    TEST_ROUNDS.store(rounds, Ordering::Relaxed);
+}
+
 /// 生成密码哈希。
 pub fn hash_password(password: &str) -> Result<String, AppError> {
     let salt = random_salt();
-    Ok(hash_password_with(password, &salt, DEFAULT_ROUNDS))
+    Ok(hash_password_with(password, &salt, active_rounds()))
 }
 
 /// 用给定 salt 与轮数生成密码哈希。
@@ -123,7 +158,7 @@ pub async fn verify_password_async(password: &str, stored: &str) -> bool {
 /// 否则「邮箱未注册」会明显快于「密码错误」，攻击者可用响应时间枚举已注册邮箱。
 pub fn burn_password(password: &str) {
     let dummy = dummy_hash();
-    let _ = verify_password(password, dummy);
+    let _ = verify_password(password, &dummy);
 }
 
 /// 账号不存在时消耗一次等价 PBKDF2 计算（在线程池中执行）。
@@ -133,16 +168,16 @@ pub async fn burn_password_async(password: &str) {
     let _ = tokio::task::spawn_blocking(move || burn_password(&owned)).await;
 }
 
-/// 计时均衡用的哑元哈希，首次用到时才生成。
-fn dummy_hash() -> &'static str {
-    static DUMMY: OnceLock<String> = OnceLock::new();
-    DUMMY.get_or_init(|| {
-        hash_password_with(
-            "qbotmessager-timing-equalizer",
-            &random_salt(),
-            DEFAULT_ROUNDS,
-        )
-    })
+/// 计时均衡用的哑元哈希。
+///
+/// 不缓存：debug 测试钩子可在运行中改变默认轮数，缓存会固化首次调用的轮数；
+/// 每次生成 salt 与格式化的成本相对一次 PBKDF2 可忽略。
+fn dummy_hash() -> String {
+    hash_password_with(
+        "qbotmessager-timing-equalizer",
+        &random_salt(),
+        active_rounds(),
+    )
 }
 
 /// 随机 salt。
@@ -157,8 +192,16 @@ mod tests {
     use super::*;
     use regex::Regex;
 
+    /// 仅 debug 构建：把默认轮数降到 1000，避免未优化构建下 600k 轮派生耗时数秒；
+    /// release 测试构建没有 `set_rounds_for_tests`，退回默认轮数。
+    fn use_fast_rounds() {
+        #[cfg(debug_assertions)]
+        set_rounds_for_tests(1_000);
+    }
+
     #[test]
     fn round_trip() {
+        use_fast_rounds();
         let stored = hash_password("s3cret").unwrap();
         assert!(verify_password("s3cret", &stored));
         assert!(!verify_password("wrong", &stored));
@@ -166,9 +209,15 @@ mod tests {
 
     #[test]
     fn wrong_password_fails() {
+        use_fast_rounds();
         let stored = hash_password("s3cret").unwrap();
         assert!(!verify_password("s3crett", &stored));
         assert!(!verify_password("", &stored));
+    }
+
+    #[test]
+    fn default_rounds_is_600000() {
+        assert_eq!(DEFAULT_ROUNDS, 600_000);
     }
 
     #[test]
@@ -217,6 +266,7 @@ mod tests {
 
     #[test]
     fn different_salts_produce_different_hashes() {
+        use_fast_rounds();
         let first = hash_password("s3cret").unwrap();
         let second = hash_password("s3cret").unwrap();
         assert_ne!(first, second);
@@ -226,6 +276,7 @@ mod tests {
 
     #[tokio::test]
     async fn async_variants_match_sync() {
+        use_fast_rounds();
         let stored = hash_password_async("s3cret").await.unwrap();
         assert!(verify_password_async("s3cret", &stored).await);
         assert!(!verify_password_async("wrong", &stored).await);
@@ -233,6 +284,7 @@ mod tests {
 
     #[test]
     fn burn_password_does_not_panic() {
+        use_fast_rounds();
         burn_password("s3cret");
     }
 }

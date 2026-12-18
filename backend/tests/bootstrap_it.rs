@@ -9,7 +9,8 @@
 //! - 真实进程拒绝非法配置、SIGTERM/SIGINT 预算关停及 worker 租约释放/异常退出。
 //!
 //! 数据库为真实 MySQL/MariaDB（默认 `qbot_test_bootstrap`）。所有用例共享全局
-//! schema 与数据，因此用进程内互斥锁串行化。
+//! schema 与数据，因此用进程内互斥锁串行化；legacy 迁移三场景合并为串行用例，
+//! 场景间各自重置到 cleanup 前 schema，最后统一恢复完整 schema。
 
 mod common;
 
@@ -63,6 +64,10 @@ fn database_url() -> String {
 }
 
 async fn test_pool() -> MySqlPool {
+    // 仅调试构建：测试进程把生产路径的默认 PBKDF2 轮数降到 1000，避免未优化
+    // 构建下每次 600k 轮派生耗时数秒；release 测试构建退回默认轮数。
+    #[cfg(debug_assertions)]
+    qbotmessager::auth::passwords::set_rounds_for_tests(1_000);
     MIGRATED
         .get_or_init(|| async {
             let pool = MySqlPoolOptions::new()
@@ -216,17 +221,26 @@ async fn drop_all_tables(pool: &MySqlPool) {
     .fetch_all(&mut *conn)
     .await
     .expect("读取测试库表列表失败");
+    if tables.is_empty() {
+        return;
+    }
     sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
         .execute(&mut *conn)
         .await
         .expect("关闭外键检查失败");
-    for table in tables {
-        let escaped = table.replace('`', "``");
-        sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE IF EXISTS `{escaped}`")))
-            .execute(&mut *conn)
-            .await
-            .unwrap_or_else(|err| panic!("删除测试表 {table} 失败：{err}"));
-    }
+    // 合并为单条多表 DROP：MySQL/MariaDB 每条 DDL 都会隐式提交，
+    // 逐表执行会把迁移用例的整库重建放大成数十次往返。
+    let escaped: Vec<String> = tables
+        .iter()
+        .map(|table| format!("`{}`", table.replace('`', "``")))
+        .collect();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS {}",
+        escaped.join(", ")
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap_or_else(|err| panic!("删除测试表失败：{err}"));
     sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
         .execute(&mut *conn)
         .await
@@ -940,12 +954,16 @@ async fn new_database_migrates_to_clean_schema() {
         .expect("播种内置插件失败");
 }
 
-/// 旧库升级：adapter 忽略旧标记，映射剩余数据、丢弃旧绑定会话并保持幂等；
-/// cleanup 通过后才删除旧表/旧列/旧标记与兼容 `push_logs` 表。
+/// legacy 身份迁移三场景（升级成功、未映射通道中止、未映射身份中止）串行执行：
+/// 场景间各自重置到 cleanup 前 schema 隔离数据，最后统一恢复完整 schema，
+/// 避免相邻用例之间多余的 drop 与全量迁移重建。
 #[tokio::test]
-async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
+async fn legacy_identity_migration_scenarios() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
+
+    // 场景一：旧库升级。adapter 忽略旧标记，映射剩余数据、丢弃旧绑定会话并保持幂等；
+    // cleanup 通过后才删除旧表/旧列/旧标记与兼容 `push_logs` 表。
     reset_to_pre_cleanup_schema(&pool).await;
 
     let email = format!("backfill{}@example.com", suffix());
@@ -1114,14 +1132,7 @@ async fn legacy_database_upgrade_maps_data_and_drops_legacy_schema() {
     assert_eq!(count(&pool, "delivery_accounts").await, 1);
     assert_eq!(count(&pool, "recipient_bindings").await, 2);
 
-    restore_full_schema(&pool).await;
-}
-
-/// 不一致数据：未映射通道缺少 destination 时 fail-closed，回滚映射且不执行 cleanup。
-#[tokio::test]
-async fn legacy_migration_aborts_on_unmapped_channel_without_cleanup() {
-    let _guard = TEST_LOCK.lock().await;
-    let pool = test_pool().await;
+    // 场景二：不一致数据。未映射通道缺少 destination 时 fail-closed，回滚映射且不执行 cleanup。
     reset_to_pre_cleanup_schema(&pool).await;
 
     let email = format!("fail-unmapped{}@example.com", suffix());
@@ -1205,14 +1216,7 @@ async fn legacy_migration_aborts_on_unmapped_channel_without_cleanup() {
     assert_eq!(count(&pool, "recipients").await, 2);
     assert_eq!(count(&pool, "recipient_bindings").await, 2);
 
-    restore_full_schema(&pool).await;
-}
-
-/// 不一致数据：存在无法映射的 legacy 接收人身份时报告计数、回滚且不执行 cleanup。
-#[tokio::test]
-async fn legacy_migration_aborts_on_unmapped_identity_without_cleanup() {
-    let _guard = TEST_LOCK.lock().await;
-    let pool = test_pool().await;
+    // 场景三：不一致数据。存在无法映射的 legacy 接收人身份时报告计数、回滚且不执行 cleanup。
     reset_to_pre_cleanup_schema(&pool).await;
 
     let email = format!("fail-identity{}@example.com", suffix());
