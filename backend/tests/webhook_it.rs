@@ -1104,13 +1104,16 @@ async fn token_only_custom_webhook_accepts_header_token_and_dedupes_delivery() {
     let (_channel_id, token) = make_token_only_channel(&fixture, bot_id, &plugin_id).await;
     let uri = format!("/webhook/{plugin_id}");
     let body = json!({"title": "Token-only", "content": "无需签名头"});
-    let missing_delivery = send!(app, webhook_request(&uri, &body, &token));
-    let missing_delivery = assert_status!(missing_delivery, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        missing_delivery.json(),
-        json!({"ok": false, "error": "缺少投递 ID，无法防重放"})
-    );
-    assert!(fixture.mock.calls().is_empty());
+
+    // token-only 未携带投递请求头时放行且不去重，重复请求各投递一次。
+    let no_delivery = || webhook_request(&uri, &body, &token);
+    for expected_calls in 1..=2 {
+        let response = send!(app, no_delivery());
+        let response = assert_status!(response, StatusCode::OK);
+        assert_eq!(response.json(), json!({"ok": true}));
+        execute_and_clear_pending_legs(&fixture).await;
+        assert_eq!(fixture.mock.calls().len(), expected_calls);
+    }
 
     let request = || {
         json_request(&uri, &body)
@@ -1122,7 +1125,7 @@ async fn token_only_custom_webhook_accepts_header_token_and_dedupes_delivery() {
     let first = assert_status!(first, StatusCode::OK);
     assert_eq!(first.json(), json!({"ok": true}));
     execute_and_clear_pending_legs(&fixture).await;
-    assert_eq!(fixture.mock.calls().len(), 1);
+    assert_eq!(fixture.mock.calls().len(), 3);
 
     let replay = send!(app, request());
     let replay = assert_status!(replay, StatusCode::OK);
@@ -1130,8 +1133,8 @@ async fn token_only_custom_webhook_accepts_header_token_and_dedupes_delivery() {
     execute_and_clear_pending_legs(&fixture).await;
     assert_eq!(
         fixture.mock.calls().len(),
-        1,
-        "配置投递头后 token-only 通道必须继续防重放"
+        3,
+        "携带投递头时 token-only 通道必须继续防重放"
     );
 }
 

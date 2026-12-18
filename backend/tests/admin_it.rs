@@ -1391,18 +1391,13 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
         "custom-qq-secret",
     )
     .await;
-    let channel = send!(
-        app,
-        post_json_with(
-            "/api/channels",
-            &single_qq_group_channel_body(
-                &plugin_id,
-                qq_account,
-                &format!("custom-group-{}", fixture.prefix),
-            ),
-            &auth
-        )
+    let mut channel_body = single_qq_group_channel_body(
+        &plugin_id,
+        qq_account,
+        &format!("custom-group-{}", fixture.prefix),
     );
+    channel_body["auth_mode"] = json!("signature");
+    let channel = send!(app, post_json_with("/api/channels", &channel_body, &auth));
     let channel = assert_status!(channel, StatusCode::CREATED).json();
     let channel_id = channel["id"].as_i64().unwrap();
     let token = channel["webhook_token"].as_str().unwrap().to_string();
@@ -1573,8 +1568,8 @@ async fn custom_plugin_token_only_channel_lifecycle() {
     .await;
     let group_openid = format!("tokenonly-group-{}", fixture.prefix);
 
-    let mut channel_body = single_qq_group_channel_body(&plugin_id, qq_account, &group_openid);
-    channel_body["auth_mode"] = json!("token");
+    // 未传 auth_mode 时自定义插件默认按 token-only 创建。
+    let channel_body = single_qq_group_channel_body(&plugin_id, qq_account, &group_openid);
     let channel = send!(app, post_json_with("/api/channels", &channel_body, &auth));
     let channel = assert_status!(channel, StatusCode::CREATED).json();
     let channel_id = channel["id"].as_i64().unwrap();
@@ -1587,17 +1582,17 @@ async fn custom_plugin_token_only_channel_lifecycle() {
 
     let uri = format!("/webhook/{plugin_id}");
     let body = json!({"title": "Token-only", "content": "无需签名头"});
-    let missing_delivery = TestRequest::default()
+    let no_delivery = TestRequest::default()
         .method(Method::POST)
         .uri(&uri)
         .insert_header((header::CONTENT_TYPE, "application/json"))
         .insert_header(("X-Webhook-Token", token.as_str()))
         .set_payload(serde_json::to_vec(&body).expect("序列化自定义 Webhook 失败"));
-    let missing_delivery = send!(app, missing_delivery);
-    let missing_delivery = assert_status!(missing_delivery, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        missing_delivery.json(),
-        json!({"ok": false, "error": "缺少投递 ID，无法防重放"})
+    let no_delivery = send!(app, no_delivery);
+    let no_delivery = assert_status!(no_delivery, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        no_delivery.text().contains("推送队列繁忙"),
+        "token-only 请求缺少投递 ID 时也应通过鉴权并进入投递"
     );
 
     let request = TestRequest::default()
@@ -1647,6 +1642,15 @@ async fn custom_plugin_token_only_channel_lifecycle() {
         .expect("读取 token-only 通道配置失败");
     assert_eq!(extra["auth_mode"], json!("token"));
     assert!(extra.get("secret_cipher").is_none());
+
+    // 未传 auth_mode 但提交非空 secret 时按签名模式创建。
+    let mut secret_body = channel_body.clone();
+    let plain_secret = "custom-inferred-secret-0123456789";
+    secret_body["secret"] = json!(plain_secret);
+    let inferred = send!(app, post_json_with("/api/channels", &secret_body, &auth));
+    let inferred = assert_status!(inferred, StatusCode::CREATED).json();
+    assert_eq!(inferred["auth_mode"], json!("signature"));
+    assert_eq!(inferred["secret"], json!(plain_secret));
 
     let mut github_body = single_qq_group_channel_body("github", qq_account, &group_openid);
     github_body["auth_mode"] = json!("token");

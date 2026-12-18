@@ -320,9 +320,16 @@ pub(super) async fn create_channel(
         .map(str::to_string);
     let wechat_pending_ttl_seconds = validated.wechat_pending_ttl_seconds;
 
+    // 缺省认证方式：非空 secret 视为签名意图；否则支持 token-only 的插件默认 token。
+    let has_secret = data
+        .secret
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
     let requested_auth_mode = match data.auth_mode.as_deref() {
         Some(value) => plugins::ChannelAuthMode::parse(value)
             .ok_or_else(|| AppError::validation("认证方式仅支持 signature 或 token"))?,
+        None if has_secret => plugins::ChannelAuthMode::Signature,
+        None if plugin.supports_token_only() => plugins::ChannelAuthMode::Token,
         None => plugins::ChannelAuthMode::Signature,
     };
     let prepared = plugin.prepare_channel_with_mode(
