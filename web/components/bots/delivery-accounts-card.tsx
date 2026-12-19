@@ -120,7 +120,7 @@ export function DeliveryAccountsCard({
                     <TableCell>{account.name}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1">
-                        <Badge variant={wechat ? "secondary" : "outline"}>
+                        <Badge variant="outline">
                           {DELIVERY_PROVIDER_LABELS[account.provider]}
                         </Badge>
                       </div>
