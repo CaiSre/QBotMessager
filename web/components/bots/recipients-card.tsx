@@ -63,7 +63,7 @@ export function RecipientsCard({
         ) : recipients.length === 0 ? (
           <EmptyHint>还没有逻辑接收人</EmptyHint>
         ) : (
-          <Table>
+          <Table stackOnMobile>
             <TableHeader>
               <TableRow>
                 <TableHead>名称</TableHead>
@@ -78,12 +78,12 @@ export function RecipientsCard({
                 const bindings = Array.isArray(recipient.bindings) ? recipient.bindings : [];
                 return (
                   <TableRow key={recipient.id}>
-                    <TableCell>{recipient.name}</TableCell>
-                    <TableCell>
+                    <TableCell data-label="名称">{recipient.name}</TableCell>
+                    <TableCell data-label="平台绑定">
                       {bindings.length === 0 ? (
                         <span className="text-sm text-muted-foreground">尚未绑定</span>
                       ) : (
-                        <div className="flex max-w-[28rem] flex-col gap-1.5">
+                        <div className="flex flex-col gap-1.5 sm:max-w-[28rem]">
                           {bindings.map((binding) => {
                             const tokenState = tokenStateLabel(binding);
                             return (
@@ -109,7 +109,7 @@ export function RecipientsCard({
                         </div>
                       )}
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="状态">
                       {recipient.enabled ? (
                         <Badge className="bg-emerald-600/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
                           启用
@@ -119,11 +119,11 @@ export function RecipientsCard({
                       )}
                     </TableCell>
                     {adminOrOwner ? (
-                      <TableCell>
+                      <TableCell data-label="所属用户">
                         <OwnerCell name={recipient.owner_name} email={recipient.owner_email} />
                       </TableCell>
                     ) : null}
-                    <TableCell>
+                    <TableCell data-label="操作">
                       <div className="flex flex-wrap gap-1">
                         <Button size="sm" variant="ghost" onClick={() => onEdit(recipient)}>
                           编辑

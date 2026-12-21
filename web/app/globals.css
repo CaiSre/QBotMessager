@@ -155,3 +155,59 @@ body {
     @apply font-sans;
   }
 }
+
+@media (width < 40rem) {
+  [data-slot="table-container"][data-stack-on-mobile="true"] {
+    overflow-x: visible;
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table"] {
+    display: block;
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table-header"] {
+    display: none;
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table-body"] {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table-row"] {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table-cell"] {
+    display: block;
+    min-width: 0;
+    padding: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table-cell"]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 0.25rem;
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1rem;
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table-cell"] > * {
+    min-width: 0;
+  }
+
+  [data-stack-on-mobile="true"] [data-slot="table-cell"]:empty,
+  [data-stack-on-mobile="true"] [data-slot="table-cell"]:has(> :only-child:empty) {
+    display: none;
+  }
+}

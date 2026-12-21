@@ -6,11 +6,16 @@ import { cn } from "cn"
 function Table({
   className,
   containerClassName,
+  stackOnMobile = false,
   ...props
-}: React.ComponentProps<"table"> & { containerClassName?: string }) {
+}: React.ComponentProps<"table"> & {
+  containerClassName?: string
+  stackOnMobile?: boolean
+}) {
   return (
     <div
       data-slot="table-container"
+      data-stack-on-mobile={stackOnMobile ? "true" : undefined}
       className={cn("relative w-full overflow-x-auto", containerClassName)}
     >
       <table

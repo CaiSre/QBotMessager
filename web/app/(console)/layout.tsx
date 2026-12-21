@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   BotIcon,
   FlaskConicalIcon,
@@ -45,14 +45,33 @@ const OWNER_NAV = [
   { href: "/settings", label: "系统设置", icon: Settings2Icon },
 ];
 
+function revealActiveNavItem(nav: HTMLElement | null) {
+  if (!nav || nav.scrollWidth <= nav.clientWidth) return;
+  const activeItem = nav.querySelector<HTMLElement>('[aria-current="page"]');
+  if (!activeItem) return;
+
+  const navRect = nav.getBoundingClientRect();
+  const itemRect = activeItem.getBoundingClientRect();
+  const overflowLeft = itemRect.left - navRect.left;
+  const overflowRight = itemRect.right - navRect.right;
+
+  if (overflowLeft < 0) {
+    nav.scrollLeft += Math.floor(overflowLeft);
+  } else if (overflowRight > 0) {
+    nav.scrollLeft += Math.ceil(overflowRight);
+  }
+}
+
 export default function ConsoleLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
   const appName = useAppName();
+  const navRef = useRef<HTMLElement>(null);
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const navRole = me?.role;
 
   const load = useCallback(async () => {
     setError(null);
@@ -72,6 +91,27 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!navRole) return;
+    revealActiveNavItem(navRef.current);
+  }, [navRole, pathname]);
+
+  useEffect(() => {
+    if (!navRole) return;
+    const nav = navRef.current;
+    if (!nav) return;
+
+    let lastWidth = nav.clientWidth;
+    const observer = new ResizeObserver(() => {
+      const width = nav.clientWidth;
+      if (width === lastWidth) return;
+      lastWidth = width;
+      revealActiveNavItem(nav);
+    });
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [navRole]);
 
   async function logout() {
     setLogoutError(null);
@@ -143,7 +183,10 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
             </div>
           </div>
 
-          <nav className="flex gap-1 overflow-x-auto lg:flex-col lg:overflow-visible">
+          <nav
+            ref={navRef}
+            className="flex gap-1 overflow-x-auto lg:flex-col lg:overflow-visible"
+          >
             {(isAdminOrOwner(me.role)
               ? [...NAV, ...ADMIN_NAV, ...(isOwner(me.role) ? OWNER_NAV : [])]
               : NAV
@@ -152,6 +195,7 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
               const Icon = item.icon;
               return (
                 <Link
+                  aria-current={active ? "page" : undefined}
                   key={item.href}
                   className={[
                     "flex shrink-0 items-center gap-2.5 rounded-2xl px-3 py-2 text-sm font-medium transition-colors",
