@@ -5113,8 +5113,8 @@ async fn login_api_state(
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fixture.key.clone()),
-        bootstrap_admin_email: String::new(),
-        bootstrap_admin_password: String::new(),
+        bootstrap_owner_email: String::new(),
+        bootstrap_owner_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,

@@ -181,8 +181,8 @@ fn deployment_payload(config: &Config) -> Value {
         "mysql_configured": !config.mysql_url.trim().is_empty(),
         "app_secret_key_configured": config.app_secret_key.is_some(),
         "plaintext_secrets": config.app_secret_key.is_none(),
-        "bootstrap_admin_configured": !config.bootstrap_admin_email.trim().is_empty()
-            && !config.bootstrap_admin_password.is_empty(),
+        "bootstrap_owner_configured": !config.bootstrap_owner_email.trim().is_empty()
+            && !config.bootstrap_owner_password.is_empty(),
     })
 }
 

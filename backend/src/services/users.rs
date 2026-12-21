@@ -15,7 +15,7 @@ use sqlx::MySqlPool;
 use crate::auth::passwords::{burn_password_async, hash_password_async, verify_password_async};
 use crate::auth::sessions::{create_session, revoke_other_sessions, revoke_user_sessions};
 use crate::db::models::{
-    InviteCode, ROLE_SUPER_ADMIN, ROLE_USER, ROLES, STATUS_ACTIVE, STATUS_DISABLED, User,
+    InviteCode, ROLE_ADMIN, ROLE_OWNER, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED, User,
 };
 use crate::db::queries;
 use crate::error::AppError;
@@ -159,20 +159,34 @@ fn format_char_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\p{Cf}").expect("格式字符正则恒定合法"))
 }
 
-/// 是否超级管理员（只看角色）。
-pub fn is_super_admin(user: &User) -> bool {
-    user.role == ROLE_SUPER_ADMIN
+/// 是否所有者（只看角色）。
+pub fn is_owner(user: &User) -> bool {
+    user.role == ROLE_OWNER
 }
 
-/// 管理端权限校验：先要求账号启用，再要求超级管理员。
-///
-/// 需要超管角色。
-pub fn require_super_admin(actor: &User) -> Result<(), AppError> {
+/// 是否管理员或所有者（只看角色），用于全站数据范围判断。
+pub fn is_admin_or_owner(user: &User) -> bool {
+    is_owner(user) || user.role == ROLE_ADMIN
+}
+
+/// 管理端共享权限校验：先要求账号启用，再要求管理员或所有者。
+pub fn require_admin(actor: &User) -> Result<(), AppError> {
     if actor.status != STATUS_ACTIVE {
         return Err(AppError::forbidden("账号已停用"));
     }
-    if !is_super_admin(actor) {
-        return Err(AppError::forbidden("仅超级管理员可操作"));
+    if !is_admin_or_owner(actor) {
+        return Err(AppError::forbidden("仅管理员可操作"));
+    }
+    Ok(())
+}
+
+/// 所有者专属权限校验：先要求账号启用，再要求所有者。
+pub fn require_owner(actor: &User) -> Result<(), AppError> {
+    if actor.status != STATUS_ACTIVE {
+        return Err(AppError::forbidden("账号已停用"));
+    }
+    if !is_owner(actor) {
+        return Err(AppError::forbidden("仅所有者可操作"));
     }
     Ok(())
 }
@@ -453,14 +467,15 @@ pub async fn login(
 
 /// 管理端账号列表（按 id 升序）。
 pub async fn list_users(pool: &MySqlPool, actor: &User) -> Result<Vec<User>, AppError> {
-    require_super_admin(actor)?;
+    require_admin(actor)?;
     Ok(queries::users::list_all(pool).await?)
 }
 
 /// 管理端修改账号：角色、状态、用户名；返回更新后的账号。
 ///
-/// 权限与保护规则：不能修改自己的角色/状态；
-/// 降级或停用超级管理员时，系统必须仍保留至少一个启用的超级管理员。
+/// 权限与保护规则：任何账号不能修改自己的角色/状态；管理员只能修改普通
+/// 用户的名称与状态，不能提交 `role`；所有者可修改管理员与普通用户，但
+/// 所有者只能通过专用转让接口产生，且不能在本接口修改自己的角色/状态。
 pub async fn admin_update_user(
     pool: &MySqlPool,
     actor: &User,
@@ -468,47 +483,44 @@ pub async fn admin_update_user(
     patch: AdminUserPatch<'_>,
     ip: Option<&str>,
 ) -> Result<User, AppError> {
-    require_super_admin(actor)?;
+    require_admin(actor)?;
 
-    // 降级判定涉及「整个启用超管行集」的不变式：并发降级事务若各在
-    // 事务外读计数，可交错通过校验把系统降成零超管。这里在事务内先按
-    // id 序锁定全部启用超管行，再读目标行并完成其余校验，两个并发降
-    // 级在同一行集上串行化，后到者在先者提交后重新评估。
     let mut tx = pool.begin().await?;
-    let super_admin_ids = queries::users::active_super_admin_ids_for_update(&mut *tx).await?;
-
-    let Some(mut target) = queries::users::find_by_id(&mut *tx, target_id).await? else {
+    let Some(mut target) = queries::users::find_by_id_for_update(&mut *tx, target_id).await? else {
         return Err(AppError::not_found("用户不存在"));
     };
+    let actor_is_owner = is_owner(actor);
 
     if let Some(role) = patch.role {
-        if !ROLES.contains(&role) {
-            return Err(AppError::bad_request("角色非法"));
-        }
         // 提交与自身相同的角色同样拒绝：请求包含角色字段即视为尝试修改。
         if target.id == actor.id {
             return Err(AppError::bad_request("不能修改自己的角色"));
         }
+        if role == ROLE_OWNER {
+            return Err(AppError::bad_request("所有者只能通过转让产生"));
+        }
+        if role != ROLE_ADMIN && role != ROLE_USER {
+            return Err(AppError::bad_request("角色非法"));
+        }
+        // 管理员提交任何合法角色字段（即使值相同）都需所有者任免。
+        if !actor_is_owner {
+            return Err(AppError::forbidden("仅所有者可任免管理员"));
+        }
     }
     if let Some(status) = patch.status {
-        if status != STATUS_ACTIVE && status != STATUS_DISABLED {
-            return Err(AppError::bad_request("状态非法"));
-        }
         if target.id == actor.id {
             return Err(AppError::bad_request("不能修改自己的账号状态"));
         }
+        if status != STATUS_ACTIVE && status != STATUS_DISABLED {
+            return Err(AppError::bad_request("状态非法"));
+        }
+        if !actor_is_owner && target.role != ROLE_USER {
+            return Err(AppError::forbidden("仅所有者可修改管理员账号"));
+        }
     }
-
-    let demoting = target.role == ROLE_SUPER_ADMIN
-        && ((patch.role.is_some() && patch.role != Some(ROLE_SUPER_ADMIN))
-            || (patch.status.is_some() && patch.status != Some(STATUS_ACTIVE)));
-    if demoting
-        && !super_admin_ids
-            .iter()
-            .any(|&admin_id| admin_id != target.id)
+    if !actor_is_owner && target.id != actor.id && target.role != ROLE_USER && patch.name.is_some()
     {
-        // 超管行集已在锁内，事务内的评估没有 TOCTOU 窗口。
-        return Err(AppError::bad_request("系统至少需要一个启用的超级管理员"));
+        return Err(AppError::forbidden("仅所有者可修改管理员账号"));
     }
 
     // 空串视为不修改：与 `COALESCE(?, name)` 语义一致，传 None 时保留原用户名。
@@ -564,6 +576,61 @@ pub async fn admin_update_user(
     if let Some(name) = new_name {
         target.name = name;
     }
+    Ok(target)
+}
+
+/// 所有权转让：目标必须是启用中的管理员，事务内先降级旧所有者再提升目标。
+///
+/// 系统至多一位所有者由数据库唯一约束兜底；两行更新顺序保证交换过程中
+/// 不会瞬时出现第二个所有者。角色从数据库实时读取，下一请求即按新角色鉴权。
+pub async fn transfer_ownership(
+    pool: &MySqlPool,
+    actor: &User,
+    target_id: i64,
+    ip: Option<&str>,
+) -> Result<User, AppError> {
+    require_owner(actor)?;
+
+    let mut tx = pool.begin().await?;
+    // 所有转让事务都先锁当前所有者行，天然串行化；随后锁定目标行。
+    let Some(current_owner) = queries::users::find_owner_for_update(&mut *tx).await? else {
+        return Err(AppError::forbidden("仅所有者可操作"));
+    };
+    if current_owner.id != actor.id || current_owner.status != STATUS_ACTIVE {
+        return Err(AppError::forbidden("仅所有者可操作"));
+    }
+    if target_id == current_owner.id {
+        return Err(AppError::bad_request("所有权只能转让给启用的管理员"));
+    }
+    let Some(mut target) = queries::users::find_by_id_for_update(&mut *tx, target_id).await? else {
+        return Err(AppError::not_found("用户不存在"));
+    };
+    if target.role != ROLE_ADMIN || target.status != STATUS_ACTIVE {
+        return Err(AppError::bad_request("所有权只能转让给启用的管理员"));
+    }
+
+    queries::users::update_admin_fields(&mut *tx, current_owner.id, Some(ROLE_ADMIN), None, None)
+        .await?;
+    queries::users::update_admin_fields(&mut *tx, target.id, Some(ROLE_OWNER), None, None).await?;
+    tx.commit().await?;
+
+    crate::services::audit::record_audit_best_effort(
+        pool,
+        crate::services::audit::AuditEntry {
+            actor_user_id: Some(actor.id),
+            action: "owner.transfer",
+            target_type: Some("user"),
+            target_id: Some(target.id.to_string()),
+            detail: Some(json!({
+                "from_user_id": current_owner.id,
+                "to_user_id": target.id,
+            })),
+            ip,
+        },
+    )
+    .await;
+
+    target.role = ROLE_OWNER.to_string();
     Ok(target)
 }
 
@@ -959,22 +1026,38 @@ mod tests {
     }
 
     #[test]
-    fn super_admin_requires_role_and_active_status() {
-        let admin = sample_user(ROLE_SUPER_ADMIN, STATUS_ACTIVE);
-        assert!(is_super_admin(&admin));
-        assert!(require_super_admin(&admin).is_ok());
+    fn role_permissions_require_role_and_active_status() {
+        let owner = sample_user(ROLE_OWNER, STATUS_ACTIVE);
+        assert!(is_owner(&owner));
+        assert!(is_admin_or_owner(&owner));
+        assert!(require_admin(&owner).is_ok());
+        assert!(require_owner(&owner).is_ok());
 
-        let disabled = sample_user(ROLE_SUPER_ADMIN, STATUS_DISABLED);
+        let admin = sample_user(ROLE_ADMIN, STATUS_ACTIVE);
+        assert!(!is_owner(&admin));
+        assert!(is_admin_or_owner(&admin));
+        assert!(require_admin(&admin).is_ok());
         assert_eq!(
-            require_super_admin(&disabled).unwrap_err().detail(),
-            "账号已停用"
+            require_owner(&admin).unwrap_err().detail(),
+            "仅所有者可操作"
         );
 
         let normal = sample_user(ROLE_USER, STATUS_ACTIVE);
-        assert!(!is_super_admin(&normal));
+        assert!(!is_owner(&normal));
+        assert!(!is_admin_or_owner(&normal));
         assert_eq!(
-            require_super_admin(&normal).unwrap_err().detail(),
-            "仅超级管理员可操作"
+            require_admin(&normal).unwrap_err().detail(),
+            "仅管理员可操作"
         );
+        assert_eq!(
+            require_owner(&normal).unwrap_err().detail(),
+            "仅所有者可操作"
+        );
+
+        for role in [ROLE_OWNER, ROLE_ADMIN] {
+            let disabled = sample_user(role, STATUS_DISABLED);
+            assert_eq!(require_admin(&disabled).unwrap_err().detail(), "账号已停用");
+            assert_eq!(require_owner(&disabled).unwrap_err().detail(), "账号已停用");
+        }
     }
 }

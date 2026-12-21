@@ -24,7 +24,7 @@
 
 #### Scenario: 分组目录
 
-- **WHEN** 超管读取设置目录
+- **WHEN** 所有者读取设置目录
 - **THEN** 目录包含 8 个可编辑分组共 50 项，邮件服务与数据保留项带小节标识
 
 ### Requirement: 站点与访问设置
@@ -52,7 +52,7 @@
 
 #### Scenario: 修改会话 TTL
 
-- **WHEN** 管理员把 `session_ttl_hours` 改为 24
+- **WHEN** 所有者把 `session_ttl_hours` 改为 24
 - **THEN** 新登录会话有效期 24 小时，已有会话不延长
 
 #### Scenario: HTTPS 公开地址
@@ -62,7 +62,7 @@
 
 #### Scenario: 自定义会话 Cookie 名
 
-- **WHEN** 管理员把 `cookie_name` 改为 `qbot_sid`
+- **WHEN** 所有者把 `cookie_name` 改为 `qbot_sid`
 - **THEN** 新会话使用 `qbot_sid`（HTTPS 下为 `__Host-qbot_sid`），旧 `sid` Cookie 不再被识别
 
 #### Scenario: 非法 Cookie 名
@@ -76,7 +76,7 @@
 
 #### Scenario: 调整登录阈值
 
-- **WHEN** 管理员修改登录失败阈值
+- **WHEN** 所有者修改登录失败阈值
 - **THEN** 下一次登录请求立即使用新阈值
 
 #### Scenario: 非法范围
@@ -104,12 +104,12 @@
 
 #### Scenario: 调整验证码有效期
 
-- **WHEN** 管理员修改 `email_code_ttl_minutes`
+- **WHEN** 所有者修改 `email_code_ttl_minutes`
 - **THEN** 新签发的验证码使用新有效期
 
 #### Scenario: 调整发码配额
 
-- **WHEN** 管理员修改每小时发码上限
+- **WHEN** 所有者修改每小时发码上限
 - **THEN** 后续发码请求立即使用新配额
 
 ### Requirement: QQ 推送与长度设置
@@ -118,7 +118,7 @@
 
 #### Scenario: 修改 QPS
 
-- **WHEN** 管理员把 `qq_qps` 改为 10
+- **WHEN** 所有者把 `qq_qps` 改为 10
 - **THEN** 频控器立即按 10 QPS 生效
 
 #### Scenario: 非法 QQ 主机
@@ -128,7 +128,7 @@
 
 #### Scenario: QQ 主机规范化写回
 
-- **WHEN** 管理员 PATCH `qq_host` 为 `https://API.BOT.QQ.COM:443/`
+- **WHEN** 所有者 PATCH `qq_host` 为 `https://API.BOT.QQ.COM:443/`
 - **THEN** 系统校验通过后保存并缓存 `https://api.bot.qq.com`
 
 ### Requirement: 环境变量一次性导入
@@ -219,7 +219,7 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 #### Scenario: 并发 PATCH
 
-- **WHEN** 两个管理员同时提交设置，其中一项单独修改 `wechat_context_token_send_limit`、另一项单独修改 `wechat_context_token_reminder_at`
+- **WHEN** 两个所有者会话同时提交设置，其中一项单独修改 `wechat_context_token_send_limit`、另一项单独修改 `wechat_context_token_reminder_at`
 - **THEN** 请求被串行处理，后一个请求基于前一个已提交值校验，非法组合被 400 拒绝，不存在并发绕过
 
 ### Requirement: 敏感项加密与展示
@@ -228,12 +228,12 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 #### Scenario: 保存 SMTP 密码
 
-- **WHEN** 管理员设置 `smtp_password`
+- **WHEN** 所有者设置 `smtp_password`
 - **THEN** 数据库保存密文，响应不回显明文，审计显示掩码
 
 #### Scenario: 查看设置
 
-- **WHEN** 管理员 GET 设置目录
+- **WHEN** 所有者 GET 设置目录
 - **THEN** 敏感项 `value` 为空串，`has_value` 反映是否已设置
 
 ### Requirement: 副作用重建
@@ -263,25 +263,6 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 - **WHEN** 周期重载遇到数据库错误
 - **THEN** worker 保留旧设置并记录告警
-
-### Requirement: 管理端设置响应
-
-`GET /api/admin/settings` 与 `PATCH /api/admin/settings` SHALL 要求超管；PATCH 还要求 10 分钟内 step-up。响应 SHALL 包含 `register_enabled`、`register_enabled_source`、`env_default`、按目录首次出现顺序分组的 `groups` 与只读 `deployment` 启动信息；每项字段集合包含原有字段及 `section` 小节标识，`deployment` 字段见场景。
-
-#### Scenario: 读取设置
-
-- **WHEN** 超管 GET 设置
-- **THEN** 响应按 8 个分组返回 50 项、小节标识与只读启动信息，且文本设置项的 `kind` 为 `str`
-
-#### Scenario: 非超管写入
-
-- **WHEN** 普通用户 PATCH 设置
-- **THEN** 系统返回 403
-
-#### Scenario: 只读启动配置信息
-
-- **WHEN** 超管 GET 设置
-- **THEN** `deployment` 返回 `app_mode`、`worker_shards`、`worker_shard_indices`、`http_port`、`worker_health_bind`、`actix_workers`、`static_dir`、`db_pool_size`、`db_max_overflow`、`db_pool_timeout`、`qq_allowed_hosts`、`mysql_configured`、`app_secret_key_configured`、`plaintext_secrets` 与 `bootstrap_admin_configured`，不返回连接串、密码、邮箱或密钥原文
 
 ### Requirement: 主密钥启动约束
 
@@ -318,12 +299,12 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 #### Scenario: 修改渠道版本立即影响新请求
 
-- **WHEN** 管理员把 `wechat_ilink_channel_version` 从 `2.4.10` 改为 `2.5.1`
+- **WHEN** 所有者把 `wechat_ilink_channel_version` 从 `2.4.10` 改为 `2.5.1`
 - **THEN** 后续 iLink 请求的 `base_info.channel_version` 使用 `2.5.1`
 
 #### Scenario: 说明额度来源
 
-- **WHEN** 超级管理员打开系统设置的 `微信 iLink` 组
+- **WHEN** 所有者打开系统设置的 `微信 iLink` 组
 - **THEN** 系统展示 `context_token` 推送额度与提醒时机，并说明额度来自公开生态与生产观测、非官方承诺
 
 ### Requirement: 迁入设置的字段校验
@@ -356,7 +337,7 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 #### Scenario: 代理设置立即生效
 
-- **WHEN** 管理员 PATCH `trust_proxy` 或 `trusted_proxies`
+- **WHEN** 所有者 PATCH `trust_proxy` 或 `trusted_proxies`
 - **THEN** 后续请求的客户端 IP 与转发 HTTPS 判定立即使用新值
 
 ### Requirement: 推送队列设置
@@ -370,7 +351,7 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 #### Scenario: 修改立即影响入队
 
-- **WHEN** 管理员把 `push_queue_max` 改为 50 后触发入队
+- **WHEN** 所有者把 `push_queue_max` 改为 50 后触发入队
 - **THEN** 后续积压判定与错误信息立即使用 50
 
 #### Scenario: 非法组合回退
@@ -389,7 +370,7 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 #### Scenario: 关闭单表清理
 
-- **WHEN** 管理员把某保留天数设为 0
+- **WHEN** 所有者把某保留天数设为 0
 - **THEN** 该项对应的清理在下一轮停用，其他项不受影响
 
 #### Scenario: 超出保留范围
@@ -399,7 +380,7 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 ### Requirement: 迁入设置的环境变量导入
 
-系统 SHALL 按现有一次性导入规则导入 `APP_NAME`、`COOKIE_NAME`、`TRUST_PROXY`、`TRUSTED_PROXIES`、`PUSH_QUEUE_MAX`、`PUSH_QUEUE_MAX_PER_USER` 与 10 项 `RETENTION_*` 同名环境变量：仅 HTTP 模式启动且库中缺少该 key 时导入，非法值告警忽略，`TRUST_PROXY=false` 时的 `TRUSTED_PROXIES` 可导入为未生效，队列上限组合非法时告警忽略并退回默认值。环境变量专属项 `QQ_ALLOWED_HOSTS`、数据库连接、主密钥、引导管理员、进程与部署拓扑及连接池参数 SHALL NOT 导入 `system_settings`。
+系统 SHALL 按现有一次性导入规则导入 `APP_NAME`、`COOKIE_NAME`、`TRUST_PROXY`、`TRUSTED_PROXIES`、`PUSH_QUEUE_MAX`、`PUSH_QUEUE_MAX_PER_USER` 与 10 项 `RETENTION_*` 同名环境变量：仅 HTTP 模式启动且库中缺少该 key 时导入，非法值告警忽略，`TRUST_PROXY=false` 时的 `TRUSTED_PROXIES` 可导入为未生效，队列上限组合非法时告警忽略并退回默认值。环境变量专属项 `QQ_ALLOWED_HOSTS`、数据库连接、主密钥、引导所有者、进程与部署拓扑及连接池参数 SHALL NOT 导入 `system_settings`。
 
 #### Scenario: 首次导入迁入设置
 
@@ -427,20 +408,39 @@ PATCH SHALL 在单事务内对每个 key 执行 upsert，任一项失败整体�
 
 #### Scenario: PATCH 后立即生效
 
-- **WHEN** `APP_MODE=all` 且管理员 PATCH `trust_proxy` 为 true
+- **WHEN** `APP_MODE=all` 且所有者 PATCH `trust_proxy` 为 true
 - **THEN** 下一次受保护请求的客户端 IP 判定立即使用新值
 
 #### Scenario: 拆分 worker 重载
 
-- **WHEN** `APP_MODE=worker` 且管理员在其他进程修改数据保留天数
+- **WHEN** `APP_MODE=worker` 且所有者在其他进程修改数据保留天数
 - **THEN** 本进程最多 60 秒后采用新值并在下一轮清理使用
 
 #### Scenario: Cookie 改名使旧会话失效
 
-- **WHEN** 管理员修改 `cookie_name` 后旧 Cookie 继续访问
+- **WHEN** 所有者修改 `cookie_name` 后旧 Cookie 继续访问
 - **THEN** 系统按未登录返回 401
 
 #### Scenario: 修改清理间隔
 
-- **WHEN** 管理员把 `retention_interval_hours` 从 24 改为 1
+- **WHEN** 所有者把 `retention_interval_hours` 从 24 改为 1
 - **THEN** 清理调度在约 60 秒内按新间隔重新排期，不立即执行一次清理
+
+### Requirement: 所有者专属设置接口与响应
+
+`GET /api/admin/settings` 与 `PATCH /api/admin/settings` SHALL 仅允许 `owner` 角色访问，管理员与普通用户访问返回 403「仅所有者可操作」；PATCH 还要求 10 分钟内 step-up。响应 SHALL 包含 `register_enabled`、`register_enabled_source`、`env_default`、按目录首次出现顺序分组的 `groups` 与只读 `deployment` 启动信息；每项字段集合包含原有字段及 `section` 小节标识，`deployment` 字段见场景。
+
+#### Scenario: 读取设置
+
+- **WHEN** 所有者 GET 设置
+- **THEN** 响应按 8 个分组返回 50 项、小节标识与只读启动信息，且文本设置项的 `kind` 为 `str`
+
+#### Scenario: 管理员与普通用户访问设置
+
+- **WHEN** 管理员或普通用户 GET 或 PATCH `/api/admin/settings`
+- **THEN** 系统返回 403「仅所有者可操作」
+
+#### Scenario: 只读启动配置信息
+
+- **WHEN** 所有者 GET 设置
+- **THEN** `deployment` 返回 `app_mode`、`worker_shards`、`worker_shard_indices`、`http_port`、`worker_health_bind`、`actix_workers`、`static_dir`、`db_pool_size`、`db_max_overflow`、`db_pool_timeout`、`qq_allowed_hosts`、`mysql_configured`、`app_secret_key_configured`、`plaintext_secrets` 与 `bootstrap_owner_configured`，不返回连接串、密码、邮箱或密钥原文

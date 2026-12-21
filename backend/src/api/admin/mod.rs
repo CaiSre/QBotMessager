@@ -10,21 +10,25 @@
 //!   `POST /api/channels/{id}/rotate`
 //! - `GET  /api/stats`
 //!
-//! 超级管理员资源（`/api/admin`）：
+//! 管理员与所有者共用资源（`/api/admin`）：
 //! - `GET  /api/admin/audit?page=&page_size=&action=&actor_user_id=&keyword=&since=&until=`
 //! - `GET  /api/admin/users`；`PATCH /api/admin/users/{id}`
 //! - `GET/POST   /api/admin/invites`；`DELETE /api/admin/invites/{id}`
-//! - `GET/POST   /api/admin/oauth-providers`；
-//!   `PATCH/DELETE /api/admin/oauth-providers/{id}`
 //! - `GET  /api/plugins`（登录即可查看元数据，供创建通道使用）；
 //!   `GET/PATCH /api/admin/plugins/{plugin_id}`
 //! - `GET/POST   /api/admin/custom-plugins`；
 //!   `PATCH/DELETE /api/admin/custom-plugins/{slug}`
-//! - `GET/PATCH  /api/admin/settings`
 //! - `GET  /api/admin/alerts`
 //!
-//! 鉴权在路由层完成：用户级作用域挂 [`require_user_mw`]，超管资源挂
-//! [`require_super_admin_step_up_mw`]；处理器从 [`crate::api::AuthUser`] 读取已认证用户。
+//! 所有者专属资源（`/api/admin`）：
+//! - `GET/POST   /api/admin/oauth-providers`；
+//!   `PATCH/DELETE /api/admin/oauth-providers/{id}`
+//! - `GET/PATCH  /api/admin/settings`
+//! - `POST /api/admin/owner/transfer`
+//!
+//! 鉴权在路由层完成：用户级作用域挂 [`require_user_mw`]，管理员与所有者共用资源挂
+//! [`require_admin_step_up_mw`]，所有者专属资源挂 [`require_owner_step_up_mw`]；
+//! GET/HEAD 只校验角色，写操作还要求 step-up。处理器从 [`crate::api::AuthUser`] 读取已认证用户。
 
 use actix_web::HttpRequest;
 use actix_web::middleware::from_fn;
@@ -32,7 +36,7 @@ use actix_web::web;
 use chrono::NaiveDateTime;
 use serde_json::Value;
 
-use super::{require_super_admin_step_up_mw, require_user_mw};
+use super::{require_admin_step_up_mw, require_owner_step_up_mw, require_user_mw};
 
 use crate::db::models::User;
 use crate::error::AppError;
@@ -76,60 +80,95 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("", web::get().to(stats::get_stats)),
     )
     // 插件元数据登录用户即可读取（新增通道时选择插件）；管理写操作在下方
-    // /api/admin 下单独要求超管。
+    // /api/admin 下单独按管理员/所有者或所有者权限校验。
     .service(
         web::scope("/api/plugins")
             .wrap(from_fn(require_user_mw))
             .route("", web::get().to(plugins::list_plugins)),
     );
 
-    // 超级管理员资源：读取仅要求角色；写操作统一要求 step-up。
+    // 管理员与所有者共用资源：读取仅要求角色；写操作要求 step-up。
     cfg.service(
         web::scope("/api/admin")
             .app_data(json_config())
-            .wrap(from_fn(require_super_admin_step_up_mw))
-            .service(web::resource("/plugins").route(web::get().to(plugins::list_plugins)))
             .service(
-                web::resource("/plugins/{plugin_id}").route(web::patch().to(plugins::patch_plugin)),
+                web::resource("/plugins")
+                    .wrap(from_fn(require_admin_step_up_mw))
+                    .route(web::get().to(plugins::list_plugins)),
+            )
+            .service(
+                web::resource("/plugins/{plugin_id}")
+                    .wrap(from_fn(require_admin_step_up_mw))
+                    .route(web::patch().to(plugins::patch_plugin)),
             )
             .service(
                 web::resource("/custom-plugins")
+                    .wrap(from_fn(require_admin_step_up_mw))
                     .route(web::get().to(plugins::list_custom_plugins))
                     .route(web::post().to(plugins::create_custom_plugin)),
             )
             .service(
                 web::resource("/custom-plugins/{slug}")
+                    .wrap(from_fn(require_admin_step_up_mw))
                     .route(web::patch().to(plugins::patch_custom_plugin))
                     .route(web::delete().to(plugins::delete_custom_plugin)),
             )
-            .service(web::resource("/audit").route(web::get().to(audit::list_audit_logs)))
-            .service(web::resource("/users").route(web::get().to(users::list_users)))
-            .service(web::resource("/users/{user_id}").route(web::patch().to(users::patch_user)))
+            .service(
+                web::resource("/audit")
+                    .wrap(from_fn(require_admin_step_up_mw))
+                    .route(web::get().to(audit::list_audit_logs)),
+            )
+            .service(
+                web::resource("/users")
+                    .wrap(from_fn(require_admin_step_up_mw))
+                    .route(web::get().to(users::list_users)),
+            )
+            .service(
+                web::resource("/users/{user_id}")
+                    .wrap(from_fn(require_admin_step_up_mw))
+                    .route(web::patch().to(users::patch_user)),
+            )
             .service(
                 web::resource("/invites")
+                    .wrap(from_fn(require_admin_step_up_mw))
                     .route(web::get().to(users::list_invites))
                     .route(web::post().to(users::create_invite)),
             )
             .service(
-                web::resource("/invites/{invite_id}").route(web::delete().to(users::revoke_invite)),
+                web::resource("/invites/{invite_id}")
+                    .wrap(from_fn(require_admin_step_up_mw))
+                    .route(web::delete().to(users::revoke_invite)),
             )
             .service(
+                web::resource("/alerts")
+                    .wrap(from_fn(require_admin_step_up_mw))
+                    .route(web::get().to(alerts::list_alerts)),
+            )
+            // 所有者专属：系统设置、OAuth2 提供方与所有权转让。
+            .service(
                 web::resource("/oauth-providers")
+                    .wrap(from_fn(require_owner_step_up_mw))
                     .route(web::get().to(oauth::list_oauth_providers))
                     .route(web::post().to(oauth::create_oauth_provider)),
             )
             .service(
                 web::resource("/oauth-providers/{provider_id}")
+                    .wrap(from_fn(require_owner_step_up_mw))
                     .route(web::patch().to(oauth::patch_oauth_provider))
                     .route(web::delete().to(oauth::delete_oauth_provider)),
             )
             .service(
                 web::resource("/settings")
                     .app_data(settings_json_config())
+                    .wrap(from_fn(require_owner_step_up_mw))
                     .route(web::get().to(settings::get_settings))
                     .route(web::patch().to(settings::patch_settings)),
             )
-            .service(web::resource("/alerts").route(web::get().to(alerts::list_alerts))),
+            .service(
+                web::resource("/owner/transfer")
+                    .wrap(from_fn(require_owner_step_up_mw))
+                    .route(web::post().to(users::transfer_ownership)),
+            ),
     );
 }
 

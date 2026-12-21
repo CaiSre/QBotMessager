@@ -34,8 +34,8 @@
 ## 功能特性
 
 - **可插拔外部接口**：`HookPlugin` 负责路由、请求体上限、凭据提取、签名校验、投递去重、响应体与队列策略；主流程只做通道鉴权、投递计划、入队与 provider 执行。新增平台只需实现契约并注册。
-- **内置插件**：钉钉、企业微信、飞书、GitHub、RustFS 五个插件随首次启动自动安装，超级管理员可在「插件管理」页独立启停；停用只阻止新请求，不删除通道与历史日志。入口分别为 `/webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu`、`/webhook/github/{token}` 与 `/webhook/rustfs`：GitHub 强制校验 `X-Hub-Signature-256`，RustFS 复用统一凭据提取（路径兼容形态、`X-Webhook-Token`、Bearer、受开关控制的 `?token=`）。
-- **自定义插件**：超级管理员可在「插件管理」页创建插件，填写 slug、名称、请求体上限与用于去重的请求头，并用 JSON Pointer 规则映射请求体字段；入口为 `/webhook/custom-{slug}`，凭据通过 `X-Webhook-Token` 或 `Authorization: Bearer` 传递（兼容旧路径凭据与受开关控制的查询参数）。通道默认使用 token-only 模式：只校验 Webhook Token，不要求签名或防重放请求头；也可在创建时展开「高级选项」显式选择 HMAC-SHA256 签名模式。token-only 模式仅在请求携带配置的投递请求头或 `X-QBot-Nonce` 时按该投递 ID 防重放，均未携带则直接放行且不去重；签名模式始终要求防重放。未传 `auth_mode` 时，提交了非空 `secret` 按签名模式处理，否则自定义插件默认 token-only；无显式 `auth_mode` 的旧通道按签名模式处理，缺少签名密钥时返回 401，需在管理端轮换凭据后按签名规则发送。
+- **内置插件**：钉钉、企业微信、飞书、GitHub、RustFS 五个插件随首次启动自动安装，管理员与所有者可在「插件管理」页独立启停；停用只阻止新请求，不删除通道与历史日志。入口分别为 `/webhook/dingtalk`、`/webhook/wecom`、`/webhook/feishu`、`/webhook/github/{token}` 与 `/webhook/rustfs`：GitHub 强制校验 `X-Hub-Signature-256`，RustFS 复用统一凭据提取（路径兼容形态、`X-Webhook-Token`、Bearer、受开关控制的 `?token=`）。
+- **自定义插件**：管理员与所有者可在「插件管理」页创建插件，填写 slug、名称、请求体上限与用于去重的请求头，并用 JSON Pointer 规则映射请求体字段；入口为 `/webhook/custom-{slug}`，凭据通过 `X-Webhook-Token` 或 `Authorization: Bearer` 传递（兼容旧路径凭据与受开关控制的查询参数）。通道默认使用 token-only 模式：只校验 Webhook Token，不要求签名或防重放请求头；也可在创建时展开「高级选项」显式选择 HMAC-SHA256 签名模式。token-only 模式仅在请求携带配置的投递请求头或 `X-QBot-Nonce` 时按该投递 ID 防重放，均未携带则直接放行且不去重；签名模式始终要求防重放。未传 `auth_mode` 时，提交了非空 `secret` 按签名模式处理，否则自定义插件默认 token-only；无显式 `auth_mode` 的旧通道按签名模式处理，缺少签名密钥时返回 401，需在管理端轮换凭据后按签名规则发送。
 - **消息转换**：
   - 钉钉：text / markdown / link / actionCard / feedCard
   - 企业微信：text / markdown / markdown_v2 / news / image / file / voice / template_card
@@ -48,7 +48,7 @@
 - **轻量单进程**：后端全 Rust 原生实现，单二进制同时托管 API、Webhook 与 Next.js 静态产物；默认 `APP_MODE=all` 单副本运行，也可拆分为仅 HTTP 与仅消费队列的进程；无需 Node、Redis 或 supervisord，Alpine 运行时内存占用低，启动即就绪。
 - **多用户隔离**：每个用户独立管理自己的投递账号、逻辑接收人、通道与投递记录，数据按 `owner_user_id` 隔离。
 - **明暗主题**：默认跟随系统，控制台侧边栏与登录页可手动切换，并记住选择。
-- **超级管理员**：可见并管理全部用户的资源；用户账号、邀请码、注册开关与 OAuth2 提供方仅超管可操作。
+- **三级权限**：所有者（全系统唯一）负责系统设置、OAuth2 提供方、管理员任免与所有权转让；管理员与所有者共用全站投递数据、插件、邀请码、审计、系统告警与用户列表（管理员仅可管理普通用户）；普通用户仅管理本人资源。
 - **多种登录方式**：用户名或邮箱密码、OAuth2 授权码、通行密钥（WebAuthn），服务端会话 Cookie。
 - **邮箱验证码**：配置 SMTP 后，注册、找回密码、修改邮箱与 OAuth 账号首次设置密码需邮箱验证码；验证码邮件与站点风格一致。
 - **投递审计**：delivery、leg 与 target 三层记录插件、推送来源、来源类型、状态、错误码、耗时与请求 ID；控制台提供投递记录与详情时间线，支持分页、筛选与失败目标重试。
@@ -106,7 +106,7 @@ Rust worker 层（APP_MODE=all/worker）
 - 入队与幂等守卫均落在 MySQL；worker 按 provider 账号频控节奏发送并写入 delivery/leg/target 投递聚合，全链路无外部中间件。
 - 运行模式由 `APP_MODE` 决定：默认 `all`；拆分部署时 `web` 只提供 HTTP，`worker` 只消费队列，不绑定业务 HTTP 端口，仅提供回环健康探针。消费端按投递账号稳定身份分片（`WORKER_SHARDS` 1~64）：QQ 为 `qq:{host}:{appid}`，微信为 `wechat_ilink:{ilink_bot_id}`；同一账号只由一个分片消费，`all` 模式要求单副本。
 - 微信 poller 只在 `all` / `web` 模式运行，`worker` 模式不启动 poller；单个 poller 失败不阻塞 QQ 投递，也不使 `/readyz` 失败。
-- 启动时执行幂等引导：仅在提供 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 时创建或提升超级管理员，不创建投递账号、逻辑接收人、绑定或通道；重复执行不修改身份数据。
+- 启动时执行幂等引导：仅在提供 `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` 时创建或恢复唯一所有者，不创建投递账号、逻辑接收人、绑定或通道；已存在启用所有者时跳过，重复执行不修改身份数据。
 
 ### 插件模型
 
@@ -130,8 +130,8 @@ cp .env.example .env
 
 ```dotenv
 APP_SECRET_KEY=请填入 Fernet 密钥
-BOOTSTRAP_ADMIN_EMAIL=admin@example.com
-BOOTSTRAP_ADMIN_PASSWORD=请替换为至少8位的强密码
+BOOTSTRAP_OWNER_EMAIL=owner@example.com
+BOOTSTRAP_OWNER_PASSWORD=请替换为至少8位的强密码
 ```
 
 > 对外地址、应用名称、Cookie 名、代理信任、队列上限、数据保留、会话、限速与 QQ 推送等非敏感配置持久化在数据库中，登录后在「系统设置」修改，保存即生效，重建容器无需再提供 env。旧 `.env` 中同名变量只在 HTTP 模式首次启动且库中缺少该设置时一次性导入。
@@ -204,11 +204,11 @@ docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo stat
 
 ### 3. 首次登录
 
-访问 `http://localhost:3000`，使用 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 登录。首次启动会：
+访问 `http://localhost:3000`，使用 `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` 登录。首次启动会：
 
-1. 创建超级管理员账号；
-2. 首次引导只创建或提升管理员，不创建投递账号、逻辑接收人、绑定或通道；登录后请在「投递中心」创建投递账号与逻辑接收人；
-3. 默认关闭注册入口，需要时在「安全设置」中开启，并在「用户管理」中生成邀请码。
+1. 创建启用的所有者（`owner`）账号；
+2. 首次引导只创建或恢复所有者，不创建投递账号、逻辑接收人、绑定或通道；登录后请在「投递中心」创建投递账号与逻辑接收人；
+3. 默认关闭注册入口，需要时由所有者在「安全设置」中开启，并在「用户管理」中生成邀请码或任免管理员。
 
 如需邮箱验证码（注册验证、找回密码、修改邮箱），先在「系统设置 → 邮件服务」填写 SMTP 服务器与发件人；注册发码前需先校验邀请码。
 
@@ -222,7 +222,7 @@ docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo stat
 | `MYSQL_PASSWORD` / `MYSQL_ROOT_PASSWORD` | MySQL 业务账号与 root 密码（compose 必填） | 无 |
 | `APP_SECRET_KEY` | Fernet 主密钥，用于加密库内敏感字段；缺失时默认拒绝启动 | 空（必须设置） |
 | `ALLOW_PLAINTEXT_SECRETS` | 仅本地调试使用：设为 `true` 时允许缺少主密钥并以明文保存敏感字段 | `false` |
-| `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` | 初始超级管理员；账号已存在时仅在密码匹配且系统无启用的超管时提升，不改密码 | 空 |
+| `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` | 初始所有者；已存在启用所有者时跳过，无启用所有者时按邮箱创建，或同邮箱且密码匹配时提升/恢复为所有者；旧 `BOOTSTRAP_ADMIN_*` 不再读取 | 空 |
 | `QQ_ALLOWED_HOSTS` | 允许的 QQ 接口主机白名单（逗号分隔）；`qq_host` 设置与 QQ 投递账号校验始终使用它，不从数据库读取 | `api.bot.qq.com` |
 | `STATIC_DIR` | 前端静态产物目录；镜像默认为 `/app/web`，仅本地直跑时设为 `../web/out`。**不要写进 `.env`**：compose 整体注入后相对路径会覆盖镜像默认值，导致控制台全部 404 | `/app/web`（镜像内） |
 | `APP_MODE` | 运行模式：`all` 单进程、`web` 仅 HTTP、`worker` 仅消费队列（不绑定业务 HTTP 端口，仅本地健康探针） | `all` |
@@ -239,7 +239,7 @@ docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo stat
 
 ### 系统设置（数据库内持久化）
 
-系统设置共 50 项，按 8 个可编辑分类（站点与访问、网络与反向代理、账号与安全、邮件服务、QQ 推送、微信 iLink、推送队列、数据保留）组织；管理台另有一个只读「启动与部署」分类，展示启动模式、分片、端口、静态目录、worker 线程数、连接池参数、`QQ_ALLOWED_HOSTS` 与数据库/主密钥/引导管理员是否已配置（不展示敏感原文）。以下配置在管理台「系统设置」页面修改，保存后立即生效；拆分部署的 worker 最多 60 秒内只读重载采用新值。同名环境变量仅在 HTTP 模式首次启动且库内尚无该设置时一次性导入，非法值告警忽略，之后以数据库为准；数据库连接、主密钥、引导管理员、进程与分片、端口、静态目录、worker 线程数与连接池参数不在可编辑目录中。
+系统设置共 50 项，按 8 个可编辑分类（站点与访问、网络与反向代理、账号与安全、邮件服务、QQ 推送、微信 iLink、推送队列、数据保留）组织；管理台另有一个只读「启动与部署」分类，展示启动模式、分片、端口、静态目录、worker 线程数、连接池参数、`QQ_ALLOWED_HOSTS` 与数据库/主密钥/引导所有者是否已配置（不展示敏感原文）。以下配置在管理台「系统设置」页面修改，保存后立即生效；拆分部署的 worker 最多 60 秒内只读重载采用新值。同名环境变量仅在 HTTP 模式首次启动且库内尚无该设置时一次性导入，非法值告警忽略，之后以数据库为准；数据库连接、主密钥、引导所有者、进程与分片、端口、静态目录、worker 线程数与连接池参数不在可编辑目录中。
 
 | 设置项 | 说明 | 默认 |
 |---|---|---|
@@ -288,6 +288,8 @@ docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo stat
 
 本版本同时移除 `push_logs` 兼容投影与 `/api/logs`、`/api/logs/{log_id}` 接口；投递记录统一通过 `/api/deliveries` 查询。`/api/stats` 保持 JSON 字段形状与 `business`/`operations` 口径不变，但 `today`、`success_rate`、`by_source`、`trend`、`recent_failures` 改由 `delivery_leg_targets` 最终结果按 target 计数（窗口按完成时间/更新时间且仅计已尝试 target）。
 
+本版本权限模型升级为 `owner` / `admin` / `user` 三级角色，移除 `super_admin`。升级前请备份并把部署环境中的 `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` 改名为 `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD`（旧变量不再读取）。启动迁移会自动转换存量角色：启用 `super_admin` 中 `id` 最小者成为 `owner`，其余 `super_admin`（含停用）转为 `admin`；没有启用 `super_admin` 时不产生 `owner`，随后由引导按新变量创建或恢复。原 `super_admin` 若未被选为所有者，升级后立即失去系统设置、OAuth2 提供方与管理员任免权限，但保留管理员的全站投递与运维权限。
+
 回滚边界：
 
 1. 身份迁移通过并执行 destructive DDL 后，旧表与旧列已被删除，无法原地回滚到旧 schema 或旧二进制，应用不提供降级路径。
@@ -298,7 +300,7 @@ docker exec "$APP_ID" sh -c 'test -z "$(grep ld-musl /proc/1/maps)" && echo stat
 
 ### 创建投递账号、接收人与通道
 
-1. 在「插件管理」页确认目标插件已启用；停用只阻止该类型的新请求，重新启用后立即恢复。自定义插件由超级管理员在此页创建，创建后同样需要保持启用。
+1. 在「插件管理」页确认目标插件已启用；停用只阻止该类型的新请求，重新启用后立即恢复。自定义插件由管理员与所有者在此页创建，创建后同样需要保持启用。
 2. 在「投递中心 → 投递账号」新增 QQ 账号，填写 AppID 与 AppSecret；同一账号下 AppID 不可重复，QQ 频控按 `host + AppID` 共享。新增微信 iLink 账号后需扫码完成登录；登录失效或待登录的账号不会参与投递。
 3. 在「投递中心 → 接收人」创建逻辑接收人，并分别绑定 QQ 或微信账号。QQ 可扫码或在单聊中发送绑定码；微信必须由目标用户私聊机器人发送绑定码，绑定与后续上下文恢复都依赖这次私聊产生的 `context_token`。微信绑定支持每绑定保活提醒开关（默认关闭），提醒窗口与额度由账号级 `context_token` 设置控制。
 4. 在「投递中心 → Webhook 通道」选择插件（钩子类型）、投递模式、投递账号与目标后创建通道。目标完全由通道配置决定；主备共用目标要求同一逻辑接收人具备 QQ 与微信双边绑定，QQ 群只能用于单通道，不能参与主备。旧 `parallel` 通道需显式迁移为 `single` 或 `failover`，迁移前停止新投递并保留历史记录只读展示。微信待补发窗口在此按通道配置。
@@ -328,12 +330,13 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 
 | 角色 | 权限 |
 |---|---|
-| `super_admin` | 管理全部用户的投递账号、接收人、通道与投递记录；管理用户、邀请码、注册开关、OAuth2 提供方、系统告警与系统设置 |
-| `user` | 仅管理本人创建的投递账号、接收人、通道与投递记录 |
+| `owner`（所有者） | 全系统唯一；除管理员全部能力外，独占系统设置、安全设置中的注册开关与 OAuth2 提供方管理、管理员任免与所有权转让 |
+| `admin`（管理员） | 查看并管理全部用户的投递账号、接收人、通道与投递记录；管理插件与自定义插件、邀请码、审计日志、系统告警；只读完整用户列表，仅可修改普通用户的名称与状态，不能提交 `role` 或修改管理员/所有者 |
+| `user`（普通用户） | 仅管理本人创建的投递账号、接收人、通道与投递记录，统计仅统计本人数据 |
 
-- 注册需邀请码，注册用户固定为 `user`；邀请码由超级管理员签发，可限定邮箱、次数与有效期。
+- 注册需邀请码，注册用户固定为 `user`；管理员与所有者均可签发邀请码（可限定邮箱、次数与有效期）。
 - 用户名全局唯一（忽略大小写），可用于登录；未填写时按邮箱前缀自动生成，冲突时追加 `-2`、`-3` 等后缀。数据库对 `lower(name)` 建唯一索引兜底。
-- 系统至少保留一个启用的超级管理员，且不能修改自己的角色或账号状态。
+- 所有者不可被停用或降级，任何账号不能通过编辑接口修改自己的角色或状态；只能通过 `POST /api/admin/owner/transfer` 将所有权转让给启用的管理员，转让立即生效并写入 `owner.transfer` 审计。
 - OAuth2 提供方默认「邮箱不可信」：管理端开启「信任邮箱」且本次授权响应标记邮箱已验证时，才会用同邮箱自动关联已有本地账号。首次通过 OAuth 建号还必须携带有效邀请码，邀请码限定邮箱时须与提供方返回的邮箱一致；邀请码名额与建号同事务占用。
 
 ## 接口一览
@@ -354,14 +357,17 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | | `/api/recipients` | 逻辑接收人、QQ / 微信绑定与绑定码会话 |
 | | `/api/deliveries`、`POST /api/deliveries/{id}/retry` | 投递列表、详情时间线与失败目标重试 |
 | | `/api/channels` | Webhook 通道与目标配置（按归属过滤） |
-| | `GET /api/stats` | 投递统计（按归属过滤；业务指标来自 delivery，运维指标来自 leg/target） |
+| | `GET /api/stats` | 投递统计（普通用户按归属过滤，管理员/所有者查看全站；业务指标来自 delivery，运维指标来自 leg/target） |
 | | `GET /api/plugins` | 插件元数据（登录可读，供创建通道选择） |
-| 超管 | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
+| 管理员 / 所有者 | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
 | | `GET /api/admin/alerts` | 系统告警查询 |
-| | `/api/admin/users`、`/invites`、`/oauth-providers`、`/settings` | 用户、邀请码、OAuth2 与系统设置 |
+| | `/api/admin/users`、`/api/admin/invites` | 用户列表/修改（管理员仅可修改普通用户）与邀请码管理 |
 | | `GET /api/admin/plugins`、`PATCH /api/admin/plugins/{id}`；`GET/POST /api/admin/custom-plugins`、`PATCH/DELETE /api/admin/custom-plugins/{slug}` | 内置插件启停与自定义插件管理 |
+| 所有者 | `/api/admin/settings` | 全部 50 项运行设置与只读启动部署信息 |
+| | `/api/admin/oauth-providers`、`/api/admin/oauth-providers/{id}` | OAuth2 提供方管理 |
+| | `POST /api/admin/owner/transfer` | 将所有权转让给启用的管理员（需 step-up） |
 
-> 管理接口均需登录会话；普通用户只能访问本人资源，超管专属接口对其他角色返回 403。
+> 管理接口均需登录会话；管理员/所有者共用接口对普通用户返回 403「仅管理员可操作」，所有者专属接口对管理员与普通用户返回 403「仅所有者可操作」；写操作要求 10 分钟内 step-up。普通用户只能访问本人资源。
 
 ## 本地开发
 

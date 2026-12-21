@@ -888,8 +888,8 @@ mod tests {
         let config = Config {
             mysql_url: "mysql://root@127.0.0.1:1/qbot_test_worker".to_string(),
             app_secret_key: None,
-            bootstrap_admin_email: String::new(),
-            bootstrap_admin_password: String::new(),
+            bootstrap_owner_email: String::new(),
+            bootstrap_owner_password: String::new(),
             qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
             db_pool_size: 1,
             db_max_overflow: 0,

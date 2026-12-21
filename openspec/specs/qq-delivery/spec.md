@@ -43,7 +43,7 @@ QQ API 默认地址 SHALL 为 `https://api.bot.qq.com`。自定义地址 SHALL �
 
 #### Scenario: 主机规范化写回
 
-- **WHEN** 管理员提交 `https://API.BOT.QQ.COM:443/`
+- **WHEN** 所有者提交 `https://API.BOT.QQ.COM:443/`
 - **THEN** 系统保存 `https://api.bot.qq.com`，并使同一机器人在 token 缓存、频控与分片中共享身份
 
 #### Scenario: 空查询或锚点
@@ -128,7 +128,7 @@ QQ API 默认地址 SHALL 为 `https://api.bot.qq.com`。自定义地址 SHALL �
 
 #### Scenario: 更新频控参数
 
-- **WHEN** 管理员修改 QPS/QPM/最小间隔
+- **WHEN** 所有者修改 QPS/QPM/最小间隔
 - **THEN** 新参数立即生效，但已记录的窗口继续参与限制
 
 #### Scenario: 两个账号互不影响

@@ -35,7 +35,7 @@ use qbotmessager::auth::passkey;
 use qbotmessager::auth::{passwords, sessions};
 use qbotmessager::config::Config;
 use qbotmessager::crypto;
-use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
+use qbotmessager::db::models::{ROLE_ADMIN, ROLE_OWNER, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::services::email_codes;
 use qbotmessager::services::runtime_settings::RuntimeSettings;
@@ -157,8 +157,8 @@ async fn setup() -> Fixture {
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fernet_key.clone()),
-        bootstrap_admin_email: String::new(),
-        bootstrap_admin_password: String::new(),
+        bootstrap_owner_email: String::new(),
+        bootstrap_owner_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
@@ -403,15 +403,15 @@ async fn expire_step_up(fixture: &Fixture, token: &str) {
         .expect("过期会话验证时间失败");
 }
 
-async fn make_admin(fixture: &Fixture, label: &str) -> (Account, String) {
-    let account = make_account(
-        fixture,
-        label,
-        Some(PASSWORD),
-        ROLE_SUPER_ADMIN,
-        STATUS_ACTIVE,
-    )
-    .await;
+/// 创建所有者账号；唯一约束要求先将旧所有者降为管理员。
+async fn make_owner(fixture: &Fixture, label: &str) -> (Account, String) {
+    sqlx::query("UPDATE users SET role = ? WHERE role = ?")
+        .bind(ROLE_ADMIN)
+        .bind(ROLE_OWNER)
+        .execute(&fixture.pool)
+        .await
+        .expect("降级既有所有者失败");
+    let account = make_account(fixture, label, Some(PASSWORD), ROLE_OWNER, STATUS_ACTIVE).await;
     let token = token_for(fixture, account.id).await;
     (account, token)
 }
@@ -867,7 +867,7 @@ async fn cookie_name_patch_validates_and_takes_effect_immediately() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "cookieadmin").await;
+    let (_admin, admin_token) = make_owner(&fixture, "cookieadmin").await;
     let account = make_account(
         &fixture,
         "cookieuser",
@@ -1463,11 +1463,10 @@ async fn cross_user_resource_isolation() {
 
 #[actix_web::test]
 async fn admin_rename_conflict_and_self_protection() {
-    // test_super_admin_cannot_change_own_role_or_status
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (admin, admin_token) = make_admin(&fixture, "admin").await;
+    let (admin, admin_token) = make_owner(&fixture, "admin").await;
     let alice = make_account(&fixture, "alice2", Some(PASSWORD), ROLE_USER, STATUS_ACTIVE).await;
     let bob = make_account(&fixture, "bob2", Some(PASSWORD), ROLE_USER, STATUS_ACTIVE).await;
 
@@ -2193,7 +2192,7 @@ async fn smtp_password_is_encrypted_and_audited() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminmail").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminmail").await;
     let secret = "SmtpSuperSecret123";
 
     let patched = send!(
@@ -3360,7 +3359,7 @@ async fn disabled_account_logout_and_oauth_start_return_forbidden() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "admindis").await;
+    let (_admin, admin_token) = make_owner(&fixture, "admindis").await;
     let key = format!("{}-dis", fixture.prefix);
     let created = create_provider!(
         app,
@@ -3575,11 +3574,11 @@ async fn disabled_account_public_email_code_and_password_reset_semantics() {
 }
 
 #[actix_web::test]
-async fn disabled_super_admin_cannot_access_admin_routes() {
+async fn disabled_account_cannot_access_admin_routes() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (admin, token) = make_admin(&fixture, "disabledadmin").await;
+    let (admin, token) = make_owner(&fixture, "disabledadmin").await;
     sqlx::query("UPDATE users SET status = ? WHERE id = ?")
         .bind(STATUS_DISABLED)
         .bind(admin.id)
@@ -3600,7 +3599,7 @@ async fn oauth_state_cookie_validation() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminstate").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminstate").await;
     let (_mock_base, _mock, handle) = start_oauth_mock(json!({})).await;
     let key = format!("{}-state", fixture.prefix);
 
@@ -3707,7 +3706,7 @@ async fn oauth_prepare_stores_invite_in_cookie_not_url() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminprepare").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminprepare").await;
     let key = format!("{}-prepare", fixture.prefix);
     let created = create_provider!(
         app,
@@ -3862,7 +3861,7 @@ async fn oauth_login_keeps_secret_encrypted_and_uses_plaintext() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminoauth").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminoauth").await;
     let email = format!("{}-gh@example.com", fixture.prefix);
     let (base, mock, handle) = start_oauth_mock(json!({
         "id": "4242",
@@ -4010,7 +4009,7 @@ async fn oauth_untrusted_email_cannot_take_over_account() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminuntrust").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminuntrust").await;
     let victim = make_account(&fixture, "victim", Some(PASSWORD), ROLE_USER, STATUS_ACTIVE).await;
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "777",
@@ -4085,7 +4084,7 @@ async fn oauth_signup_without_invite_is_rejected() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminnoinvite").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminnoinvite").await;
     let email = format!("{}-noinvite@example.com", fixture.prefix);
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "noinvite-1",
@@ -4144,7 +4143,7 @@ async fn oauth_provider_must_trust_email_for_signup() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminuntrustedcfg").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminuntrustedcfg").await;
     let email = format!("{}-untrustedcfg@example.com", fixture.prefix);
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "untrustedcfg-1",
@@ -4239,7 +4238,7 @@ async fn oauth_trusted_email_links_existing_account() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "admintrust").await;
+    let (_admin, admin_token) = make_owner(&fixture, "admintrust").await;
     let local = make_account(
         &fixture,
         "trusted",
@@ -4328,7 +4327,7 @@ async fn oauth_github_preset_defaults_email_unverified() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "admingh").await;
+    let (_admin, admin_token) = make_owner(&fixture, "admingh").await;
     // 固定 key `github` 在重复运行间可能残留，先清理保证幂等。
     sqlx::query("DELETE FROM oauth_providers WHERE `key` = 'github'")
         .execute(&fixture.pool)
@@ -4410,7 +4409,7 @@ async fn oauth_github_emails_failure_does_not_block_login() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminghemail").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminghemail").await;
     // key 固定为 github 才会触发 /user/emails 兜底；先清理历史残留。
     sqlx::query("DELETE FROM oauth_providers WHERE `key` = 'github'")
         .execute(&fixture.pool)
@@ -4477,9 +4476,9 @@ async fn oauth_login_does_not_break_password_login() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (admin, _admin_token) = make_admin(&fixture, "adminpw").await;
+    let (admin, _admin_token) = make_owner(&fixture, "adminpw").await;
     // 配置一个提供方后管理员仍可用密码登录。
-    let (_admin2, admin_token) = make_admin(&fixture, "adminpw2").await;
+    let (_admin2, admin_token) = make_owner(&fixture, "adminpw2").await;
     let key = format!("{}-pw", fixture.prefix);
     assert_status!(
         create_provider!(
@@ -4501,7 +4500,7 @@ async fn oauth_login_does_not_break_password_login() {
         )
     );
     let login = assert_status!(login, StatusCode::OK);
-    assert_eq!(login.json()["role"], json!("super_admin"));
+    assert_eq!(login.json()["role"], json!("admin"));
 }
 
 #[actix_web::test]
@@ -4510,7 +4509,7 @@ async fn oauth_link_binds_identity_to_logged_in_user() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminlink").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminlink").await;
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "link-4242",
         "login": "link-octo",
@@ -4531,7 +4530,7 @@ async fn oauth_link_binds_identity_to_logged_in_user() {
         StatusCode::CREATED
     );
 
-    let (linker, sid) = make_admin(&fixture, "linker").await;
+    let (linker, sid) = make_owner(&fixture, "linker").await;
     let start = send!(
         app,
         get_with(
@@ -4631,7 +4630,7 @@ async fn oauth_link_rejects_identity_bound_to_other_user() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminoccu").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminoccu").await;
     let (base, mock, handle) = start_oauth_mock(json!({
         "id": "occu-1",
         "login": "occu-login",
@@ -4710,7 +4709,7 @@ async fn oauth_link_rejects_identity_bound_to_other_user() {
     let _ = mock;
 
     // 第二个已登录用户尝试绑定同一个第三方账号。
-    let (occupier, sid) = make_admin(&fixture, "occupier").await;
+    let (occupier, sid) = make_owner(&fixture, "occupier").await;
     let second_start = send!(
         app,
         get_with(
@@ -4771,7 +4770,7 @@ async fn oauth_token_exchange_failure_returns_bad_gateway() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "admintokfail").await;
+    let (_admin, admin_token) = make_owner(&fixture, "admintokfail").await;
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "tokfail-1",
         "login": "tokfail",
@@ -4830,7 +4829,7 @@ async fn oauth_token_response_format_failures_return_bad_gateway_and_clear_flow_
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "admintokfmt").await;
+    let (_admin, admin_token) = make_owner(&fixture, "admintokfmt").await;
     let profile_email = format!("tokfmt-{}@example.com", fixture.prefix);
     let (base, mock, handle) = start_oauth_mock(json!({
         "id": "tokfmt-1",
@@ -4899,7 +4898,7 @@ async fn oauth_userinfo_failures_return_bad_gateway_and_clear_flow_cookies() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminuifail").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminuifail").await;
     let profile_email = format!("uifail-{}@example.com", fixture.prefix);
     let (base, mock, handle) = start_oauth_mock(json!({
         "id": "uifail-1",
@@ -5014,7 +5013,7 @@ async fn oauth_callback_secret_decrypt_failure_returns_service_unavailable_and_c
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "admincbsecret").await;
+    let (_admin, admin_token) = make_owner(&fixture, "admincbsecret").await;
     let profile_email = format!("cbsecret-{}@example.com", fixture.prefix);
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "cbsecret-1",
@@ -5119,7 +5118,7 @@ async fn oauth_callback_rejects_disabled_accounts() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "admindisoauth").await;
+    let (_admin, admin_token) = make_owner(&fixture, "admindisoauth").await;
     let (base, mock, handle) = start_oauth_mock(json!({})).await;
     let key = format!("{}-disoauth", fixture.prefix);
     assert_status!(
@@ -5310,7 +5309,7 @@ async fn oauth_link_cookie_with_invalid_session_does_not_fall_back_to_login() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminorphan").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminorphan").await;
     let orphan_email = format!("orphan-{}@example.com", fixture.prefix);
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "orphan-link-1",
@@ -5333,7 +5332,7 @@ async fn oauth_link_cookie_with_invalid_session_does_not_fall_back_to_login() {
     );
     fixture.enable_register();
 
-    let (_user, sid) = make_admin(&fixture, "orphan-start").await;
+    let (_user, sid) = make_owner(&fixture, "orphan-start").await;
     let start = send!(
         app,
         get_with(
@@ -5411,7 +5410,7 @@ async fn oauth_provider_urls_reject_empty_query_and_fragment() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminurl").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminurl").await;
     for field in ["authorization_url", "token_url", "userinfo_url"] {
         for (suffix, tag) in [("?", "q"), ("#", "f")] {
             let key = format!("{}-badurl-{field}-{tag}", fixture.prefix);
@@ -5512,7 +5511,7 @@ async fn oauth_unlink_guards_last_login_method() {
     .unwrap();
 
     // 无密码、无 passkey、仅一个 OAuth 绑定：拒绝解绑。
-    let (owner, sid) = make_admin(&fixture, "unlowner").await;
+    let (owner, sid) = make_owner(&fixture, "unlowner").await;
     sqlx::query("UPDATE users SET password_hash = NULL WHERE id = ?")
         .bind(owner.id)
         .execute(&fixture.pool)
@@ -5583,7 +5582,7 @@ async fn oauth_no_identity_with_register_closed_returns_forbidden() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "adminnoclose").await;
+    let (_admin, admin_token) = make_owner(&fixture, "adminnoclose").await;
     let (base, _mock, handle) = start_oauth_mock(json!({
         "id": "closed-1",
         "login": "closed-login",
@@ -5647,8 +5646,8 @@ async fn oauth_unlink_rejects_foreign_identity() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (owner, owner_sid) = make_admin(&fixture, "ownerfgn").await;
-    let (other, other_sid) = make_admin(&fixture, "otherfgn").await;
+    let (owner, owner_sid) = make_owner(&fixture, "ownerfgn").await;
+    let (other, other_sid) = make_owner(&fixture, "otherfgn").await;
     let provider_key = format!("{}-fgn", fixture.prefix);
     let identity_id = sqlx::query(
         "INSERT INTO auth_identities (user_id, provider, provider_user_id, provider_login, \

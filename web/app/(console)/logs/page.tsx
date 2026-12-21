@@ -33,7 +33,7 @@ import {
   truncate,
 } from "@/lib/format";
 import { useApi, useChannels } from "@/lib/hooks";
-import { isSuperAdmin, useMe } from "@/lib/me";
+import { isAdminOrOwner, useMe } from "@/lib/me";
 import { invalidateDeliveryRecordCache } from "@/lib/swr";
 import {
   CHANNEL_MODE_LABELS,
@@ -77,7 +77,7 @@ function countText(delivery: DeliverySummary): string {
 
 export default function DeliveryLogsPage() {
   const me = useMe();
-  const superAdmin = isSuperAdmin(me.role);
+  const adminOrOwner = isAdminOrOwner(me.role);
   const channels = useChannels();
   const [hookType, setHookType] = useState("all");
   const [status, setStatus] = useState("all");
@@ -199,7 +199,7 @@ export default function DeliveryLogsPage() {
                   <TableHeader className="sticky top-0 z-10 bg-card">
                     <TableRow>
                       <TableHead>时间</TableHead>
-                      {superAdmin ? <TableHead>所属用户</TableHead> : null}
+                      {adminOrOwner ? <TableHead>所属用户</TableHead> : null}
                       <TableHead>钩子类型</TableHead>
                       <TableHead>推送来源</TableHead>
                       <TableHead>模式</TableHead>
@@ -212,7 +212,7 @@ export default function DeliveryLogsPage() {
                     {data.items.map((row) => (
                       <TableRow key={row.id}>
                         <TableCell>{formatDateTime(row.created_at)}</TableCell>
-                        {superAdmin ? (
+                        {adminOrOwner ? (
                           <TableCell>
                             <span className="text-sm">{row.owner_email ?? "—"}</span>
                           </TableCell>

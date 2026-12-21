@@ -75,7 +75,7 @@ async fn owned_channel(
     let Some(channel) = queries::channels::find_by_id(&state.pool, channel_id).await? else {
         return Err(AppError::not_found("通道不存在"));
     };
-    if channel.owner_user_id != actor.id && !users::is_super_admin(actor) {
+    if channel.owner_user_id != actor.id && !users::is_admin_or_owner(actor) {
         return Err(AppError::not_found("通道不存在"));
     }
     Ok(channel)
@@ -200,7 +200,7 @@ pub(super) async fn list_channels(
     let actor = actor.0;
     let settings = state.settings().clone();
     let base = webhook_base(&req, &settings);
-    let owner = if users::is_super_admin(&actor) {
+    let owner = if users::is_admin_or_owner(&actor) {
         None
     } else {
         Some(actor.id)

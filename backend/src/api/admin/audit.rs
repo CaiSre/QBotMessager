@@ -1,6 +1,6 @@
 //! 审计日志查询端点。
 //!
-//! 仅超级管理员可查询；过滤条件由 `services::audit` 统一解析与分页。
+//! 仅管理员与所有者可查询；过滤条件由 `services::audit` 统一解析与分页。
 
 use std::collections::HashMap;
 
@@ -26,7 +26,7 @@ fn query_params(req: &HttpRequest) -> HashMap<String, String> {
 
 /// `GET /api/admin/audit`
 ///
-/// 仅超级管理员可查询；所有过滤条件均为精确匹配（keyword 除外）。
+/// 仅管理员与所有者可查询；所有过滤条件均为精确匹配（keyword 除外）。
 pub(super) async fn list_audit_logs(
     req: HttpRequest,
     state: web::Data<AppState>,

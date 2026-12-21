@@ -220,7 +220,7 @@ pub async fn list_accounts(
     state: &AppState,
     actor: &User,
 ) -> Result<Vec<AccountDetails>, AppError> {
-    let owner = if users::is_super_admin(actor) {
+    let owner = if users::is_admin_or_owner(actor) {
         None
     } else {
         Some(actor.id)
@@ -517,7 +517,7 @@ pub async fn owned_account(
     else {
         return Err(AppError::not_found("投递账号不存在"));
     };
-    if account.owner_user_id != actor.id && !users::is_super_admin(actor) {
+    if account.owner_user_id != actor.id && !users::is_admin_or_owner(actor) {
         return Err(AppError::not_found("投递账号不存在"));
     }
     Ok(account)
@@ -1293,7 +1293,7 @@ async fn owned_login_session(
     else {
         return Err(AppError::not_found("微信登录会话不存在"));
     };
-    if session.owner_user_id != actor.id && !users::is_super_admin(actor) {
+    if session.owner_user_id != actor.id && !users::is_admin_or_owner(actor) {
         return Err(AppError::not_found("微信登录会话不存在"));
     }
     Ok(session)
@@ -1312,7 +1312,7 @@ pub async fn list_recipients(
     state: &AppState,
     actor: &User,
 ) -> Result<Vec<RecipientDetails>, AppError> {
-    let owner = if users::is_super_admin(actor) {
+    let owner = if users::is_admin_or_owner(actor) {
         None
     } else {
         Some(actor.id)
@@ -1460,7 +1460,7 @@ pub async fn owned_recipient(
     let Some(recipient) = queries::recipients::find_by_id(&state.pool, recipient_id).await? else {
         return Err(AppError::not_found("接收人不存在"));
     };
-    if recipient.owner_user_id != actor.id && !users::is_super_admin(actor) {
+    if recipient.owner_user_id != actor.id && !users::is_admin_or_owner(actor) {
         return Err(AppError::not_found("接收人不存在"));
     }
     Ok(recipient)

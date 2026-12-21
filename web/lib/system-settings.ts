@@ -485,8 +485,8 @@ export function deploymentRows(deployment: DeploymentInfo): DeploymentRow[] {
       value: deployment.plaintext_secrets ? "明文模式" : "加密存储",
     },
     {
-      label: "初始管理员",
-      value: deployment.bootstrap_admin_configured ? "已配置" : "未配置",
+      label: "引导所有者",
+      value: deployment.bootstrap_owner_configured ? "已配置" : "未配置",
     },
   ];
   return rows;

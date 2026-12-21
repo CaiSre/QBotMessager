@@ -22,7 +22,7 @@ import { ErrorAlert } from "@/components/ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { api, isUnauthorized, messageOf } from "@/lib/api";
-import { MeProvider, isSuperAdmin } from "@/lib/me";
+import { MeProvider, isAdminOrOwner, isOwner } from "@/lib/me";
 import { clearApiCache } from "@/lib/swr";
 import { ROLE_LABELS, type Me } from "@/lib/types";
 
@@ -39,6 +39,9 @@ const ADMIN_NAV = [
   { href: "/plugins", label: "插件管理", icon: PuzzleIcon },
   { href: "/users", label: "用户管理", icon: UsersIcon },
   { href: "/audit", label: "审计日志", icon: HistoryIcon },
+];
+
+const OWNER_NAV = [
   { href: "/settings", label: "系统设置", icon: Settings2Icon },
 ];
 
@@ -141,7 +144,10 @@ export default function ConsoleLayout({ children }: { children: ReactNode }) {
           </div>
 
           <nav className="flex gap-1 overflow-x-auto lg:flex-col lg:overflow-visible">
-            {(isSuperAdmin(me.role) ? [...NAV, ...ADMIN_NAV] : NAV).map((item) => {
+            {(isAdminOrOwner(me.role)
+              ? [...NAV, ...ADMIN_NAV, ...(isOwner(me.role) ? OWNER_NAV : [])]
+              : NAV
+            ).map((item) => {
               const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
               const Icon = item.icon;
               return (

@@ -22,7 +22,7 @@ import {
 import { EmptyHint, ErrorAlert, PageHeader } from "@/components/ui";
 import { formatDateTime, formatPercent, truncate } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
-import { useMe } from "@/lib/me";
+import { isAdminOrOwner, useMe } from "@/lib/me";
 import { hookTypeLabel, type Stats } from "@/lib/types";
 
 function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
@@ -90,7 +90,7 @@ export default function DashboardPage() {
     <div>
       <PageHeader
         description={
-          me.role === "super_admin"
+          isAdminOrOwner(me.role)
             ? "全站消息投递结果与 provider 运维质量"
             : "我的消息投递结果与 provider 运维质量"
         }

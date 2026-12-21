@@ -1,7 +1,7 @@
 //! 启动引导、数据库迁移与 legacy 身份迁移集成测试。
 //!
 //! 覆盖：
-//! - 首次引导只创建/提升管理员，不创建投递账号、接收人、绑定或通道；
+//! - 首次引导只创建/提升唯一所有者，不创建投递账号、接收人、绑定或通道；
 //! - 新库迁移直接得到无 legacy 表/列的新 schema；
 //! - 旧库升级先完成一次性身份映射与核对，再执行 cleanup 迁移；
 //! - 不一致数据 fail-closed 中止且不执行后续破坏性 DDL；
@@ -29,7 +29,7 @@ use qbotmessager::bootstrap;
 use qbotmessager::config::Config;
 use qbotmessager::crypto::{ENC_PREFIX, decrypt_secret};
 use qbotmessager::db::backfill::{LegacyIdentityMigrationError, run_legacy_identity_migration};
-use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
+use qbotmessager::db::models::{ROLE_ADMIN, ROLE_OWNER, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::db::queries::users::NewUser;
 use qbotmessager::db::{
@@ -93,13 +93,31 @@ async fn test_pool() -> MySqlPool {
 }
 
 /// 在 TEST_LOCK 保护下用环境变量构造 Config，避免测试直接依赖 Config 字段列表。
+///
+/// 引导环境变量（含已弃用的 `BOOTSTRAP_ADMIN_*`）一律先清空再按 `pairs` 设置，
+/// 避免宿主环境或前一个用例的残留影响结果。
 fn config_from_env(pairs: &[(&str, &str)]) -> Config {
-    let saved: Vec<(&str, Option<OsString>)> = pairs
+    let managed = [
+        "BOOTSTRAP_OWNER_EMAIL",
+        "BOOTSTRAP_OWNER_PASSWORD",
+        "BOOTSTRAP_ADMIN_EMAIL",
+        "BOOTSTRAP_ADMIN_PASSWORD",
+    ];
+    let mut keys: Vec<&str> = managed.to_vec();
+    for (key, _) in pairs {
+        if !keys.contains(key) {
+            keys.push(*key);
+        }
+    }
+    let saved: Vec<(&str, Option<OsString>)> = keys
         .iter()
-        .map(|(key, _)| (*key, std::env::var_os(key)))
+        .map(|key| (*key, std::env::var_os(key)))
         .collect();
+    // SAFETY: 所有 bootstrap_it 用例都在 TEST_LOCK 下串行读写进程环境。
+    for key in &keys {
+        unsafe { std::env::remove_var(key) };
+    }
     for (key, value) in pairs {
-        // SAFETY: 所有 bootstrap_it 用例都在 TEST_LOCK 下串行读写进程环境。
         unsafe { std::env::set_var(key, value) };
     }
     let config = Config::from_env().expect("从环境变量加载测试配置失败");
@@ -121,8 +139,8 @@ fn test_config_with_env(fernet_key: Option<String>, extra: &[(&str, &str)]) -> C
         ("TRUSTED_PROXIES", String::new()),
         ("WORKER_SHARDS", "1".to_string()),
         ("WORKER_SHARD_INDEX", "0".to_string()),
-        ("BOOTSTRAP_ADMIN_EMAIL", String::new()),
-        ("BOOTSTRAP_ADMIN_PASSWORD", String::new()),
+        ("BOOTSTRAP_OWNER_EMAIL", String::new()),
+        ("BOOTSTRAP_OWNER_PASSWORD", String::new()),
         ("QQ_APPID", String::new()),
         ("QQ_APP_SECRET", String::new()),
         ("OPENID", String::new()),
@@ -270,6 +288,31 @@ async fn restore_full_schema(pool: &MySqlPool) {
         .expect("播种内置插件失败");
 }
 
+/// 重置到角色迁移（20261224000000）之前的 schema，供角色转换用例预置存量数据。
+async fn reset_to_pre_role_migration_schema(pool: &MySqlPool) {
+    drop_all_tables(pool).await;
+    let version: String = sqlx::query_scalar("SELECT VERSION()")
+        .fetch_one(pool)
+        .await
+        .expect("读取数据库版本失败");
+    let migrator = migrator(version.contains("MariaDB"));
+    migrator
+        .run_to(20261223000000, pool)
+        .await
+        .expect("执行角色迁移前迁移失败");
+}
+
+async fn apply_pending_migrations(pool: &MySqlPool) {
+    let version: String = sqlx::query_scalar("SELECT VERSION()")
+        .fetch_one(pool)
+        .await
+        .expect("读取数据库版本失败");
+    migrator(version.contains("MariaDB"))
+        .run(pool)
+        .await
+        .expect("应用待执行迁移失败");
+}
+
 async fn migration_versions(pool: &MySqlPool) -> Vec<i64> {
     sqlx::query_scalar("SELECT version FROM _qbot_migrations ORDER BY version")
         .fetch_all(pool)
@@ -409,9 +452,9 @@ async fn builtin_plugin_seed_preserves_disabled_state() {
         .expect("恢复 GitHub 插件失败");
 }
 
-/// 旧环境变量存在时仍只创建管理员，不创建任何投递数据。
+/// 首次引导创建启用的所有者，并忽略 legacy 投递环境变量，不创建任何投递数据。
 #[tokio::test]
-async fn creates_admin_and_ignores_legacy_delivery_env() {
+async fn creates_owner_and_ignores_legacy_delivery_env() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
@@ -423,8 +466,8 @@ async fn creates_admin_and_ignores_legacy_delivery_env() {
     let config = test_config_with_env(
         Some(key),
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
             ("QQ_APPID", "102000001"),
             ("QQ_APP_SECRET", "bootstrap-app-secret"),
             ("OPENID", "openid-a,openid-b"),
@@ -435,14 +478,14 @@ async fn creates_admin_and_ignores_legacy_delivery_env() {
     let summary = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("启动引导失败");
-    assert_eq!(summary.admin_created.as_deref(), Some(normalized.as_str()));
-    assert!(summary.admin_promoted.is_none());
+    assert_eq!(summary.owner_created.as_deref(), Some(normalized.as_str()));
+    assert!(summary.owner_promoted.is_none());
 
     let user = queries::users::find_by_email(&pool, &normalized)
         .await
         .expect("查询账号失败")
-        .expect("未创建超管账号");
-    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+        .expect("未创建所有者账号");
+    assert_eq!(user.role, ROLE_OWNER);
     assert_eq!(user.status, STATUS_ACTIVE);
     assert_eq!(user.name, format!("boot{marker}"));
     assert!(
@@ -467,7 +510,7 @@ async fn creates_admin_and_ignores_legacy_delivery_env() {
     }
 }
 
-/// 同一配置重复执行：不再写入任何行。
+/// 同一配置重复执行：活跃所有者存在时完全跳过，不再写入任何行。
 #[tokio::test]
 async fn rerun_is_idempotent() {
     let _guard = TEST_LOCK.lock().await;
@@ -480,8 +523,8 @@ async fn rerun_is_idempotent() {
     let config = test_config_with_env(
         Some(key),
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
             ("QQ_APPID", "102000002"),
             ("QQ_APP_SECRET", "bootstrap-app-secret"),
         ],
@@ -491,13 +534,13 @@ async fn rerun_is_idempotent() {
     let first = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("首次引导失败");
-    assert_eq!(first.admin_created.as_deref(), Some(email.as_str()));
+    assert_eq!(first.owner_created.as_deref(), Some(email.as_str()));
 
     let second = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("重复引导失败");
-    assert!(second.admin_created.is_none());
-    assert!(second.admin_promoted.is_none());
+    assert!(second.owner_created.is_none());
+    assert!(second.owner_promoted.is_none());
 
     assert_eq!(count(&pool, "users").await, 1);
     assert_eq!(count(&pool, "delivery_accounts").await, 0);
@@ -505,36 +548,71 @@ async fn rerun_is_idempotent() {
     assert_eq!(count(&pool, "channels").await, 0);
 }
 
-/// 未配置管理员凭据：不创建账号，也不创建投递数据。
+/// 未配置或仅配置一半所有者凭据：不创建账号，也不创建投递数据。
 #[tokio::test]
-async fn skips_without_admin_credentials() {
+async fn skips_without_owner_credentials() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
 
-    let config = test_config_with_env(
-        None,
-        &[
+    let email = format!("boot{}@example.com", suffix());
+    for extra in [
+        vec![
             ("QQ_APPID", "102000003"),
             ("QQ_APP_SECRET", "bootstrap-app-secret"),
         ],
+        vec![
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("QQ_APP_SECRET", "bootstrap-app-secret"),
+        ],
+        vec![
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
+            ("QQ_APP_SECRET", "bootstrap-app-secret"),
+        ],
+    ] {
+        let config = test_config_with_env(None, &extra);
+        let runtime = RuntimeSettings::new(None);
+        let summary = bootstrap::run(&pool, &config, &runtime)
+            .await
+            .expect("启动引导失败");
+        assert!(summary.owner_created.is_none());
+        assert!(summary.owner_promoted.is_none());
+        assert_eq!(count(&pool, "users").await, 0);
+        assert_eq!(count(&pool, "delivery_accounts").await, 0);
+        assert_eq!(count(&pool, "channels").await, 0);
+    }
+}
+
+/// 仅设置旧 BOOTSTRAP_ADMIN_*：不再读取，不创建或提升任何账号。
+#[tokio::test]
+async fn ignores_legacy_bootstrap_admin_env() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let email = format!("legacyboot{}@example.com", suffix());
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
+            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+        ],
     );
+    assert!(config.bootstrap_owner_email.is_empty());
+    assert!(config.bootstrap_owner_password.is_empty());
     let runtime = RuntimeSettings::new(None);
 
     let summary = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("启动引导失败");
-
-    assert!(summary.admin_created.is_none());
-    assert!(summary.admin_promoted.is_none());
+    assert!(summary.owner_created.is_none());
+    assert!(summary.owner_promoted.is_none());
     assert_eq!(count(&pool, "users").await, 0);
-    assert_eq!(count(&pool, "delivery_accounts").await, 0);
-    assert_eq!(count(&pool, "channels").await, 0);
 }
 
-/// 邮箱已存在且系统没有启用超管：提升为超管，保留原密码，不创建投递数据。
+/// 邮箱已存在且系统没有所有者：密码匹配时提升为所有者，保留原密码。
 #[tokio::test]
-async fn promotes_existing_user_without_active_super_admin() {
+async fn promotes_existing_user_without_active_owner() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
@@ -547,8 +625,8 @@ async fn promotes_existing_user_without_active_super_admin() {
     let config = test_config_with_env(
         Some(key),
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", uppercase.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", uppercase.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", OLD_PASSWORD),
             ("QQ_APPID", "102000004"),
             ("QQ_APP_SECRET", "bootstrap-app-secret"),
         ],
@@ -559,14 +637,14 @@ async fn promotes_existing_user_without_active_super_admin() {
         .await
         .expect("启动引导失败");
 
-    assert!(summary.admin_created.is_none());
-    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
+    assert!(summary.owner_created.is_none());
+    assert_eq!(summary.owner_promoted.as_deref(), Some(email.as_str()));
 
     let user = queries::users::find_by_id(&pool, user_id)
         .await
         .expect("查询账号失败")
         .expect("账号丢失");
-    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.role, ROLE_OWNER);
     assert_eq!(user.status, STATUS_ACTIVE);
     assert_eq!(user.password_hash.as_deref(), Some(original_hash.as_str()));
     assert!(verify_password_async(OLD_PASSWORD, &original_hash).await);
@@ -574,23 +652,94 @@ async fn promotes_existing_user_without_active_super_admin() {
     assert_eq!(count(&pool, "delivery_accounts").await, 0);
 }
 
-/// 已存在其他启用的超管：普通账号保持原角色。
+/// 同邮箱既有管理员在密码匹配时被提升为所有者。
 #[tokio::test]
-async fn keeps_role_when_another_active_super_admin_exists() {
+async fn promotes_existing_admin_with_matching_password() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let email = format!("admin{}@example.com", suffix());
+    let (user_id, _) = insert_user(&pool, &email, ROLE_ADMIN, STATUS_ACTIVE).await;
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", OLD_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+    assert_eq!(summary.owner_promoted.as_deref(), Some(email.as_str()));
+    assert!(summary.owner_created.is_none());
+
+    let user = queries::users::find_by_id(&pool, user_id)
+        .await
+        .expect("查询账号失败")
+        .expect("账号丢失");
+    assert_eq!(user.role, ROLE_OWNER);
+    assert_eq!(user.status, STATUS_ACTIVE);
+}
+
+/// 已存在其他活跃管理员但没有所有者：按引导凭据创建所有者，管理员角色不变。
+#[tokio::test]
+async fn creates_owner_when_only_active_admins_exist() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+    reset(&pool).await;
+
+    let admin_email = format!("admin{}@example.com", suffix());
+    let (admin_id, _) = insert_user(&pool, &admin_email, ROLE_ADMIN, STATUS_ACTIVE).await;
+    let email = format!("owner{}@example.com", suffix());
+    let config = test_config_with_env(
+        None,
+        &[
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
+        ],
+    );
+    let runtime = RuntimeSettings::new(None);
+
+    let summary = bootstrap::run(&pool, &config, &runtime)
+        .await
+        .expect("启动引导失败");
+    assert_eq!(summary.owner_created.as_deref(), Some(email.as_str()));
+    assert!(summary.owner_promoted.is_none());
+
+    let owner = queries::users::find_by_email(&pool, &email)
+        .await
+        .expect("查询账号失败")
+        .expect("未创建所有者");
+    assert_eq!(owner.role, ROLE_OWNER);
+    assert_eq!(owner.status, STATUS_ACTIVE);
+    let admin = queries::users::find_by_id(&pool, admin_id)
+        .await
+        .expect("查询管理员失败")
+        .expect("管理员丢失");
+    assert_eq!(admin.role, ROLE_ADMIN);
+    assert_eq!(admin.status, STATUS_ACTIVE);
+}
+
+/// 已有活跃所有者：即使引导邮箱指向其他账号也完全跳过，不修改任何角色。
+#[tokio::test]
+async fn keeps_role_when_active_owner_exists() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
 
     let other_email = format!("root{}@example.com", suffix());
-    insert_user(&pool, &other_email, ROLE_SUPER_ADMIN, STATUS_ACTIVE).await;
+    insert_user(&pool, &other_email, ROLE_OWNER, STATUS_ACTIVE).await;
     let email = format!("boot{}@example.com", suffix());
     let (user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
 
     let config = test_config_with_env(
         None,
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
         ],
     );
     let runtime = RuntimeSettings::new(None);
@@ -599,32 +748,36 @@ async fn keeps_role_when_another_active_super_admin_exists() {
         .await
         .expect("启动引导失败");
 
-    assert!(summary.admin_created.is_none());
-    assert!(summary.admin_promoted.is_none());
+    assert!(summary.owner_created.is_none());
+    assert!(summary.owner_promoted.is_none());
     let user = queries::users::find_by_id(&pool, user_id)
         .await
         .expect("查询账号失败")
         .expect("账号丢失");
     assert_eq!(user.role, ROLE_USER);
+    let owner = queries::users::find_by_email(&pool, &other_email)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者丢失");
+    assert_eq!(owner.role, ROLE_OWNER);
+    assert_eq!(owner.status, STATUS_ACTIVE);
 }
 
-/// 唯一的超管已禁用：仍视为「没有可用超管」，提升目标账号。
+/// 存在非活跃 owner 行且引导邮箱不同：不创建第二个 owner，告警跳过。
 #[tokio::test]
-async fn promotes_when_existing_super_admin_is_disabled() {
+async fn skips_when_inactive_owner_has_different_email() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
 
     let other_email = format!("root{}@example.com", suffix());
-    insert_user(&pool, &other_email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let (owner_id, _) = insert_user(&pool, &other_email, ROLE_OWNER, STATUS_DISABLED).await;
     let email = format!("boot{}@example.com", suffix());
-    let (user_id, _) = insert_user(&pool, &email, ROLE_USER, STATUS_ACTIVE).await;
-
     let config = test_config_with_env(
         None,
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
         ],
     );
     let runtime = RuntimeSettings::new(None);
@@ -632,29 +785,39 @@ async fn promotes_when_existing_super_admin_is_disabled() {
     let summary = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("启动引导失败");
+    assert!(summary.owner_created.is_none());
+    assert!(summary.owner_promoted.is_none());
+    assert_eq!(count(&pool, "users").await, 1);
 
-    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
-    let user = queries::users::find_by_id(&pool, user_id)
+    let owner = queries::users::find_by_id(&pool, owner_id)
         .await
         .expect("查询账号失败")
         .expect("账号丢失");
-    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(owner.role, ROLE_OWNER);
+    assert_eq!(owner.status, STATUS_DISABLED);
+    assert!(
+        queries::users::find_by_email(&pool, &email)
+            .await
+            .expect("查询引导邮箱失败")
+            .is_none(),
+        "不得创建第二个所有者"
+    );
 }
 
-/// 引导邮箱本身是被停用的超管：没有其他启用超管时恢复启用，而不是提前跳过。
+/// 引导邮箱本身是被停用的所有者：密码匹配时恢复启用。
 #[tokio::test]
-async fn reactivates_same_email_disabled_super_admin() {
+async fn reactivates_same_email_disabled_owner() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
 
     let email = format!("root{}@example.com", suffix());
-    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let (user_id, _) = insert_user(&pool, &email, ROLE_OWNER, STATUS_DISABLED).await;
     let config = test_config_with_env(
         None,
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", OLD_PASSWORD),
         ],
     );
     let runtime = RuntimeSettings::new(None);
@@ -663,17 +826,17 @@ async fn reactivates_same_email_disabled_super_admin() {
         .await
         .expect("启动引导失败");
 
-    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
-    assert!(summary.admin_created.is_none());
+    assert_eq!(summary.owner_promoted.as_deref(), Some(email.as_str()));
+    assert!(summary.owner_created.is_none());
     let user = queries::users::find_by_id(&pool, user_id)
         .await
         .expect("查询账号失败")
         .expect("账号丢失");
-    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.role, ROLE_OWNER);
     assert_eq!(user.status, STATUS_ACTIVE);
 }
 
-/// 停用的普通账号被提升时必须同时恢复启用，否则仍没有可用超管。
+/// 被停用的普通账号在密码匹配时同时提升为所有者并恢复启用。
 #[tokio::test]
 async fn promotes_disabled_ordinary_user_and_reactivates_it() {
     let _guard = TEST_LOCK.lock().await;
@@ -685,8 +848,8 @@ async fn promotes_disabled_ordinary_user_and_reactivates_it() {
     let config = test_config_with_env(
         None,
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", OLD_PASSWORD),
         ],
     );
     let runtime = RuntimeSettings::new(None);
@@ -695,31 +858,29 @@ async fn promotes_disabled_ordinary_user_and_reactivates_it() {
         .await
         .expect("启动引导失败");
 
-    assert_eq!(summary.admin_promoted.as_deref(), Some(email.as_str()));
+    assert_eq!(summary.owner_promoted.as_deref(), Some(email.as_str()));
     let user = queries::users::find_by_id(&pool, user_id)
         .await
         .expect("查询账号失败")
         .expect("账号丢失");
-    assert_eq!(user.role, ROLE_SUPER_ADMIN);
+    assert_eq!(user.role, ROLE_OWNER);
     assert_eq!(user.status, STATUS_ACTIVE);
 }
 
-/// 同邮箱被停用超管在已有其他启用超管时保持原样；密码不匹配时也不恢复。
+/// 同邮箱停用所有者但引导密码不匹配时保持原样。
 #[tokio::test]
-async fn disabled_super_admin_stays_disabled_when_not_eligible() {
+async fn inactive_owner_stays_disabled_when_password_mismatches() {
     let _guard = TEST_LOCK.lock().await;
     let pool = test_pool().await;
     reset(&pool).await;
 
-    let other_email = format!("active{}@example.com", suffix());
-    insert_user(&pool, &other_email, ROLE_SUPER_ADMIN, STATUS_ACTIVE).await;
     let email = format!("root{}@example.com", suffix());
-    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
+    let (user_id, _) = insert_user(&pool, &email, ROLE_OWNER, STATUS_DISABLED).await;
     let config = test_config_with_env(
         None,
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", OLD_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
         ],
     );
     let runtime = RuntimeSettings::new(None);
@@ -727,32 +888,13 @@ async fn disabled_super_admin_stays_disabled_when_not_eligible() {
     let summary = bootstrap::run(&pool, &config, &runtime)
         .await
         .expect("启动引导失败");
-    assert!(summary.admin_promoted.is_none());
+    assert!(summary.owner_created.is_none());
+    assert!(summary.owner_promoted.is_none());
     let user = queries::users::find_by_id(&pool, user_id)
         .await
         .expect("查询账号失败")
         .expect("账号丢失");
-    assert_eq!(user.status, STATUS_DISABLED);
-
-    reset(&pool).await;
-    let email = format!("root{}@example.com", suffix());
-    let (user_id, _) = insert_user(&pool, &email, ROLE_SUPER_ADMIN, STATUS_DISABLED).await;
-    let config = test_config_with_env(
-        None,
-        &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
-        ],
-    );
-    let runtime = RuntimeSettings::new(None);
-    let summary = bootstrap::run(&pool, &config, &runtime)
-        .await
-        .expect("启动引导失败");
-    assert!(summary.admin_promoted.is_none());
-    let user = queries::users::find_by_id(&pool, user_id)
-        .await
-        .expect("查询账号失败")
-        .expect("账号丢失");
+    assert_eq!(user.role, ROLE_OWNER);
     assert_eq!(user.status, STATUS_DISABLED);
 }
 
@@ -767,17 +909,17 @@ async fn rejects_weak_bootstrap_password() {
     let config = test_config_with_env(
         None,
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", "short"),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", "short"),
         ],
     );
     let runtime = RuntimeSettings::new(None);
 
     let error = bootstrap::run(&pool, &config, &runtime)
         .await
-        .expect_err("弱口令不应创建超管");
+        .expect_err("弱口令不应创建所有者");
     assert!(
-        error.detail().contains("BOOTSTRAP_ADMIN_PASSWORD"),
+        error.detail().contains("BOOTSTRAP_OWNER_PASSWORD"),
         "{}",
         error.detail()
     );
@@ -797,8 +939,8 @@ async fn does_not_promote_without_matching_password() {
     let config = test_config_with_env(
         None,
         &[
-            ("BOOTSTRAP_ADMIN_EMAIL", email.as_str()),
-            ("BOOTSTRAP_ADMIN_PASSWORD", ADMIN_PASSWORD),
+            ("BOOTSTRAP_OWNER_EMAIL", email.as_str()),
+            ("BOOTSTRAP_OWNER_PASSWORD", ADMIN_PASSWORD),
             ("QQ_APPID", "102000009"),
             ("QQ_APP_SECRET", "bootstrap-app-secret"),
         ],
@@ -809,7 +951,8 @@ async fn does_not_promote_without_matching_password() {
         .await
         .expect("启动引导失败");
 
-    assert!(summary.admin_promoted.is_none());
+    assert!(summary.owner_created.is_none());
+    assert!(summary.owner_promoted.is_none());
     let user = queries::users::find_by_id(&pool, user_id)
         .await
         .expect("查询账号失败")
@@ -1269,6 +1412,143 @@ async fn legacy_identity_migration_scenarios() {
     assert!(!table_exists(&pool, "bot_profiles").await);
     assert_eq!(count(&pool, "recipients").await, 2);
     assert_eq!(count(&pool, "recipient_bindings").await, 2);
+
+    restore_full_schema(&pool).await;
+}
+
+/// 存量角色迁移：启用 super_admin 中最小 id 成为唯一 owner，其余转 admin；
+/// 全部停用或无 super_admin 时不产生 owner；唯一约束拒绝第二个 owner。
+#[tokio::test]
+async fn migration_and_role_hierarchy_scenarios() {
+    let _guard = TEST_LOCK.lock().await;
+    let pool = test_pool().await;
+
+    async fn role_and_status(pool: &MySqlPool, id: i64) -> (String, String) {
+        let user = queries::users::find_by_id(pool, id)
+            .await
+            .expect("查询角色迁移账号失败")
+            .expect("角色迁移账号丢失");
+        (user.role, user.status)
+    }
+
+    async fn owner_count(pool: &MySqlPool) -> i64 {
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM users WHERE role = 'owner'")
+            .fetch_one(pool)
+            .await
+            .expect("统计 owner 失败")
+    }
+
+    // 场景一：多个启用超管，停用超管也应被降为 admin。
+    reset_to_pre_role_migration_schema(&pool).await;
+    let (disabled_super, _) = insert_user(
+        &pool,
+        &format!("disabled{}@example.com", suffix()),
+        "super_admin",
+        STATUS_DISABLED,
+    )
+    .await;
+    let (first_active, _) = insert_user(
+        &pool,
+        &format!("first{}@example.com", suffix()),
+        "super_admin",
+        STATUS_ACTIVE,
+    )
+    .await;
+    let (second_active, _) = insert_user(
+        &pool,
+        &format!("second{}@example.com", suffix()),
+        "super_admin",
+        STATUS_ACTIVE,
+    )
+    .await;
+    let (normal_user, _) = insert_user(
+        &pool,
+        &format!("user{}@example.com", suffix()),
+        "user",
+        STATUS_ACTIVE,
+    )
+    .await;
+
+    apply_pending_migrations(&pool).await;
+
+    assert_eq!(
+        role_and_status(&pool, first_active).await,
+        ("owner".to_string(), STATUS_ACTIVE.to_string())
+    );
+    assert_eq!(
+        role_and_status(&pool, second_active).await,
+        ("admin".to_string(), STATUS_ACTIVE.to_string())
+    );
+    assert_eq!(
+        role_and_status(&pool, disabled_super).await,
+        ("admin".to_string(), STATUS_DISABLED.to_string())
+    );
+    assert_eq!(
+        role_and_status(&pool, normal_user).await,
+        ("user".to_string(), STATUS_ACTIVE.to_string())
+    );
+    assert_eq!(owner_count(&pool).await, 1);
+
+    // 唯一约束：不能插入或更新出第二个 owner。
+    let second_owner = queries::users::insert(
+        &pool,
+        &NewUser {
+            email: &format!("owner2{}@example.com", suffix()),
+            name: &format!("owner2{}", suffix()),
+            password_hash: None,
+            role: "owner",
+            status: STATUS_ACTIVE,
+            created_at: Utc::now().naive_utc(),
+        },
+    )
+    .await;
+    assert!(second_owner.is_err(), "插入第二个 owner 应被唯一约束拒绝");
+    let update_err = sqlx::query("UPDATE users SET role = 'owner' WHERE id = ?")
+        .bind(normal_user)
+        .execute(&pool)
+        .await;
+    assert!(
+        update_err.is_err(),
+        "把其他账号更新为 owner 应被唯一约束拒绝"
+    );
+    assert_eq!(owner_count(&pool).await, 1);
+
+    // 场景二：全部 super_admin 停用，迁移后不产生 owner。
+    reset_to_pre_role_migration_schema(&pool).await;
+    let (disabled_only, _) = insert_user(
+        &pool,
+        &format!("only-off{}@example.com", suffix()),
+        "super_admin",
+        STATUS_DISABLED,
+    )
+    .await;
+    let (normal_user, _) = insert_user(
+        &pool,
+        &format!("user2{}@example.com", suffix()),
+        "user",
+        STATUS_ACTIVE,
+    )
+    .await;
+    apply_pending_migrations(&pool).await;
+    assert_eq!(
+        role_and_status(&pool, disabled_only).await,
+        ("admin".to_string(), STATUS_DISABLED.to_string())
+    );
+    assert_eq!(role_and_status(&pool, normal_user).await.0, "user");
+    assert_eq!(owner_count(&pool).await, 0);
+
+    // 场景三：没有 super_admin，保持原角色且不产生 owner。
+    reset_to_pre_role_migration_schema(&pool).await;
+    let (normal_user, _) = insert_user(
+        &pool,
+        &format!("user3{}@example.com", suffix()),
+        "user",
+        STATUS_ACTIVE,
+    )
+    .await;
+    apply_pending_migrations(&pool).await;
+    assert_eq!(role_and_status(&pool, normal_user).await.0, "user");
+    assert_eq!(owner_count(&pool).await, 0);
 
     restore_full_schema(&pool).await;
 }

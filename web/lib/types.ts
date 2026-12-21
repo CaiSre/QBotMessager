@@ -1,4 +1,4 @@
-export type Role = "super_admin" | "user";
+export type Role = "owner" | "admin" | "user";
 export type AccountStatus = "active" | "disabled";
 /** 后端允许内置插件与自定义插件（`custom-{slug}`），钩子类型是开放字符串。 */
 export type HookType = string;
@@ -6,7 +6,8 @@ export type HookType = string;
 export type BuiltinHookType = "dingtalk" | "wecom" | "feishu" | "github" | "rustfs";
 
 export const ROLE_LABELS: Record<Role, string> = {
-  super_admin: "超级管理员",
+  owner: "所有者",
+  admin: "管理员",
   user: "普通用户",
 };
 
@@ -472,7 +473,7 @@ export interface DeploymentInfo {
   mysql_configured: boolean;
   app_secret_key_configured: boolean;
   plaintext_secrets: boolean;
-  bootstrap_admin_configured: boolean;
+  bootstrap_owner_configured: boolean;
 }
 
 export interface SystemSettings extends SecuritySettings {

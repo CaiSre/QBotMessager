@@ -44,7 +44,7 @@ import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { formatDateTime, parseUtcDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
-import { isSuperAdmin, useMe } from "@/lib/me";
+import { isAdminOrOwner, isOwner, useMe, useRefreshMe } from "@/lib/me";
 import {
   ROLE_LABELS,
   type Invite,
@@ -55,7 +55,7 @@ import {
 
 const ROLE_OPTIONS: SelectOption<Role>[] = [
   { value: "user", label: ROLE_LABELS.user },
-  { value: "super_admin", label: ROLE_LABELS.super_admin },
+  { value: "admin", label: ROLE_LABELS.admin },
 ];
 
 const STATUS_OPTIONS: SelectOption[] = [
@@ -65,9 +65,11 @@ const STATUS_OPTIONS: SelectOption[] = [
 
 export default function UsersPage() {
   const me = useMe();
-  const superAdmin = isSuperAdmin(me.role);
-  const users = useApi<UserRow[]>(superAdmin ? "/api/admin/users" : null);
-  const invites = useApi<Invite[]>(superAdmin ? "/api/admin/invites" : null);
+  const refreshMe = useRefreshMe();
+  const adminOrOwner = isAdminOrOwner(me.role);
+  const owner = isOwner(me.role);
+  const users = useApi<UserRow[]>(adminOrOwner ? "/api/admin/users" : null);
+  const invites = useApi<Invite[]>(adminOrOwner ? "/api/admin/invites" : null);
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -89,6 +91,9 @@ export default function UsersPage() {
   const userList = users.data ?? [];
   const inviteList = invites.data ?? [];
 
+  const canEditUser = (user: UserRow) =>
+    owner || user.id === me.id || user.role === "user";
+
   function openEdit(user: UserRow) {
     setEditing(user);
     setEditName(user.name);
@@ -104,13 +109,18 @@ export default function UsersPage() {
     setError(null);
     try {
       const self = editing.id === me.id;
+      const body: { name: string; role?: Role; status?: string } = {
+        name: editName.trim(),
+      };
+      // 自己只提交用户名；管理员不能提交 role 字段，只可修改普通用户的状态。
+      if (!self) {
+        if (owner) body.role = editRole === "owner" ? "user" : editRole;
+        body.status = editStatus;
+      }
       await stepUp.withStepUp(() =>
         api(`/api/admin/users/${editing.id}`, {
           method: "PATCH",
-          // 超级管理员不能修改自己的角色或状态，表单已禁用，请求也不携带这两个字段。
-          body: self
-            ? { name: editName.trim() }
-            : { name: editName.trim(), role: editRole, status: editStatus },
+          body,
         }),
       );
       setEditing(null);
@@ -148,11 +158,30 @@ export default function UsersPage() {
     }
   }
 
-  if (!superAdmin) {
+  function transferOwnership(user: UserRow) {
+    setNotice(null);
+    confirmDialog.ask({
+      title: "转让所有权",
+      description: `转让后「${user.name || user.email}」将成为唯一所有者，你将降为管理员，操作立即生效。`,
+      confirmLabel: "转让所有权",
+      action: async () => {
+        await stepUp.withStepUp(() =>
+          api("/api/admin/owner/transfer", {
+            method: "POST",
+            body: { user_id: user.id },
+          }),
+        );
+        setNotice(`所有权已转让给 ${user.name || user.email}`);
+        await Promise.all([users.reload(), refreshMe()]);
+      },
+    });
+  }
+
+  if (!adminOrOwner) {
     return (
       <div>
         <PageHeader title="用户管理" description="管理用户账号与邀请码" />
-        <EmptyHint>仅超级管理员可访问。</EmptyHint>
+        <EmptyHint>仅管理员与所有者可访问。</EmptyHint>
       </div>
     );
   }
@@ -167,7 +196,7 @@ export default function UsersPage() {
         <Card>
           <CardHeader>
             <CardTitle>用户</CardTitle>
-            <CardDescription>超级管理员可调整角色与账号状态</CardDescription>
+            <CardDescription>所有者可调整所有账号的角色与状态；管理员可管理普通用户</CardDescription>
           </CardHeader>
           <CardContent>
             <PageState
@@ -200,7 +229,7 @@ export default function UsersPage() {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <Badge variant={user.role === "super_admin" ? "default" : "secondary"}>
+                        <Badge variant={user.role === "owner" ? "default" : "secondary"}>
                           {ROLE_LABELS[user.role]}
                         </Badge>
                       </TableCell>
@@ -215,9 +244,22 @@ export default function UsersPage() {
                       </TableCell>
                       <TableCell>{formatDateTime(user.last_login_at)}</TableCell>
                       <TableCell>
-                        <Button size="sm" variant="ghost" onClick={() => openEdit(user)}>
-                          编辑
-                        </Button>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {canEditUser(user) ? (
+                            <Button size="sm" variant="ghost" onClick={() => openEdit(user)}>
+                              编辑
+                            </Button>
+                          ) : null}
+                          {owner && user.role === "admin" && user.status === "active" ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => transferOwnership(user)}
+                            >
+                              转让所有权
+                            </Button>
+                          ) : null}
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))}
@@ -345,14 +387,24 @@ export default function UsersPage() {
                   onChange={(event) => setEditName(event.target.value)}
                 />
               </Field>
-              <SelectField<Role>
-                disabled={editing?.id === me.id}
-                id="user-role"
-                label="角色"
-                options={ROLE_OPTIONS}
-                value={editRole}
-                onChange={setEditRole}
-              />
+              {editing?.role === "owner" ? (
+                <Field>
+                  <FieldLabel htmlFor="user-role">角色</FieldLabel>
+                  <Input disabled id="user-role" readOnly value={ROLE_LABELS.owner} />
+                </Field>
+              ) : (
+                <SelectField<Role>
+                  {...(editing && editing.id !== me.id && !owner
+                    ? { description: "仅所有者可任免管理员" }
+                    : {})}
+                  disabled={!owner || editing?.id === me.id}
+                  id="user-role"
+                  label="角色"
+                  options={ROLE_OPTIONS}
+                  value={editRole === "owner" ? "user" : editRole}
+                  onChange={setEditRole}
+                />
+              )}
               <SelectField
                 disabled={editing?.id === me.id}
                 id="user-status"
@@ -362,7 +414,9 @@ export default function UsersPage() {
                 onChange={setEditStatus}
               />
               {editing && editing.id === me.id ? (
-                <p className="text-sm text-muted-foreground">不能修改自己的角色与账号状态。</p>
+                <p className="text-sm text-muted-foreground">
+                  不能修改自己的角色与账号状态，仅可修改用户名。
+                </p>
               ) : null}
               <div className="flex justify-end gap-2">
                 <Button type="button" variant="outline" onClick={() => setEditing(null)}>

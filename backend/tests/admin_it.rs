@@ -32,7 +32,7 @@ use hmac::{Hmac, Mac};
 use qbotmessager::auth::{passwords, sessions};
 use qbotmessager::config::{AppMode, Config};
 use qbotmessager::crypto::{decrypt_secret, encrypt_secret, hash_token};
-use qbotmessager::db::models::{ROLE_SUPER_ADMIN, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
+use qbotmessager::db::models::{ROLE_ADMIN, ROLE_OWNER, ROLE_USER, STATUS_ACTIVE, STATUS_DISABLED};
 use qbotmessager::db::queries;
 use qbotmessager::plugins::custom;
 use qbotmessager::services::runtime_settings::{
@@ -117,8 +117,8 @@ async fn setup() -> Fixture {
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fernet_key.clone()),
-        bootstrap_admin_email: String::new(),
-        bootstrap_admin_password: String::new(),
+        bootstrap_owner_email: String::new(),
+        bootstrap_owner_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 10,
         db_max_overflow: 20,
@@ -408,15 +408,22 @@ async fn token_for(fixture: &Fixture, user_id: i64) -> String {
         .expect("创建会话失败")
 }
 
+/// 创建管理员账号（管理员与所有者共用的管理能力）。
 async fn make_admin(fixture: &Fixture, label: &str) -> (Account, String) {
-    let account = make_account(
-        fixture,
-        label,
-        Some(PASSWORD),
-        ROLE_SUPER_ADMIN,
-        STATUS_ACTIVE,
-    )
-    .await;
+    let account = make_account(fixture, label, Some(PASSWORD), ROLE_ADMIN, STATUS_ACTIVE).await;
+    let token = token_for(fixture, account.id).await;
+    (account, token)
+}
+
+/// 创建所有者账号；唯一约束要求先把既有所有者降为管理员。
+async fn make_owner(fixture: &Fixture, label: &str) -> (Account, String) {
+    sqlx::query("UPDATE users SET role = ? WHERE role = ?")
+        .bind(ROLE_ADMIN)
+        .bind(ROLE_OWNER)
+        .execute(&fixture.pool)
+        .await
+        .expect("降级既有所有者失败");
+    let account = make_account(fixture, label, Some(PASSWORD), ROLE_OWNER, STATUS_ACTIVE).await;
     let token = token_for(fixture, account.id).await;
     (account, token)
 }
@@ -630,7 +637,7 @@ async fn removed_log_routes_return_generic_404() {
 }
 
 #[actix_web::test]
-async fn non_super_admin_is_scoped_and_forbidden() {
+async fn regular_user_is_scoped_and_forbidden() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -642,17 +649,22 @@ async fn non_super_admin_is_scoped_and_forbidden() {
     let channels = assert_status!(channels, StatusCode::OK);
     assert_eq!(channels.json(), json!([]));
 
-    // 超管专属端点一律 403。
+    // 管理员/所有者共用端点：普通用户 403「仅管理员可操作」。
     for uri in [
         "/api/admin/users",
         "/api/admin/invites",
-        "/api/admin/oauth-providers",
-        "/api/admin/settings",
         "/api/admin/alerts",
     ] {
         let reply = send!(app, get_with(uri, &auth));
         let reply = assert_status!(reply, StatusCode::FORBIDDEN);
-        assert_eq!(reply.detail(), "仅超级管理员可操作", "{uri}");
+        assert_eq!(reply.detail(), "仅管理员可操作", "{uri}");
+    }
+
+    // 所有者专属端点：普通用户 403「仅所有者可操作」。
+    for uri in ["/api/admin/oauth-providers", "/api/admin/settings"] {
+        let reply = send!(app, get_with(uri, &auth));
+        let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+        assert_eq!(reply.detail(), "仅所有者可操作", "{uri}");
     }
 
     let patch = send!(
@@ -664,16 +676,18 @@ async fn non_super_admin_is_scoped_and_forbidden() {
         )
     );
     let patch = assert_status!(patch, StatusCode::FORBIDDEN);
-    assert_eq!(patch.detail(), "仅超级管理员可操作");
+    assert_eq!(patch.detail(), "仅所有者可操作");
 
     let create_invite = send!(
         app,
         post_json_with("/api/admin/invites", &json!({"max_uses": 1}), &auth)
     );
-    assert_status!(create_invite, StatusCode::FORBIDDEN);
+    let create_invite = assert_status!(create_invite, StatusCode::FORBIDDEN);
+    assert_eq!(create_invite.detail(), "仅管理员可操作");
 
     let revoke = send!(app, delete_with("/api/admin/invites/1", &auth));
-    assert_status!(revoke, StatusCode::FORBIDDEN);
+    let revoke = assert_status!(revoke, StatusCode::FORBIDDEN);
+    assert_eq!(revoke.detail(), "仅管理员可操作");
 
     let create_provider = send!(
         app,
@@ -691,7 +705,15 @@ async fn non_super_admin_is_scoped_and_forbidden() {
             &auth
         )
     );
-    assert_status!(create_provider, StatusCode::FORBIDDEN);
+    let create_provider = assert_status!(create_provider, StatusCode::FORBIDDEN);
+    assert_eq!(create_provider.detail(), "仅所有者可操作");
+
+    let transfer = send!(
+        app,
+        post_json_with("/api/admin/owner/transfer", &json!({"user_id": 1}), &auth)
+    );
+    let transfer = assert_status!(transfer, StatusCode::FORBIDDEN);
+    assert_eq!(transfer.detail(), "仅所有者可操作");
 
     // 统计对普通用户开放，但只统计自己。
     let stats = send!(app, get_with("/api/stats", &auth));
@@ -714,7 +736,7 @@ async fn non_super_admin_is_scoped_and_forbidden() {
 }
 
 #[actix_web::test]
-async fn disabled_super_admin_cannot_access_admin_routes() {
+async fn disabled_account_cannot_access_admin_routes() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -722,7 +744,7 @@ async fn disabled_super_admin_cannot_access_admin_routes() {
         &fixture,
         "disabled-admin",
         Some(PASSWORD),
-        ROLE_SUPER_ADMIN,
+        ROLE_ADMIN,
         STATUS_DISABLED,
     )
     .await;
@@ -746,7 +768,7 @@ async fn disabled_super_admin_cannot_access_admin_routes() {
 }
 
 #[actix_web::test]
-async fn alerts_list_contract_and_super_admin_only() {
+async fn alerts_list_contract_and_shared_access() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let (_, token) = make_admin(&fixture, "alerts").await;
@@ -812,7 +834,7 @@ async fn alerts_list_contract_and_super_admin_only() {
 }
 
 #[actix_web::test]
-async fn super_admin_writes_require_recent_step_up() {
+async fn admin_writes_require_recent_step_up() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1063,7 +1085,7 @@ async fn channel_crud_rotate_and_secret() {
 // ------------------------------------------------------------------------- 插件
 
 #[actix_web::test]
-async fn plugin_metadata_is_user_readable_and_toggle_super_admin_only() {
+async fn plugin_metadata_is_user_readable_and_toggle_admin_only() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1074,7 +1096,7 @@ async fn plugin_metadata_is_user_readable_and_toggle_super_admin_only() {
         .await
         .expect("重置插件状态失败");
 
-    // /api/admin/* 一律要求超管；普通用户从 /api/plugins 读取元数据。
+    // /api/admin/* 要求管理员或所有者；普通用户从 /api/plugins 读取元数据。
     let denied_list = send!(app, get_with("/api/admin/plugins", &cookies(&user_token)));
     assert_status!(denied_list, StatusCode::FORBIDDEN);
 
@@ -1183,7 +1205,7 @@ async fn custom_plugin_crud_validation_and_channel_lifecycle() {
     let (_user, user_token) = make_user(&fixture, "customuser").await;
     let auth = cookies(&admin_token);
 
-    // 仅超级管理员可管理自定义插件。
+    // 仅管理员与所有者可管理自定义插件。
     assert_status!(
         send!(
             app,
@@ -1661,7 +1683,6 @@ async fn custom_plugin_token_only_channel_lifecycle() {
 
 #[actix_web::test]
 async fn users_list_and_patch() {
-    // 与 test_super_admin_cannot_change_own_role_or_status
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -1746,7 +1767,7 @@ async fn users_list_and_patch() {
         app,
         patch_json_with(
             &format!("/api/admin/users/{}", admin.id),
-            &json!({"role": ROLE_SUPER_ADMIN}),
+            &json!({"role": ROLE_ADMIN}),
             &auth
         )
     );
@@ -1807,6 +1828,522 @@ async fn users_list_and_patch() {
     let blocked = send!(app, get_with("/api/channels", &cookies(&target_token)));
     let blocked = assert_status!(blocked, StatusCode::FORBIDDEN);
     assert_eq!(blocked.detail(), "账号已停用");
+}
+
+#[actix_web::test]
+async fn admin_role_and_privilege_boundaries() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (owner, _owner_token) = make_owner(&fixture, "bound-owner").await;
+    let (admin, admin_token) = make_admin(&fixture, "bound-admin").await;
+    let (other_admin, _other_admin_token) = make_admin(&fixture, "bound-admin2").await;
+    let (normal, _normal_token) = make_user(&fixture, "bound-user").await;
+    let auth = cookies(&admin_token);
+
+    // 管理员可访问全部管理员/所有者共用接口（GET 不要求 step-up）。
+    for uri in [
+        "/api/admin/users",
+        "/api/admin/plugins",
+        "/api/admin/custom-plugins",
+        "/api/admin/audit",
+        "/api/admin/invites",
+        "/api/admin/alerts",
+    ] {
+        let reply = send!(app, get_with(uri, &auth));
+        assert_status!(reply, StatusCode::OK);
+    }
+
+    // 管理员可修改普通用户的名称与状态。
+    let renamed = format!("{}-renamed", fixture.prefix);
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", normal.id),
+            &json!({"name": renamed}),
+            &auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", normal.id),
+            &json!({"status": STATUS_DISABLED}),
+            &auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", normal.id),
+            &json!({"status": STATUS_ACTIVE}),
+            &auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+
+    // 管理员提交角色字段（即使值相同）一律 403；role=owner 为 400。
+    for role in [ROLE_USER, ROLE_ADMIN] {
+        let reply = send!(
+            app,
+            patch_json_with(
+                &format!("/api/admin/users/{}", normal.id),
+                &json!({"role": role}),
+                &auth
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+        assert_eq!(reply.detail(), "仅所有者可任免管理员");
+    }
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", normal.id),
+            &json!({"role": ROLE_OWNER}),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "所有者只能通过转让产生");
+
+    // 管理员不能修改其他管理员或所有者的名称、状态或角色。
+    for target in [&other_admin, &owner] {
+        for body in [
+            json!({"status": STATUS_DISABLED}),
+            json!({"name": format!("blocked-{}", fixture.prefix)}),
+        ] {
+            let reply = send!(
+                app,
+                patch_json_with(&format!("/api/admin/users/{}", target.id), &body, &auth)
+            );
+            let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+            assert_eq!(reply.detail(), "仅所有者可修改管理员账号");
+        }
+        let reply = send!(
+            app,
+            patch_json_with(
+                &format!("/api/admin/users/{}", target.id),
+                &json!({"role": ROLE_USER}),
+                &auth
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+        assert_eq!(reply.detail(), "仅所有者可任免管理员");
+    }
+
+    // 管理员可修改自己的名称，但不能修改自己的角色/状态。
+    let self_name = format!("{}-self", fixture.prefix);
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", admin.id),
+            &json!({"name": self_name}),
+            &auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", admin.id),
+            &json!({"role": ROLE_ADMIN}),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "不能修改自己的角色");
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", admin.id),
+            &json!({"status": STATUS_ACTIVE}),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "不能修改自己的账号状态");
+
+    // 管理员访问所有者专属接口一律 403「仅所有者可操作」。
+    for uri in ["/api/admin/settings", "/api/admin/oauth-providers"] {
+        let reply = send!(app, get_with(uri, &auth));
+        let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+        assert_eq!(reply.detail(), "仅所有者可操作", "{uri}");
+    }
+    let reply = send!(
+        app,
+        patch_json_with("/api/admin/settings", &json!({"qq_qps": 10}), &auth)
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅所有者可操作");
+    let reply = send!(
+        app,
+        post_json_with("/api/admin/oauth-providers", &json!({}), &auth)
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅所有者可操作");
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/admin/owner/transfer",
+            &json!({"user_id": other_admin.id}),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅所有者可操作");
+
+    // 管理员仍可执行共用写操作。
+    let created = send!(
+        app,
+        post_json_with("/api/admin/invites", &json!({"max_uses": 1}), &auth)
+    );
+    assert_status!(created, StatusCode::CREATED);
+}
+
+#[actix_web::test]
+async fn owner_manages_users_and_protects_self() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (owner, owner_token) = make_owner(&fixture, "manage-owner").await;
+    let (admin, _admin_token) = make_admin(&fixture, "manage-admin").await;
+    let (target, _target_token) = make_user(&fixture, "manage-user").await;
+    let auth = cookies(&owner_token);
+
+    // 所有者可修改管理员的角色、状态与名称。
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", admin.id),
+            &json!({"name": format!("{}-admin-renamed", fixture.prefix)}),
+            &auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+    for status in [STATUS_DISABLED, STATUS_ACTIVE] {
+        let reply = send!(
+            app,
+            patch_json_with(
+                &format!("/api/admin/users/{}", admin.id),
+                &json!({"status": status}),
+                &auth
+            )
+        );
+        assert_status!(reply, StatusCode::OK);
+    }
+    for role in [ROLE_USER, ROLE_ADMIN] {
+        let reply = send!(
+            app,
+            patch_json_with(
+                &format!("/api/admin/users/{}", admin.id),
+                &json!({"role": role}),
+                &auth
+            )
+        );
+        assert_status!(reply, StatusCode::OK);
+    }
+
+    // 所有者可修改普通用户的角色、状态与名称。
+    for role in [ROLE_ADMIN, ROLE_USER] {
+        let reply = send!(
+            app,
+            patch_json_with(
+                &format!("/api/admin/users/{}", target.id),
+                &json!({"role": role}),
+                &auth
+            )
+        );
+        assert_status!(reply, StatusCode::OK);
+    }
+
+    // 非法取值与直接授予所有者。
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", target.id),
+            &json!({"role": "root"}),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "角色非法");
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", target.id),
+            &json!({"status": "gone"}),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "状态非法");
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", target.id),
+            &json!({"role": ROLE_OWNER}),
+            &auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "所有者只能通过转让产生");
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", target.id),
+            &json!({"name": format!("{}-renamed", fixture.prefix)}),
+            &auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+
+    // 所有者不能通过编辑接口修改自己的角色/状态，包括提交相同值。
+    for body in [
+        json!({"role": ROLE_OWNER}),
+        json!({"role": ROLE_ADMIN}),
+        json!({"role": "root"}),
+    ] {
+        let reply = send!(
+            app,
+            patch_json_with(&format!("/api/admin/users/{}", owner.id), &body, &auth)
+        );
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), "不能修改自己的角色");
+    }
+    for body in [
+        json!({"status": STATUS_ACTIVE}),
+        json!({"status": STATUS_DISABLED}),
+    ] {
+        let reply = send!(
+            app,
+            patch_json_with(&format!("/api/admin/users/{}", owner.id), &body, &auth)
+        );
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), "不能修改自己的账号状态");
+    }
+    let self_name = format!("{}-owner-self", fixture.prefix);
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", owner.id),
+            &json!({"name": self_name}),
+            &auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+
+    let stored = queries::users::find_by_id(&fixture.pool, owner.id)
+        .await
+        .expect("查询所有者失败")
+        .expect("所有者丢失");
+    assert_eq!(stored.role, ROLE_OWNER);
+    assert_eq!(stored.status, STATUS_ACTIVE);
+    assert_eq!(stored.name, self_name);
+}
+
+#[actix_web::test]
+async fn owner_transfer_success_and_immediate_role_switch() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (owner, owner_token) = make_owner(&fixture, "transfer-owner").await;
+    let (admin, admin_token) = make_admin(&fixture, "transfer-admin").await;
+    let (other_admin, other_admin_token) = make_admin(&fixture, "transfer-admin2").await;
+    let (normal, normal_token) = make_user(&fixture, "transfer-user").await;
+    let disabled_admin = make_account(
+        &fixture,
+        "transfer-disabled",
+        Some(PASSWORD),
+        ROLE_ADMIN,
+        STATUS_DISABLED,
+    )
+    .await;
+    let owner_auth = cookies(&owner_token);
+
+    // 非所有者调用：管理员与普通用户均 403「仅所有者可操作」。
+    for token in [&other_admin_token, &normal_token] {
+        let reply = send!(
+            app,
+            post_json_with(
+                "/api/admin/owner/transfer",
+                &json!({"user_id": admin.id}),
+                &cookies(token)
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+        assert_eq!(reply.detail(), "仅所有者可操作");
+    }
+
+    // 目标不存在 404；普通用户、停用管理员与所有者自己均 400。
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/admin/owner/transfer",
+            &json!({"user_id": 999_999_999_i64}),
+            &owner_auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::NOT_FOUND);
+    assert_eq!(reply.detail(), "用户不存在");
+    for target_id in [normal.id, disabled_admin.id, owner.id] {
+        let reply = send!(
+            app,
+            post_json_with(
+                "/api/admin/owner/transfer",
+                &json!({"user_id": target_id}),
+                &owner_auth
+            )
+        );
+        let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.detail(), "所有权只能转让给启用的管理员");
+    }
+    let unchanged_owner = queries::users::find_by_id(&fixture.pool, owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged_owner.role, ROLE_OWNER);
+    let unchanged_target = queries::users::find_by_id(&fixture.pool, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged_target.role, ROLE_ADMIN);
+
+    // 转让给活跃管理员成功。
+    let reply = send!(
+        app,
+        post_json_with(
+            "/api/admin/owner/transfer",
+            &json!({"user_id": admin.id}),
+            &owner_auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::OK);
+    assert_eq!(reply.json()["ok"], json!(true));
+    assert_eq!(reply.json()["id"], json!(admin.id));
+
+    let old_owner = queries::users::find_by_id(&fixture.pool, owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_owner.role, ROLE_ADMIN);
+    assert_eq!(old_owner.status, STATUS_ACTIVE);
+    let new_owner = queries::users::find_by_id(&fixture.pool, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_owner.role, ROLE_OWNER);
+    assert_eq!(new_owner.status, STATUS_ACTIVE);
+    let owner_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM users WHERE role = 'owner'")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(owner_count, 1);
+    let other_still_admin = queries::users::find_by_id(&fixture.pool, other_admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other_still_admin.role, ROLE_ADMIN);
+
+    // 角色下一请求立即生效：原所有者降为管理员，新所有者获得专属权限。
+    let old_auth = cookies(&owner_token);
+    let reply = send!(app, get_with("/api/admin/settings", &old_auth));
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅所有者可操作");
+    let reply = send!(app, get_with("/api/admin/users", &old_auth));
+    assert_status!(reply, StatusCode::OK);
+    let reply = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", normal.id),
+            &json!({"role": ROLE_ADMIN}),
+            &old_auth
+        )
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅所有者可任免管理员");
+
+    let new_auth = cookies(&admin_token);
+    let reply = send!(app, get_with("/api/admin/settings", &new_auth));
+    assert_status!(reply, StatusCode::OK);
+    let reply = send!(app, get_with("/api/admin/oauth-providers", &new_auth));
+    assert_status!(reply, StatusCode::OK);
+
+    // 审计记录包含双方账号 ID。
+    let (actor_user_id, target_id, detail): (Option<i64>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT actor_user_id, target_id, CAST(detail AS CHAR) FROM admin_audit_logs \
+             WHERE action = 'owner.transfer' AND target_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(admin.id.to_string())
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("缺少 owner.transfer 审计记录");
+    assert_eq!(actor_user_id, Some(owner.id));
+    assert_eq!(target_id, Some(admin.id.to_string()));
+    let detail = detail.expect("缺少审计详情");
+    let parsed: Value = serde_json::from_str(&detail).expect("审计详情不是合法 JSON");
+    assert_eq!(parsed["from_user_id"], json!(owner.id));
+    assert_eq!(parsed["to_user_id"], json!(admin.id));
+}
+
+#[actix_web::test]
+async fn owner_transfer_requires_recent_step_up() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (owner, owner_token) = make_owner(&fixture, "stepup-owner").await;
+    let (admin, _admin_token) = make_admin(&fixture, "stepup-admin").await;
+    let auth = cookies(&owner_token);
+
+    sqlx::query("UPDATE sessions SET verified_at = ? WHERE token_hash = ?")
+        .bind(Utc::now().naive_utc() - ChronoDuration::minutes(11))
+        .bind(sessions::hash_token(&owner_token))
+        .execute(&fixture.pool)
+        .await
+        .expect("过期 step-up 失败");
+    let stale = send!(
+        app,
+        post_json_with(
+            "/api/admin/owner/transfer",
+            &json!({"user_id": admin.id}),
+            &auth
+        )
+    );
+    let stale = assert_status!(stale, StatusCode::FORBIDDEN);
+    assert_eq!(stale.detail(), "请重新验证身份后再操作");
+    let unchanged = queries::users::find_by_id(&fixture.pool, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.role, ROLE_ADMIN);
+
+    let verified = send!(
+        app,
+        post_json_with("/api/auth/me/verify", &json!({"password": PASSWORD}), &auth)
+    );
+    assert_status!(verified, StatusCode::OK);
+    let fresh = send!(
+        app,
+        post_json_with(
+            "/api/admin/owner/transfer",
+            &json!({"user_id": admin.id}),
+            &auth
+        )
+    );
+    assert_status!(fresh, StatusCode::OK);
+    let new_owner = queries::users::find_by_id(&fixture.pool, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_owner.role, ROLE_OWNER);
+    let old_owner = queries::users::find_by_id(&fixture.pool, owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_owner.role, ROLE_ADMIN);
 }
 
 // ----------------------------------------------------------------------- 邀请码
@@ -1987,7 +2524,7 @@ async fn oauth_provider_crud_and_secret_masking() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "oauthadmin").await;
+    let (_admin, admin_token) = make_owner(&fixture, "oauthadmin").await;
     let auth = cookies(&admin_token);
 
     let plaintext = "demo-client-secret-xyz";
@@ -2234,7 +2771,7 @@ async fn oauth_github_preset_defaults_unverified_email() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "ghadmin").await;
+    let (_admin, admin_token) = make_owner(&fixture, "ghadmin").await;
     let auth = cookies(&admin_token);
     let custom_key = format!("custom{}", fixture.prefix);
     // 预设要求 key 必须为 github；清理历史运行可能留下的同名提供方。
@@ -2350,7 +2887,7 @@ async fn settings_catalog_patch_and_secret() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setadmin").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setadmin").await;
     let auth = cookies(&admin_token);
 
     let payload = send!(app, get_with("/api/admin/settings", &auth));
@@ -2624,7 +3161,7 @@ async fn settings_invalid_values_are_rejected() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setbad").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setbad").await;
     let auth = cookies(&admin_token);
 
     let cases = [
@@ -2961,7 +3498,7 @@ async fn settings_response_exposes_sections_and_readonly_deployment() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setdeploy").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setdeploy").await;
     let auth = cookies(&admin_token);
 
     let reply = send!(app, get_with("/api/admin/settings", &auth));
@@ -3004,15 +3541,15 @@ async fn settings_response_exposes_sections_and_readonly_deployment() {
     assert_eq!(deployment["mysql_configured"], json!(true));
     assert_eq!(deployment["app_secret_key_configured"], json!(true));
     assert_eq!(deployment["plaintext_secrets"], json!(false));
-    assert_eq!(deployment["bootstrap_admin_configured"], json!(false));
+    assert_eq!(deployment["bootstrap_owner_configured"], json!(false));
 
     let text = payload.to_string();
     assert!(!text.contains(&database_url()), "响应不得包含数据库连接串");
     assert!(!text.contains(&fixture.fernet_key), "响应不得包含主密钥");
     assert!(deployment.get("mysql_url").is_none());
     assert!(deployment.get("app_secret_key").is_none());
-    assert!(deployment.get("bootstrap_admin_email").is_none());
-    assert!(deployment.get("bootstrap_admin_password").is_none());
+    assert!(deployment.get("bootstrap_owner_email").is_none());
+    assert!(deployment.get("bootstrap_owner_password").is_none());
 
     // PATCH 只接受目录 key，deployment 与环境变量专属项都按未知 key 拒绝。
     for body in [
@@ -3032,8 +3569,8 @@ async fn settings_response_exposes_sections_and_readonly_deployment() {
     config.app_secret_key = None;
     config.mysql_url =
         "mysql://privacy_user:{{PASSWORD_8qtm9yve}}@127.0.0.1:3306/secret_db".to_string();
-    config.bootstrap_admin_email = "bootstrap-admin@example.com".to_string();
-    config.bootstrap_admin_password = "bootstrap-secret-pw".to_string();
+    config.bootstrap_owner_email = "bootstrap-owner@example.com".to_string();
+    config.bootstrap_owner_password = "bootstrap-secret-pw".to_string();
     config.app_mode = AppMode::Worker;
     config.worker_shards = 4;
     config.worker_shard_indices = vec![1, 3];
@@ -3058,13 +3595,13 @@ async fn settings_response_exposes_sections_and_readonly_deployment() {
     assert_eq!(deployment["mysql_configured"], json!(true));
     assert_eq!(deployment["app_secret_key_configured"], json!(false));
     assert_eq!(deployment["plaintext_secrets"], json!(true));
-    assert_eq!(deployment["bootstrap_admin_configured"], json!(true));
+    assert_eq!(deployment["bootstrap_owner_configured"], json!(true));
     let text = payload.to_string();
     for secret in [
         "privacy_user",
         "{{PASSWORD_8qtm9yve}}",
         "secret_db",
-        "bootstrap-admin@example.com",
+        "bootstrap-owner@example.com",
         "bootstrap-secret-pw",
         "mysql://",
     ] {
@@ -3077,7 +3614,7 @@ async fn settings_migrated_patch_validates_and_applies_to_runtime() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setmigrate").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setmigrate").await;
     let auth = cookies(&admin_token);
     let keys = [
         "app_name",
@@ -3175,7 +3712,7 @@ async fn settings_public_base_url_applies_immediately() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "baseadmin").await;
+    let (_admin, admin_token) = make_owner(&fixture, "baseadmin").await;
     let auth = cookies(&admin_token);
 
     let patched = send!(
@@ -3262,7 +3799,7 @@ async fn settings_login_limiter_applies_immediately() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "limitadmin").await;
+    let (_admin, admin_token) = make_owner(&fixture, "limitadmin").await;
     let auth = cookies(&admin_token);
 
     let patched = send!(
@@ -3658,92 +4195,57 @@ async fn stats_report_explicit_operation_rates_and_fallback_success() {
     assert_eq!(stats["operations"]["fallback_rate"], json!(0.5));
 }
 
-// --------------------------------------------------------------------------- 超管保护
+// --------------------------------------------------------------------------- 所有者保护
 
-/// 两个超管并发互踢（A 降 B、B 降 A）时，事务先锁全部启用超管行再评估
-/// 「除目标外还有超管」，两个事务在同行集上串行：先提交者胜出，后者基于
-/// 已提交的新状态重新评估而拒绝，系统始终保留一个启用超管。
+/// 两个并发转让事务（同一所有者分别转让给 A、B）在所有者行上串行，
+/// 先提交者胜出；后到者基于已提交的新所有者重新评估而拒绝，系统始终只有一位所有者。
 #[tokio::test]
-async fn concurrent_super_admin_demotion_keeps_one_admin() {
+async fn concurrent_owner_transfer_keeps_single_owner() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
-
-    // 清空残留超管构造封闭世界；本套件各测试均自建管理员，不受影响。
-    sqlx::query("UPDATE users SET role = ? WHERE role = ?")
-        .bind(ROLE_USER)
-        .bind(ROLE_SUPER_ADMIN)
-        .execute(&fixture.pool)
+    let (owner, _) = make_owner(&fixture, "race-owner").await;
+    let (admin_a, _) = make_admin(&fixture, "race-a").await;
+    let (admin_b, _) = make_admin(&fixture, "race-b").await;
+    let owner_user = queries::users::find_by_id(&fixture.pool, owner.id)
         .await
-        .expect("清空残留超管失败");
+        .expect("查询所有者失败")
+        .expect("所有者缺失");
 
-    let account_a = make_account(
-        &fixture,
-        "kick-a",
-        Some(PASSWORD),
-        ROLE_SUPER_ADMIN,
-        STATUS_ACTIVE,
-    )
-    .await;
-    let account_b = make_account(
-        &fixture,
-        "kick-b",
-        Some(PASSWORD),
-        ROLE_SUPER_ADMIN,
-        STATUS_ACTIVE,
-    )
-    .await;
-    let admin_a = queries::users::find_by_id(&fixture.pool, account_a.id)
-        .await
-        .expect("查询超管 A 失败")
-        .expect("超管 A 缺失");
-    let admin_b = queries::users::find_by_id(&fixture.pool, account_b.id)
-        .await
-        .expect("查询超管 B 失败")
-        .expect("超管 B 缺失");
-
-    // A 降 B，B 降 A：审查发现的互踢并发。任一事务提交前，双方各自都能
-    // 观察到「除目标外还有另一个超管」，无条件 UPDATE 将双双通过。
     let mut joins = Vec::new();
-    for (actor, target_id) in [
-        (admin_a.clone(), account_b.id),
-        (admin_b.clone(), account_a.id),
-    ] {
+    for target_id in [admin_a.id, admin_b.id] {
         let pool = fixture.pool.clone();
+        let actor = owner_user.clone();
         joins.push(tokio::spawn(async move {
-            qbotmessager::services::users::admin_update_user(
-                &pool,
-                &actor,
-                target_id,
-                qbotmessager::services::users::AdminUserPatch {
-                    role: Some(ROLE_USER),
-                    status: None,
-                    name: None,
-                },
-                None,
-            )
-            .await
+            qbotmessager::services::users::transfer_ownership(&pool, &actor, target_id, None).await
         }));
     }
     let mut succeeded = 0usize;
     for join in joins {
-        if join.await.expect("降级任务 panic").is_ok() {
+        if join.await.expect("转让任务 panic").is_ok() {
             succeeded += 1;
         }
     }
+    assert_eq!(succeeded, 1, "两个并发转让至多一个成功");
 
-    let active_super: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM users WHERE role = ? AND status = ?")
-            .bind(ROLE_SUPER_ADMIN)
-            .bind(STATUS_ACTIVE)
-            .fetch_all(&fixture.pool)
-            .await
-            .expect("查询超管失败");
-    assert_eq!(active_super.len(), 1, "互踢后必须仍有一个启用超管");
-    assert_eq!(succeeded, 1, "两个并发降级至多一个成功");
+    let owners: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE role = ? ORDER BY id")
+        .bind(ROLE_OWNER)
+        .fetch_all(&fixture.pool)
+        .await
+        .expect("查询所有者失败");
+    assert_eq!(owners.len(), 1, "系统必须始终只有一位所有者");
+    assert!(
+        owners[0] == admin_a.id || owners[0] == admin_b.id,
+        "所有者应为两个目标管理员之一"
+    );
+    let old_owner = queries::users::find_by_id(&fixture.pool, owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_owner.role, ROLE_ADMIN);
 }
 
 #[actix_web::test]
-async fn audit_log_query_requires_super_admin_and_filters() {
+async fn audit_log_query_requires_admin_and_filters() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
@@ -3903,7 +4405,7 @@ async fn admin_input_limits_reject_oversize_fields() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (admin, token) = make_admin(&fixture, "limits").await;
+    let (admin, token) = make_owner(&fixture, "limits").await;
     let auth = [("sid", token.as_str())];
 
     let long_url = format!("https://example.com/{}", "a".repeat(520));
@@ -4386,7 +4888,7 @@ async fn delivery_routes_enforce_auth_owner_scope_and_response_shape() {
 
     let forbidden_alerts = send!(app, get_with("/api/admin/alerts", &auth));
     let forbidden_alerts = assert_status!(forbidden_alerts, StatusCode::FORBIDDEN);
-    assert_eq!(forbidden_alerts.detail(), "仅超级管理员可操作");
+    assert_eq!(forbidden_alerts.detail(), "仅管理员可操作");
     let alerts = send!(app, get_with("/api/admin/alerts", &cookies(&admin_token)));
     let alerts = assert_status!(alerts, StatusCode::OK).json();
     let alert = alerts
@@ -6213,7 +6715,7 @@ async fn settings_patch_rejects_malformed_and_non_object_bodies() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setjson").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setjson").await;
     let auth = cookies(&admin_token);
     let cookie = format!("sid={admin_token}");
     let before = send!(app, get_with("/api/admin/settings", &auth));
@@ -6259,7 +6761,7 @@ async fn settings_wechat_contract_and_single_field_cross_validation() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setwx").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setwx").await;
     let auth = cookies(&admin_token);
 
     let payload = send!(app, get_with("/api/admin/settings", &auth));
@@ -6365,7 +6867,7 @@ async fn settings_boolean_fields_reject_invalid_types_without_mutation() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setbool").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setbool").await;
     let auth = cookies(&admin_token);
     let keys = [
         "webhook_allow_query_token",
@@ -6424,7 +6926,7 @@ async fn settings_wechat_boundaries_cross_field_and_channel_version_chars() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setwxbound").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setwxbound").await;
     let auth = cookies(&admin_token);
     let keys = [
         "wechat_ilink_channel_version",
@@ -6661,7 +7163,7 @@ async fn settings_patch_qq_host_enforces_allowed_hosts_for_default_and_custom_co
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "sethostallow").await;
+    let (_admin, admin_token) = make_owner(&fixture, "sethostallow").await;
     let auth = cookies(&admin_token);
     let previous = system_setting_value(&fixture.pool, "qq_host").await;
     sqlx::query("DELETE FROM system_settings WHERE `key` = 'qq_host'")
@@ -6756,7 +7258,7 @@ async fn settings_patch_qq_host_enforces_allowed_hosts_for_default_and_custom_co
 async fn settings_concurrent_patch_cannot_commit_invalid_cross_field_pair() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
-    let (_admin, admin_token) = make_admin(&fixture, "setrace").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setrace").await;
     let keys = [
         "wechat_context_token_send_limit",
         "wechat_context_token_reminder_at",
@@ -7008,7 +7510,7 @@ async fn settings_env_default_parses_register_enabled_strictly() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setenv").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setenv").await;
     let auth = cookies(&admin_token);
 
     for (raw, expected) in [("yes", true), ("maybe", false)] {
@@ -7231,7 +7733,7 @@ async fn settings_patch_qq_host_is_stored_canonical() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (_admin, admin_token) = make_admin(&fixture, "setsethost").await;
+    let (_admin, admin_token) = make_owner(&fixture, "setsethost").await;
     let auth = cookies(&admin_token);
 
     let patched = send!(
@@ -7264,7 +7766,7 @@ async fn audit_insert_failure_does_not_block_business_writes() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
     let app = app!(fixture.state.clone());
-    let (admin, admin_token) = make_admin(&fixture, "auditfail").await;
+    let (admin, admin_token) = make_owner(&fixture, "auditfail").await;
     let admin_auth = cookies(&admin_token);
     let (user, user_token) = make_user(&fixture, "auditfail-user").await;
     let user_auth = cookies(&user_token);

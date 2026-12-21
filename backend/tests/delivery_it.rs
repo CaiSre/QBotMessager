@@ -214,18 +214,34 @@ async fn insert_user(pool: &MySqlPool, suffix: &str, now: NaiveDateTime) -> i64 
     .last_insert_id() as i64
 }
 
-async fn insert_super_admin(pool: &MySqlPool, suffix: &str, now: NaiveDateTime) -> i64 {
-    sqlx::query(
+async fn insert_role_user(
+    pool: &MySqlPool,
+    suffix: &str,
+    role: &str,
+    status: &str,
+    now: NaiveDateTime,
+) -> (i64, String) {
+    let email = format!("delivery-{suffix}@example.com");
+    let id = sqlx::query(
         "INSERT INTO users (email, name, password_hash, role, status, created_at) \
-         VALUES (?, ?, NULL, 'super_admin', 'active', ?)",
+         VALUES (?, ?, NULL, ?, ?, ?)",
     )
-    .bind(format!("super-admin-{suffix}@example.com"))
-    .bind(format!("super-admin-{suffix}"))
+    .bind(&email)
+    .bind(format!("delivery-{suffix}"))
+    .bind(role)
+    .bind(status)
     .bind(now)
     .execute(pool)
     .await
-    .expect("插入超管失败")
-    .last_insert_id() as i64
+    .expect("插入测试角色账号失败")
+    .last_insert_id() as i64;
+    (id, email)
+}
+
+async fn insert_active_admin(pool: &MySqlPool, suffix: &str, now: NaiveDateTime) -> i64 {
+    insert_role_user(pool, suffix, "admin", "active", now)
+        .await
+        .0
 }
 
 async fn insert_account(
@@ -467,8 +483,8 @@ async fn make_app_state_with_http(
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: Some(fernet_key.to_string()),
-        bootstrap_admin_email: String::new(),
-        bootstrap_admin_password: String::new(),
+        bootstrap_owner_email: String::new(),
+        bootstrap_owner_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 5,
         db_max_overflow: 5,
@@ -6918,7 +6934,7 @@ async fn alert_state_changes_send_once_and_p2_stays_in_app() {
         .with_nanosecond(0)
         .expect("当前时间应可截断到秒");
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    insert_super_admin(&pool, &suffix, now).await;
+    insert_active_admin(&pool, &suffix, now).await;
 
     let p0 = AlertSignal::new(
         Severity::P0,
@@ -7022,7 +7038,7 @@ async fn p1_email_waits_cools_down_and_failure_keeps_alert_firing() {
         .with_nanosecond(0)
         .expect("当前时间应可截断到秒");
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    insert_super_admin(&pool, &suffix, now).await;
+    insert_active_admin(&pool, &suffix, now).await;
     let signal = AlertSignal::new(
         Severity::P1,
         "test_p1",
@@ -7129,6 +7145,65 @@ async fn alert_sync_raises_once_and_resolves_missing_managed_signal() {
             .await
             .expect("读取同步告警状态失败");
     assert_eq!(status, "resolved");
+}
+
+#[tokio::test]
+async fn alert_recipients_include_active_owner_and_admins_exclude_disabled() {
+    let _delivery_guard = DELIVERY_TEST_MUTEX.lock().await;
+    let _guard = ALERT_TEST_MUTEX.lock().await;
+    let pool = test_pool().await;
+    let now = Utc::now()
+        .naive_utc()
+        .with_nanosecond(0)
+        .expect("当前时间应可截断到秒");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+
+    // 唯一所有者约束：先把其他用例遗留的所有者降为管理员再插入本轮所有者。
+    sqlx::query("UPDATE users SET role = 'admin' WHERE role = 'owner'")
+        .execute(&pool)
+        .await
+        .expect("降级既有所有者失败");
+    let (_, owner_email) =
+        insert_role_user(&pool, &format!("owner-{suffix}"), "owner", "active", now).await;
+    let (_, admin_email) =
+        insert_role_user(&pool, &format!("admin-{suffix}"), "admin", "active", now).await;
+    let (_, disabled_email) = insert_role_user(
+        &pool,
+        &format!("disabled-admin-{suffix}"),
+        "admin",
+        "disabled",
+        now,
+    )
+    .await;
+
+    let signal = AlertSignal::new(
+        Severity::P0,
+        "test_recipients",
+        format!("test-recipients-{suffix}"),
+        "收件人测试告警",
+        "收件人测试正文",
+        None,
+    );
+    let outcome = record_firing(&pool, &signal, now)
+        .await
+        .expect("写入收件人测试告警失败");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let report = notify_alert(&pool, &outcome, now, move |recipient, _, _| {
+        captured.lock().unwrap().push(recipient);
+        async { Ok(()) }
+    })
+    .await
+    .expect("发送收件人测试告警失败");
+    let recipients = seen.lock().unwrap().clone();
+    assert_eq!(report.recipients, recipients.len());
+    assert_eq!(report.sent, report.recipients);
+    assert!(recipients.contains(&owner_email), "启用所有者应收到告警");
+    assert!(recipients.contains(&admin_email), "启用管理员应收到告警");
+    assert!(
+        !recipients.contains(&disabled_email),
+        "停用管理员不应收到告警"
+    );
 }
 
 #[tokio::test]

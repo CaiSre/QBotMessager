@@ -27,7 +27,7 @@ import {
   useDeliveryAccounts,
   useRecipients,
 } from "@/lib/hooks";
-import { isSuperAdmin, useMe } from "@/lib/me";
+import { isAdminOrOwner, useMe } from "@/lib/me";
 import { invalidateDeliveryCenterCache } from "@/lib/swr";
 import type {
   Channel,
@@ -40,7 +40,7 @@ import type {
 
 export default function DeliveryCenterPage() {
   const me = useMe();
-  const superAdmin = isSuperAdmin(me.role);
+  const adminOrOwner = isAdminOrOwner(me.role);
   const accounts = useDeliveryAccounts();
   const recipients = useRecipients();
   const channels = useChannels();
@@ -271,7 +271,7 @@ export default function DeliveryCenterPage() {
             <DeliveryAccountsCard
               accounts={accountList}
               loading={accounts.loading}
-              superAdmin={superAdmin}
+              adminOrOwner={adminOrOwner}
               onCreateQQ={() => openCreateAccount("qq")}
               onCreateWechat={() => openCreateAccount("wechat_ilink")}
               onDelete={confirmDeleteAccount}
@@ -291,7 +291,7 @@ export default function DeliveryCenterPage() {
             accounts={accountList}
             loading={recipients.loading}
             recipients={recipientList}
-            superAdmin={superAdmin}
+            adminOrOwner={adminOrOwner}
             onBind={setBindingRecipient}
             onCreate={openCreateRecipient}
             onDelete={confirmDeleteRecipient}
@@ -308,7 +308,7 @@ export default function DeliveryCenterPage() {
             loading={channels.loading}
             plugins={pluginList}
             recipients={recipientList}
-            superAdmin={superAdmin}
+            adminOrOwner={adminOrOwner}
             onCreate={openCreateChannel}
             onDelete={confirmDeleteChannel}
             onEdit={openEditChannel}
