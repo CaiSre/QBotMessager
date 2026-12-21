@@ -57,7 +57,7 @@ export default function DeliveryCenterPage() {
 
   const [recipientDialogOpen, setRecipientDialogOpen] = useState(false);
   const [editingRecipient, setEditingRecipient] = useState<Recipient | null>(null);
-  const [bindingRecipient, setBindingRecipient] = useState<Recipient | null>(null);
+  const [bindingRecipientId, setBindingRecipientId] = useState<number | null>(null);
 
   const [channelOpen, setChannelOpen] = useState(false);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
@@ -71,6 +71,10 @@ export default function DeliveryCenterPage() {
   const availablePlugins = pluginList.filter(
     (plugin) => plugin.available && plugin.installed && plugin.enabled,
   );
+  const bindingRecipient =
+    bindingRecipientId === null
+      ? null
+      : (recipientList.find((recipient) => recipient.id === bindingRecipientId) ?? null);
 
   async function refreshCenter() {
     await invalidateDeliveryCenterCache();
@@ -292,7 +296,7 @@ export default function DeliveryCenterPage() {
             loading={recipients.loading}
             recipients={recipientList}
             adminOrOwner={adminOrOwner}
-            onBind={setBindingRecipient}
+            onBind={(recipient) => setBindingRecipientId(recipient.id)}
             onCreate={openCreateRecipient}
             onDelete={confirmDeleteRecipient}
             onEdit={openEditRecipient}
@@ -332,6 +336,7 @@ export default function DeliveryCenterPage() {
 
       <DeliveryAccountDialog
         account={editingAccount}
+        error={error}
         onError={setError}
         onOpenChange={setAccountDialogOpen}
         onSaved={handleAccountSaved}
@@ -355,6 +360,7 @@ export default function DeliveryCenterPage() {
       />
 
       <RecipientDialog
+        error={error}
         onError={setError}
         onOpenChange={setRecipientDialogOpen}
         onSaved={async () => {
@@ -368,7 +374,7 @@ export default function DeliveryCenterPage() {
         accounts={accountList}
         onChanged={refreshCenter}
         onOpenChange={(open) => {
-          if (!open) setBindingRecipient(null);
+          if (!open) setBindingRecipientId(null);
         }}
         open={bindingRecipient !== null}
         recipient={bindingRecipient}
@@ -377,6 +383,7 @@ export default function DeliveryCenterPage() {
       <ChannelDialog
         accounts={accountList}
         channel={editingChannel}
+        error={error}
         onCreated={(result) => {
           setChannelResult(result);
           void refreshCenter().catch((err: unknown) => setError(messageOf(err)));

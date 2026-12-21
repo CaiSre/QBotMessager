@@ -392,6 +392,13 @@ export interface UserRow {
   last_login_at: string | null;
 }
 
+export interface UserPage {
+  total: number;
+  page: number;
+  page_size: number;
+  items: UserRow[];
+}
+
 export interface Invite {
   id: number;
   code: string;
@@ -401,6 +408,13 @@ export interface Invite {
   expires_at: string | null;
   revoked: boolean;
   created_at: string | null;
+}
+
+export interface InvitePage {
+  total: number;
+  page: number;
+  page_size: number;
+  items: Invite[];
 }
 
 export interface OAuthProvider {

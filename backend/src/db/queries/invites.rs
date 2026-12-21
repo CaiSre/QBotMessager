@@ -74,7 +74,7 @@ where
     Ok(result.last_insert_id() as i64)
 }
 
-/// 全部邀请码，新创建的在前。
+/// 全部邀请码，新创建的在前；供无分页参数的旧调用方兼容。
 pub async fn list_desc<'e, E>(executor: E) -> Result<Vec<InviteCode>, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
@@ -88,6 +88,35 @@ where
     .await?;
     warn_if_list_truncated("invite_codes", &rows);
     Ok(rows)
+}
+
+/// 邀请码总数。
+pub async fn count<'e, E>(executor: E) -> Result<i64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar("SELECT COUNT(*) FROM invite_codes")
+        .fetch_one(executor)
+        .await
+}
+
+/// 一页邀请码，新创建的在前。
+pub async fn list_desc_page<'e, E>(
+    executor: E,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<InviteCode>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_as::<_, InviteCode>(
+        "SELECT id, code, email, max_uses, used_count, expires_at, revoked_at, created_by, \
+         created_at FROM invite_codes ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(executor)
+    .await
 }
 
 /// 撤销邀请码；返回受影响行数，0 表示此前已经撤销过。

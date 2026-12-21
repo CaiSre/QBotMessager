@@ -259,7 +259,7 @@ where
     Ok(result.rows_affected())
 }
 
-/// 同步回退失败后清除平台投递哈希，允许同一投递 ID 重投。
+/// 同步回退全失败后清除平台投递哈希，允许同一投递 ID 重新处理。
 pub async fn clear_provider_delivery_hash<'e, E>(executor: E, id: i64) -> Result<u64, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
@@ -269,6 +269,75 @@ where
         .execute(executor)
         .await?;
     Ok(result.rows_affected())
+}
+
+/// 为同步回退的部分失败重投重新开放失败目标。
+///
+/// 仅在 delivery 仍处于 `partial` 时执行；已送达 target 保持原状，避免同一
+/// 外部投递 ID 重投时重复发送。返回 `false` 表示投递状态已变化，调用方不得继续。
+pub async fn reset_sync_retry(
+    pool: &sqlx::MySqlPool,
+    delivery_id: i64,
+    leg_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM deliveries WHERE id = ? FOR UPDATE")
+            .bind(delivery_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if status.as_deref() != Some("partial") {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    let leg: Option<(String, String)> = sqlx::query_as(
+        "SELECT status, dispatch_state FROM delivery_legs \
+         WHERE id = ? AND delivery_id = ? FOR UPDATE",
+    )
+    .bind(leg_id)
+    .bind(delivery_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if !matches!(
+        leg.as_ref(),
+        Some((status, dispatch_state))
+            if matches!(status.as_str(), "failed" | "pending" | "running")
+                && dispatch_state.as_str() == "failed"
+    ) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    // 补派扫描同时要求 dispatch_state = 'failed' 且 completed_at IS NULL。
+    // 保留原 completed_at（缺失时补齐），避免同步补发期间被维护任务再次入队；
+    // 执行完成后 aggregate_delivery 会刷新终态时间。
+    sqlx::query(
+        "UPDATE delivery_legs SET status = 'pending', error_code = NULL, error_message = NULL, \
+         completed_at = COALESCE(completed_at, ?), updated_at = ? \
+         WHERE id = ? AND delivery_id = ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(leg_id)
+    .bind(delivery_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE delivery_leg_targets SET status = 'pending', error_code = NULL, \
+         error_message = NULL, completed_at = NULL, updated_at = ? \
+         WHERE delivery_leg_id = ? AND delivery_id = ? AND status IN ('failed', 'running')",
+    )
+    .bind(now)
+    .bind(leg_id)
+    .bind(delivery_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// 统计满足过滤条件的 delivery 数。

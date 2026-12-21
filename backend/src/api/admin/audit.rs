@@ -13,16 +13,7 @@ use crate::error::AppError;
 use crate::services::audit;
 use crate::state::AppState;
 
-use super::isoformat;
-
-/// 解析查询参数；同名参数取最后一个（与 Starlette 的 `.get` 一致）。
-fn query_params(req: &HttpRequest) -> HashMap<String, String> {
-    let mut params = HashMap::new();
-    for (key, value) in url::form_urlencoded::parse(req.query_string().as_bytes()) {
-        params.insert(key.into_owned(), value.into_owned());
-    }
-    params
-}
+use super::{isoformat, parse_query_int, query_params};
 
 /// `GET /api/admin/audit`
 ///
@@ -104,19 +95,5 @@ fn parse_query_time(
                 .map_err(|_| AppError::validation(format!("{key} 必须为 RFC3339 时间")))?;
             Ok(Some(parsed.naive_utc()))
         }
-    }
-}
-
-/// 读取查询参数中的整数；缺失时使用默认值。
-fn parse_query_int(
-    params: &HashMap<String, String>,
-    key: &str,
-    default: i64,
-) -> Result<i64, AppError> {
-    match params.get(key) {
-        None => Ok(default),
-        Some(raw) => raw
-            .parse::<i64>()
-            .map_err(|_| AppError::validation(format!("{key} 必须为整数"))),
     }
 }

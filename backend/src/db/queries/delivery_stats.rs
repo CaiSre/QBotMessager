@@ -1,13 +1,4 @@
-use super::{Executor, MySql, NaiveDateTime, Row};
-
-/// 时间窗口内已尝试 target 的汇总。
-#[derive(Debug, Clone, Default)]
-pub struct DeliveryStatsCounts {
-    /// 已尝试 target 数。
-    pub total: i64,
-    /// 成功 target 数。
-    pub success: i64,
-}
+use super::{Executor, MySql, NaiveDateTime, QueryBuilder, Row};
 
 /// 最近失败 target 的视图行。
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -28,40 +19,40 @@ pub struct RecentFailure {
     pub created_at: NaiveDateTime,
 }
 
-/// 统计时间窗口内已尝试 target 的总数与成功数。
-///
-/// 窗口按完成时间（缺失时回退 `updated_at`）计算，仅包含 `attempts > 0`
-/// 的 target，避免把尚未发送或未尝试的阻断目标计入成功率。
-pub async fn count_between<'e, E>(
+/// 按应用时区的连续日界线统计七天内已尝试的 target，兼容夏令时切换。
+pub async fn weekly_counts<'e, E>(
     executor: E,
     owner_user_id: Option<i64>,
-    start: NaiveDateTime,
-    end: NaiveDateTime,
-) -> Result<DeliveryStatsCounts, sqlx::Error>
+    boundaries: [NaiveDateTime; 8],
+) -> Result<[i64; 7], sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
 {
-    let row = sqlx::query(
-        "SELECT CAST(COUNT(*) AS SIGNED) AS total, \
-         COALESCE(\
-           CAST(SUM(t.status IN ('delivered', 'delivered_unconfirmed')) AS SIGNED), 0\
-         ) AS success \
-         FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id \
-         WHERE COALESCE(t.completed_at, t.updated_at) >= ? \
-           AND COALESCE(t.completed_at, t.updated_at) < ? \
-           AND t.attempts > 0 \
-           AND (? IS NULL OR d.owner_user_id = ?)",
-    )
-    .bind(start)
-    .bind(end)
-    .bind(owner_user_id)
-    .bind(owner_user_id)
-    .fetch_one(executor)
-    .await?;
-    Ok(DeliveryStatsCounts {
-        total: row.try_get("total")?,
-        success: row.try_get("success")?,
-    })
+    let mut query = QueryBuilder::<MySql>::new("SELECT ");
+    let mut columns = query.separated(", ");
+    for window in boundaries.windows(2) {
+        columns
+            .push("CAST(COUNT(CASE WHEN COALESCE(t.completed_at, t.updated_at) >= ")
+            .push_bind_unseparated(window[0])
+            .push_unseparated(" AND COALESCE(t.completed_at, t.updated_at) < ")
+            .push_bind_unseparated(window[1])
+            .push_unseparated(" THEN 1 END) AS SIGNED)");
+    }
+    query
+        .push(" FROM delivery_leg_targets t JOIN deliveries d ON d.id = t.delivery_id ")
+        .push("WHERE t.attempts > 0 AND COALESCE(t.completed_at, t.updated_at) >= ")
+        .push_bind(boundaries[0])
+        .push(" AND COALESCE(t.completed_at, t.updated_at) < ")
+        .push_bind(boundaries[7]);
+    if let Some(owner) = owner_user_id {
+        query.push(" AND d.owner_user_id = ").push_bind(owner);
+    }
+    let row = query.build().fetch_one(executor).await?;
+    let mut counts = [0; 7];
+    for (index, count) in counts.iter_mut().enumerate() {
+        *count = row.try_get(index)?;
+    }
+    Ok(counts)
 }
 
 /// 按 delivery 推送来源统计时间窗口内已尝试的 target 数。

@@ -149,6 +149,7 @@ export function ChannelDialog({
   accounts,
   recipients,
   channel,
+  error,
   onOpenChange,
   onCreated,
   onSaved,
@@ -159,6 +160,7 @@ export function ChannelDialog({
   accounts: DeliveryAccount[];
   recipients: Recipient[];
   channel: Channel | null;
+  error: string | null;
   onOpenChange: (open: boolean) => void;
   onCreated: (result: ChannelResultState) => void;
   onSaved: () => void | Promise<void>;
@@ -838,9 +840,9 @@ export function ChannelDialog({
               </Label>
             </div>
 
-            {validationError ? (
+            {validationError || error ? (
               <Alert variant="destructive">
-                <AlertDescription>{validationError}</AlertDescription>
+                <AlertDescription>{validationError ?? error}</AlertDescription>
               </Alert>
             ) : null}
 

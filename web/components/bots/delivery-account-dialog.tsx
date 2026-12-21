@@ -54,6 +54,7 @@ export function DeliveryAccountDialog({
   open,
   provider,
   account,
+  error,
   onOpenChange,
   onSaved,
   onError,
@@ -61,6 +62,7 @@ export function DeliveryAccountDialog({
   open: boolean;
   provider: DeliveryProvider;
   account: DeliveryAccount | null;
+  error: string | null;
   onOpenChange: (open: boolean) => void;
   onSaved: (account: DeliveryAccount) => void | Promise<void>;
   onError: (message: string | null) => void;
@@ -220,6 +222,11 @@ export function DeliveryAccountDialog({
               />
               <Label htmlFor="delivery-account-enabled">启用该投递账号</Label>
             </div>
+            {error ? (
+              <Alert variant="destructive">
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            ) : null}
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 取消

@@ -362,7 +362,7 @@ curl -X POST http://localhost:3000/webhook/dingtalk \
 | | `GET /api/plugins` | 插件元数据（登录可读，供创建通道选择） |
 | 管理员 / 所有者 | `GET /api/admin/audit` | 审计日志查询（动作、操作者、目标、关键词、RFC3339 时间区间） |
 | | `GET /api/admin/alerts` | 系统告警查询 |
-| | `GET /api/admin/users`、`PATCH/DELETE /api/admin/users/{user_id}`、`/api/admin/invites` | 用户列表、修改与删除（管理员仅可修改/删除普通用户，所有者可删除管理员；删除要求目标无活跃资源且需 step-up）与邀请码管理 |
+| | `GET /api/admin/users`、`PATCH/DELETE /api/admin/users/{user_id}`、`/api/admin/invites` | 用户列表、修改与删除（管理员仅可修改/删除普通用户，所有者可删除管理员；删除要求目标无活跃资源且需 step-up）与邀请码管理。两个列表传 `page` 或 `page_size` 返回 `{items,total,page,page_size}`（默认每页 20，最多 200）；不传仍返回最多 1000 条的数组 |
 | | `GET /api/admin/plugins`、`PATCH /api/admin/plugins/{id}`；`GET/POST /api/admin/custom-plugins`、`PATCH/DELETE /api/admin/custom-plugins/{slug}` | 内置插件启停与自定义插件管理 |
 | 所有者 | `/api/admin/settings` | 全部 50 项运行设置与只读启动部署信息 |
 | | `/api/admin/oauth-providers`、`/api/admin/oauth-providers/{id}` | OAuth2 提供方管理 |
@@ -446,7 +446,7 @@ bun run build
 
 - 生产环境务必设置 `APP_SECRET_KEY`（缺失时默认拒绝启动），密钥丢失将无法解密已入库的敏感字段。仅本地调试可显式设置 `ALLOW_PLAINTEXT_SECRETS=true` 降级明文。
 - 使用 HTTPS，并在「系统设置」中开启 Cookie 仅限 HTTPS、填写真实对外地址，保证 OAuth 回调与 Webhook 地址正确。HTTPS 下会话 Cookie 自动使用 `__Host-` 前缀；响应下发带 `includeSubDomains` 的 HSTS，并按页面内联脚本哈希生成 CSP，不使用 `script-src 'unsafe-inline'`。
-- 过期会话、验证码、审计、投递明细、投递提醒、系统告警与终态微信待补发由 worker 定期清理；delivery 正文与 payload 默认 7 天后清空，可在「系统设置 → 数据保留」调整或关闭（旧 `RETENTION_*` 环境变量仅首次导入）。
+- 过期会话、验证码、审计、投递明细、投递提醒、系统告警与终态微信待补发由持有分片 `0` 的 worker 定期清理；该进程停机期间清理暂停，恢复后立即执行首轮。delivery 正文与 payload 默认 7 天后清空，可在「系统设置 → 数据保留」调整或关闭（旧 `RETENTION_*` 环境变量仅首次导入）。
 - 部署在反向代理之后必须在「系统设置 → 网络与反向代理」启用 `trust_proxy`，并把代理 CIDR 写入「可信代理列表」：后端只信任命中 CIDR 的直连对端提供的 `X-Forwarded-For` / `X-Forwarded-Proto`；不设时所有用户共用一个 IP 桶，一个人就能打满全站的登录失败与验证码发码额度。
 - 应用容器只启用 HTTP/1.1；需要 HTTP/2 时由前置反向代理终止 TLS 并提供。
 - 只有在提供方确实验证过邮箱归属时才开启 OAuth2 提供方的「信任邮箱」，否则同邮箱的本地账号可能被冒名登录接管。
@@ -467,7 +467,8 @@ bun run build
 - RustFS 通知没有签名能力，复用统一通道 token 凭据提取；私网部署需在 `RUSTFS_OUTBOUND_ALLOW_ORIGINS` 放行本服务源，RustFS 对端点源根路径的健康检查（`HEAD /`）依赖已构建的静态产物。
 - GitHub 与 RustFS 通道仅接受 `application/json` 投递，且不支持在「推送调试」页构造事件；GitHub 调试请直接用其 Webhook 测试投递，RustFS 调试请由桶通知触发真实事件。
 - 真实 QQ / 微信推送与 OAuth2 第三方登录需要有效凭据，自动化测试仅覆盖到打桩或 mock 层。
-- 微信 iLink 需要目标微信最近私聊产生有效 `context_token` 才能主动发送；主备只对失败且具备另一侧绑定的接收人补投。
+- 微信 iLink 需要目标微信最近私聊产生有效 `context_token` 才能主动发送；主备只对失败且具备另一侧绑定的接收人补投。微信补发先成功时，取消该接收人尚未发送的 QQ 备用消息，其他接收人不受影响。
+- GitHub 单通道同步回退部分成功后，同一通道以相同投递 ID 重投时复用原消息快照，只补发未送达目标。原正文已清理时返回 502，不重新发送整条消息。
 - QQ 频控、QQ token 缓存、微信账号状态、限流器与投递防重放均为进程内状态；`all` 模式只能单副本，水平扩容前必须重新设计。
 
 ## 社区支持

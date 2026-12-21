@@ -1,4 +1,4 @@
-use super::{Executor, MySql, NaiveDateTime, RecipientBinding};
+use super::{Executor, MySql, NaiveDateTime, QueryBuilder, RecipientBinding};
 
 /// 新绑定参数。
 #[derive(Debug, Clone)]
@@ -49,6 +49,35 @@ where
     .bind(id)
     .fetch_optional(executor)
     .await
+}
+
+/// 按主键批量查询。
+pub async fn find_by_ids<'e, E>(
+    executor: E,
+    ids: &[i64],
+) -> Result<Vec<RecipientBinding>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb = QueryBuilder::<MySql>::new(
+        "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
+         platform_user_hash, context_token, context_token_hash, \
+         context_token_captured_at, context_token_stale_at, context_token_send_count, \
+         keepalive_enabled, context_recovery_pending, \
+         created_at, updated_at \
+         FROM recipient_bindings WHERE id IN (",
+    );
+    {
+        let mut separated = qb.separated(", ");
+        for id in ids {
+            separated.push_bind(id);
+        }
+    }
+    qb.push(")");
+    qb.build_query_as().fetch_all(executor).await
 }
 
 /// 按投递账号与平台用户哈希查询。
@@ -122,6 +151,48 @@ where
     .bind(provider)
     .fetch_optional(executor)
     .await
+}
+
+/// 批量读取一组接收人在指定投递账号与 provider 下的绑定。
+pub async fn list_for_recipient_accounts<'e, E>(
+    executor: E,
+    recipient_ids: &[i64],
+    accounts: &[(i64, &str)],
+) -> Result<Vec<RecipientBinding>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    if recipient_ids.is_empty() || accounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb = QueryBuilder::<MySql>::new(
+        "SELECT id, recipient_id, delivery_account_id, provider, platform_user_id, \
+         platform_user_hash, context_token, context_token_hash, \
+         context_token_captured_at, context_token_stale_at, context_token_send_count, \
+         keepalive_enabled, context_recovery_pending, \
+         created_at, updated_at \
+         FROM recipient_bindings WHERE recipient_id IN (",
+    );
+    {
+        let mut separated = qb.separated(", ");
+        for recipient_id in recipient_ids {
+            separated.push_bind(recipient_id);
+        }
+    }
+    qb.push(") AND (delivery_account_id, provider) IN (");
+    {
+        let mut separated = qb.separated(", ");
+        for (account_id, provider) in accounts {
+            separated
+                .push("(")
+                .push_bind_unseparated(*account_id)
+                .push_unseparated(", ")
+                .push_bind_unseparated(*provider)
+                .push_unseparated(")");
+        }
+    }
+    qb.push(")");
+    qb.build_query_as().fetch_all(executor).await
 }
 
 /// 插入绑定。

@@ -7,13 +7,16 @@ use serde_json::{Value, json};
 
 use crate::api::AuthUser;
 use crate::crypto::random_token;
+use crate::db::models::{InviteCode, User};
 use crate::db::queries;
 use crate::db::queries::invites::NewInviteCode;
 use crate::error::AppError;
 use crate::services::users::{self, AdminUserPatch};
 use crate::state::AppState;
 
-use super::{audit_best_effort, ensure_max_length, isoformat, isoformat_opt};
+use super::{
+    audit_best_effort, ensure_max_length, isoformat, isoformat_opt, parse_query_int, query_params,
+};
 
 /// 用户名上限。
 const USER_NAME_MAX: usize = 128;
@@ -59,23 +62,22 @@ fn default_seven() -> i64 {
 /// `GET /api/admin/users`
 pub(super) async fn list_users(
     actor: AuthUser,
+    req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
+    if let Some((page, page_size)) = parse_optional_pagination(&req)? {
+        let page = users::list_users_page(&state.pool, &actor, page, page_size).await?;
+        let items: Vec<Value> = page.items.into_iter().map(user_item).collect();
+        return Ok(HttpResponse::Ok().json(json!({
+            "total": page.total,
+            "page": page.page,
+            "page_size": page.page_size,
+            "items": items,
+        })));
+    }
     let rows = users::list_users(&state.pool, &actor).await?;
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            json!({
-                "id": row.id,
-                "email": row.email,
-                "name": row.name,
-                "role": row.role,
-                "status": row.status,
-                "last_login_at": isoformat_opt(row.last_login_at),
-            })
-        })
-        .collect();
+    let items: Vec<Value> = rows.into_iter().map(user_item).collect();
     Ok(HttpResponse::Ok().json(items))
 }
 
@@ -138,23 +140,29 @@ pub(super) async fn transfer_ownership(
 // ----------------------------------------------------------------------- 邀请码
 
 /// `GET /api/admin/invites`
-pub(super) async fn list_invites(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+pub(super) async fn list_invites(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, AppError> {
+    if let Some((page, page_size)) = parse_optional_pagination(&req)? {
+        let page = page.clamp(1, queries::MAX_PAGE);
+        let (page_size, offset) = queries::normalize_pagination(page, page_size);
+        let total = queries::invites::count(&state.pool).await?;
+        let rows = if total == 0 {
+            Vec::new()
+        } else {
+            queries::invites::list_desc_page(&state.pool, page_size, offset).await?
+        };
+        let items: Vec<Value> = rows.into_iter().map(invite_item).collect();
+        return Ok(HttpResponse::Ok().json(json!({
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "items": items,
+        })));
+    }
     let rows = queries::invites::list_desc(&state.pool).await?;
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            json!({
-                "id": row.id,
-                "code": row.code,
-                "email": row.email,
-                "max_uses": row.max_uses,
-                "used_count": row.used_count,
-                "expires_at": isoformat_opt(row.expires_at),
-                "revoked": row.revoked_at.is_some(),
-                "created_at": isoformat(row.created_at),
-            })
-        })
-        .collect();
+    let items: Vec<Value> = rows.into_iter().map(invite_item).collect();
     Ok(HttpResponse::Ok().json(items))
 }
 
@@ -262,4 +270,39 @@ pub(super) async fn revoke_invite(
     .await;
 
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
+}
+
+fn user_item(row: User) -> Value {
+    json!({
+        "id": row.id,
+        "email": row.email,
+        "name": row.name,
+        "role": row.role,
+        "status": row.status,
+        "last_login_at": isoformat_opt(row.last_login_at),
+    })
+}
+
+fn invite_item(row: InviteCode) -> Value {
+    json!({
+        "id": row.id,
+        "code": row.code,
+        "email": row.email,
+        "max_uses": row.max_uses,
+        "used_count": row.used_count,
+        "expires_at": isoformat_opt(row.expires_at),
+        "revoked": row.revoked_at.is_some(),
+        "created_at": isoformat(row.created_at),
+    })
+}
+
+/// 仅在显式携带 `page` 或 `page_size` 时启用分页响应，否则保持旧数组契约。
+fn parse_optional_pagination(req: &HttpRequest) -> Result<Option<(i64, i64)>, AppError> {
+    let params = query_params(req);
+    if !params.contains_key("page") && !params.contains_key("page_size") {
+        return Ok(None);
+    }
+    let page = parse_query_int(&params, "page", 1)?;
+    let page_size = parse_query_int(&params, "page_size", queries::DEFAULT_PAGE_SIZE)?;
+    Ok(Some((page, page_size)))
 }

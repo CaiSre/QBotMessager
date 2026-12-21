@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,12 +26,14 @@ import type { Recipient } from "@/lib/types";
 export function RecipientDialog({
   open,
   recipient,
+  error,
   onOpenChange,
   onSaved,
   onError,
 }: {
   open: boolean;
   recipient: Recipient | null;
+  error: string | null;
   onOpenChange: (open: boolean) => void;
   onSaved: (recipient: Recipient) => void | Promise<void>;
   onError: (message: string | null) => void;
@@ -103,6 +106,11 @@ export function RecipientDialog({
               <Switch checked={enabled} id="recipient-enabled" onCheckedChange={setEnabled} />
               <Label htmlFor="recipient-enabled">启用该接收人</Label>
             </div>
+            {error ? (
+              <Alert variant="destructive">
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            ) : null}
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 取消

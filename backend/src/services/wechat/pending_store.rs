@@ -1,8 +1,8 @@
 //! 微信 `context_expired` 待补发的数据库状态机。
 //!
 //! 待补发只允许从 `pending` 进入 `replaying`，补发成功后进入 `delivered`；
-//! 其他 provider 已送达、窗口到期或显式取消都会终结记录。恢复补发按
-//! `original_created_at, id` 排序，并先重新检查其他 provider 是否已送达。
+//! 其他 provider 已送达、备用目标正在执行、窗口到期或显式取消都会终结或
+//! 暂缓记录。恢复补发按 `original_created_at, id` 排序，并先重新检查主备状态。
 
 use std::fmt;
 use std::future::Future;
@@ -254,6 +254,48 @@ impl WechatPendingStore {
         .await
     }
 
+    /// 微信主通道 target 送达后，取消同目标残留待补发与同逻辑目标的备用发送。
+    pub async fn cancel_after_primary_success(
+        &self,
+        delivery_leg_target_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        let Some(target) =
+            queries::delivery_leg_targets::find_by_id(&self.pool, delivery_leg_target_id).await?
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            target.status.as_str(),
+            "delivered" | "delivered_unconfirmed"
+        ) {
+            return Ok(());
+        }
+        let now = now.naive_utc();
+        let mut transaction = self.pool.begin().await?;
+        if let Some(pending) =
+            queries::wechat_pending::find_by_target(&mut *transaction, delivery_leg_target_id)
+                .await?
+            && matches!(pending.status.as_str(), "pending" | "replaying")
+        {
+            queries::wechat_pending::cancel(
+                &mut *transaction,
+                pending.id,
+                "primary_delivered",
+                now,
+            )
+            .await?;
+        }
+        queries::delivery_leg_targets::cancel_superseded_fallback_for_primary_target(
+            &mut *transaction,
+            delivery_leg_target_id,
+            now,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
     /// 把所有到期待补发标记为过期。
     pub async fn expire_due(&self, now: DateTime<Utc>) -> Result<Vec<i64>, sqlx::Error> {
         let now = now.naive_utc();
@@ -319,37 +361,76 @@ impl WechatPendingStore {
             now_naive,
         )
         .await?;
-        let Some(pending) = queries::wechat_pending::next_pending_for_binding_for_update(
-            &mut *transaction,
-            recipient_binding_id,
-            now_naive,
-        )
-        .await?
-        else {
+        loop {
+            let Some(pending) = queries::wechat_pending::next_pending_for_binding_for_update(
+                &mut *transaction,
+                recipient_binding_id,
+                now_naive,
+            )
+            .await?
+            else {
+                transaction.commit().await?;
+                return Ok(None);
+            };
+
+            if let Some(primary) = queries::delivery_leg_targets::find_by_id_for_update(
+                &mut *transaction,
+                pending.delivery_leg_target_id,
+            )
+            .await?
+            {
+                let fallback_statuses =
+                    queries::delivery_leg_targets::list_failover_fallback_statuses_for_primary_target(
+                        &mut *transaction,
+                        primary.delivery_id,
+                        primary.channel_target_id,
+                        primary.recipient_id,
+                    )
+                    .await?;
+                let already_delivered = matches!(
+                    primary.status.as_str(),
+                    "delivered" | "delivered_unconfirmed"
+                ) || fallback_statuses
+                    .iter()
+                    .any(|status| matches!(status.as_str(), "delivered" | "delivered_unconfirmed"));
+                if already_delivered || !matches!(primary.status.as_str(), "pending" | "running") {
+                    queries::wechat_pending::cancel(
+                        &mut *transaction,
+                        pending.id,
+                        "superseded_by_provider",
+                        now_naive,
+                    )
+                    .await?;
+                    continue;
+                }
+                if fallback_statuses.iter().any(|status| status == "running") {
+                    transaction.commit().await?;
+                    return Ok(None);
+                }
+            }
+
+            let body = decrypt_secret(&pending.content, self.secret_key.as_deref())
+                .map_err(|_| TokenError::Crypto)?;
+            let claimed =
+                queries::wechat_pending::mark_replaying(&mut *transaction, pending.id, now_naive)
+                    .await?;
+            if claimed != 1 {
+                transaction.rollback().await?;
+                return Ok(None);
+            }
             transaction.commit().await?;
-            return Ok(None);
-        };
-        let body = decrypt_secret(&pending.content, self.secret_key.as_deref())
-            .map_err(|_| TokenError::Crypto)?;
-        let claimed =
-            queries::wechat_pending::mark_replaying(&mut *transaction, pending.id, now_naive)
-                .await?;
-        if claimed != 1 {
-            transaction.rollback().await?;
-            return Ok(None);
+            return Ok(Some(ClaimedPending {
+                id: pending.id,
+                delivery_id: pending.delivery_id,
+                channel_id: pending.channel_id,
+                delivery_leg_id: pending.delivery_leg_id,
+                delivery_leg_target_id: pending.delivery_leg_target_id,
+                original_created_at: pending.original_created_at.and_utc(),
+                expires_at: pending.expires_at.and_utc(),
+                replay_attempts: pending.replay_attempts,
+                body,
+            }));
         }
-        transaction.commit().await?;
-        Ok(Some(ClaimedPending {
-            id: pending.id,
-            delivery_id: pending.delivery_id,
-            channel_id: pending.channel_id,
-            delivery_leg_id: pending.delivery_leg_id,
-            delivery_leg_target_id: pending.delivery_leg_target_id,
-            original_created_at: pending.original_created_at.and_utc(),
-            expires_at: pending.expires_at.and_utc(),
-            replay_attempts: pending.replay_attempts,
-            body,
-        }))
     }
 
     /// 按原始时间顺序补发，直到无消息、窗口过期或遇到临时失败。
@@ -485,25 +566,34 @@ impl WechatPendingStore {
             .await;
             match outcome {
                 PendingReplayOutcome::Delivered => {
+                    let now_naive = now.naive_utc();
+                    let mut transaction = self.pool.begin().await?;
                     queries::wechat_pending::mark_delivered(
-                        &self.pool,
+                        &mut *transaction,
                         pending.id,
-                        now.naive_utc(),
+                        now_naive,
                     )
                     .await?;
                     queries::delivery_leg_targets::update_result(
-                        &self.pool,
+                        &mut *transaction,
                         pending.delivery_leg_target_id,
                         "delivered",
                         None,
                         None,
                         0.0,
                         None,
-                        Some(now.naive_utc()),
-                        Some(now.naive_utc()),
-                        now.naive_utc(),
+                        Some(now_naive),
+                        Some(now_naive),
+                        now_naive,
                     )
                     .await?;
+                    queries::delivery_leg_targets::cancel_superseded_fallback_for_primary_target(
+                        &mut *transaction,
+                        pending.delivery_leg_target_id,
+                        now_naive,
+                    )
+                    .await?;
+                    transaction.commit().await?;
                     if let Some(claim) = pre_expiry.as_ref() {
                         notices
                             .complete_pre_expiry(claim, now)
@@ -518,25 +608,34 @@ impl WechatPendingStore {
                     report.delivered += 1;
                 }
                 PendingReplayOutcome::DeliveredUnconfirmed => {
+                    let now_naive = now.naive_utc();
+                    let mut transaction = self.pool.begin().await?;
                     queries::wechat_pending::mark_delivered(
-                        &self.pool,
+                        &mut *transaction,
                         pending.id,
-                        now.naive_utc(),
+                        now_naive,
                     )
                     .await?;
                     queries::delivery_leg_targets::update_result(
-                        &self.pool,
+                        &mut *transaction,
                         pending.delivery_leg_target_id,
                         "delivered_unconfirmed",
                         None,
                         None,
                         0.0,
                         None,
-                        Some(now.naive_utc()),
-                        Some(now.naive_utc()),
-                        now.naive_utc(),
+                        Some(now_naive),
+                        Some(now_naive),
+                        now_naive,
                     )
                     .await?;
+                    queries::delivery_leg_targets::cancel_superseded_fallback_for_primary_target(
+                        &mut *transaction,
+                        pending.delivery_leg_target_id,
+                        now_naive,
+                    )
+                    .await?;
+                    transaction.commit().await?;
                     if let Some(claim) = pre_expiry.as_ref() {
                         notices
                             .complete_pre_expiry(claim, now)

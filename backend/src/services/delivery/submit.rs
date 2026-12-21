@@ -9,16 +9,17 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::crypto::{decrypt_secret, hash_token, mask_secret, try_encrypt_secret};
+use crate::db::Delivery;
 use crate::db::queries;
 use crate::services::delivery::domain::{
-    DeliveryPlan, LegPlan, PlannedTarget, Provider, TargetKind, plan_delivery,
+    ChannelMode, DeliveryPlan, LegPlan, PlannedTarget, Provider, TargetKind, plan_delivery,
 };
-use crate::services::delivery::job::RenderedLegContent;
+use crate::services::delivery::job::{DeliveryLegJob, RenderedLegContent};
 use crate::services::delivery::queue_ops::{self, DispatchError, LegDispatch};
 use crate::services::delivery::snapshot::{
     LoadedChannel, SnapshotError, build_fallback_snapshot, load_channel,
 };
-use crate::services::queue::sync_fallback_allowed;
+use crate::services::queue::{DeliveryClaim, sync_fallback_allowed};
 use crate::state::AppState;
 
 /// API 层提交的一次 Webhook 投递。
@@ -135,6 +136,21 @@ pub async fn submit_delivery(
         )
         .await?
     {
+        if submission.sync_fallback
+            && existing.mode == ChannelMode::Single.as_str()
+            && existing.status == "partial"
+            && sync_fallback_allowed(state.config.app_mode, ChannelMode::Single)
+            && let Some(provider_delivery_id) = provider_delivery_id
+            && let Some(outcome) = resume_sync_partial(
+                state,
+                &existing,
+                submission.channel_id,
+                provider_delivery_id,
+            )
+            .await?
+        {
+            return Ok(outcome);
+        }
         return Ok(SubmitOutcome::Duplicate {
             delivery_id: Some(existing.id),
         });
@@ -282,6 +298,27 @@ pub async fn submit_delivery(
         && plan.legs.len() == 1
         && sync_fallback_allowed(state.config.app_mode, plan.mode)
     {
+        let Some((leg_id, _)) = legs.first() else {
+            return Ok(SubmitOutcome::QueueUnavailable { delivery_id });
+        };
+        let job = match build_job_from_leg(
+            state,
+            delivery_id,
+            *leg_id,
+            loaded.snapshot.owner_user_id,
+            plan.legs[0].provider,
+            plan.legs[0].delivery_account_id,
+            submission.content,
+        )
+        .await
+        {
+            Ok(job) => job,
+            Err(error) => {
+                release_sync_failure(state, delivery_id, None, provider_delivery_hash.is_some())
+                    .await;
+                return Err(error);
+            }
+        };
         let claim = match provider_delivery_id {
             Some(provider_delivery_id) => {
                 match state
@@ -303,81 +340,175 @@ pub async fn submit_delivery(
             }
             None => None,
         };
-
-        let content = submission.content.clone();
-        let Some((leg_id, _)) = legs.first() else {
-            return Ok(SubmitOutcome::QueueUnavailable { delivery_id });
-        };
-        let job = build_job_from_leg(
+        return run_sync_job(
             state,
-            delivery_id,
-            *leg_id,
-            loaded.snapshot.owner_user_id,
-            plan.legs[0].provider,
-            plan.legs[0].delivery_account_id,
-            &plan.legs[0].targets,
-            content,
+            &job,
+            claim.as_ref(),
+            provider_delivery_hash.is_some(),
         )
-        .await?;
-        let outcome = crate::services::delivery::runner::execute_leg(state, &job, true).await;
-        return match outcome {
-            Ok(outcome) if outcome.failed == 0 && outcome.pending == 0 => {
-                Ok(SubmitOutcome::SyncFinished {
-                    delivery_id,
-                    delivered: outcome.delivered,
-                    failed: 0,
-                    pending: 0,
-                })
-            }
-            Ok(outcome) => {
-                release_sync_failure(
-                    state,
-                    delivery_id,
-                    claim.as_ref(),
-                    provider_delivery_hash.as_deref(),
-                )
-                .await;
-                Ok(SubmitOutcome::SyncFinished {
-                    delivery_id,
-                    delivered: outcome.delivered,
-                    failed: outcome.failed,
-                    pending: outcome.pending,
-                })
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, delivery_id, "同步回退执行失败");
-                release_sync_failure(
-                    state,
-                    delivery_id,
-                    claim.as_ref(),
-                    provider_delivery_hash.as_deref(),
-                )
-                .await;
-                Err(SubmitError::Database)
-            }
-        };
+        .await;
     }
 
     Ok(SubmitOutcome::QueueUnavailable { delivery_id })
 }
 
-/// 同步回退失败后释放投递占位并清除平台投递哈希，允许上游用同一投递 ID 重投。
+/// 同步回退失败后释放投递占位；全失败时清除平台投递哈希以便上游重新处理。
 async fn release_sync_failure(
     state: &AppState,
     delivery_id: i64,
-    claim: Option<&crate::services::queue::DeliveryClaim>,
-    provider_delivery_hash: Option<&str>,
+    claim: Option<&DeliveryClaim>,
+    clear_provider_hash: bool,
 ) {
     if let Some(claim) = claim
         && let Err(error) = state.sent_guard.release_delivery(claim).await
     {
         tracing::warn!(error = %error, delivery_id, "释放同步回退投递占位失败");
     }
-    if provider_delivery_hash.is_some()
+    if clear_provider_hash
         && let Err(error) =
             queries::deliveries::clear_provider_delivery_hash(&state.pool, delivery_id).await
     {
         tracing::warn!(error = %error, delivery_id, "清除失败投递的平台投递哈希失败");
+    }
+}
+
+/// 复用部分成功的原 delivery，仅重试尚未送达的 target。
+async fn resume_sync_partial(
+    state: &AppState,
+    existing: &Delivery,
+    channel_id: i64,
+    provider_delivery_id: &str,
+) -> Result<Option<SubmitOutcome>, SubmitError> {
+    let legs = queries::delivery_legs::list_for_delivery(&state.pool, existing.id).await?;
+    let [leg] = legs.as_slice() else {
+        return Ok(None);
+    };
+    if leg.owner_user_id != existing.owner_user_id
+        || leg.leg_role != "primary"
+        || leg.dispatch_state != "failed"
+        || !matches!(leg.status.as_str(), "failed" | "pending" | "running")
+    {
+        return Ok(None);
+    }
+    let Some(delivery_account_id) = leg.delivery_account_id else {
+        return Ok(None);
+    };
+    let Ok(provider) = leg.provider.parse::<Provider>() else {
+        return Ok(None);
+    };
+    let targets = queries::delivery_leg_targets::list_for_leg(&state.pool, leg.id).await?;
+    let has_delivered = targets.iter().any(|target| {
+        matches!(
+            target.status.as_str(),
+            "delivered" | "delivered_unconfirmed"
+        )
+    });
+    let has_retryable = targets
+        .iter()
+        .any(|target| matches!(target.status.as_str(), "failed" | "pending" | "running"));
+    if !has_delivered || !has_retryable {
+        return Ok(None);
+    }
+    let Some(content_text) = existing.content_text.clone() else {
+        return Err(SubmitError::Unavailable(
+            "来源正文已清理，无法重投".to_string(),
+        ));
+    };
+
+    let claim = match state
+        .sent_guard
+        .claim_delivery(channel_id, provider_delivery_id)
+        .await
+    {
+        Ok(Some(claim)) => claim,
+        Ok(None) => {
+            return Err(SubmitError::Unavailable(
+                "投递正在处理中，请稍后重试".to_string(),
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                delivery_id = existing.id,
+                "同步回退重投的幂等占位失败"
+            );
+            return Err(SubmitError::Database);
+        }
+    };
+
+    let reset = match queries::deliveries::reset_sync_retry(
+        &state.pool,
+        existing.id,
+        leg.id,
+        Utc::now().naive_utc(),
+    )
+    .await
+    {
+        Ok(reset) => reset,
+        Err(error) => {
+            release_sync_failure(state, existing.id, Some(&claim), false).await;
+            return Err(error.into());
+        }
+    };
+    if !reset {
+        release_sync_failure(state, existing.id, Some(&claim), false).await;
+        return Ok(Some(SubmitOutcome::Duplicate {
+            delivery_id: Some(existing.id),
+        }));
+    }
+
+    let content = RenderedLegContent {
+        msg_type: existing.content_msg_type,
+        content: content_text,
+        markdown: existing.content_markdown.clone(),
+    };
+    let job = match build_job_from_leg(
+        state,
+        existing.id,
+        leg.id,
+        existing.owner_user_id,
+        provider,
+        delivery_account_id,
+        content,
+    )
+    .await
+    {
+        Ok(job) => job,
+        Err(error) => {
+            release_sync_failure(state, existing.id, Some(&claim), false).await;
+            return Err(error);
+        }
+    };
+    run_sync_job(state, &job, Some(&claim), false)
+        .await
+        .map(Some)
+}
+
+async fn run_sync_job(
+    state: &AppState,
+    job: &DeliveryLegJob,
+    claim: Option<&DeliveryClaim>,
+    clear_hash_on_total_failure: bool,
+) -> Result<SubmitOutcome, SubmitError> {
+    let delivery_id = job.delivery_id;
+    match crate::services::delivery::runner::execute_leg(state, job, true).await {
+        Ok(outcome) => {
+            if outcome.failed != 0 || outcome.pending != 0 {
+                let clear_hash = clear_hash_on_total_failure && outcome.delivered == 0;
+                release_sync_failure(state, delivery_id, claim, clear_hash).await;
+            }
+            Ok(SubmitOutcome::SyncFinished {
+                delivery_id,
+                delivered: outcome.delivered,
+                failed: outcome.failed,
+                pending: outcome.pending,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, delivery_id, "同步回退执行失败");
+            release_sync_failure(state, delivery_id, claim, clear_hash_on_total_failure).await;
+            Err(SubmitError::Database)
+        }
     }
 }
 
@@ -510,7 +641,6 @@ fn logical_target_count(plan: &DeliveryPlan) -> i32 {
     ids.len() as i32
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn build_job_from_leg(
     state: &AppState,
     delivery_id: i64,
@@ -518,18 +648,11 @@ async fn build_job_from_leg(
     owner_user_id: i64,
     provider: Provider,
     delivery_account_id: i64,
-    targets: &[PlannedTarget],
     content: RenderedLegContent,
 ) -> Result<crate::services::delivery::job::DeliveryLegJob, SubmitError> {
     let target_ids =
         queries::delivery_leg_targets::list_retryable_ids_for_leg(&state.pool, leg_id).await?;
-    let target_ids = if target_ids.is_empty() {
-        // 同步回退的 target 刚插入，按逻辑目标数量重新读取。
-        queries::delivery_leg_targets::list_ids_for_leg(&state.pool, leg_id).await?
-    } else {
-        target_ids
-    };
-    if target_ids.is_empty() && !targets.is_empty() {
+    if target_ids.is_empty() {
         return Err(SubmitError::Unavailable("投递目标写入后不可用".to_string()));
     }
     crate::services::delivery::job::DeliveryLegJob::new(

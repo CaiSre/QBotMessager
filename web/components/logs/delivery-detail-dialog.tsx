@@ -164,11 +164,13 @@ function LegTargets({
 
 export function DeliveryDetailDialog({
   deliveryId,
+  error,
   onOpenChange,
   onRetried,
   onError,
 }: {
   deliveryId: number | null;
+  error: string | null;
   onOpenChange: (open: boolean) => void;
   onRetried: () => void | Promise<void>;
   onError: (message: string | null) => void;
@@ -206,7 +208,6 @@ export function DeliveryDetailDialog({
           : `已创建重试 delivery #${result.id}；原 delivery 与历史时间线保持不变。`,
       );
       await onRetried();
-      await detail.reload();
     } catch (err) {
       onError(messageOf(err));
     } finally {
@@ -377,13 +378,19 @@ export function DeliveryDetailDialog({
           </div>
         ) : null}
 
+        {error ? (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
+
         <DialogFooter>
           <Button
-            disabled={detail.loading && !data}
+            disabled={detail.validating}
             variant="outline"
             onClick={() => void detail.reload()}
           >
-            刷新时间线
+            {detail.validating ? "刷新中…" : "刷新时间线"}
           </Button>
           {data && retryable(data) ? (
             <Button disabled={retrying} onClick={() => void retryDelivery()}>

@@ -286,6 +286,14 @@ export default function DebugPage() {
   const initialized = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(false);
+  const inputVersionRef = useRef(0);
+
+  // 输入变更后，旧结果与仍在途的响应都必须失效。
+  function invalidateResult() {
+    inputVersionRef.current += 1;
+    abortRef.current?.abort();
+    setResult(null);
+  }
 
   useEffect(() => {
     setOrigin(window.location.origin);
@@ -295,12 +303,18 @@ export default function DebugPage() {
   const previousDefaults = useRef({ title: defaultTitle, content: defaultContent });
   useEffect(() => {
     const previous = previousDefaults.current;
-    setTitle((current) => (current === previous.title ? defaultTitle : current));
-    setContent((current) =>
-      current === previous.content ? defaultContent : current,
-    );
+    let changed = false;
+    if (title === previous.title && title !== defaultTitle) {
+      setTitle(defaultTitle);
+      changed = true;
+    }
+    if (content === previous.content && content !== defaultContent) {
+      setContent(defaultContent);
+      changed = true;
+    }
+    if (changed) invalidateResult();
     previousDefaults.current = { title: defaultTitle, content: defaultContent };
-  }, [defaultTitle, defaultContent]);
+  }, [defaultTitle, defaultContent, title, content]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -321,6 +335,7 @@ export default function DebugPage() {
     setHookType(first.hook_type);
     setChannelId(String(first.id));
     setMsgType(defaultMsgType(first.hook_type).value);
+    invalidateResult();
   }, [channelList]);
 
   const selectedChannel = channelList.find((item) => String(item.id) === channelId) ?? null;
@@ -347,13 +362,13 @@ export default function DebugPage() {
       setMsgType(defaultMsgType(next).value);
     }
     setChannelId("");
-    setResult(null);
+    invalidateResult();
     setError(null);
   }
 
   function changeChannel(next: string) {
     setChannelId(next);
-    setResult(null);
+    invalidateResult();
     setError(null);
     const channel = channelList.find((item) => String(item.id) === next);
     if (!channel || !isDebugHookType(channel.hook_type)) return;
@@ -419,6 +434,7 @@ export default function DebugPage() {
     setError(invalid);
     if (invalid) return;
 
+    const requestVersion = inputVersionRef.current;
     // 重复发送时中止上一请求；卸载时也会 abort，避免卸载后 setState。
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -428,7 +444,9 @@ export default function DebugPage() {
       timedOut = true;
       controller.abort();
     }, DEBUG_TIMEOUT_MS);
-    const isCurrent = () => mountedRef.current && abortRef.current === controller;
+    const isActive = () => mountedRef.current && abortRef.current === controller;
+    const isCurrent = () =>
+      isActive() && inputVersionRef.current === requestVersion;
 
     setSending(true);
     setResult(null);
@@ -467,7 +485,7 @@ export default function DebugPage() {
       });
     } finally {
       clearTimeout(timer);
-      if (isCurrent()) {
+      if (isActive()) {
         abortRef.current = null;
         setSending(false);
       }
@@ -620,7 +638,7 @@ export default function DebugPage() {
                   value={msgType}
                   onValueChange={(value) => {
                     setMsgType(String(value));
-                    setResult(null);
+                    invalidateResult();
                   }}
                 >
                   <SelectTrigger className="w-full" id="debug-msg-type">
@@ -647,7 +665,7 @@ export default function DebugPage() {
                   value={token}
                   onChange={(event) => {
                     setToken(event.target.value);
-                    setResult(null);
+                    invalidateResult();
                   }}
                 />
                 <Button
@@ -671,7 +689,10 @@ export default function DebugPage() {
                   <Input
                     id="debug-title"
                     value={title}
-                    onChange={(event) => setTitle(event.target.value)}
+                    onChange={(event) => {
+                      setTitle(event.target.value);
+                      invalidateResult();
+                    }}
                   />
                 </div>
               ) : null}
@@ -684,7 +705,10 @@ export default function DebugPage() {
                     rows={6}
                     placeholder={typeDef.contentPlaceholder}
                     value={content}
-                    onChange={(event) => setContent(event.target.value)}
+                    onChange={(event) => {
+                      setContent(event.target.value);
+                      invalidateResult();
+                    }}
                   />
                   <p className="text-sm text-muted-foreground">
                     支持 Markdown；实际渲染取决于钩子适配器与 QQ 消息限制。
@@ -698,7 +722,10 @@ export default function DebugPage() {
                   <Input
                     id="debug-url"
                     value={url}
-                    onChange={(event) => setUrl(event.target.value)}
+                    onChange={(event) => {
+                      setUrl(event.target.value);
+                      invalidateResult();
+                    }}
                   />
                 </div>
               ) : null}
@@ -710,7 +737,7 @@ export default function DebugPage() {
                     id="debug-at-all"
                     onCheckedChange={(value) => {
                       setAtAll(value);
-                      setResult(null);
+                      invalidateResult();
                     }}
                   />
                   <Label htmlFor="debug-at-all">@ 所有人</Label>
