@@ -55,7 +55,7 @@ function AccountStateBadge({ account }: { account: DeliveryAccount }) {
 export function DeliveryAccountsCard({
   accounts,
   loading,
-  superAdmin,
+  adminOrOwner,
   onCreateQQ,
   onCreateWechat,
   onEdit,
@@ -66,7 +66,7 @@ export function DeliveryAccountsCard({
 }: {
   accounts: DeliveryAccount[];
   loading: boolean;
-  superAdmin: boolean;
+  adminOrOwner: boolean;
   onCreateQQ: () => void;
   onCreateWechat: () => void;
   onEdit: (account: DeliveryAccount) => void;
@@ -107,7 +107,7 @@ export function DeliveryAccountsCard({
                 <TableHead>账号标识</TableHead>
                 <TableHead>状态</TableHead>
                 <TableHead>健康</TableHead>
-                {superAdmin ? <TableHead>所属用户</TableHead> : null}
+                {adminOrOwner ? <TableHead>所属用户</TableHead> : null}
                 <TableHead>操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -157,7 +157,7 @@ export function DeliveryAccountsCard({
                         <span className="text-sm text-muted-foreground">—</span>
                       )}
                     </TableCell>
-                    {superAdmin ? (
+                    {adminOrOwner ? (
                       <TableCell>
                         <OwnerCell name={account.owner_name} email={account.owner_email} />
                       </TableCell>

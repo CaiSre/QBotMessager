@@ -43,7 +43,7 @@
 
 #### Scenario: 修改上限立即生效
 
-- **WHEN** 管理员 PATCH `push_queue_max` 为 50 后触发入队
+- **WHEN** 所有者 PATCH `push_queue_max` 为 50 后触发入队
 - **THEN** 下一次入队按 50 判定全局积压
 
 #### Scenario: 拒绝非法上限关系

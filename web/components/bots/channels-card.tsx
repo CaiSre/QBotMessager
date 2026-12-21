@@ -56,7 +56,7 @@ export function ChannelsCard({
   accounts,
   recipients,
   plugins,
-  superAdmin,
+  adminOrOwner,
   canCreate,
   onCreate,
   onEdit,
@@ -69,7 +69,7 @@ export function ChannelsCard({
   accounts: DeliveryAccount[];
   recipients: Recipient[];
   plugins: PluginInfo[];
-  superAdmin: boolean;
+  adminOrOwner: boolean;
   canCreate: boolean;
   onCreate: () => void;
   onEdit: (channel: Channel) => void;
@@ -134,7 +134,7 @@ export function ChannelsCard({
                 <TableHead>认证</TableHead>
                 <TableHead>Webhook 地址</TableHead>
                 <TableHead>状态</TableHead>
-                {superAdmin ? <TableHead>所属用户</TableHead> : null}
+                {adminOrOwner ? <TableHead>所属用户</TableHead> : null}
                 <TableHead>操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -234,7 +234,7 @@ export function ChannelsCard({
                         <Badge variant="outline">停用</Badge>
                       )}
                     </TableCell>
-                    {superAdmin ? (
+                    {adminOrOwner ? (
                       <TableCell>
                         <OwnerCell name={channel.owner_name} email={channel.owner_email} />
                       </TableCell>

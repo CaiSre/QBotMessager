@@ -100,14 +100,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!(app = %runtime.app_name(), "运行期系统设置已加载");
 
-    // 首次启动引导：初始超级管理员（幂等）。
+    // 首次启动引导：初始所有者（幂等）。
     // 只在 HTTP 模式执行，避免多个 worker 进程重复引导。
     if config.app_mode.runs_http() {
         let bootstrap = qbotmessager::bootstrap::run(&pool, &config, &runtime).await?;
-        if bootstrap.admin_created.is_some() || bootstrap.admin_promoted.is_some() {
+        if bootstrap.owner_created.is_some() || bootstrap.owner_promoted.is_some() {
             tracing::info!(
-                admin_created = ?bootstrap.admin_created,
-                admin_promoted = ?bootstrap.admin_promoted,
+                owner_created = ?bootstrap.owner_created,
+                owner_promoted = ?bootstrap.owner_promoted,
                 "启动引导完成"
             );
         }

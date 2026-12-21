@@ -33,6 +33,10 @@ export function useRefreshMe(): () => Promise<void> {
   return useContext(MeRefreshContext);
 }
 
-export function isSuperAdmin(role: string): boolean {
-  return role === "super_admin";
+export function isOwner(role: string): boolean {
+  return role === "owner";
+}
+
+export function isAdminOrOwner(role: string): boolean {
+  return role === "owner" || role === "admin";
 }

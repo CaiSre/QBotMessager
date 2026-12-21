@@ -12,7 +12,7 @@ use chrono::{NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{AuthUser, require_super_admin_mw, require_user_mw};
+use super::{AuthUser, require_admin_mw, require_user_mw};
 
 use crate::db::models::{
     ACCOUNT_PROVIDER_QQ, ACCOUNT_PROVIDER_WECHAT_ILINK, BIND_STATUS_PENDING, Delivery, User,
@@ -104,7 +104,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
     // 必须在通用 `/api/admin` 作用域之前注册更具体的前缀。
     .service(
         web::scope("/api/admin/alerts")
-            .wrap(from_fn(require_super_admin_mw))
+            .wrap(from_fn(require_admin_mw))
             .route("", web::get().to(list_alerts)),
     );
 }
@@ -735,7 +735,7 @@ async fn list_deliveries(
     let page_size = query_i64(&params, "page_size", 20)?;
     let page = page.clamp(1, queries::MAX_PAGE);
     let (page_size, offset) = queries::normalize_pagination(page, page_size);
-    let owner = if users::is_super_admin(&actor) {
+    let owner = if users::is_admin_or_owner(&actor) {
         None
     } else {
         Some(actor.id)
@@ -1251,7 +1251,7 @@ async fn owned_delivery(
     let Some(delivery) = queries::deliveries::find_by_id(&state.pool, delivery_id).await? else {
         return Err(AppError::not_found("投递记录不存在"));
     };
-    if delivery.owner_user_id != actor.id && !users::is_super_admin(actor) {
+    if delivery.owner_user_id != actor.id && !users::is_admin_or_owner(actor) {
         return Err(AppError::not_found("投递记录不存在"));
     }
     Ok(delivery)

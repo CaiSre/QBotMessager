@@ -57,12 +57,12 @@
 
 #### Scenario: 修改清理间隔
 
-- **WHEN** 管理员把 `retention_interval_hours` 从 24 改为 1
+- **WHEN** 所有者把 `retention_interval_hours` 从 24 改为 1
 - **THEN** 调度在约 60 秒内按新间隔重新排期，不立即执行一次清理
 
 #### Scenario: 修改保留天数
 
-- **WHEN** 管理员把 `retention_audit_days` 改为 90
+- **WHEN** 所有者把 `retention_audit_days` 改为 90
 - **THEN** 下一次清理使用 90 天作为审计日志窗口
 
 ### Requirement: 清理幂等

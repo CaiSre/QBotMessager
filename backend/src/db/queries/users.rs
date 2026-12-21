@@ -221,46 +221,67 @@ where
     Ok(result.rows_affected())
 }
 
-/// 锁定全部启用的超管行（按 id 序）并返回 id；须在事务内使用。
-/// 降级检查前的取锁集步骤：并发降级事务按同一顺序竞争同一行集，
-/// 后来者在第一个事务提交、锁释放后重新评估计数。
-pub async fn active_super_admin_ids_for_update<'e, E>(executor: E) -> Result<Vec<i64>, sqlx::Error>
+/// 查询当前所有者（任意状态）；系统最多一位，按 id 兜底排序。
+pub async fn find_owner<'e, E>(executor: E) -> Result<Option<User>, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
 {
-    sqlx::query_scalar(
-        "SELECT id FROM users WHERE role = 'super_admin' AND status = 'active' \
-         ORDER BY id FOR UPDATE",
+    sqlx::query_as::<_, User>(
+        "SELECT id, email, name, password_hash, role, status, last_login_at, created_at \
+         FROM users WHERE role = 'owner' ORDER BY id LIMIT 1",
     )
-    .fetch_all(executor)
+    .fetch_optional(executor)
     .await
 }
 
-/// 除指定账号外仍然启用的超级管理员数量。
-pub async fn count_other_active_super_admins<'e, E>(
-    executor: E,
-    exclude_user_id: i64,
-) -> Result<i64, sqlx::Error>
+/// 查询状态启用的当前所有者。
+pub async fn find_active_owner<'e, E>(executor: E) -> Result<Option<User>, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
 {
-    sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM users \
-         WHERE role = 'super_admin' AND status = 'active' AND id <> ?",
+    sqlx::query_as::<_, User>(
+        "SELECT id, email, name, password_hash, role, status, last_login_at, created_at \
+         FROM users WHERE role = 'owner' AND status = 'active' ORDER BY id LIMIT 1",
     )
-    .bind(exclude_user_id)
-    .fetch_one(executor)
+    .fetch_optional(executor)
     .await
 }
 
-/// 可接收运维告警的 active 超管邮箱。
-pub async fn active_super_admin_emails<'e, E>(executor: E) -> Result<Vec<String>, sqlx::Error>
+/// 按主键查询并锁定用户行；须在事务内使用，用于串行化角色与状态变更。
+pub async fn find_by_id_for_update<'e, E>(executor: E, id: i64) -> Result<Option<User>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_as::<_, User>(
+        "SELECT id, email, name, password_hash, role, status, last_login_at, created_at \
+         FROM users WHERE id = ? FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(executor)
+    .await
+}
+
+/// 锁定当前所有者行（任意状态）；须在事务内使用。
+pub async fn find_owner_for_update<'e, E>(executor: E) -> Result<Option<User>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_as::<_, User>(
+        "SELECT id, email, name, password_hash, role, status, last_login_at, created_at \
+         FROM users WHERE role = 'owner' ORDER BY id LIMIT 1 FOR UPDATE",
+    )
+    .fetch_optional(executor)
+    .await
+}
+
+/// 可接收运维告警的启用 owner/admin 邮箱。
+pub async fn active_owner_admin_emails<'e, E>(executor: E) -> Result<Vec<String>, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
 {
     sqlx::query_scalar(
         "SELECT email FROM users \
-         WHERE role = 'super_admin' AND status = 'active' AND email <> '' ORDER BY id",
+         WHERE role IN ('owner', 'admin') AND status = 'active' AND email <> '' ORDER BY id",
     )
     .fetch_all(executor)
     .await

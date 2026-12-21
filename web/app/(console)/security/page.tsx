@@ -14,7 +14,7 @@ import { useConfirm } from "@/hooks/use-confirm";
 import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { isSuperAdmin, useMe } from "@/lib/me";
+import { isOwner, useMe } from "@/lib/me";
 import { createPasskey, passkeySupported } from "@/lib/passkey";
 import type {
   AuthMeta,
@@ -70,7 +70,7 @@ export default function SecurityPage() {
 
 function SecurityPageInner() {
   const me = useMe();
-  const manage = isSuperAdmin(me.role);
+  const manage = isOwner(me.role);
   const router = useRouter();
 
   const settings = useApi<SecuritySettings>(

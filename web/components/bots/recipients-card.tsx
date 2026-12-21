@@ -27,7 +27,7 @@ export function RecipientsCard({
   recipients,
   accounts,
   loading,
-  superAdmin,
+  adminOrOwner,
   onCreate,
   onEdit,
   onBind,
@@ -37,7 +37,7 @@ export function RecipientsCard({
   recipients: Recipient[];
   accounts: DeliveryAccount[];
   loading: boolean;
-  superAdmin: boolean;
+  adminOrOwner: boolean;
   onCreate: () => void;
   onEdit: (recipient: Recipient) => void;
   onBind: (recipient: Recipient) => void;
@@ -69,7 +69,7 @@ export function RecipientsCard({
                 <TableHead>名称</TableHead>
                 <TableHead>平台绑定</TableHead>
                 <TableHead>状态</TableHead>
-                {superAdmin ? <TableHead>所属用户</TableHead> : null}
+                {adminOrOwner ? <TableHead>所属用户</TableHead> : null}
                 <TableHead>操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -118,7 +118,7 @@ export function RecipientsCard({
                         <Badge variant="outline">停用</Badge>
                       )}
                     </TableCell>
-                    {superAdmin ? (
+                    {adminOrOwner ? (
                       <TableCell>
                         <OwnerCell name={recipient.owner_name} email={recipient.owner_email} />
                       </TableCell>

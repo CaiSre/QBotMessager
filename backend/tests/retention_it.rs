@@ -1909,8 +1909,8 @@ async fn recovery_state(pool: &MySqlPool) -> Arc<AppState> {
     let config = Config {
         mysql_url: database_url(),
         app_secret_key: None,
-        bootstrap_admin_email: String::new(),
-        bootstrap_admin_password: String::new(),
+        bootstrap_owner_email: String::new(),
+        bootstrap_owner_password: String::new(),
         qq_allowed_hosts: vec!["api.bot.qq.com".to_string()],
         db_pool_size: 5,
         db_max_overflow: 5,

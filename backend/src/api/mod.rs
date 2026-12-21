@@ -3,10 +3,11 @@
 //! 根路径探针（`/healthz`、`/readyz`）与业务子模块（`auth`、`admin`、`webhook`）
 //! 由本模块的 [`configure`] 统一注册，调用方（`main`）无需改动。
 //!
-//! 鉴权分层：`/api/admin` 下的超管资源与仅需登录的用户级资源（投递账号、接收人、
-//! 通道、投递记录、统计）都在路由层通过 [`require_user_mw`] / [`require_super_admin_mw`]
-//! 完成会话解析，处理器只从 [`AuthUser`] 读取已认证用户，避免每个 handler
-//! 重复查会话。
+//! 鉴权分层：`/api/admin` 下管理员与所有者共用的资源、所有者专属资源，以及仅需登录的
+//! 用户级资源（投递账号、接收人、通道、投递记录、统计）都在路由层通过
+//! [`require_user_mw`] / [`require_admin_mw`] / [`require_admin_step_up_mw`] /
+//! [`require_owner_mw`] / [`require_owner_step_up_mw`] 完成会话解析，处理器只从
+//! [`AuthUser`] 读取已认证用户，避免每个 handler 重复查会话。
 
 use std::future::{Ready, ready};
 
@@ -85,40 +86,22 @@ pub async fn require_user_mw(
     Ok(next.call(req).await?.map_into_boxed_body())
 }
 
-/// 仅要求超级管理员的中间件。
-pub async fn require_super_admin_mw(
+/// 授权并可选校验 step-up：失败直接构造响应，避免中间件 `Err` 被当成服务故障。
+async fn authorize_mw(
     state: web::Data<AppState>,
     req: ServiceRequest,
     next: Next<impl MessageBody + 'static>,
+    check: fn(&User) -> Result<(), AppError>,
+    require_step_up: bool,
 ) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
     let user = match authenticate(&state, req.request()).await {
         Ok(user) => user,
         Err(err) => return Ok(req.into_response(err.error_response().map_into_boxed_body())),
     };
-    if let Err(err) = crate::services::users::require_super_admin(&user) {
+    if let Err(err) = check(&user) {
         return Ok(req.into_response(err.error_response().map_into_boxed_body()));
     }
-    req.extensions_mut().insert(AuthUser(user));
-    Ok(next.call(req).await?.map_into_boxed_body())
-}
-
-/// 超管高影响写操作要求最近完成身份验证。
-///
-/// 读取操作仍只要求超管角色；非 GET/HEAD 请求统一复用账号安全模块的
-/// step-up 窗口，避免被窃取的长期会话直接修改系统配置或用户权限。
-pub async fn require_super_admin_step_up_mw(
-    state: web::Data<AppState>,
-    req: ServiceRequest,
-    next: Next<impl MessageBody + 'static>,
-) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
-    let user = match authenticate(&state, req.request()).await {
-        Ok(user) => user,
-        Err(err) => return Ok(req.into_response(err.error_response().map_into_boxed_body())),
-    };
-    if let Err(err) = crate::services::users::require_super_admin(&user) {
-        return Ok(req.into_response(err.error_response().map_into_boxed_body()));
-    }
-    if !matches!(req.method().as_str(), "GET" | "HEAD") {
+    if require_step_up && !matches!(req.method().as_str(), "GET" | "HEAD") {
         let cookie_name = state.settings().cookie_name().to_string();
         let token = sessions::read_session_token(
             req.request(),
@@ -135,4 +118,68 @@ pub async fn require_super_admin_step_up_mw(
     }
     req.extensions_mut().insert(AuthUser(user));
     Ok(next.call(req).await?.map_into_boxed_body())
+}
+
+/// 管理员或所有者共用的普通中间件（GET/HEAD 不要求 step-up）。
+pub async fn require_admin_mw(
+    state: web::Data<AppState>,
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    authorize_mw(
+        state,
+        req,
+        next,
+        crate::services::users::require_admin,
+        false,
+    )
+    .await
+}
+
+/// 管理员或所有者共用的写操作中间件；非 GET/HEAD 要求 10 分钟内 step-up。
+pub async fn require_admin_step_up_mw(
+    state: web::Data<AppState>,
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    authorize_mw(
+        state,
+        req,
+        next,
+        crate::services::users::require_admin,
+        true,
+    )
+    .await
+}
+
+/// 所有者专属的普通中间件（GET/HEAD 不要求 step-up）。
+pub async fn require_owner_mw(
+    state: web::Data<AppState>,
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    authorize_mw(
+        state,
+        req,
+        next,
+        crate::services::users::require_owner,
+        false,
+    )
+    .await
+}
+
+/// 所有者专属的写操作中间件；非 GET/HEAD 要求 10 分钟内 step-up。
+pub async fn require_owner_step_up_mw(
+    state: web::Data<AppState>,
+    req: ServiceRequest,
+    next: Next<impl MessageBody + 'static>,
+) -> Result<ServiceResponse<BoxBody>, actix_web::Error> {
+    authorize_mw(
+        state,
+        req,
+        next,
+        crate::services::users::require_owner,
+        true,
+    )
+    .await
 }

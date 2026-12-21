@@ -57,7 +57,7 @@ import { PageState } from "@/components/page-state";
 import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
-import { isSuperAdmin, useMe } from "@/lib/me";
+import { isOwner, useMe } from "@/lib/me";
 import {
   DEFAULT_CATEGORY,
   SETTINGS_CATEGORIES,
@@ -215,9 +215,9 @@ function CategoryNav({
 
 export default function SettingsPage() {
   const me = useMe();
-  const superAdmin = isSuperAdmin(me.role);
+  const owner = isOwner(me.role);
   const settings = useApi<SystemSettings>(
-    superAdmin ? "/api/admin/settings" : null,
+    owner ? "/api/admin/settings" : null,
   );
   const stepUp = useStepUp();
 
@@ -435,14 +435,14 @@ export default function SettingsPage() {
     };
   }, [highlightKey, panel.mode, activeCategory]);
 
-  if (!superAdmin) {
+  if (!owner) {
     return (
       <div>
         <PageHeader
           title="系统设置"
           description="非敏感运行配置保存在数据库中，保存后立即生效，无需重启容器"
         />
-        <EmptyHint>仅超级管理员可访问。</EmptyHint>
+        <EmptyHint>仅所有者可访问。</EmptyHint>
       </div>
     );
   }
@@ -817,7 +817,7 @@ export default function SettingsPage() {
                         <Alert className="mt-4">
                           <AlertTitle>由环境变量提供的启动与敏感配置</AlertTitle>
                           <AlertDescription>
-                            数据库连接、加密主密钥、初始管理员账号与运行拓扑在启动前读取，不在本页修改；投递账号凭据请到「投递中心」维护。可编辑分类中的敏感项保存后加密入库，不会回显明文。
+                            数据库连接、加密主密钥、引导所有者账号与运行拓扑在启动前读取，不在本页修改；投递账号凭据请到「投递中心」维护。可编辑分类中的敏感项保存后加密入库，不会回显明文。
                           </AlertDescription>
                         </Alert>
                       </>

@@ -106,8 +106,8 @@ pub(super) async fn get_stats(
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
     let actor = actor.0;
-    let super_admin = users::is_super_admin(&actor);
-    let owner_user_id = if super_admin { None } else { Some(actor.id) };
+    let admin_or_owner = users::is_admin_or_owner(&actor);
+    let owner_user_id = if admin_or_owner { None } else { Some(actor.id) };
     let timezone = state.settings().timezone().to_string();
 
     let now = Utc::now().naive_utc();
@@ -200,7 +200,7 @@ pub(super) async fn get_stats(
     };
 
     Ok(HttpResponse::Ok().json(StatsView {
-        scope: if super_admin { "all" } else { "mine" },
+        scope: if admin_or_owner { "all" } else { "mine" },
         today: StatsToday {
             total: delivery_counts.total,
             success: delivery_counts.delivered,

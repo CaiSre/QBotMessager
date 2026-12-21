@@ -10,7 +10,7 @@
 
 ### Requirement: OAuth 提供方管理
 
-超管 SHALL 通过 `/api/admin/oauth-providers` 管理提供方。`key` 必须为 1..64 个小写字母、数字、连字符或下划线；`display_name` 1..128；`client_id` 1..255；`client_secret` 1..512；授权、令牌与用户信息 URL 必填、不超过 512 字符且为 `https`（localhost、127.0.0.1、::1 可用 `http`），禁止用户信息、任一查询分隔符 `?` 与锚点 `#`（即使为空）；`scopes` 不超过 255；字段名 1..64。密钥 SHALL 加密保存，列表 SHALL 只返回掩码。
+仅 `owner` SHALL 可通过 `/api/admin/oauth-providers` 管理提供方；管理员与普通用户访问返回 403「仅所有者可操作」。`key` 必须为 1..64 个小写字母、数字、连字符或下划线；`display_name` 1..128；`client_id` 1..255；`client_secret` 1..512；授权、令牌与用户信息 URL 必填、不超过 512 字符且为 `https`（localhost、127.0.0.1、::1 可用 `http`），禁止用户信息、任一查询分隔符 `?` 与锚点 `#`（即使为空）；`scopes` 不超过 255；字段名 1..64。密钥 SHALL 加密保存，列表 SHALL 只返回掩码。
 
 #### Scenario: 非 HTTPS 提供方地址
 
@@ -31,6 +31,11 @@
 
 - **WHEN** 提供方 URL 以空 `?` 或 `#` 结尾
 - **THEN** 系统拒绝保存
+
+#### Scenario: 管理员访问提供方管理
+
+- **WHEN** 管理员或普通用户请求 `/api/admin/oauth-providers`
+- **THEN** 系统返回 403「仅所有者可操作」
 
 ### Requirement: prepare 阶段保存邀请码
 

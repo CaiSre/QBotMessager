@@ -6,10 +6,11 @@ use chrono::NaiveDateTime;
 use serde_json::Value;
 
 /// 角色与状态取值（数据库枚举字符串）。
-pub const ROLE_SUPER_ADMIN: &str = "super_admin";
+pub const ROLE_OWNER: &str = "owner";
+pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_USER: &str = "user";
-/// 全部合法角色。
-pub const ROLES: [&str; 2] = [ROLE_SUPER_ADMIN, ROLE_USER];
+/// 全部合法角色（`owner` 只能由引导或所有权转让产生）。
+pub const ROLES: [&str; 3] = [ROLE_OWNER, ROLE_ADMIN, ROLE_USER];
 
 pub const STATUS_ACTIVE: &str = "active";
 pub const STATUS_DISABLED: &str = "disabled";
@@ -121,7 +122,7 @@ pub struct Session {
     pub created_at: NaiveDateTime,
 }
 
-/// 超级管理员邀请码；注册用户一律为普通用户。
+/// 邀请码；注册用户一律为普通用户。
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct InviteCode {
     /// 主键。
@@ -857,7 +858,8 @@ mod tests {
 
     #[test]
     fn constants_are_stable() {
-        assert_eq!(ROLE_SUPER_ADMIN, "super_admin");
+        assert_eq!(ROLE_OWNER, "owner");
+        assert_eq!(ROLE_ADMIN, "admin");
         assert_eq!(ROLE_USER, "user");
         assert_eq!(STATUS_ACTIVE, "active");
         assert_eq!(STATUS_DISABLED, "disabled");
@@ -866,6 +868,7 @@ mod tests {
         assert_eq!(TARGET_PROVIDER_QQ, "qq");
         assert_eq!(TARGET_PROVIDER_WECHAT, "wechat");
         assert_eq!(TARGET_PROVIDER_BOTH, "both");
-        assert_eq!(ROLES.len(), 2);
+        assert_eq!(ROLES.len(), 3);
+        assert_eq!(ROLES, [ROLE_OWNER, ROLE_ADMIN, ROLE_USER]);
     }
 }

@@ -52,17 +52,17 @@
 
 #### Scenario: 修改会话 TTL
 
-- **WHEN** 管理员修改 `session_ttl_hours`
+- **WHEN** 所有者修改 `session_ttl_hours`
 - **THEN** 新登录使用新 TTL，已有会话保持原过期时间
 
 #### Scenario: 使用自定义 Cookie 名
 
-- **WHEN** 管理员把 `cookie_name` 改为 `qbot_sid`
+- **WHEN** 所有者把 `cookie_name` 改为 `qbot_sid`
 - **THEN** 新会话写入并读取 `qbot_sid`（HTTPS 下为 `__Host-qbot_sid`），原 `sid` 不再被认证
 
 #### Scenario: 修改 Cookie 名后旧会话失效
 
-- **WHEN** 管理员修改 `cookie_name` 后浏览器继续携带旧名称 Cookie 请求受保护接口
+- **WHEN** 所有者修改 `cookie_name` 后浏览器继续携带旧名称 Cookie 请求受保护接口
 - **THEN** 系统按未登录返回 401
 
 ### Requirement: 会话有效期与停用账号

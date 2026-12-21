@@ -119,7 +119,7 @@ bun run dev       # 仅调试 UI；不代理 /api 与 /webhook
 ### 容器
 
 ```bash
-cp .env.example .env   # 至少设置 APP_SECRET_KEY、BOOTSTRAP_ADMIN_*、MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD
+cp .env.example .env   # 至少设置 APP_SECRET_KEY、BOOTSTRAP_OWNER_*、MYSQL_PASSWORD、MYSQL_ROOT_PASSWORD
 docker compose up -d --build
 ```
 
@@ -136,7 +136,7 @@ docker compose up -d --build
 
 ### 配置与密钥
 
-- `backend/src/config.rs`：只保留环境变量边界（数据库连接与凭据、`APP_SECRET_KEY`/`ALLOW_PLAINTEXT_SECRETS`、引导超管、`APP_MODE`、分片、端口、静态目录、worker 线程数、连接池、`QQ_ALLOWED_HOSTS`、`RUST_LOG`、`TZ`），启动后不可变。
+- `backend/src/config.rs`：只保留环境变量边界（数据库连接与凭据、`APP_SECRET_KEY`/`ALLOW_PLAINTEXT_SECRETS`、首次引导所有者 `BOOTSTRAP_OWNER_EMAIL`/`BOOTSTRAP_OWNER_PASSWORD`、`APP_MODE`、分片、端口、静态目录、worker 线程数、连接池、`QQ_ALLOWED_HOSTS`、`RUST_LOG`、`TZ`），启动后不可变；旧 `BOOTSTRAP_ADMIN_*` 不再读取。
 - `backend/src/services/runtime_settings.rs`：50 项运行配置存 `system_settings`，按 8 个可编辑分类（站点与访问、网络与反向代理、账号与安全、邮件服务、QQ 推送、微信 iLink、推送队列、数据保留）组织，另有只读「启动与部署」信息由管理端从 `Config` 组装；管理台修改即时生效，敏感项加密入库、缓存保留明文。`APP_NAME`、`COOKIE_NAME`、`TRUST_PROXY`/`TRUSTED_PROXIES`、`PUSH_QUEUE_MAX*` 与 `RETENTION_*` 只由系统设置提供，同名环境变量仅在 HTTP 模式首次启动且库中尚无该项时一次性导入，之后以数据库为准。
 - 迁入项均在消费时读取共享运行期设置：代理信任下一请求生效，Cookie 名改名立即生效且旧 Cookie 不再认证，队列上限下一次入队读取快照，数据保留清理首轮立即执行、天数下一轮生效、间隔约 60 秒内按观察时刻重排且不立即补跑；`apply_side_effects` 仍负责重建限流器。
 - 拆分 `worker` 收不到 PATCH，每 60s 只读重载（`load_readonly`）并 `apply_side_effects` 重建限流器，不导入环境变量。
@@ -171,17 +171,21 @@ docker compose up -d --build
 
 ### 认证、权限与错误
 
-- 会话 Cookie + PBKDF2 + OAuth2 授权码 + WebAuthn；角色只有 `super_admin` 与 `user`。
-- 普通用户按 `owner_user_id` 隔离；用户级路由挂 `require_user_mw`，`/api/admin/*` 挂 `require_super_admin_mw`。
+- 会话 Cookie + PBKDF2 + OAuth2 授权码 + WebAuthn；角色为 `owner` / `admin` / `user`，全系统最多一位 `owner`（生成列 + 唯一索引 `uq_users_single_owner` 兜底）。鉴权先要求账号 `active`，再校验角色；失败文案分别为「账号已停用」「仅管理员可操作」「仅所有者可操作」。
+- 首次引导只读取 `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD`：已有活跃 owner 跳过；无活跃 owner 时同邮箱停用 owner 只能密码匹配恢复且不创建第二个 owner；无 owner 行时创建或提升/恢复同邮箱账号；`BootstrapSummary` 字段为 `owner_created` / `owner_promoted`。存量迁移把启用 `super_admin` 中 `id` 最小者转 `owner`，其余 `super_admin`（含停用）转 `admin`，无启用超管不产生 owner。
+- 普通用户按 `owner_user_id` 隔离；`admin` 与 `owner` 查看/操作全站投递数据，统计 scope 分别为 `all` / `mine`；判断统一用 `users::is_admin_or_owner`，越权资源返回 404。
+- 用户级路由挂 `require_user_mw`；`/api/admin/*` 共用资源（plugins、custom-plugins、audit、users、invites、alerts）挂 `require_admin_step_up_mw`，所有者专属资源（settings、oauth-providers、owner/transfer）挂 `require_owner_step_up_mw`；GET/HEAD 只校验角色，写操作要求 10 分钟内 step-up。
+- 用户管理规则：任何账号提交自身 `role`/`status` 返回 400；管理员对任意用户提交 `role`（即使相同）返回 403「仅所有者可任免管理员」，不能修改管理员/所有者名称或状态（403「仅所有者可修改管理员账号」）；`role: "owner"` 一律 400「所有者只能通过转让产生」。所有权只能由 owner 通过 `POST /api/admin/owner/transfer` 转让给活跃 admin，事务内先降旧 owner 为 admin 再提升目标并写 `owner.transfer` 审计，角色下一请求实时生效。
+- 系统告警邮件收件人为状态 `active` 且有邮箱的 `owner` 与 `admin`。`deployment.bootstrap_owner_configured` 替代旧字段。
 - 用户级接口为 `/api/delivery-accounts`、`/api/wechat-login-sessions`、`/api/recipients`、`/api/deliveries`、`/api/channels`、`GET /api/plugins`、`GET /api/stats`；`/api/bot-profiles` 与 `/api/logs` 已移除，请求按未匹配 `/api/*` 返回 404；`/api/stats` 业务指标来自 delivery、运维指标来自 leg/target。
-- 超管写操作、OAuth 绑定/解绑、Passkey 注册/删除、无密码账号设置首个密码等要求 10 分钟内 step-up；改密/换邮箱用当前密码校验。
+- 管理写操作、OAuth 绑定/解绑、Passkey 注册/删除、无密码账号设置首个密码等要求 10 分钟内 step-up；改密/换邮箱用当前密码校验。
 - OAuth 邀请码先由 `POST /api/auth/oauth/{provider_key}/prepare` 写入短时 HttpOnly Cookie，`/start` 消费后清除，不放在 URL。
 - 认证与管理 API 错误统一 `{"detail": "<中文信息>"}`；前端 `detailOf()` 依赖该结构。Webhook 响应由插件决定。
 
 ### 前端
 
 - 静态导出：不能用 Next 的 headers/rewrites/服务端 API；数据请求由浏览器走 `/api/*`，推送调试页直接 POST `/webhook/{plugin}`。安全头与按页面内联脚本哈希生成的 CSP 由 `backend/src/web.rs` 注入。
-- 控制台页面全部是客户端组件；`(console)/layout.tsx` 通过 `/api/auth/me` 做登录重定向与超管菜单。
+- 控制台页面全部是客户端组件；`(console)/layout.tsx` 通过 `/api/auth/me` 做登录重定向与角色菜单：管理员与所有者显示插件/用户/审计，系统设置仅所有者可见；非所有者访问系统设置显示「仅所有者可访问」且不请求设置接口。角色标签为「所有者/管理员/普通用户」，helper 为 `isOwner` / `isAdminOrOwner`。
 - 统一用 `lib/api.ts` 的 `api<T>()`（`credentials: "include"`、`no-store`、`ApiError`）；列表用 `lib/hooks.ts` 的 `useApi`（SWR）；类型放 `lib/types.ts`。
 - 控制台主导航为概览、投递中心、推送调试、投递记录、安全设置、个人中心；投递中心包含投递账号、逻辑接收人与 Webhook 通道三个 Tab。
 - 登录/登出调用 `clearApiCache()`；敏感操作 403 走 `withStepUp`（验证后只重试一次）。

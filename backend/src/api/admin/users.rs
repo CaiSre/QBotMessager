@@ -29,6 +29,12 @@ pub(super) struct UserPatch {
     name: Option<String>,
 }
 
+/// 所有权转让目标。
+#[derive(Debug, Deserialize)]
+pub(super) struct TransferOwnerIn {
+    user_id: i64,
+}
+
 /// 新建邀请码。
 #[derive(Debug, Deserialize)]
 pub(super) struct InviteIn {
@@ -100,6 +106,20 @@ pub(super) async fn patch_user(
     )
     .await?;
     Ok(HttpResponse::Ok().json(json!({"id": target.id})))
+}
+
+/// `POST /api/admin/owner/transfer`
+pub(super) async fn transfer_ownership(
+    actor: AuthUser,
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<TransferOwnerIn>,
+) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
+    let ip = state.client_ip(&req);
+    let target =
+        users::transfer_ownership(&state.pool, &actor, body.user_id, ip.as_deref()).await?;
+    Ok(HttpResponse::Ok().json(json!({"ok": true, "id": target.id})))
 }
 
 // ----------------------------------------------------------------------- 邀请码

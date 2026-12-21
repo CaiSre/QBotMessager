@@ -385,7 +385,7 @@ describe("只读启动信息", () => {
     mysql_configured: true,
     app_secret_key_configured: false,
     plaintext_secrets: true,
-    bootstrap_admin_configured: true,
+    bootstrap_owner_configured: true,
   };
 
   test("中文标签展示运行值、列表与配置状态", () => {
@@ -401,7 +401,7 @@ describe("只读启动信息", () => {
     expect(byLabel["数据库连接"].value).toBe("已配置");
     expect(byLabel["加密主密钥"].value).toBe("未配置");
     expect(byLabel["敏感字段存储"].value).toBe("明文模式");
-    expect(byLabel["初始管理员"].value).toBe("已配置");
+    expect(byLabel["引导所有者"].value).toBe("已配置");
     expect(deploymentRows({ ...deployment, plaintext_secrets: false }).find((row) => row.label === "敏感字段存储").value).toBe("加密存储");
     expect(deploymentRows({ ...deployment, worker_health_bind: null }).find((row) => row.label === "worker 健康探针地址").value).toContain("未单独配置");
   });
@@ -411,15 +411,15 @@ describe("只读启动信息", () => {
       ...deployment,
       mysql_url: "mysql://user:secret-pass@db/qbot",
       app_secret_key: "secret-key",
-      bootstrap_admin_email: "admin@example.com",
-      bootstrap_admin_password: "secret-password",
+      bootstrap_owner_email: "owner@example.com",
+      bootstrap_owner_password: "secret-password",
     });
     const text = JSON.stringify(rows);
     for (const secret of [
       "mysql://",
       "secret-pass",
       "secret-key",
-      "admin@example.com",
+      "owner@example.com",
       "secret-password",
       "mysql_url",
       "app_secret_key",

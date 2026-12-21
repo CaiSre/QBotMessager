@@ -276,7 +276,7 @@ pub async fn record_recovery(
 
 /// 为一条告警发送邮件，并把本次尝试记入冷却时间。
 ///
-/// 收件人只取 active 且有邮箱的 `super_admin`；邮件失败不会回滚告警。
+/// 收件人只取 active 且有邮箱的 `owner` 与 `admin`；邮件失败不会回滚告警。
 pub async fn notify_alert<F, Fut>(
     pool: &MySqlPool,
     outcome: &AlertOutcome,
@@ -290,7 +290,7 @@ where
     if !outcome.email_due {
         return Ok(NotificationReport::default());
     }
-    let recipients = users::active_super_admin_emails(pool).await?;
+    let recipients = users::active_owner_admin_emails(pool).await?;
     let report = dispatch_email(outcome, recipients, send).await;
     system_alerts::mark_notified(pool, outcome.alert.id, now).await?;
     Ok(report)

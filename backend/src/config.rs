@@ -249,10 +249,10 @@ pub struct Config {
     pub mysql_url: String,
     /// Fernet 主密钥；`None` 表示未配置（敏感字段降级为明文）。
     pub app_secret_key: Option<String>,
-    /// 引导用的超管邮箱（与密码同时非空才创建）。
-    pub bootstrap_admin_email: String,
-    /// 引导用的超管密码。
-    pub bootstrap_admin_password: String,
+    /// 引导用的所有者邮箱（与密码同时非空才创建）。
+    pub bootstrap_owner_email: String,
+    /// 引导用的所有者密码。
+    pub bootstrap_owner_password: String,
     /// 允许的 QQ 接口主机白名单。
     pub qq_allowed_hosts: Vec<String>,
     /// 数据库连接池大小。
@@ -303,11 +303,21 @@ impl Config {
         let http_port = parse_http_port();
         let worker_health_addr = parse_worker_health_addr(app_mode, http_port)?;
 
+        let bootstrap_owner_email = env_or("BOOTSTRAP_OWNER_EMAIL", "");
+        let bootstrap_owner_password = env_or("BOOTSTRAP_OWNER_PASSWORD", "");
+        if env::var_os("BOOTSTRAP_ADMIN_EMAIL").is_some()
+            || env::var_os("BOOTSTRAP_ADMIN_PASSWORD").is_some()
+        {
+            tracing::warn!(
+                "检测到已弃用的 BOOTSTRAP_ADMIN_EMAIL/BOOTSTRAP_ADMIN_PASSWORD，已不再读取；请改用 BOOTSTRAP_OWNER_EMAIL/BOOTSTRAP_OWNER_PASSWORD"
+            );
+        }
+
         Ok(Self {
             mysql_url,
             app_secret_key,
-            bootstrap_admin_email: env_or("BOOTSTRAP_ADMIN_EMAIL", ""),
-            bootstrap_admin_password: env_or("BOOTSTRAP_ADMIN_PASSWORD", ""),
+            bootstrap_owner_email,
+            bootstrap_owner_password,
             qq_allowed_hosts: split_list(&env_or("QQ_ALLOWED_HOSTS", DEFAULT_QQ_ALLOWED_HOSTS)),
             db_pool_size: parse_positive_env("DB_POOL_SIZE", 10u32)?,
             db_max_overflow: parse_env("DB_MAX_OVERFLOW", 20)?,
@@ -822,6 +832,8 @@ mod tests {
         "ALLOW_PLAINTEXT_SECRETS",
         "APP_NAME",
         "COOKIE_NAME",
+        "BOOTSTRAP_OWNER_EMAIL",
+        "BOOTSTRAP_OWNER_PASSWORD",
         "BOOTSTRAP_ADMIN_EMAIL",
         "BOOTSTRAP_ADMIN_PASSWORD",
         "QQ_ALLOWED_HOSTS",
@@ -911,8 +923,8 @@ mod tests {
         assert_eq!(DEFAULT_PORT, 3000);
 
         assert_eq!(config.app_secret_key, None);
-        assert!(config.bootstrap_admin_email.is_empty());
-        assert!(config.bootstrap_admin_password.is_empty());
+        assert!(config.bootstrap_owner_email.is_empty());
+        assert!(config.bootstrap_owner_password.is_empty());
         assert_eq!(config.qq_allowed_hosts, vec![DEFAULT_QQ_ALLOWED_HOSTS]);
         assert_eq!(config.db_pool_size, 10);
         assert_eq!(config.db_max_overflow, 20);
@@ -924,6 +936,27 @@ mod tests {
         assert_eq!(config.http_port, DEFAULT_PORT);
         assert_eq!(config.worker_health_addr, None);
         assert_eq!(config.actix_workers, default_actix_workers());
+    }
+
+    #[test]
+    fn bootstrap_owner_env_is_loaded_and_legacy_admin_env_is_ignored() {
+        let config = config_from_env(&[
+            ("BOOTSTRAP_OWNER_EMAIL", "owner@example.com"),
+            ("BOOTSTRAP_OWNER_PASSWORD", "owner-password"),
+            ("BOOTSTRAP_ADMIN_EMAIL", "legacy@example.com"),
+            ("BOOTSTRAP_ADMIN_PASSWORD", "legacy-password"),
+        ])
+        .expect("配置应装载成功");
+        assert_eq!(config.bootstrap_owner_email, "owner@example.com");
+        assert_eq!(config.bootstrap_owner_password, "owner-password");
+
+        let legacy_only = config_from_env(&[
+            ("BOOTSTRAP_ADMIN_EMAIL", "legacy@example.com"),
+            ("BOOTSTRAP_ADMIN_PASSWORD", "legacy-password"),
+        ])
+        .expect("配置应装载成功");
+        assert!(legacy_only.bootstrap_owner_email.is_empty());
+        assert!(legacy_only.bootstrap_owner_password.is_empty());
     }
 
     #[test]
