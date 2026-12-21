@@ -52,6 +52,7 @@ import {
   type Role,
   type UserRow,
 } from "@/lib/types";
+import { canDeleteUser } from "@/lib/users";
 
 const ROLE_OPTIONS: SelectOption<Role>[] = [
   { value: "user", label: ROLE_LABELS.user },
@@ -158,6 +159,23 @@ export default function UsersPage() {
     }
   }
 
+  function deleteUser(user: UserRow) {
+    setNotice(null);
+    const label = user.name || user.email;
+    confirmDialog.ask({
+      title: "删除用户",
+      description: `确定删除用户「${label}」（${user.email}）吗？该操作不可恢复，将一并删除其历史投递记录、登录凭据与相关审计记录；若该用户名下仍有通道、投递账号或接收人，需先清理后才能删除。`,
+      confirmLabel: "确认删除",
+      action: async () => {
+        await stepUp.withStepUp(() =>
+          api(`/api/admin/users/${user.id}`, { method: "DELETE" }),
+        );
+        setNotice(`已删除用户 ${label}`);
+        await users.reload();
+      },
+    });
+  }
+
   function transferOwnership(user: UserRow) {
     setNotice(null);
     confirmDialog.ask({
@@ -248,6 +266,15 @@ export default function UsersPage() {
                           {canEditUser(user) ? (
                             <Button size="sm" variant="ghost" onClick={() => openEdit(user)}>
                               编辑
+                            </Button>
+                          ) : null}
+                          {canDeleteUser(me, user) ? (
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              onClick={() => deleteUser(user)}
+                            >
+                              删除
                             </Button>
                           ) : null}
                           {owner && user.role === "admin" && user.status === "active" ? (

@@ -22,7 +22,7 @@ use apalis::prelude::{TaskBuilder, TaskSink, TaskSinkError};
 use apalis_mysql::MySqlStorage;
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{MySql, MySqlPool, QueryBuilder};
+use sqlx::{MySql, MySqlPool, QueryBuilder, Transaction};
 
 use crate::config::AppMode;
 use crate::crypto::hex_lower;
@@ -489,6 +489,38 @@ pub async fn purge_stale_shard_jobs(pool: &MySqlPool, shards: u32) -> Result<u64
          OR (status = 'Failed' AND attempts >= max_attempts))",
     );
     let result = query.build().execute(pool).await?;
+    Ok(result.rows_affected())
+}
+
+/// 删除指定用户全部投递关联的非运行中队列任务行，返回删除数量。
+///
+/// `jobs` 表由 `apalis-mysql` 在 [`PushQueue::connect`] 时创建，未启用队列或测试
+/// 夹具可能不存在该表，因此先检查当前库是否存在再执行。仅删除 `Pending`、
+/// `Queued` 与终态行；`Running` 行保留，删除用户历史后 runner 查不到 leg 或
+/// delivery 会直接跳过，等待任务自然结束。
+pub async fn delete_jobs_for_user_deliveries(
+    tx: &mut Transaction<'_, MySql>,
+    owner_user_id: i64,
+) -> Result<u64, sqlx::Error> {
+    let table_exists: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.tables \
+         WHERE table_schema = DATABASE() AND table_name = 'jobs'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if table_exists == 0 {
+        return Ok(0);
+    }
+    let result = sqlx::query(
+        "DELETE FROM jobs \
+         WHERE job_type LIKE 'push%' \
+           AND status IN ('Pending', 'Queued', 'Done', 'Failed', 'Killed') \
+           AND JSON_EXTRACT(CAST(job AS CHAR CHARACTER SET utf8mb4), '$.delivery_id') \
+               IN (SELECT id FROM deliveries WHERE owner_user_id = ?)",
+    )
+    .bind(owner_user_id)
+    .execute(&mut **tx)
+    .await?;
     Ok(result.rows_affected())
 }
 
