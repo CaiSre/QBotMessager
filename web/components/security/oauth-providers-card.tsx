@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,19 +21,57 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { CopyButton, EmptyHint } from "@/components/ui";
+import { oauthCallbackUrl, type OAuthCallbackBase } from "@/lib/oauth";
 import type { OAuthProvider } from "@/lib/types";
+
+function CallbackCell({
+  providerKey,
+  callbackBase,
+}: {
+  providerKey: string;
+  callbackBase: OAuthCallbackBase;
+}) {
+  if (callbackBase.status === "configured") {
+    const callbackUrl = oauthCallbackUrl(callbackBase.origin, providerKey);
+    return (
+      <div className="flex items-center gap-1">
+        <span className="min-w-0 max-w-56 truncate text-sm" title={callbackUrl}>
+          {callbackUrl}
+        </span>
+        <CopyButton value={callbackUrl} />
+      </div>
+    );
+  }
+  if (callbackBase.status === "unconfigured") {
+    return (
+      <div className="max-w-64 text-sm text-muted-foreground">
+        尚未配置对外访问地址，请先在「系统设置 → 站点与访问」中填写「对外访问地址」
+        <Link className="mt-1 block underline underline-offset-2" href="/settings#site">
+          前往系统设置
+        </Link>
+      </div>
+    );
+  }
+  return (
+    <span className="text-sm text-muted-foreground">
+      {callbackBase.status === "error"
+        ? "无法读取对外访问地址配置"
+        : "正在读取对外访问地址…"}
+    </span>
+  );
+}
 
 export function OAuthProvidersCard({
   providers,
   loading,
-  origin,
+  callbackBase,
   onCreate,
   onEdit,
   onDelete,
 }: {
   providers: OAuthProvider[];
   loading: boolean;
-  origin: string;
+  callbackBase: OAuthCallbackBase;
   onCreate: () => void;
   onEdit: (provider: OAuthProvider) => void;
   onDelete: (provider: OAuthProvider) => void;
@@ -41,7 +81,7 @@ export function OAuthProvidersCard({
       <CardHeader>
         <CardTitle>OAuth2 提供方</CardTitle>
         <CardDescription>
-          采用授权码模式；每个提供方的完整回调地址见列表，可原样填入平台后台。
+          采用授权码模式；新增或编辑提供方时可直接复制回调地址填入平台后台
         </CardDescription>
         <CardAction>
           <Button size="sm" onClick={onCreate}>
@@ -80,17 +120,10 @@ export function OAuthProvidersCard({
                     </span>
                   </TableCell>
                   <TableCell>
-                    <div className="flex items-center gap-1">
-                      <span
-                        className="min-w-0 max-w-56 truncate text-sm"
-                        title={`${origin}/api/auth/oauth/${provider.key}/callback`}
-                      >
-                        {origin}/api/auth/oauth/{provider.key}/callback
-                      </span>
-                      <CopyButton
-                        value={`${origin}/api/auth/oauth/${provider.key}/callback`}
-                      />
-                    </div>
+                    <CallbackCell
+                      callbackBase={callbackBase}
+                      providerKey={provider.key}
+                    />
                   </TableCell>
                   <TableCell>
                     {provider.email_verified ? (

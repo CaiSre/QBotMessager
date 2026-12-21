@@ -15,13 +15,14 @@ import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { useApi } from "@/lib/hooks";
 import { isOwner, useMe } from "@/lib/me";
+import { resolveOAuthCallbackBase } from "@/lib/oauth";
 import { createPasskey, passkeySupported } from "@/lib/passkey";
 import type {
   AuthMeta,
   OAuthIdentity,
   OAuthProvider,
   Passkey,
-  SecuritySettings,
+  SystemSettings,
 } from "@/lib/types";
 
 interface OAuthNotice {
@@ -73,7 +74,7 @@ function SecurityPageInner() {
   const manage = isOwner(me.role);
   const router = useRouter();
 
-  const settings = useApi<SecuritySettings>(
+  const settings = useApi<SystemSettings>(
     manage ? "/api/admin/settings" : null,
   );
   const providers = useApi<OAuthProvider[]>(
@@ -85,8 +86,6 @@ function SecurityPageInner() {
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [origin, setOrigin] = useState("");
-  useEffect(() => setOrigin(window.location.origin), []);
 
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [supported, setSupported] = useState(false);
@@ -120,6 +119,7 @@ function SecurityPageInner() {
   const passkeyList = passkeys.data ?? [];
   const identityList = identities.data ?? [];
   const providerOptions = providerMeta.data?.oauth_providers ?? [];
+  const oauthCallbackBase = resolveOAuthCallbackBase(settings);
 
   async function toggleRegistration(value: boolean) {
     setError(null);
@@ -270,7 +270,7 @@ function SecurityPageInner() {
           <OAuthProvidersCard
             providers={providerList}
             loading={providers.loading}
-            origin={origin}
+            callbackBase={oauthCallbackBase}
             onCreate={openCreateProvider}
             onEdit={openEditProvider}
             onDelete={confirmDeleteProvider}
@@ -299,6 +299,7 @@ function SecurityPageInner() {
       <OAuthProviderDialog
         open={oauthOpen}
         provider={editingProvider}
+        callbackBase={oauthCallbackBase}
         onOpenChange={setOauthOpen}
         onSaved={async () => {
           await providers.reload();
