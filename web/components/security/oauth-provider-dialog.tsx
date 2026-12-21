@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -13,7 +14,13 @@ import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { CopyButton } from "@/components/ui";
 import { api, messageOf } from "@/lib/api";
+import {
+  oauthCallbackUrl,
+  validateOAuthKey,
+  type OAuthCallbackBase,
+} from "@/lib/oauth";
 import type { OAuthProvider } from "@/lib/types";
 
 interface OAuthForm {
@@ -69,9 +76,50 @@ function formFromProvider(provider: OAuthProvider): OAuthForm {
   };
 }
 
+function CallbackPreview({
+  callbackBase,
+  providerKey,
+  keyFormatError,
+}: {
+  callbackBase: OAuthCallbackBase;
+  providerKey: string;
+  keyFormatError: string | null;
+}) {
+  if (callbackBase.status === "unconfigured") {
+    return (
+      <div className="text-sm text-muted-foreground">
+        尚未配置对外访问地址，请先在「系统设置 → 站点与访问」中填写「对外访问地址」
+        <Link className="mt-1 block underline underline-offset-2" href="/settings#site">
+          前往系统设置
+        </Link>
+      </div>
+    );
+  }
+  if (callbackBase.status === "error") {
+    return <p className="text-sm text-muted-foreground">无法读取对外访问地址配置</p>;
+  }
+  if (callbackBase.status === "loading") {
+    return <p className="text-sm text-muted-foreground">正在读取对外访问地址…</p>;
+  }
+  if (!providerKey) {
+    return <p className="text-sm text-muted-foreground">填写标识后生成回调地址</p>;
+  }
+  if (keyFormatError) {
+    return <p className="text-sm text-muted-foreground">无法生成回调地址</p>;
+  }
+  const callbackUrl = oauthCallbackUrl(callbackBase.origin, providerKey);
+  return (
+    <div className="flex items-center gap-1">
+      <code className="min-w-0 flex-1 break-all text-sm">{callbackUrl}</code>
+      <CopyButton value={callbackUrl} />
+    </div>
+  );
+}
+
 export function OAuthProviderDialog({
   open,
   provider,
+  callbackBase,
   onOpenChange,
   onSaved,
   onError,
@@ -79,6 +127,7 @@ export function OAuthProviderDialog({
 }: {
   open: boolean;
   provider: OAuthProvider | null;
+  callbackBase: OAuthCallbackBase;
   onOpenChange: (open: boolean) => void;
   onSaved: () => Promise<void>;
   onError: (message: string | null) => void;
@@ -101,6 +150,10 @@ export function OAuthProviderDialog({
     setErrors({});
   }, [open, provider]);
 
+  // 标识校验与回调地址预览均基于提交时的 trim 结果，但不回写输入框。
+  const trimmedKey = form.key.trim();
+  const keyFormatError = validateOAuthKey(trimmedKey);
+
   async function saveProvider(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const next: {
@@ -109,7 +162,15 @@ export function OAuthProviderDialog({
       clientId?: string;
       clientSecret?: string;
     } = {};
-    if (!provider && !form.key.trim()) next.key = "请填写标识";
+    if (!provider) {
+      const key = form.key.trim();
+      if (!key) {
+        next.key = "请填写标识";
+      } else {
+        const keyError = validateOAuthKey(key);
+        if (keyError) next.key = keyError;
+      }
+    }
     if (!form.displayName.trim()) next.displayName = "请填写显示名称";
     if (!form.clientId.trim()) next.clientId = "请填写 Client ID";
     if (!provider && !form.clientSecret.trim()) next.clientSecret = "请填写 Client Secret";
@@ -160,10 +221,12 @@ export function OAuthProviderDialog({
         </DialogHeader>
         <form noValidate onSubmit={saveProvider}>
           <FieldGroup className="gap-4">
-            <Field data-invalid={Boolean(errors.key)}>
+            <Field data-invalid={Boolean(errors.key) || Boolean(keyFormatError)}>
               <FieldLabel htmlFor="oauth-key">标识</FieldLabel>
               <Input
-                aria-invalid={Boolean(errors.key) || undefined}
+                aria-invalid={
+                  Boolean(errors.key) || Boolean(keyFormatError) || undefined
+                }
                 disabled={provider !== null}
                 id="oauth-key"
                 placeholder="例如：github"
@@ -173,8 +236,21 @@ export function OAuthProviderDialog({
                   if (errors.key) setErrors(({ key, ...rest }) => rest);
                 }}
               />
-              <FieldError>{errors.key}</FieldError>
+              <FieldError>{errors.key ?? keyFormatError}</FieldError>
             </Field>
+            <div className="rounded-lg border bg-muted/40 p-3">
+              <p className="text-sm font-medium">回调地址</p>
+              <div className="mt-1">
+                <CallbackPreview
+                  callbackBase={callbackBase}
+                  keyFormatError={keyFormatError}
+                  providerKey={trimmedKey}
+                />
+              </div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                请先将回调地址填入提供方后台，再回填 Client ID 与 Client Secret
+              </p>
+            </div>
             <Field data-invalid={Boolean(errors.displayName)}>
               <FieldLabel htmlFor="oauth-display-name">显示名称</FieldLabel>
               <Input
