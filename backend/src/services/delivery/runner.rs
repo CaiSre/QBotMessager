@@ -13,6 +13,7 @@ use crate::db::models::{
     Delivery, DeliveryAccount, DeliveryLeg, DeliveryLegTarget, Recipient, RecipientBinding,
 };
 use crate::db::queries;
+use crate::db::queries::delivery_leg_targets::FallbackSendClaim;
 use crate::services::delivery::domain::{
     AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
     DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetProvider,
@@ -26,10 +27,13 @@ use crate::services::push::{ContentPreview, send_qq_target, send_wechat_target};
 use crate::services::qq::QqTarget;
 use crate::services::queue::{JOB_EXPIRES_SECONDS, JOB_RETRIES};
 use crate::services::wechat::{
-    ApiBase, BotCredentials, BotToken, ClientSettings, PendingStoreError, UserId, WechatClient,
-    WechatNoticeService, WechatPendingStore,
+    ApiBase, BotCredentials, BotToken, ClientSettings, PendingStoreError, REPLAY_LEASE_SECONDS,
+    UserId, WechatClient, WechatNoticeService, WechatPendingStore,
 };
 use crate::state::AppState;
+
+const FALLBACK_SUPERSEDED_CODE: &str = "primary_delivered";
+const FALLBACK_PRIMARY_REPLAYING_CODE: &str = "primary_replaying";
 
 /// leg 执行错误；数据库错误按可重试处理。
 #[derive(Debug, thiserror::Error)]
@@ -96,7 +100,18 @@ pub async fn execute_leg(
     };
 
     if job.is_expired(now_ts, JOB_EXPIRES_SECONDS) {
-        queries::delivery_leg_targets::expire_pending(&state.pool, leg.id, now).await?;
+        let mut tx = state.pool.begin().await?;
+        let Some(delivery) = queries::deliveries::lock_by_id(&mut *tx, delivery.id).await? else {
+            tx.rollback().await?;
+            return Ok(LegRunOutcome::default());
+        };
+        queries::delivery_leg_targets::expire_pending(&mut *tx, leg.id, now).await?;
+        if delivery.mode != "failover" || leg.leg_role != "primary" {
+            let summary = aggregate_delivery_in_tx(&mut tx, &delivery, now).await?;
+            tx.commit().await?;
+            return Ok(outcome_from_summary(summary, false, false));
+        }
+        tx.commit().await?;
         finalize_primary_fallback(state, &delivery, &leg, &job.content).await?;
         let summary = aggregate_delivery(&state.pool, delivery.id).await?;
         return Ok(outcome_from_summary(summary, false, false));
@@ -130,6 +145,8 @@ pub async fn execute_leg(
         .collect();
     let settings = state.settings().clone();
     let content = job.content.clone();
+    let requires_fallback_claim =
+        delivery.mode == "failover" && leg.provider == "qq" && leg.leg_role == "fallback";
     let sender = match prepare_sender(state, &account, &settings).await {
         Ok(sender) => sender,
         Err(SenderError::Block(code, message)) => {
@@ -141,12 +158,11 @@ pub async fn execute_leg(
         send_limit: settings.wechat_context_token_send_limit(),
         reminder_at: settings.wechat_context_token_reminder_at(),
     };
-    let failover_context_expired =
-        if delivery.mode == "failover" && leg.provider == "qq" && leg.leg_role == "fallback" {
-            load_failover_context_expired_targets(&state.pool, delivery.id).await?
-        } else {
-            Vec::new()
-        };
+    let failover_context_expired = if requires_fallback_claim {
+        load_failover_context_expired_targets(&state.pool, delivery.id).await?
+    } else {
+        Vec::new()
+    };
     let mut prepared =
         prepare_targets(state, &leg, &account, &targets, &failover_context_expired).await?;
 
@@ -180,6 +196,49 @@ pub async fn execute_leg(
                             app_id,
                             app_secret,
                         } => {
+                            if requires_fallback_claim {
+                                let claim_now = Utc::now().naive_utc();
+                                let stale_before =
+                                    claim_now - chrono::Duration::seconds(REPLAY_LEASE_SECONDS);
+                                match queries::delivery_leg_targets::claim_fallback_target_for_send(
+                                    &state.pool,
+                                    target_id,
+                                    stale_before,
+                                    claim_now,
+                                )
+                                .await
+                                {
+                                    Ok(FallbackSendClaim::Claimed) => {}
+                                    Ok(
+                                        FallbackSendClaim::SupersededByPrimary
+                                        | FallbackSendClaim::Unavailable,
+                                    ) => {
+                                        return ProviderSendOutcome::terminal(
+                                            FALLBACK_SUPERSEDED_CODE,
+                                            "主通道已送达或备用目标已不可执行",
+                                        );
+                                    }
+                                    Ok(FallbackSendClaim::PrimaryReplaying) => {
+                                        return ProviderSendOutcome::retryable(
+                                            FALLBACK_PRIMARY_REPLAYING_CODE,
+                                            "主通道正在补发，本次不发送备用消息",
+                                        );
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            error = %error,
+                                            delivery_id = delivery.id,
+                                            leg_id = leg.id,
+                                            target_id,
+                                            "领取备用 target 执行权失败"
+                                        );
+                                        return ProviderSendOutcome::retryable(
+                                            "fallback_claim_failed",
+                                            "备用发送前状态查询失败",
+                                        );
+                                    }
+                                }
+                            }
                             let payload = ContentPreview::new(&content)
                                 .qq_failover_payload(&content, append_context_expired_reminder);
                             send_qq_target(
@@ -324,6 +383,13 @@ pub async fn execute_leg(
     .await;
 
     let login_expired = report.login_expired();
+    let fallback_replaying = report.targets.iter().any(|result| {
+        matches!(
+            &result.result,
+            LegTargetResult::Failed(failure)
+                if failure.code.as_str() == FALLBACK_PRIMARY_REPLAYING_CODE
+        )
+    });
     for result in &report.targets {
         // 规格要求结果写入失败只记错误，不改变 provider 已完成的投递结果。
         if let Err(error) = persist_target_result(state, result, last_attempt, now).await {
@@ -340,25 +406,39 @@ pub async fn execute_leg(
         let pending =
             WechatPendingStore::new(state.pool.clone(), state.config.app_secret_key.clone());
         for result in &report.targets {
-            if !matches!(result.result, LegTargetResult::WaitingToken(_)) {
-                continue;
-            }
-            match pending
-                .stage_context_expired(result.target_id, content.text(), now.and_utc())
-                .await
-            {
-                Ok(_) => {}
-                Err(PendingStoreError::Database(error)) => {
-                    return Err(RunError::Database(error));
+            match &result.result {
+                LegTargetResult::WaitingToken(_) => {
+                    match pending
+                        .stage_context_expired(result.target_id, content.text(), now.and_utc())
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(PendingStoreError::Database(error)) => {
+                            return Err(RunError::Database(error));
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %error,
+                                delivery_id = delivery.id,
+                                target_id = result.target_id,
+                                "暂存微信待补发消息失败"
+                            );
+                        }
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        delivery_id = delivery.id,
-                        target_id = result.target_id,
-                        "暂存微信待补发消息失败"
-                    );
+                LegTargetResult::Delivered { .. }
+                | LegTargetResult::DeliveredUnconfirmed
+                | LegTargetResult::SkippedByGuard
+                    if targets.iter().any(|target| {
+                        target.id == result.target_id && target.error_code.as_deref() == Some("-2")
+                    }) =>
+                {
+                    pending
+                        .cancel_after_primary_success(result.target_id, now.and_utc())
+                        .await
+                        .map_err(RunError::Database)?;
                 }
+                _ => {}
             }
         }
     }
@@ -369,12 +449,24 @@ pub async fn execute_leg(
         state.wechat.stop_account(account.id).await;
     }
 
-    let retryable = report.any_retryable() && !last_attempt;
+    let retryable =
+        (report.any_retryable() && !last_attempt) || (fallback_replaying && !final_attempt);
     if !retryable {
         finalize_primary_fallback(state, &delivery, &leg, &content).await?;
     }
 
     let summary = aggregate_delivery(&state.pool, delivery.id).await?;
+    if fallback_replaying && last_attempt {
+        queries::delivery_legs::update_dispatch(
+            &state.pool,
+            leg.id,
+            "ready",
+            Some(FALLBACK_PRIMARY_REPLAYING_CODE),
+            Some("主通道正在补发，等待维护重派"),
+            now,
+        )
+        .await?;
+    }
     Ok(outcome_from_summary(summary, retryable, login_expired))
 }
 
@@ -896,6 +988,33 @@ async fn prepare_targets(
         .parse::<Provider>()
         .map_err(RunError::Internal)?;
     let secret_key = state.config.app_secret_key.as_deref();
+    let mut binding_ids = Vec::new();
+    let mut recipient_ids = Vec::new();
+    for target in targets {
+        if target.target_kind != "recipient" {
+            continue;
+        }
+        let Some(binding_id) = target.recipient_binding_id else {
+            continue;
+        };
+        binding_ids.push(binding_id);
+        if let Some(recipient_id) = target.recipient_id {
+            recipient_ids.push(recipient_id);
+        }
+    }
+    let bindings: HashMap<i64, RecipientBinding> =
+        queries::recipient_bindings::find_by_ids(&state.pool, &binding_ids)
+            .await?
+            .into_iter()
+            .map(|binding| (binding.id, binding))
+            .collect();
+    let recipients: HashMap<i64, Recipient> =
+        queries::recipients::find_by_ids(&state.pool, &recipient_ids)
+            .await?
+            .into_iter()
+            .map(|recipient| (recipient.id, recipient))
+            .collect();
+
     let mut prepared = HashMap::with_capacity(targets.len());
     for target in targets {
         let kind = match target.target_kind.as_str() {
@@ -938,7 +1057,6 @@ async fn prepare_targets(
                 continue;
             }
         };
-
         if kind == TargetKind::Recipient {
             let Some(binding_id) = target.recipient_binding_id else {
                 prepared.insert(
@@ -949,9 +1067,7 @@ async fn prepare_targets(
                 );
                 continue;
             };
-            let Some(binding) =
-                queries::recipient_bindings::find_by_id(&state.pool, binding_id).await?
-            else {
+            let Some(binding) = bindings.get(&binding_id) else {
                 prepared.insert(
                     target.id,
                     PreparedTarget::Blocked(ProviderSendOutcome::binding_missing(
@@ -960,15 +1076,10 @@ async fn prepare_targets(
                 );
                 continue;
             };
-            let recipient = match target.recipient_id {
-                Some(recipient_id) => {
-                    queries::recipients::find_by_id(&state.pool, recipient_id).await?
-                }
-                None => None,
-            };
-            if let Err(failure) =
-                validate_binding(&binding, target, account, provider, recipient.as_ref())
-            {
+            let recipient = target
+                .recipient_id
+                .and_then(|recipient_id| recipients.get(&recipient_id));
+            if let Err(failure) = validate_binding(binding, target, account, provider, recipient) {
                 prepared.insert(target.id, PreparedTarget::Blocked(failure));
                 continue;
             }
@@ -1005,7 +1116,7 @@ async fn prepare_targets(
                     );
                 }
                 Provider::WechatIlink => {
-                    let context_token = match wechat_context(&binding, secret_key) {
+                    let context_token = match wechat_context(binding, secret_key) {
                         Ok(token) => token,
                         Err(outcome) => {
                             prepared.insert(target.id, PreparedTarget::Blocked(outcome));
@@ -1206,6 +1317,14 @@ async fn persist_target_result(
     last_attempt: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<(), RunError> {
+    if let LegTargetResult::Failed(failure) = &result.result
+        && matches!(
+            failure.code.as_str(),
+            FALLBACK_SUPERSEDED_CODE | FALLBACK_PRIMARY_REPLAYING_CODE
+        )
+    {
+        return Ok(());
+    }
     let (status, error_code, error_message, provider_request_id, sent_at, completed_at) =
         classify_result(&result.result, last_attempt, now);
     queries::delivery_leg_targets::update_result(
@@ -1333,9 +1452,21 @@ pub(crate) async fn aggregate_delivery(
             expired_targets: 0,
         });
     };
-    let legs = queries::delivery_legs::list_for_delivery(&mut *tx, delivery_id).await?;
+    let summary = aggregate_delivery_in_tx(&mut tx, &delivery, now).await?;
+    tx.commit().await?;
+    Ok(summary)
+}
+
+/// 在已锁定 delivery 行的事务内重算 leg 与 delivery 汇总，不提交事务。
+pub(crate) async fn aggregate_delivery_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    delivery: &Delivery,
+    now: chrono::NaiveDateTime,
+) -> Result<DeliverySummary, sqlx::Error> {
+    let delivery_id = delivery.id;
+    let legs = queries::delivery_legs::list_for_delivery(&mut **tx, delivery_id).await?;
     let leg_by_id: HashMap<i64, &DeliveryLeg> = legs.iter().map(|leg| (leg.id, leg)).collect();
-    let targets = queries::delivery_leg_targets::list_for_delivery(&mut *tx, delivery_id).await?;
+    let targets = queries::delivery_leg_targets::list_for_delivery(&mut **tx, delivery_id).await?;
     let snapshots: Vec<TargetResultSnapshot> = targets
         .iter()
         .filter_map(|target| {
@@ -1359,7 +1490,7 @@ pub(crate) async fn aggregate_delivery(
     let summary = summarize_delivery(&state);
     let completed_at = summary.status.is_terminal().then_some(now);
     queries::deliveries::update_summary(
-        &mut *tx,
+        &mut **tx,
         delivery_id,
         summary.status.as_str(),
         &summary,
@@ -1419,7 +1550,7 @@ pub(crate) async fn aggregate_delivery(
             .iter()
             .find(|target| target.error_code.is_some());
         queries::delivery_legs::update_summary(
-            &mut *tx,
+            &mut **tx,
             leg.id,
             status,
             leg_targets.len() as i32,
@@ -1434,7 +1565,6 @@ pub(crate) async fn aggregate_delivery(
         )
         .await?;
     }
-    tx.commit().await?;
     Ok(summary)
 }
 

@@ -111,6 +111,7 @@ export function RecipientBindDialog({
   } | null>(null);
   const boundRef = useRef(false);
   const confirm = useConfirm(setError);
+  const recipientId = recipient?.id ?? null;
 
   const eligible = eligibleByProvider[provider];
   const selectedAccount =
@@ -134,7 +135,7 @@ export function RecipientBindDialog({
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || recipientId === null) return;
     setProvider(defaultProvider);
     setAccountId("");
     setSession(null);
@@ -147,7 +148,7 @@ export function RecipientBindDialog({
     setKeepaliveSaving(null);
     setKeepaliveMessage(null);
     boundRef.current = false;
-  }, [open, recipient, defaultProvider]);
+  }, [open, recipientId, defaultProvider]);
 
   useEffect(() => {
     if (!open || eligible.length === 0) {

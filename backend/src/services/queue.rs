@@ -26,6 +26,7 @@ use sqlx::{MySql, MySqlPool, QueryBuilder, Transaction};
 
 use crate::config::AppMode;
 use crate::crypto::hex_lower;
+use crate::db::queries;
 use crate::error::AppError;
 use crate::services::delivery::domain::{ChannelMode, Provider};
 use crate::services::delivery::job::DeliveryLegJob;
@@ -38,8 +39,10 @@ pub const WORKER_NAME: &str = "push-worker";
 /// 最大 worker 分片数。
 pub const MAX_SHARDS: u32 = 64;
 
-/// 入队超过该秒数仍未开始的任务直接丢弃。
+/// 入队超过该秒数仍未开始的任务按过期处理并丢弃。
 pub const JOB_EXPIRES_SECONDS: u64 = 900;
+/// 每轮扫描过期排队任务的批次大小。
+const EXPIRED_JOB_PURGE_BATCH: i64 = 200;
 /// 单个任务的执行上限（秒）。
 pub const JOB_TIMEOUT_SECONDS: u64 = 180;
 /// 额外重试次数（最多尝试 `JOB_RETRIES + 1` 次）。
@@ -447,25 +450,103 @@ pub async fn ensure_no_legacy_active_jobs(pool: &MySqlPool) -> Result<(), QueueE
     }
 }
 
-/// 删除入队超过 [`JOB_EXPIRES_SECONDS`] 仍未开始的任务（覆盖全部分片队列）。
+/// 清理入队超过 [`JOB_EXPIRES_SECONDS`] 仍处于排队状态的任务（覆盖全部分片队列）。
 ///
 /// 旧实现按 SAQ 任务的 `queued` 时间在执行时判断；MySQL 队列没有该字段，
-/// 但 `jobs.run_at` 在入队时写入，等价于排队起始时间。
+/// 但 `jobs.run_at` 在入队时写入，等价于排队起始时间。每个任务在单事务内完成
+/// 队列行锁定、delivery 锁定、未完成 target 过期、汇总与队列行删除，避免任务被
+/// 清理后 leg 永远停留在 queued；无关联或结构不合法的过期行仍直接删除。
 pub async fn purge_expired_pending(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
     let cutoff = Utc::now().naive_utc() - ChronoDuration::seconds(JOB_EXPIRES_SECONDS as i64);
     let names = all_queue_names(shards);
-    let mut query = QueryBuilder::<MySql>::new("DELETE FROM jobs WHERE job_type IN (");
+    let mut removed = 0u64;
+    let mut after_id: Option<String> = None;
+
+    loop {
+        let mut query = QueryBuilder::<MySql>::new("SELECT id FROM jobs WHERE job_type IN (");
+        {
+            let mut separated = query.separated(", ");
+            for name in &names {
+                separated.push_bind(name.as_str());
+            }
+        }
+        query
+            .push(") AND status IN ('Pending', 'Queued') AND run_at < ")
+            .push_bind(cutoff);
+        if let Some(after_id) = after_id.as_deref() {
+            query.push(" AND id > ").push_bind(after_id);
+        }
+        query
+            .push(" ORDER BY id LIMIT ")
+            .push_bind(EXPIRED_JOB_PURGE_BATCH);
+        let ids: Vec<String> = query.build_query_scalar().fetch_all(pool).await?;
+        if ids.is_empty() {
+            break;
+        }
+        for id in &ids {
+            if purge_expired_job(pool, &names, id, cutoff).await? {
+                removed += 1;
+            }
+        }
+        after_id = ids.last().cloned();
+    }
+
+    Ok(removed)
+}
+
+/// 收敛单条过期队列任务，返回是否实际删除了队列行。
+async fn purge_expired_job(
+    pool: &MySqlPool,
+    queue_names: &[String],
+    job_id: &str,
+    cutoff: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let now = Utc::now().naive_utc();
+    let mut tx = pool.begin().await?;
+
+    let mut lock_query = QueryBuilder::<MySql>::new("SELECT job FROM jobs WHERE id = ");
+    lock_query.push_bind(job_id).push(" AND job_type IN (");
     {
-        let mut separated = query.separated(", ");
-        for name in &names {
+        let mut separated = lock_query.separated(", ");
+        for name in queue_names {
             separated.push_bind(name.as_str());
         }
     }
-    query
+    lock_query
         .push(") AND status IN ('Pending', 'Queued') AND run_at < ")
-        .push_bind(cutoff);
-    let result = query.build().execute(pool).await?;
-    Ok(result.rows_affected())
+        .push_bind(cutoff)
+        .push(" FOR UPDATE");
+    let Some(payload) = lock_query
+        .build_query_scalar::<Vec<u8>>()
+        .fetch_optional(&mut *tx)
+        .await?
+    else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+
+    if let Some(job) = serde_json::from_slice::<DeliveryLegJob>(&payload)
+        .ok()
+        .filter(|job| job.is_current())
+        && let Some(delivery) = queries::deliveries::lock_by_id(&mut *tx, job.delivery_id).await?
+        && let Some(leg) = queries::delivery_legs::find_by_id(&mut *tx, job.leg_id).await?
+        && leg.delivery_id == job.delivery_id
+        && leg.delivery_account_id == Some(job.delivery_account_id)
+        && matches!(leg.status.as_str(), "pending" | "running")
+    {
+        queries::delivery_leg_targets::expire_pending(&mut *tx, leg.id, now).await?;
+        crate::services::delivery::runner::aggregate_delivery_in_tx(&mut tx, &delivery, now)
+            .await?;
+    }
+
+    // jobs.id 是跨 job_type 的主键；队列行已由 FOR UPDATE 锁定，聚合成功后一次删除。
+    let removed = sqlx::query("DELETE FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(removed > 0)
 }
 
 /// 删除不属于当前分片队列集合的历史终态 `push*` 任务行，返回删除数量。

@@ -19,6 +19,7 @@ export interface UseApiOptions {
  *
  * 由 SWR 驱动：按请求路径去重并发、保留上一份数据避免筛选切换闪白、
  * 卸载后过期响应自动丢弃；`reload()` 绕过去重窗口强制刷新。
+ * `loading` 仅表示尚无数据的首次加载，`validating` 同时覆盖已有缓存的后台刷新。
  */
 export function useApi<T>(path: string | null, options: UseApiOptions = {}) {
   const {
@@ -26,7 +27,7 @@ export function useApi<T>(path: string | null, options: UseApiOptions = {}) {
     revalidateOnFocus = false,
     keepPreviousData = true,
   } = options;
-  const { data, error, isLoading, mutate } = useSWR<T, Error>(
+  const { data, error, isLoading, isValidating, mutate } = useSWR<T, Error>(
     path,
     (requestPath) =>
       api<T>(requestPath).catch((err: unknown) => {
@@ -49,6 +50,7 @@ export function useApi<T>(path: string | null, options: UseApiOptions = {}) {
     data: data ?? null,
     error: error ? messageOf(error) : null,
     loading: isLoading,
+    validating: isValidating,
     reload: () => mutate(),
     setData: (value: T) => void mutate(value, { revalidate: false }),
   };

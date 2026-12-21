@@ -198,6 +198,11 @@
 - **WHEN** 微信发送返回 `context_expired`、没有 QQ 备用送达结果且待补发窗口尚未结束
 - **THEN** 系统保存待补发消息，delivery 保持 `waiting_token`
 
+#### Scenario: 微信补发与 QQ 备用发送竞争
+
+- **WHEN** 同一逻辑目标已被微信补发领取且租约有效，或 QQ 备用 target 已处于 `running`
+- **THEN** 另一侧暂缓发送；微信补发先成功时，在同一事务内更新待补发记录、微信 target 并取消对应待发送的 QQ 备用 target
+
 #### Scenario: 其他 provider 已送达
 
 - **WHEN** 微信发送返回 `context_expired`，且同一逻辑接收人的 QQ 备用 target 已为 `delivered` 或 `delivered_unconfirmed`

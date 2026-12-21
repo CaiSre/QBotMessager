@@ -53,12 +53,12 @@
 
 ### Requirement: 入队前清理过期排队任务
 
-系统 SHALL 在每次入队前删除入队超过 900 秒仍未开始的 `Pending`/`Queued` 任务，并在 worker 启动与每 60 秒重复清理。
+系统 SHALL 在每次入队前清理排队超过 900 秒的 `Pending`/`Queued` 任务，并在 worker 启动与每 60 秒重复清理。对可关联的当前版本任务，系统 SHALL 在同一事务中锁定仍符合清理条件的队列行、将对应 leg 未完成的 target 标记为过期、重新汇总投递状态并删除队列行，不增加尝试次数，不覆盖已送达的目标。
 
 #### Scenario: 排队超时
 
 - **WHEN** 任务入队超过 900 秒仍未执行
-- **THEN** 系统删除该任务，不再等待执行
+- **THEN** 系统删除该任务，不再等待执行；仅含未尝试目标的单路投递变为 `expired`，已有部分目标送达时按逻辑目标聚合
 
 ### Requirement: 以幂等键去重入队
 
@@ -162,7 +162,7 @@
 
 ### Requirement: 同步回退使用投递级占位
 
-同步回退 SHALL 使用 `delivery:{sha256(channel_id:delivery_id)}` 作为投递级守卫，TTL 300 秒；通过 `INSERT IGNORE` 抢占，失败时释放只删除本次创建的行。部分失败后重投可能再次推送上一轮已成功目标，因为同步回退的 `request_id` 每请求新生成。
+同步回退 SHALL 使用 `delivery:{sha256(channel_id:delivery_id)}` 作为投递级守卫，TTL 300 秒；通过 `INSERT IGNORE` 抢占，失败时释放只删除本次创建的行。部分失败时保留平台投递哈希；同一通道、同一平台投递 ID 的重投 SHALL 复用原投递及其内容快照，不重新发送已送达的目标。
 
 #### Scenario: 并发同步回退
 
@@ -172,7 +172,7 @@
 #### Scenario: 部分失败后重投
 
 - **WHEN** 同步回退部分失败并释放占位后提供方重投
-- **THEN** 系统允许重投，可能再次发送上一轮成功目标
+- **THEN** 系统只补发未送达目标；若原正文已清理，不得新建全量投递重复发送
 
 ### Requirement: worker 以租约回收崩溃残留
 
@@ -307,6 +307,11 @@ worker SHALL 每 300 秒清理过期 `sent_guards`，每 60 秒清理过期排�
 
 系统 SHALL 允许对 `partial`、`failed` 或 `expired` delivery 手动重试，且只重试失败或过期 target。手动重试 SHALL 创建新的 delivery，使用新的 `request_id`，记录 `retry_of_delivery_id`，不得复用原 delivery 的发送守卫。创建成功后 SHALL 立即通过 `dispatch_leg` 为新 leg 入队；首次入队失败 SHALL 仅记录告警，等待 worker 维护补派（`dispatch_state='ready'`/`failed`），不得使重试创建接口失败。
 
+#### Scenario: 补派轮转
+
+- **WHEN** 最早一批待补派的 leg 持续失败或被跳过
+- **THEN** 系统按最近派发时间、尝试次数和主键轮转，使尚未尝试的后续 leg 获得补派机会
+
 #### Scenario: 重试部分失败 delivery
 
 - **WHEN** 用户重试 `partial` delivery
@@ -365,6 +370,11 @@ worker SHALL 每 300 秒清理过期 `sent_guards`，每 60 秒清理过期排�
 ### Requirement: 主备微信 target 接管终态
 
 主备模式下，微信主 target 因 `-2` 处于 `pending`，且 QQ 备用 target 变为 `delivered` 或 `delivered_unconfirmed` 时，系统 SHALL 把微信 target 收敛为 `cancelled`，单独记录 `superseded_by_provider` 取消原因，保留原始 `-2` 失败信息，取消活跃待补发并重新汇总 leg，使 delivery 保持 `delivered`。
+
+#### Scenario: 微信补发先送达
+
+- **WHEN** 微信主 target 补发变为 `delivered` 或 `delivered_unconfirmed`，对应的 QQ 备用 target 尚未发送
+- **THEN** 系统只取消同一逻辑目标的待发送 QQ 备用 target，记录 `primary_delivered`，其他接收人继续投递
 
 #### Scenario: 主备接管成功
 

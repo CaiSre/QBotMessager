@@ -177,12 +177,12 @@ export default function DeliveryLogsPage() {
           <CardTitle>Delivery 列表</CardTitle>
           <CardAction>
             <Button
-              disabled={deliveries.loading}
+              disabled={deliveries.validating}
               size="sm"
               variant="outline"
               onClick={() => void deliveries.reload()}
             >
-              {deliveries.loading ? "刷新中…" : "刷新"}
+              {deliveries.validating ? "刷新中…" : "刷新"}
             </Button>
           </CardAction>
         </CardHeader>
@@ -250,7 +250,10 @@ export default function DeliveryLogsPage() {
                             size="xs"
                             type="button"
                             variant="link"
-                            onClick={() => setSelectedId(row.id)}
+                            onClick={() => {
+                              setError(null);
+                              setSelectedId(row.id);
+                            }}
                           >
                             {truncate(row.content_preview, 50)}
                           </Button>
@@ -275,6 +278,7 @@ export default function DeliveryLogsPage() {
 
       <DeliveryDetailDialog
         deliveryId={selectedId}
+        error={error}
         onError={setError}
         onOpenChange={(open) => {
           if (!open) setSelectedId(null);

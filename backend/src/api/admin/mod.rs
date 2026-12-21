@@ -30,6 +30,8 @@
 //! [`require_admin_step_up_mw`]，所有者专属资源挂 [`require_owner_step_up_mw`]；
 //! GET/HEAD 只校验角色，写操作还要求 step-up。处理器从 [`crate::api::AuthUser`] 读取已认证用户。
 
+use std::collections::HashMap;
+
 use actix_web::HttpRequest;
 use actix_web::middleware::from_fn;
 use actix_web::web;
@@ -193,6 +195,29 @@ fn settings_json_config() -> web::JsonConfig {
 }
 
 // ----------------------------------------------------------------------- 通用
+
+/// 解析查询参数；同名参数取最后一个（与 Starlette 的 `.get` 一致）。
+pub(super) fn query_params(req: &HttpRequest) -> HashMap<String, String> {
+    let mut params = HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(req.query_string().as_bytes()) {
+        params.insert(key.into_owned(), value.into_owned());
+    }
+    params
+}
+
+/// 读取查询参数中的整数；缺失时使用默认值。
+pub(super) fn parse_query_int(
+    params: &HashMap<String, String>,
+    key: &str,
+    default: i64,
+) -> Result<i64, AppError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<i64>()
+            .map_err(|_| AppError::validation(format!("{key} 必须为整数"))),
+    }
+}
 
 /// 按字符数校验长度上限。
 pub(crate) fn ensure_max_length(label: &str, value: &str, max: usize) -> Result<(), AppError> {

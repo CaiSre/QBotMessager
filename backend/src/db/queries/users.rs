@@ -118,7 +118,7 @@ where
     Ok(row.is_some())
 }
 
-/// 全部账号，按注册顺序。
+/// 全部账号，按注册顺序；供无分页参数的旧调用方兼容。
 pub async fn list_all<'e, E>(executor: E) -> Result<Vec<User>, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
@@ -132,6 +132,35 @@ where
     .await?;
     warn_if_list_truncated("users", &rows);
     Ok(rows)
+}
+
+/// 账号总数。
+pub async fn count<'e, E>(executor: E) -> Result<i64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(executor)
+        .await
+}
+
+/// 一页账号，按注册顺序。
+pub async fn list_page<'e, E>(
+    executor: E,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<User>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_as::<_, User>(
+        "SELECT id, email, name, password_hash, role, status, last_login_at, created_at \
+         FROM users ORDER BY id LIMIT ? OFFSET ?",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(executor)
+    .await
 }
 
 /// 插入账号，返回自增主键。

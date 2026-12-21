@@ -164,9 +164,14 @@ pub async fn load_channel(
         .iter()
         .filter_map(|target| target.recipient_id)
         .collect();
-    let mut recipients = HashMap::with_capacity(recipient_ids.len());
-    for recipient_id in recipient_ids {
-        let Some(recipient) = queries::recipients::find_by_id(pool, recipient_id).await? else {
+    let recipients: HashMap<i64, Recipient> =
+        queries::recipients::find_by_ids(pool, &recipient_ids)
+            .await?
+            .into_iter()
+            .map(|recipient| (recipient.id, recipient))
+            .collect();
+    for recipient_id in &recipient_ids {
+        let Some(recipient) = recipients.get(recipient_id) else {
             return Err(SnapshotError::Invalid("通道目标的接收人不存在".to_string()));
         };
         if recipient.owner_user_id != channel_owner {
@@ -174,25 +179,32 @@ pub async fn load_channel(
                 "通道目标的接收人不属于通道所有者".to_string(),
             ));
         }
-        recipients.insert(recipient_id, recipient);
     }
 
     let account_providers: HashMap<i64, Provider> = account_snapshots
         .iter()
         .map(|account| (account.id, account.provider))
         .collect();
-    let mut bindings = HashMap::new();
-    let mut binding_snapshots = Vec::new();
+    let binding_recipient_ids: Vec<i64> = recipients.keys().copied().collect();
+    let binding_accounts: Vec<(i64, &str)> = account_providers
+        .iter()
+        .map(|(account_id, provider)| (*account_id, provider.as_str()))
+        .collect();
+    let loaded_bindings = queries::recipient_bindings::list_for_recipient_accounts(
+        pool,
+        &binding_recipient_ids,
+        &binding_accounts,
+    )
+    .await?;
+    let mut bindings_by_pair = HashMap::with_capacity(loaded_bindings.len());
+    for binding in loaded_bindings {
+        bindings_by_pair.insert((binding.recipient_id, binding.delivery_account_id), binding);
+    }
+    let mut bindings = HashMap::with_capacity(bindings_by_pair.len());
+    let mut binding_snapshots = Vec::with_capacity(bindings_by_pair.len());
     for recipient_id in recipients.keys() {
         for (account_id, provider) in &account_providers {
-            let Some(binding) = queries::recipient_bindings::find_for_recipient_account_provider(
-                pool,
-                *recipient_id,
-                *account_id,
-                provider.as_str(),
-            )
-            .await?
-            else {
+            let Some(binding) = bindings_by_pair.remove(&(*recipient_id, *account_id)) else {
                 continue;
             };
             if binding.recipient_id != *recipient_id

@@ -226,7 +226,8 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     let purge_task = spawn_expired_jobs_purge(state.clone());
     let dispatch_task = spawn_leg_dispatch_recovery(state.clone());
     let vacuum_task = spawn_jobs_vacuum(state.clone());
-    let retention_task = spawn_retention(state.clone());
+    let retention_task =
+        owns_retention(&state.config.worker_shard_indices).then(|| spawn_retention(state.clone()));
     let alert_task = spawn_alert_evaluation(state.clone());
     let wechat_task = spawn_wechat_context_maintenance(state.clone());
 
@@ -267,7 +268,9 @@ pub async fn run(state: Arc<AppState>) -> Result<(), AppError> {
     purge_task.abort();
     dispatch_task.abort();
     vacuum_task.abort();
-    retention_task.abort();
+    if let Some(task) = retention_task {
+        task.abort();
+    }
     alert_task.abort();
     wechat_task.abort();
 
@@ -586,7 +589,11 @@ fn spawn_jobs_vacuum(state: Arc<AppState>) -> JoinHandle<()> {
     })
 }
 
-/// 启动数据保留清理定时任务（首轮立即执行，之后按运行期设置调度）。
+fn owns_retention(shards: &[u32]) -> bool {
+    shards.contains(&0)
+}
+
+/// 由分片 0 所在进程执行全库数据保留清理，首轮立即执行，之后按运行期设置调度。
 fn spawn_retention(state: Arc<AppState>) -> JoinHandle<()> {
     tokio::spawn(retention::run(state.pool.clone(), state.runtime.clone()))
 }
@@ -871,6 +878,13 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::services::runtime_settings::RuntimeSettings;
+
+    #[test]
+    fn retention_only_runs_on_the_process_owning_shard_zero() {
+        assert!(owns_retention(&[0]));
+        assert!(owns_retention(&[2, 0]));
+        assert!(!owns_retention(&[1, 3]));
+    }
 
     #[test]
     fn settings_refresh_interval_is_sixty_seconds() {

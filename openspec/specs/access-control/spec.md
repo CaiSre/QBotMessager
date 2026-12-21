@@ -36,6 +36,11 @@
 
 `GET /api/admin/users` SHALL 允许管理员与所有者访问，按 id 升序返回 `id`、`email`、`name`、`role`、`status` 与 `last_login_at`。`PATCH /api/admin/users/{id}` SHALL 允许所有者修改管理员或普通用户的角色、状态与名称，管理员只能修改普通用户的名称与状态；非法角色或状态返回 400；任何账号在请求体包含自身 `role` 或 `status` 时返回 400；目标不存在返回 404；用户名忽略大小写冲突返回 409。成功 SHALL 审计 `user.update`。
 
+#### Scenario: 用户与邀请码列表分页
+
+- **WHEN** `GET /api/admin/users` 或 `GET /api/admin/invites` 显式传入 `page` 或 `page_size`
+- **THEN** 系统按各自原有排序返回 `{items,total,page,page_size}`，沿用统一分页边界；两者都不传时仍返回上限 1000 条的数组
+
 #### Scenario: 所有者修改管理员
 
 - **WHEN** 所有者修改某管理员的角色、状态或名称

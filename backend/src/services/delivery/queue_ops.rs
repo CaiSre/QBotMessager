@@ -152,7 +152,8 @@ pub struct RecoveryReport {
 /// 扫描 ready/failed leg 并补派。
 ///
 /// 任务内容从 `deliveries` 快照重建；同一 leg 始终使用稳定幂等键，因此重复
-/// 扫描不会产生第二个任务。单条 leg 失败只记录并等待下一轮。
+/// 扫描不会产生第二个任务。单条 leg 失败或跳过只记录并等待下一轮；每次尝试
+/// 都会推进轮转顺序，避免持续失败或跳过的记录占满扫描上限而饿死后续 leg。
 pub async fn redispatch_ready_legs(
     state: &AppState,
     limit: i64,
@@ -162,6 +163,12 @@ pub async fn redispatch_ready_legs(
     for leg in legs {
         let Some(delivery) = queries::deliveries::find_by_id(&state.pool, leg.delivery_id).await?
         else {
+            queries::delivery_legs::touch_dispatch_attempt(
+                &state.pool,
+                leg.id,
+                Utc::now().naive_utc(),
+            )
+            .await?;
             report.skipped += 1;
             continue;
         };
@@ -184,7 +191,15 @@ pub async fn redispatch_ready_legs(
         };
         match dispatch_leg(state, leg.delivery_id, leg.id, content).await {
             Ok(LegDispatch::Queued | LegDispatch::Duplicate) => report.dispatched += 1,
-            Ok(LegDispatch::Skipped) => report.skipped += 1,
+            Ok(LegDispatch::Skipped) => {
+                queries::delivery_legs::touch_dispatch_attempt(
+                    &state.pool,
+                    leg.id,
+                    Utc::now().naive_utc(),
+                )
+                .await?;
+                report.skipped += 1;
+            }
             Err(DispatchError::Queue(error)) => {
                 tracing::warn!(
                     error = %error,
@@ -203,6 +218,12 @@ pub async fn redispatch_ready_legs(
                     leg_id = leg.id,
                     "维护补派任务字段非法"
                 );
+                queries::delivery_legs::touch_dispatch_attempt(
+                    &state.pool,
+                    leg.id,
+                    Utc::now().naive_utc(),
+                )
+                .await?;
                 report.failed += 1;
             }
         }

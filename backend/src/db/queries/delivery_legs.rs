@@ -60,6 +60,9 @@ where
 }
 
 /// worker 恢复派发：未完成的 leg 且派发状态为 ready/failed。
+///
+/// 分别按状态走索引取候选后合并，`last_dispatched_at` 为空的记录优先，其余按
+/// 尝试次数与主键稳定轮转，避免持续失败或跳过的记录长期占据扫描上限。
 pub async fn list_ready_for_dispatch<'e, E>(
     executor: E,
     limit: i64,
@@ -68,14 +71,25 @@ where
     E: Executor<'e, Database = MySql>,
 {
     sqlx::query_as::<_, DeliveryLeg>(
-        "SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
-         dispatch_state, dispatch_attempts, attempt_count, target_count, \
+        "(SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, \
+         status, dispatch_state, dispatch_attempts, attempt_count, target_count, \
          delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
          error_code, error_message, last_dispatched_at, started_at, completed_at, \
          created_at, updated_at FROM delivery_legs \
-         WHERE completed_at IS NULL AND dispatch_state IN ('ready', 'failed') \
-         ORDER BY id LIMIT ?",
+         WHERE dispatch_state = 'ready' AND completed_at IS NULL \
+         ORDER BY last_dispatched_at, dispatch_attempts, id LIMIT ?) \
+         UNION ALL \
+         (SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, \
+         status, dispatch_state, dispatch_attempts, attempt_count, target_count, \
+         delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
+         error_code, error_message, last_dispatched_at, started_at, completed_at, \
+         created_at, updated_at FROM delivery_legs \
+         WHERE dispatch_state = 'failed' AND completed_at IS NULL \
+         ORDER BY last_dispatched_at, dispatch_attempts, id LIMIT ?) \
+         ORDER BY last_dispatched_at, dispatch_attempts, id LIMIT ?",
     )
+    .bind(limit)
+    .bind(limit)
     .bind(limit)
     .fetch_all(executor)
     .await
@@ -187,6 +201,29 @@ where
     .bind(now)
     .bind(error_code)
     .bind(error_message)
+    .bind(now)
+    .bind(id)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// 记录一次未实际入队的派发尝试；只推进轮转顺序，不改变派发状态与错误信息。
+pub async fn touch_dispatch_attempt<'e, E>(
+    executor: E,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    let result = sqlx::query(
+        "UPDATE delivery_legs SET dispatch_attempts = dispatch_attempts + 1, \
+         last_dispatched_at = ?, updated_at = ? \
+         WHERE id = ? AND completed_at IS NULL \
+           AND dispatch_state IN ('ready', 'failed')",
+    )
+    .bind(now)
     .bind(now)
     .bind(id)
     .execute(executor)

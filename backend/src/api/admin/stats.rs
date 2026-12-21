@@ -112,8 +112,12 @@ pub(super) async fn get_stats(
 
     let now = Utc::now().naive_utc();
     let today = local_date(&timezone, now);
-    let start = local_midnight_utc(today, &timezone);
-    let end = local_midnight_utc(today + ChronoDuration::days(1), &timezone);
+    let first_day = today - ChronoDuration::days(6);
+    let boundaries = std::array::from_fn(|offset| {
+        local_midnight_utc(first_day + ChronoDuration::days(offset as i64), &timezone)
+    });
+    let start = boundaries[6];
+    let end = boundaries[7];
 
     let recent_failures =
         queries::delivery_stats::recent_failures(&state.pool, owner_user_id, 5).await?;
@@ -133,20 +137,18 @@ pub(super) async fn get_stats(
     )
     .await?;
 
-    let mut trend = Vec::with_capacity(7);
-    for offset in (0..7).rev() {
-        let day = today - ChronoDuration::days(offset);
-        let day_start = local_midnight_utc(day, &timezone);
-        let day_end = local_midnight_utc(day + ChronoDuration::days(1), &timezone);
-        let count =
-            queries::delivery_stats::count_between(&state.pool, owner_user_id, day_start, day_end)
-                .await?
-                .total;
-        trend.push(StatsTrendPoint {
-            date: day.format("%Y-%m-%d").to_string(),
+    let counts =
+        queries::delivery_stats::weekly_counts(&state.pool, owner_user_id, boundaries).await?;
+    let trend = counts
+        .into_iter()
+        .enumerate()
+        .map(|(offset, count)| StatsTrendPoint {
+            date: (first_day + ChronoDuration::days(offset as i64))
+                .format("%Y-%m-%d")
+                .to_string(),
             count,
-        });
-    }
+        })
+        .collect();
 
     let sources: Vec<StatsSource> = by_source
         .into_iter()

@@ -45,6 +45,27 @@ where
     .await
 }
 
+/// 按主键锁定 target 行，用于主备发送竞争前的状态判定。
+pub async fn find_by_id_for_update<'e, E>(
+    executor: E,
+    id: i64,
+) -> Result<Option<DeliveryLegTarget>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_as::<_, DeliveryLegTarget>(
+        "SELECT id, delivery_id, delivery_leg_id, channel_target_id, recipient_id, \
+         recipient_binding_id, \
+         target_kind, platform_target, target_hash, target_label, status, attempts, \
+         error_code, error_message, cancel_reason, duration_ms, provider_request_id, sent_at, \
+         completed_at, created_at, updated_at FROM delivery_leg_targets WHERE id = ? \
+         FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(executor)
+    .await
+}
+
 /// 更新单个 target 的执行结果。
 #[allow(clippy::too_many_arguments)]
 pub async fn update_result<'e, E>(
@@ -141,6 +162,34 @@ where
     .await
 }
 
+/// 锁定同一逻辑目标的 QQ 备用 target 状态列表。
+pub async fn list_failover_fallback_statuses_for_primary_target<'e, E>(
+    executor: E,
+    delivery_id: i64,
+    channel_target_id: Option<i64>,
+    recipient_id: Option<i64>,
+) -> Result<Vec<String>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    sqlx::query_scalar(
+        "SELECT ft.status FROM delivery_leg_targets ft \
+         JOIN delivery_legs fl ON fl.id = ft.delivery_leg_id \
+         WHERE ft.delivery_id = ? AND fl.leg_role = 'fallback' AND fl.provider = 'qq' \
+           AND ((? IS NOT NULL AND ft.channel_target_id = ?) \
+             OR (? IS NULL AND ? IS NOT NULL AND ft.recipient_id = ?)) \
+         ORDER BY ft.id FOR UPDATE",
+    )
+    .bind(delivery_id)
+    .bind(channel_target_id)
+    .bind(channel_target_id)
+    .bind(channel_target_id)
+    .bind(recipient_id)
+    .bind(recipient_id)
+    .fetch_all(executor)
+    .await
+}
+
 /// 列出因 `ret=-2` 失败（含待补发已过期或已被 QQ 接管）的微信 target 逻辑键，
 /// 用于 QQ 转投提醒匹配。判据基于 target 终态与原始错误码，不依赖执行期
 /// pending 状态，避免待补发窗口结束后重试丢失提醒。
@@ -201,18 +250,167 @@ where
     Ok(result.rows_affected())
 }
 
-/// 按 leg 读取全部 target ID，供派发任务以数组形式携带。
-pub async fn list_ids_for_leg<'e, E>(
+/// 微信主 target 送达后，按逻辑目标取消尚未执行的 QQ 备用 target。
+pub async fn cancel_superseded_fallback_for_primary_target<'e, E>(
     executor: E,
-    delivery_leg_id: i64,
-) -> Result<Vec<i64>, sqlx::Error>
+    primary_target_id: i64,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
 {
-    sqlx::query_scalar("SELECT id FROM delivery_leg_targets WHERE delivery_leg_id = ? ORDER BY id")
-        .bind(delivery_leg_id)
-        .fetch_all(executor)
-        .await
+    let result = sqlx::query(
+        "UPDATE delivery_leg_targets ft \
+         JOIN delivery_legs fl ON fl.id = ft.delivery_leg_id \
+         JOIN deliveries d ON d.id = ft.delivery_id \
+         JOIN delivery_leg_targets pt ON pt.delivery_id = ft.delivery_id \
+         JOIN delivery_legs pl ON pl.id = pt.delivery_leg_id \
+         SET ft.status = 'cancelled', ft.cancel_reason = 'primary_delivered', \
+             ft.error_code = NULL, ft.error_message = '主通道已送达，取消备用发送', \
+             ft.completed_at = ?, ft.updated_at = ? \
+         WHERE pt.id = ? AND d.mode = 'failover' \
+           AND pl.leg_role = 'primary' AND pl.provider = 'wechat_ilink' \
+           AND pt.status IN ('delivered', 'delivered_unconfirmed') \
+           AND fl.leg_role = 'fallback' AND fl.provider = 'qq' \
+           AND ft.status = 'pending' \
+           AND ((pt.channel_target_id IS NOT NULL \
+                 AND ft.channel_target_id = pt.channel_target_id) \
+             OR (pt.channel_target_id IS NULL AND pt.recipient_id IS NOT NULL \
+                 AND ft.recipient_id = pt.recipient_id))",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(primary_target_id)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// QQ 备用 target 发送前的领取结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackSendClaim {
+    /// 已领取执行权，可继续发送。
+    Claimed,
+    /// 同逻辑目标的微信主通道已送达，备用 target 已取消。
+    SupersededByPrimary,
+    /// 同逻辑目标正在微信补发，当前不得发送备用消息。
+    PrimaryReplaying,
+    /// target 已取消、已完成或不存在，本次不得发送。
+    Unavailable,
+}
+
+/// 发送 QQ 备用 target 前锁定主备竞争状态并领取执行权。
+///
+/// 加锁顺序与微信补发保持一致：待补发 outbox -> 主 target -> 备用 target，
+/// 避免补发成功与备用发送同时越过“对方尚未送达”的检查。
+pub async fn claim_fallback_target_for_send(
+    pool: &sqlx::MySqlPool,
+    fallback_target_id: i64,
+    stale_before: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<FallbackSendClaim, sqlx::Error> {
+    let Some(target) = find_by_id(pool, fallback_target_id).await? else {
+        return Ok(FallbackSendClaim::Unavailable);
+    };
+    let mut tx = pool.begin().await?;
+
+    let outboxes: Vec<(i64, String, NaiveDateTime)> =
+        if let Some(recipient_id) = target.recipient_id {
+            sqlx::query_as(
+                "SELECT delivery_leg_target_id, status, updated_at FROM wechat_pending_outbox \
+             WHERE delivery_id = ? AND recipient_id = ? ORDER BY id FOR UPDATE",
+            )
+            .bind(target.delivery_id)
+            .bind(recipient_id)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            Vec::new()
+        };
+
+    let primary_targets: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT pt.id, pt.status FROM delivery_leg_targets pt \
+         JOIN delivery_legs pl ON pl.id = pt.delivery_leg_id \
+         WHERE pt.delivery_id = ? AND pl.leg_role = 'primary' \
+           AND pl.provider = 'wechat_ilink' \
+           AND ((? IS NOT NULL AND pt.channel_target_id = ?) \
+             OR (? IS NULL AND ? IS NOT NULL AND pt.recipient_id = ?)) \
+         ORDER BY pt.id FOR UPDATE",
+    )
+    .bind(target.delivery_id)
+    .bind(target.channel_target_id)
+    .bind(target.channel_target_id)
+    .bind(target.channel_target_id)
+    .bind(target.recipient_id)
+    .bind(target.recipient_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let fallback_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM delivery_leg_targets WHERE id = ? FOR UPDATE")
+            .bind(fallback_target_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(fallback_status) = fallback_status else {
+        tx.rollback().await?;
+        return Ok(FallbackSendClaim::Unavailable);
+    };
+    if !matches!(fallback_status.as_str(), "pending" | "running") {
+        tx.rollback().await?;
+        return Ok(FallbackSendClaim::Unavailable);
+    }
+
+    let primary_delivered = primary_targets
+        .iter()
+        .any(|(_, status)| matches!(status.as_str(), "delivered" | "delivered_unconfirmed"))
+        || outboxes.iter().any(|(target_id, status, _)| {
+            status == "delivered"
+                && primary_targets
+                    .iter()
+                    .any(|(primary_id, _)| primary_id == target_id)
+        });
+    if primary_delivered {
+        sqlx::query(
+            "UPDATE delivery_leg_targets SET status = 'cancelled', \
+             cancel_reason = 'primary_delivered', error_code = NULL, \
+             error_message = '主通道已送达，取消备用发送', completed_at = ?, updated_at = ? \
+             WHERE id = ? AND status IN ('pending', 'running')",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(fallback_target_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(FallbackSendClaim::SupersededByPrimary);
+    }
+
+    let primary_replaying = outboxes.iter().any(|(target_id, status, updated_at)| {
+        status == "replaying"
+            && *updated_at > stale_before
+            && primary_targets
+                .iter()
+                .any(|(primary_id, _)| primary_id == target_id)
+    });
+    if primary_replaying {
+        tx.rollback().await?;
+        return Ok(FallbackSendClaim::PrimaryReplaying);
+    }
+
+    let updated = sqlx::query(
+        "UPDATE delivery_leg_targets SET status = 'running', updated_at = ? \
+         WHERE id = ? AND status IN ('pending', 'running')",
+    )
+    .bind(now)
+    .bind(fallback_target_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(if updated.rows_affected() == 1 {
+        FallbackSendClaim::Claimed
+    } else {
+        FallbackSendClaim::Unavailable
+    })
 }
 
 /// 按 delivery 列出全部 target，供时间线读取。

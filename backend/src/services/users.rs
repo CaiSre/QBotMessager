@@ -465,10 +465,47 @@ pub async fn login(
     Ok(AuthSession { user, token })
 }
 
-/// 管理端账号列表（按 id 升序）。
+/// 一页管理端账号列表。
+#[derive(Debug, Clone)]
+pub struct UserPage {
+    /// 当前页记录。
+    pub items: Vec<User>,
+    /// 账号总数。
+    pub total: i64,
+    /// 实际生效的页码。
+    pub page: i64,
+    /// 实际生效的每页条数。
+    pub page_size: i64,
+}
+
+/// 管理端账号列表（按 id 升序）；供无分页参数的旧调用方兼容。
 pub async fn list_users(pool: &MySqlPool, actor: &User) -> Result<Vec<User>, AppError> {
     require_admin(actor)?;
     Ok(queries::users::list_all(pool).await?)
+}
+
+/// 分页查询管理端账号（按 id 升序）。
+pub async fn list_users_page(
+    pool: &MySqlPool,
+    actor: &User,
+    page: i64,
+    page_size: i64,
+) -> Result<UserPage, AppError> {
+    require_admin(actor)?;
+    let page = page.clamp(1, queries::MAX_PAGE);
+    let (page_size, offset) = queries::normalize_pagination(page, page_size);
+    let total = queries::users::count(pool).await?;
+    let items = if total == 0 {
+        Vec::new()
+    } else {
+        queries::users::list_page(pool, page_size, offset).await?
+    };
+    Ok(UserPage {
+        items,
+        total,
+        page,
+        page_size,
+    })
 }
 
 /// 管理端修改账号：角色、状态、用户名；返回更新后的账号。

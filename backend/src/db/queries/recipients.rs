@@ -32,6 +32,28 @@ where
     .await
 }
 
+/// 按主键批量查询。
+pub async fn find_by_ids<'e, E>(executor: E, ids: &[i64]) -> Result<Vec<Recipient>, sqlx::Error>
+where
+    E: Executor<'e, Database = MySql>,
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb = QueryBuilder::<MySql>::new(
+        "SELECT id, owner_user_id, name, enabled, created_at, updated_at \
+         FROM recipients WHERE id IN (",
+    );
+    {
+        let mut separated = qb.separated(", ");
+        for id in ids {
+            separated.push_bind(id);
+        }
+    }
+    qb.push(")");
+    qb.build_query_as().fetch_all(executor).await
+}
+
 /// 列出某个所有者的全部逻辑接收人。
 pub async fn list_for_owner<'e, E>(
     executor: E,

@@ -36,23 +36,30 @@ import {
   PageHeader,
   SuccessAlert,
 } from "@/components/ui";
-import { StepUpDialog } from "@/components/security/step-up-dialog";
+import { ListPagination } from "@/components/pagination";
 import { PageState } from "@/components/page-state";
 import { SelectField, type SelectOption } from "@/components/select-field";
+import { StepUpDialog } from "@/components/security/step-up-dialog";
 import { useConfirm } from "@/hooks/use-confirm";
 import { useStepUp } from "@/hooks/use-step-up";
 import { api, messageOf } from "@/lib/api";
 import { formatDateTime, parseUtcDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { isAdminOrOwner, isOwner, useMe, useRefreshMe } from "@/lib/me";
+import { invalidateApiCache } from "@/lib/swr";
 import {
   ROLE_LABELS,
-  type Invite,
   type InviteCreated,
+  type InvitePage,
   type Role,
+  type UserPage,
   type UserRow,
 } from "@/lib/types";
 import { canDeleteUser } from "@/lib/users";
+
+const PAGE_SIZE = 20;
+const USER_LIST_PATH = "/api/admin/users";
+const INVITE_LIST_PATH = "/api/admin/invites";
 
 const ROLE_OPTIONS: SelectOption<Role>[] = [
   { value: "user", label: ROLE_LABELS.user },
@@ -69,8 +76,14 @@ export default function UsersPage() {
   const refreshMe = useRefreshMe();
   const adminOrOwner = isAdminOrOwner(me.role);
   const owner = isOwner(me.role);
-  const users = useApi<UserRow[]>(adminOrOwner ? "/api/admin/users" : null);
-  const invites = useApi<Invite[]>(adminOrOwner ? "/api/admin/invites" : null);
+  const [userPage, setUserPage] = useState(1);
+  const [invitePage, setInvitePage] = useState(1);
+  const users = useApi<UserPage>(
+    adminOrOwner ? `${USER_LIST_PATH}?page=${userPage}&page_size=${PAGE_SIZE}` : null,
+  );
+  const invites = useApi<InvitePage>(
+    adminOrOwner ? `${INVITE_LIST_PATH}?page=${invitePage}&page_size=${PAGE_SIZE}` : null,
+  );
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -89,8 +102,8 @@ export default function UsersPage() {
   const confirmDialog = useConfirm(setError);
   const stepUp = useStepUp();
 
-  const userList = users.data ?? [];
-  const inviteList = invites.data ?? [];
+  const userList = users.data?.items ?? [];
+  const inviteList = invites.data?.items ?? [];
 
   const canEditUser = (user: UserRow) =>
     owner || user.id === me.id || user.role === "user";
@@ -125,7 +138,11 @@ export default function UsersPage() {
         }),
       );
       setEditing(null);
-      await users.reload();
+      if (self) {
+        await Promise.all([users.reload(), refreshMe()]);
+      } else {
+        await users.reload();
+      }
     } catch (err) {
       setError(messageOf(err));
     } finally {
@@ -151,7 +168,8 @@ export default function UsersPage() {
       );
       setInviteOpen(false);
       setNotice(`邀请码已生成：${result.code}`);
-      await invites.reload();
+      setInvitePage(1);
+      await invalidateApiCache([INVITE_LIST_PATH]);
     } catch (err) {
       setError(messageOf(err));
     } finally {
@@ -171,7 +189,10 @@ export default function UsersPage() {
           api(`/api/admin/users/${user.id}`, { method: "DELETE" }),
         );
         setNotice(`已删除用户 ${label}`);
-        await users.reload();
+        if (userList.length === 1 && userPage > 1) {
+          setUserPage(userPage - 1);
+        }
+        await invalidateApiCache([USER_LIST_PATH]);
       },
     });
   }
@@ -293,6 +314,13 @@ export default function UsersPage() {
                 </TableBody>
               </Table>
             </PageState>
+            <ListPagination
+              disabled={users.loading}
+              page={userPage}
+              pageSize={users.data?.page_size ?? PAGE_SIZE}
+              total={users.data?.total ?? 0}
+              onPageChange={setUserPage}
+            />
           </CardContent>
         </Card>
 
@@ -394,6 +422,13 @@ export default function UsersPage() {
                 </TableBody>
               </Table>
             </PageState>
+            <ListPagination
+              disabled={invites.loading}
+              page={invitePage}
+              pageSize={invites.data?.page_size ?? PAGE_SIZE}
+              total={invites.data?.total ?? 0}
+              onPageChange={setInvitePage}
+            />
           </CardContent>
         </Card>
       </div>

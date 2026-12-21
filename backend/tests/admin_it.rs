@@ -1831,6 +1831,81 @@ async fn users_list_and_patch() {
 }
 
 #[actix_web::test]
+async fn users_list_pagination_and_legacy_array_contract() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin, admin_token) = make_admin(&fixture, "userpages").await;
+    let auth = cookies(&admin_token);
+    for label in ["userpages-a", "userpages-b", "userpages-c"] {
+        make_account(&fixture, label, None, ROLE_USER, STATUS_ACTIVE).await;
+    }
+
+    let legacy = send!(app, get_with("/api/admin/users", &auth));
+    let legacy = assert_status!(legacy, StatusCode::OK).json();
+    assert!(legacy.is_array(), "无参用户列表必须保持数组兼容");
+
+    let total: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM users")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("统计用户失败");
+    let expected_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM users ORDER BY id LIMIT ? OFFSET ?")
+            .bind(2_i64)
+            .bind(2_i64)
+            .fetch_all(&fixture.pool)
+            .await
+            .expect("查询第二页用户失败");
+    assert_eq!(expected_ids.len(), 2, "测试夹具至少需要 4 个账号");
+
+    let page = send!(app, get_with("/api/admin/users?page=2&page_size=2", &auth));
+    let page = assert_status!(page, StatusCode::OK).json();
+    assert_eq!(page["total"], json!(total));
+    assert_eq!(page["page"], json!(2));
+    assert_eq!(page["page_size"], json!(2));
+    let ids: Vec<i64> = page["items"]
+        .as_array()
+        .expect("分页 items 必须是数组")
+        .iter()
+        .map(|row| row["id"].as_i64().expect("用户 id 必须是整数"))
+        .collect();
+    assert_eq!(ids, expected_ids);
+
+    let clamped = send!(
+        app,
+        get_with("/api/admin/users?page=1&page_size=1000", &auth)
+    );
+    let clamped = assert_status!(clamped, StatusCode::OK).json();
+    assert_eq!(clamped["page_size"], json!(200));
+
+    let defaults = send!(app, get_with("/api/admin/users?page=0&page_size=0", &auth));
+    let defaults = assert_status!(defaults, StatusCode::OK).json();
+    assert_eq!(defaults["page"], json!(1));
+    assert_eq!(defaults["page_size"], json!(20));
+
+    let capped = send!(
+        app,
+        get_with("/api/admin/users?page=10001&page_size=20", &auth)
+    );
+    let capped = assert_status!(capped, StatusCode::OK).json();
+    assert_eq!(capped["page"], json!(10000));
+
+    for uri in [
+        "/api/admin/users?page=abc",
+        "/api/admin/users?page_size=1.5",
+        "/api/admin/users?page=99999999999999999999999",
+    ] {
+        let reply = send!(app, get_with(uri, &auth));
+        let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            reply.detail().contains("必须为整数"),
+            "{uri}：{}",
+            reply.detail()
+        );
+    }
+}
+
+#[actix_web::test]
 async fn admin_role_and_privilege_boundaries() {
     let _guard = TEST_LOCK.lock().await;
     let fixture = setup().await;
@@ -3451,6 +3526,51 @@ async fn invites_list_orders_same_created_at_by_id_desc() {
     let pos_b = position(id_b);
     assert!(pos_b < pos_a, "created_at 相同时 id 更大的邀请码应排在前面");
     assert_eq!(rows[pos_a]["created_at"], rows[pos_b]["created_at"]);
+
+    let total: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM invite_codes")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("统计邀请码失败");
+    let page_one = send!(
+        app,
+        get_with("/api/admin/invites?page=1&page_size=1", &auth)
+    );
+    let page_one = assert_status!(page_one, StatusCode::OK).json();
+    assert_eq!(page_one["total"], json!(total));
+    assert_eq!(page_one["page"], json!(1));
+    assert_eq!(page_one["page_size"], json!(1));
+    let page_one_items = page_one["items"].as_array().expect("分页 items 必须是数组");
+    assert_eq!(page_one_items.len(), 1);
+    assert_eq!(page_one_items[0]["id"], json!(id_b));
+
+    let page_two = send!(
+        app,
+        get_with("/api/admin/invites?page=2&page_size=1", &auth)
+    );
+    let page_two = assert_status!(page_two, StatusCode::OK).json();
+    let page_two_items = page_two["items"].as_array().expect("分页 items 必须是数组");
+    assert_eq!(page_two_items.len(), 1);
+    assert_eq!(page_two_items[0]["id"], json!(id_a));
+
+    let clamped = send!(
+        app,
+        get_with("/api/admin/invites?page=1&page_size=1000", &auth)
+    );
+    let clamped = assert_status!(clamped, StatusCode::OK).json();
+    assert_eq!(clamped["page_size"], json!(200));
+
+    for uri in [
+        "/api/admin/invites?page=abc",
+        "/api/admin/invites?page_size=1.5",
+    ] {
+        let reply = send!(app, get_with(uri, &auth));
+        let reply = assert_status!(reply, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            reply.detail().contains("必须为整数"),
+            "{uri}：{}",
+            reply.detail()
+        );
+    }
 
     sqlx::query("DELETE FROM invite_codes WHERE id IN (?, ?)")
         .bind(id_a)

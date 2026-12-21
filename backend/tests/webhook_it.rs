@@ -2551,7 +2551,7 @@ async fn sync_fallback_partial_failure_returns_bad_gateway() {
     let app = app!(fixture.state.clone());
     let owner = make_user(&fixture).await;
     let bot_id = make_bot(&fixture, owner, &["u-ok", "u-bad"], None).await;
-    let (_channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let (channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
     let secret = secret.expect("GitHub 通道必须有签名密钥");
     let body = ping_payload();
     let signed = signature(&secret, &body);
@@ -2577,6 +2577,146 @@ async fn sync_fallback_partial_failure_returns_bad_gateway() {
         targets,
         ["user:u-bad", "user:u-ok"],
         "部分失败前仍应尝试全部目标"
+    );
+
+    sqlx::query("UPDATE deliveries SET content_text = NULL WHERE channel_id = ?")
+        .bind(channel_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("清理投递正文失败");
+    let redelivery = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    assert_status!(redelivery, StatusCode::BAD_GATEWAY);
+    assert_eq!(fixture.mock.calls().len(), 2, "正文清理后不得全量重发");
+}
+
+#[actix_web::test]
+async fn sync_fallback_partial_redelivery_only_resends_failed_targets() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let owner = make_user(&fixture).await;
+    let bot_id = make_bot(&fixture, owner, &["u-ok", "u-bad"], None).await;
+    let (channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+    let secret = secret.expect("GitHub 通道必须有签名密钥");
+    let body = ping_payload();
+    let signed = signature(&secret, &body);
+    let delivery = format!("msg-{}-partial-retry", fixture.prefix);
+
+    fixture.mock.fail("user:u-bad", "50012", "机器人已被移除");
+    let failed = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let failed = assert_status!(failed, StatusCode::BAD_GATEWAY);
+    assert_eq!(failed.json()["error"], json!("部分目标推送失败"));
+    let calls = fixture.mock.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.target == "user:u-ok")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.target == "user:u-bad")
+            .count(),
+        1
+    );
+    let partial: (String, i32, i32) = sqlx::query_as(
+        "SELECT status, delivered_targets, failed_targets FROM deliveries WHERE channel_id = ?",
+    )
+    .bind(channel_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询部分失败 delivery 失败");
+    assert_eq!(partial, ("partial".to_string(), 1, 1));
+
+    let claim_key = format!(
+        "delivery:{}",
+        hex_lower(&Sha256::digest(
+            format!("{channel_id}:{delivery}").as_bytes()
+        ))
+    );
+    sqlx::query(
+        "INSERT INTO sent_guards (guard_key, expires_at, created_at) \
+         VALUES (?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE), UTC_TIMESTAMP())",
+    )
+    .bind(&claim_key)
+    .execute(&fixture.pool)
+    .await
+    .expect("写入投递占位失败");
+    let blocked = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    assert_status!(blocked, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        fixture.mock.calls().len(),
+        2,
+        "已有投递占位时不得再次发送，也不得提前确认成功"
+    );
+    sqlx::query("DELETE FROM sent_guards WHERE guard_key = ?")
+        .bind(&claim_key)
+        .execute(&fixture.pool)
+        .await
+        .expect("清理投递占位失败");
+
+    fixture.mock.clear_failures();
+    let retried = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    let retried = assert_status!(retried, StatusCode::OK);
+    assert_eq!(retried.json(), json!({"ok": true}));
+
+    let calls = fixture.mock.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.target == "user:u-ok")
+            .count(),
+        1,
+        "已成功目标不得在重投时再次发送"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.target == "user:u-bad")
+            .count(),
+        2,
+        "仅失败目标应被补发"
+    );
+    assert_eq!(calls.len(), 3);
+
+    let summary: (String, i32, i32, i32) = sqlx::query_as(
+        "SELECT status, delivered_targets, failed_targets, pending_targets \
+         FROM deliveries WHERE channel_id = ?",
+    )
+    .bind(channel_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("查询补发后的 delivery 失败");
+    assert_eq!(summary, ("delivered".to_string(), 2, 0, 0));
+    assert_eq!(
+        delivery_count(&fixture, channel_id).await,
+        1,
+        "同投递 ID 重投应复用原 delivery"
+    );
+
+    let duplicate = send!(
+        app,
+        github_request_with_delivery(&token, "ping", &delivery, &body, &signed)
+    );
+    assert_status!(duplicate, StatusCode::OK);
+    assert_eq!(
+        fixture.mock.calls().len(),
+        3,
+        "补发成功后同一投递 ID 的重复请求不得再次发送"
     );
 }
 
