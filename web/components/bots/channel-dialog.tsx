@@ -527,8 +527,8 @@ export function ChannelDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="grid-cols-[minmax(0,1fr)] max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+        <DialogHeader className="min-w-0 shrink-0 border-b pt-6 pr-14 pb-4 pl-6">
           <DialogTitle>
             {channel ? "编辑 Webhook 通道" : "新增 Webhook 通道"}
           </DialogTitle>
@@ -536,15 +536,18 @@ export function ChannelDialog({
             模式、投递账号和目标共同决定每次 Webhook 的投递路径；保存后只影响新 delivery。
           </DialogDescription>
         </DialogHeader>
-        {legacyParallel ? (
-          <Alert variant="destructive">
-            <AlertTitle>旧并行模式，需迁移</AlertTitle>
-            <AlertDescription>
-              并行模式已移除，该通道已停止接收新投递。请明确选择“单通道”或“主备”，确认账号与目标后再保存；系统不会自动映射旧并行语义。
-            </AlertDescription>
-          </Alert>
-        ) : null}
-        <form onSubmit={(event) => void saveChannel(event)}>
+        <form
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-6 pt-5 pb-6"
+          onSubmit={(event) => void saveChannel(event)}
+        >
+          {legacyParallel ? (
+            <Alert className="mb-5" variant="destructive">
+              <AlertTitle>旧并行模式，需迁移</AlertTitle>
+              <AlertDescription>
+                并行模式已移除，该通道已停止接收新投递。请明确选择“单通道”或“主备”，确认账号与目标后再保存；系统不会自动映射旧并行语义。
+              </AlertDescription>
+            </Alert>
+          ) : null}
           <FieldGroup className="gap-6">
             <section className="flex flex-col gap-4">
               <div>

@@ -123,7 +123,7 @@ export function ChannelsCard({
               : "创建通道前请先准备可用投递账号、接收人和已启用插件"}
           </EmptyHint>
         ) : (
-          <Table>
+          <Table stackOnMobile>
             <TableHeader>
               <TableRow>
                 <TableHead>钩子类型</TableHead>
@@ -147,7 +147,7 @@ export function ChannelsCard({
                   mode === "parallel" ? "历史并行" : CHANNEL_MODE_LABELS[mode];
                 return (
                   <TableRow key={channel.id}>
-                    <TableCell>
+                    <TableCell data-label="钩子类型">
                       <div className="flex flex-wrap items-center gap-1">
                         <span>{hookLabel(channel.hook_type)}</span>
                         {!channel.plugin_available ? (
@@ -160,10 +160,10 @@ export function ChannelsCard({
                         ) : null}
                       </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="推送来源">
                       <span className="text-sm">{channel.push_source || "—"}</span>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="模式">
                       <div className="flex flex-col gap-1">
                         {migrationRequired ? (
                           <Badge variant="destructive">旧并行模式，需迁移</Badge>
@@ -177,23 +177,23 @@ export function ChannelsCard({
                         ) : null}
                       </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="投递账号">
                       <span
-                        className="block max-w-52 truncate text-sm"
+                        className="block text-sm sm:max-w-52 sm:truncate"
                         title={destinationSummary(channel)}
                       >
                         {destinationSummary(channel)}
                       </span>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="目标">
                       <span
-                        className="block max-w-64 truncate text-sm"
+                        className="block text-sm sm:max-w-64 sm:truncate"
                         title={targetSummary(channel, recipients)}
                       >
                         {targetSummary(channel, recipients)}
                       </span>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="认证">
                       <Badge
                         variant={
                           channel.auth_mode === "signature" && !channel.has_secret
@@ -210,10 +210,10 @@ export function ChannelsCard({
                           : "Token"}
                       </Badge>
                     </TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1">
+                    <TableCell data-label="Webhook 地址">
+                      <div className="flex items-start gap-1 sm:items-center">
                         <span
-                          className="min-w-0 max-w-52 truncate text-sm"
+                          className="min-w-0 text-sm sm:max-w-52 sm:truncate"
                           title={channel.webhook_url}
                         >
                           {channel.webhook_url}
@@ -223,7 +223,7 @@ export function ChannelsCard({
                         )}
                       </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="状态">
                       {migrationRequired ? (
                         <Badge variant="destructive">已停止投递</Badge>
                       ) : channel.enabled ? (
@@ -235,11 +235,11 @@ export function ChannelsCard({
                       )}
                     </TableCell>
                     {adminOrOwner ? (
-                      <TableCell>
+                      <TableCell data-label="所属用户">
                         <OwnerCell name={channel.owner_name} email={channel.owner_email} />
                       </TableCell>
                     ) : null}
-                    <TableCell>
+                    <TableCell data-label="操作">
                       <div className="flex flex-wrap gap-1">
                         <Button size="sm" variant="ghost" onClick={() => onEdit(channel)}>
                           配置

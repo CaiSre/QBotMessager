@@ -243,7 +243,7 @@ export default function UsersPage() {
               emptyText="暂无用户"
               loading={users.loading}
             >
-              <Table>
+              <Table stackOnMobile>
                 <TableHeader>
                   <TableRow>
                     <TableHead>用户</TableHead>
@@ -256,7 +256,7 @@ export default function UsersPage() {
                 <TableBody>
                   {userList.map((user) => (
                     <TableRow key={user.id}>
-                      <TableCell>
+                      <TableCell data-label="用户">
                         <div>
                           <p className="text-sm font-medium">
                             {user.name || user.email.split("@")[0]}
@@ -267,12 +267,12 @@ export default function UsersPage() {
                           <p className="text-sm text-muted-foreground">{user.email}</p>
                         </div>
                       </TableCell>
-                      <TableCell>
+                      <TableCell data-label="角色">
                         <Badge variant={user.role === "owner" ? "default" : "secondary"}>
                           {ROLE_LABELS[user.role]}
                         </Badge>
                       </TableCell>
-                      <TableCell>
+                      <TableCell data-label="状态">
                         {user.status === "active" ? (
                           <Badge className="bg-emerald-600/10 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
                             正常
@@ -281,8 +281,8 @@ export default function UsersPage() {
                           <Badge variant="outline">停用</Badge>
                         )}
                       </TableCell>
-                      <TableCell>{formatDateTime(user.last_login_at)}</TableCell>
-                      <TableCell>
+                      <TableCell data-label="最近登录">{formatDateTime(user.last_login_at)}</TableCell>
+                      <TableCell data-label="操作">
                         <div className="flex flex-wrap items-center gap-1">
                           {canEditUser(user) ? (
                             <Button size="sm" variant="ghost" onClick={() => openEdit(user)}>
@@ -351,7 +351,7 @@ export default function UsersPage() {
               emptyText="还没有邀请码"
               loading={invites.loading}
             >
-              <Table>
+              <Table stackOnMobile>
                 <TableHeader>
                   <TableRow>
                     <TableHead>邀请码</TableHead>
@@ -370,18 +370,18 @@ export default function UsersPage() {
                     const disabled = invite.revoked || expired || exhausted;
                     return (
                       <TableRow key={invite.id}>
-                        <TableCell>
+                        <TableCell data-label="邀请码">
                           <div className="flex items-center gap-1">
                             <code className="text-sm">{invite.code}</code>
                             <CopyButton value={invite.code} />
                           </div>
                         </TableCell>
-                        <TableCell>{invite.email ?? "不限"}</TableCell>
-                        <TableCell>
+                        <TableCell data-label="限定邮箱">{invite.email ?? "不限"}</TableCell>
+                        <TableCell data-label="使用情况">
                           {invite.used_count} / {invite.max_uses}
                         </TableCell>
-                        <TableCell>{formatDateTime(invite.expires_at)}</TableCell>
-                        <TableCell>
+                        <TableCell data-label="过期时间">{formatDateTime(invite.expires_at)}</TableCell>
+                        <TableCell data-label="状态">
                           <Badge variant={disabled ? "outline" : "default"}>
                             {invite.revoked
                               ? "已作废"
@@ -392,7 +392,7 @@ export default function UsersPage() {
                                   : "可用"}
                           </Badge>
                         </TableCell>
-                        <TableCell>
+                        <TableCell data-label="操作">
                           {invite.revoked ? null : (
                             <Button
                               size="sm"
