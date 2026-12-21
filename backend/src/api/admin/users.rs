@@ -108,6 +108,19 @@ pub(super) async fn patch_user(
     Ok(HttpResponse::Ok().json(json!({"id": target.id})))
 }
 
+/// `DELETE /api/admin/users/{user_id}`
+pub(super) async fn delete_user(
+    actor: AuthUser,
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<i64>,
+) -> Result<HttpResponse, AppError> {
+    let actor = actor.0;
+    let ip = state.client_ip(&req);
+    users::admin_delete_user(&state.pool, &actor, path.into_inner(), ip.as_deref()).await?;
+    Ok(HttpResponse::Ok().json(json!({"ok": true})))
+}
+
 /// `POST /api/admin/owner/transfer`
 pub(super) async fn transfer_ownership(
     actor: AuthUser,

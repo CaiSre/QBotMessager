@@ -126,7 +126,8 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .service(
                 web::resource("/users/{user_id}")
                     .wrap(from_fn(require_admin_step_up_mw))
-                    .route(web::patch().to(users::patch_user)),
+                    .route(web::patch().to(users::patch_user))
+                    .route(web::delete().to(users::delete_user)),
             )
             .service(
                 web::resource("/invites")

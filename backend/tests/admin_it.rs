@@ -2346,6 +2346,949 @@ async fn owner_transfer_requires_recent_step_up() {
     assert_eq!(old_owner.role, ROLE_ADMIN);
 }
 
+// ----------------------------------------------------------------------- 删除用户
+
+#[actix_web::test]
+async fn delete_user_permissions_protections_and_audit() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (owner, owner_token) = make_owner(&fixture, "del-owner").await;
+    let (admin, admin_token) = make_admin(&fixture, "del-admin").await;
+    let (other_admin, _) = make_admin(&fixture, "del-admin2").await;
+    let (_user, user_token) = make_user(&fixture, "del-user").await;
+    let target = make_account(
+        &fixture,
+        "del-target",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let disabled_target = make_account(
+        &fixture,
+        "del-disabled",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_DISABLED,
+    )
+    .await;
+    let owner_target = make_account(
+        &fixture,
+        "del-owner-target",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
+    let owner_auth = cookies(&owner_token);
+    let admin_auth = cookies(&admin_token);
+    let user_auth = cookies(&user_token);
+
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &[])
+    );
+    let reply = assert_status!(reply, StatusCode::UNAUTHORIZED);
+    assert_eq!(reply.detail(), "未登录");
+
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &user_auth)
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅管理员可操作");
+
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", admin.id), &admin_auth)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "不能删除自己的账号");
+
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", owner.id), &owner_auth)
+    );
+    let reply = assert_status!(reply, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.detail(), "不能删除自己的账号");
+
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", other_admin.id), &admin_auth)
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅所有者可删除管理员账号");
+    assert!(
+        queries::users::find_by_id(&fixture.pool, other_admin.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", owner.id), &admin_auth)
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "仅所有者可删除管理员账号");
+    assert!(
+        queries::users::find_by_id(&fixture.pool, owner.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let reply = send!(app, delete_with("/api/admin/users/999999999", &admin_auth));
+    let reply = assert_status!(reply, StatusCode::NOT_FOUND);
+    assert_eq!(reply.detail(), "用户不存在");
+
+    // step-up 过期：返回 403，目标未被删除。
+    sqlx::query("UPDATE sessions SET verified_at = ? WHERE token_hash = ?")
+        .bind(Utc::now().naive_utc() - ChronoDuration::minutes(11))
+        .bind(sessions::hash_token(&admin_token))
+        .execute(&fixture.pool)
+        .await
+        .expect("过期 step-up 失败");
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &admin_auth)
+    );
+    let reply = assert_status!(reply, StatusCode::FORBIDDEN);
+    assert_eq!(reply.detail(), "请重新验证身份后再操作");
+    assert!(
+        queries::users::find_by_id(&fixture.pool, target.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let verified = send!(
+        app,
+        post_json_with(
+            "/api/auth/me/verify",
+            &json!({"password": PASSWORD}),
+            &admin_auth
+        )
+    );
+    assert_status!(verified, StatusCode::OK);
+
+    // 管理员可删除启用与停用的普通用户。
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &admin_auth)
+    );
+    let deleted = assert_status!(deleted, StatusCode::OK);
+    assert_eq!(deleted.json(), json!({"ok": true}));
+    assert!(
+        queries::users::find_by_id(&fixture.pool, target.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let deleted_disabled = send!(
+        app,
+        delete_with(
+            &format!("/api/admin/users/{}", disabled_target.id),
+            &admin_auth
+        )
+    );
+    assert_status!(deleted_disabled, StatusCode::OK);
+    assert!(
+        queries::users::find_by_id(&fixture.pool, disabled_target.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let users = send!(app, get_with("/api/admin/users", &admin_auth));
+    let users = assert_status!(users, StatusCode::OK).json();
+    assert!(
+        !users
+            .as_array()
+            .expect("用户列表必须是数组")
+            .iter()
+            .any(|row| row["id"] == json!(target.id)),
+        "被删除的用户不应再出现在列表中"
+    );
+
+    // 提交后的审计快照：记录操作者与被删账号的关键信息。
+    let (actor_user_id, target_type, detail): (Option<i64>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT actor_user_id, target_type, CAST(detail AS CHAR) FROM admin_audit_logs \
+             WHERE action = 'user.delete' AND target_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(target.id.to_string())
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("缺少 user.delete 审计记录");
+    assert_eq!(actor_user_id, Some(admin.id));
+    assert_eq!(target_type.as_deref(), Some("user"));
+    let detail: Value = serde_json::from_str(&detail.expect("缺少 user.delete 审计详情"))
+        .expect("审计详情不是合法 JSON");
+    assert_eq!(detail["email"], json!(target.email));
+    assert_eq!(detail["name"], json!(target.name));
+    assert_eq!(detail["role"], json!(ROLE_USER));
+    assert_eq!(detail["status"], json!(STATUS_ACTIVE));
+
+    // 所有者可删除普通用户与其他管理员。
+    let reply = send!(
+        app,
+        delete_with(
+            &format!("/api/admin/users/{}", owner_target.id),
+            &owner_auth
+        )
+    );
+    assert_status!(reply, StatusCode::OK);
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", other_admin.id), &owner_auth)
+    );
+    assert_status!(reply, StatusCode::OK);
+    assert!(
+        queries::users::find_by_id(&fixture.pool, other_admin.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 转让所有权后，新所有者可删除已降为管理员的原所有者。
+    let transfer = send!(
+        app,
+        post_json_with(
+            "/api/admin/owner/transfer",
+            &json!({"user_id": admin.id}),
+            &owner_auth
+        )
+    );
+    assert_status!(transfer, StatusCode::OK);
+    let reply = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", owner.id), &admin_auth)
+    );
+    let reply = assert_status!(reply, StatusCode::OK);
+    assert_eq!(reply.json(), json!({"ok": true}));
+    assert!(
+        queries::users::find_by_id(&fixture.pool, owner.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[actix_web::test]
+async fn delete_user_blocked_until_active_resources_cleared() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_admin_account, admin_token) = make_admin(&fixture, "block-admin").await;
+    let (target, target_token) = make_user(&fixture, "block-target").await;
+    let admin_auth = cookies(&admin_token);
+    let target_auth = cookies(&target_token);
+    let now = Utc::now().naive_utc();
+
+    let account_id = sqlx::query(
+        "INSERT INTO delivery_accounts (owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'qq', TRUE, ?, ?)",
+    )
+    .bind(target.id)
+    .bind(format!("{}-block-account", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入阻塞投递账号失败")
+    .last_insert_id() as i64;
+    let recipient_id = sqlx::query(
+        "INSERT INTO recipients (owner_user_id, name, enabled, created_at, updated_at) \
+         VALUES (?, ?, TRUE, ?, ?)",
+    )
+    .bind(target.id)
+    .bind(format!("{}-block-recipient", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入阻塞接收人失败")
+    .last_insert_id() as i64;
+    let (channel_id, _) = create_channel_row(
+        &fixture,
+        target.id,
+        "single",
+        Some("qq"),
+        &[("qq", account_id)],
+        &[("qq", recipient_id)],
+    )
+    .await;
+    let delivery_id = create_delivery_row(&fixture, target.id, None, "delivered", 1).await;
+    sqlx::query(
+        "INSERT INTO admin_audit_logs (actor_user_id, action, target_type, target_id, detail, ip, created_at) \
+         VALUES (?, 'auth.login', 'user', ?, NULL, '127.0.0.1', ?)",
+    )
+    .bind(target.id)
+    .bind(target.id.to_string())
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入目标用户审计失败");
+
+    let blocked = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &admin_auth)
+    );
+    let blocked = assert_status!(blocked, StatusCode::CONFLICT);
+    assert_eq!(
+        blocked.detail(),
+        "该用户名下仍有资源：1 个通道、1 个投递账号、1 个接收人。请先清理或改用停用"
+    );
+    assert!(
+        queries::users::find_by_id(&fixture.pool, target.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let channel_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM channels WHERE id = ?")
+            .bind(channel_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(channel_count, 1);
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE id = ?")
+            .bind(delivery_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(delivery_count, 1);
+    let target_audit_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs WHERE actor_user_id = ?",
+    )
+    .bind(target.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(target_audit_count, 1);
+
+    // 管理员代为清理全部活跃资源后即可删除，历史投递与审计随删除一并清理。
+    for uri in [
+        format!("/api/channels/{channel_id}"),
+        format!("/api/delivery-accounts/{account_id}"),
+        format!("/api/recipients/{recipient_id}"),
+    ] {
+        let reply = send!(app, delete_with(&uri, &admin_auth));
+        assert_status!(reply, StatusCode::OK);
+    }
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &admin_auth)
+    );
+    let deleted = assert_status!(deleted, StatusCode::OK);
+    assert_eq!(deleted.json(), json!({"ok": true}));
+    assert!(
+        queries::users::find_by_id(&fixture.pool, target.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE id = ?")
+            .bind(delivery_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(delivery_count, 0);
+    let target_audit_count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs WHERE actor_user_id = ?",
+    )
+    .bind(target.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(target_audit_count, 0);
+    let old_session = send!(app, get_with("/api/channels", &target_auth));
+    let old_session = assert_status!(old_session, StatusCode::UNAUTHORIZED);
+    assert_eq!(old_session.detail(), "未登录");
+}
+
+#[actix_web::test]
+async fn delete_user_purges_history_jobs_and_metadata_references() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (owner, owner_token) = make_owner(&fixture, "purge-owner").await;
+    let (target, target_token) = make_admin(&fixture, "purge-target").await;
+    let (survivor, _survivor_token) = make_user(&fixture, "purge-survivor").await;
+    let owner_auth = cookies(&owner_token);
+    let target_auth = cookies(&target_token);
+    let now = Utc::now().naive_utc();
+
+    // 夹具库默认没有 apalis 的 jobs 表；先验证无 jobs 表时删除仍可完成。
+    sqlx::raw_sql("DROP TABLE IF EXISTS jobs")
+        .execute(&fixture.pool)
+        .await
+        .expect("移除旧 jobs 表失败");
+
+    // 目标管理员创建邀请码与自定义插件，并留有一条由其他操作者发起的更新审计。
+    let invite = send!(
+        app,
+        post_json_with("/api/admin/invites", &json!({"max_uses": 1}), &target_auth)
+    );
+    let invite = assert_status!(invite, StatusCode::CREATED).json();
+    let invite_id = invite["id"].as_i64().expect("邀请码响应缺少 id");
+    let slug = format!("{}-purge", fixture.prefix);
+    let plugin = send!(
+        app,
+        post_json_with(
+            "/api/admin/custom-plugins",
+            &json!({"slug": slug, "name": "待删除插件"}),
+            &target_auth
+        )
+    );
+    assert_status!(plugin, StatusCode::CREATED);
+    let renamed = format!("{}-renamed", target.name);
+    let patch = send!(
+        app,
+        patch_json_with(
+            &format!("/api/admin/users/{}", target.id),
+            &json!({"name": renamed}),
+            &owner_auth
+        )
+    );
+    assert_status!(patch, StatusCode::OK);
+    sqlx::query(
+        "INSERT INTO admin_audit_logs (actor_user_id, action, target_type, target_id, detail, ip, created_at) \
+         VALUES (?, 'auth.login', 'user', ?, NULL, '127.0.0.1', ?)",
+    )
+    .bind(target.id)
+    .bind(target.id.to_string())
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入目标用户审计失败");
+
+    let delivery_id = create_delivery_row(&fixture, target.id, None, "delivered", 1).await;
+    let leg_id = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          target_count, pending_targets, created_at, updated_at) \
+         VALUES (?, ?, 'qq', NULL, 'primary', 'succeeded', 1, 0, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(target.id)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入目标 leg 失败")
+    .last_insert_id() as i64;
+    let target_row_id = create_target_row(
+        &fixture,
+        delivery_id,
+        leg_id,
+        "delivered",
+        &format!("purge-target-{}", fixture.prefix),
+    )
+    .await;
+    for (label, linked) in [("linked", Some(delivery_id)), ("pure", None)] {
+        sqlx::query(
+            "INSERT INTO delivery_notices \
+             (owner_user_id, delivery_id, notice_type, dedupe_key, status, title, created_at, updated_at) \
+             VALUES (?, ?, 'keepalive', ?, 'sent', '待删除提醒', ?, ?)",
+        )
+        .bind(target.id)
+        .bind(linked)
+        .bind(format!("{label}-{}", fixture.prefix))
+        .bind(now)
+        .bind(now)
+        .execute(&fixture.pool)
+        .await
+        .expect("插入目标 notice 失败");
+    }
+    sqlx::query(
+        "INSERT INTO wechat_pending_outbox \
+         (delivery_id, delivery_leg_id, delivery_leg_target_id, content, \
+          original_created_at, expires_at, created_at, updated_at) \
+         VALUES (?, ?, ?, '待补发正文', ?, ?, ?, ?)",
+    )
+    .bind(delivery_id)
+    .bind(leg_id)
+    .bind(target_row_id)
+    .bind(now)
+    .bind(now + ChronoDuration::days(1))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入待补发记录失败");
+
+    let survivor_delivery = create_delivery_row(&fixture, survivor.id, None, "delivered", 1).await;
+    let survivor_leg = sqlx::query(
+        "INSERT INTO delivery_legs \
+         (delivery_id, owner_user_id, provider, delivery_account_id, leg_role, status, \
+          target_count, pending_targets, created_at, updated_at) \
+         VALUES (?, ?, 'qq', NULL, 'primary', 'succeeded', 1, 0, ?, ?)",
+    )
+    .bind(survivor_delivery)
+    .bind(survivor.id)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入保留 leg 失败")
+    .last_insert_id() as i64;
+    sqlx::query(
+        "INSERT INTO delivery_notices \
+         (owner_user_id, delivery_id, notice_type, dedupe_key, status, title, created_at, updated_at) \
+         VALUES (?, ?, 'keepalive', ?, 'sent', '保留提醒', ?, ?)",
+    )
+    .bind(survivor.id)
+    .bind(survivor_delivery)
+    .bind(format!("survivor-{}", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入保留 notice 失败");
+
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &owner_auth)
+    );
+    let deleted = assert_status!(deleted, StatusCode::OK);
+    assert_eq!(deleted.json(), json!({"ok": true}));
+    assert!(
+        queries::users::find_by_id(&fixture.pool, target.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE id = ?")
+            .bind(delivery_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "目标用户的投递应被删除");
+    let count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_legs WHERE id = ?")
+            .bind(leg_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "目标用户的 leg 应被删除");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_leg_targets WHERE id = ?",
+    )
+    .bind(target_row_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "目标用户的 target 应被删除");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_notices WHERE owner_user_id = ?",
+    )
+    .bind(target.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "目标用户的提醒（含纯提醒）应被删除");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM wechat_pending_outbox WHERE delivery_id = ?",
+    )
+    .bind(delivery_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "目标用户的待补发记录应被删除");
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM deliveries WHERE id = ?")
+            .bind(survivor_delivery)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1, "其他用户的投递必须保留");
+    let count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_legs WHERE id = ?")
+            .bind(survivor_leg)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1, "其他用户的 leg 必须保留");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_notices WHERE owner_user_id = ?",
+    )
+    .bind(survivor.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "其他用户的提醒必须保留");
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs WHERE actor_user_id = ?",
+    )
+    .bind(target.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "被删用户作为操作者的审计应删除");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs \
+         WHERE action = 'user.update' AND actor_user_id = ? AND target_id = ?",
+    )
+    .bind(owner.id)
+    .bind(target.id.to_string())
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "其他操作者对目标用户的审计必须保留");
+    let (actor_user_id, detail): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT actor_user_id, CAST(detail AS CHAR) FROM admin_audit_logs \
+         WHERE action = 'user.delete' AND target_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(target.id.to_string())
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("缺少 user.delete 审计记录");
+    assert_eq!(actor_user_id, Some(owner.id));
+    let detail: Value = serde_json::from_str(&detail.expect("缺少 user.delete 审计详情"))
+        .expect("审计详情不是合法 JSON");
+    assert_eq!(detail["name"], json!(renamed));
+    assert_eq!(detail["role"], json!(ROLE_ADMIN));
+
+    let created_by: Option<i64> =
+        sqlx::query_scalar("SELECT created_by FROM invite_codes WHERE id = ?")
+            .bind(invite_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("查询邀请码创建者失败");
+    assert_eq!(created_by, None, "邀请码应保留并置空创建者");
+    let invites = send!(app, get_with("/api/admin/invites", &owner_auth));
+    let invites = assert_status!(invites, StatusCode::OK).json();
+    assert!(
+        invites
+            .as_array()
+            .expect("邀请码列表必须是数组")
+            .iter()
+            .any(|row| row["id"] == json!(invite_id)),
+        "邀请码仍应可管理"
+    );
+    let revoke = send!(
+        app,
+        delete_with(&format!("/api/admin/invites/{invite_id}"), &owner_auth)
+    );
+    assert_status!(revoke, StatusCode::OK);
+
+    let plugin_owner: Option<i64> =
+        sqlx::query_scalar("SELECT created_by FROM custom_plugins WHERE slug = ?")
+            .bind(&slug)
+            .fetch_optional(&fixture.pool)
+            .await
+            .expect("查询自定义插件创建者失败");
+    assert_eq!(
+        plugin_owner,
+        Some(owner.id),
+        "自定义插件应改归执行删除的操作者"
+    );
+
+    // 存在 apalis jobs 表时：清理目标用户非运行中队列任务，保留 Running 与他人任务。
+    // 测试库可能留有 apalis 迁移记录而 jobs 表已被移除，需先清记录让其重新建表。
+    sqlx::raw_sql("DROP TABLE IF EXISTS _sqlx_migrations")
+        .execute(&fixture.pool)
+        .await
+        .expect("移除旧 apalis 迁移记录失败");
+    sqlx::raw_sql("DROP TABLE IF EXISTS workers")
+        .execute(&fixture.pool)
+        .await
+        .expect("移除旧 workers 表失败");
+    apalis_mysql::MySqlStorage::<()>::setup(&fixture.pool)
+        .await
+        .expect("初始化 jobs 表失败");
+    let (jobs_target, _jobs_target_token) = make_user(&fixture, "purge-jobs-target").await;
+    let jobs_delivery = create_delivery_row(&fixture, jobs_target.id, None, "delivered", 0).await;
+    let statuses = ["Pending", "Queued", "Done", "Failed", "Killed", "Running"];
+    let mut target_job_ids = Vec::new();
+    for (index, status) in statuses.iter().enumerate() {
+        let job_id = format!("purge-{}-{index}", &fixture.prefix[..16]);
+        let job_type = if index == 0 { "push" } else { "push-4-1" };
+        let payload = serde_json::to_vec(&json!({
+            "delivery_id": jobs_delivery,
+            "job_version": 1,
+        }))
+        .expect("序列化 jobs 负载失败");
+        sqlx::query(
+            "INSERT INTO jobs \
+             (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+             VALUES (?, ?, ?, ?, 0, 1, NOW(), ?)",
+        )
+        .bind(&payload)
+        .bind(&job_id)
+        .bind(job_type)
+        .bind(*status)
+        .bind(&job_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("插入待删除 jobs 行失败");
+        target_job_ids.push(job_id);
+    }
+    let survivor_job_id = format!("purge-s-{}", &fixture.prefix[..16]);
+    let survivor_payload = serde_json::to_vec(&json!({
+        "delivery_id": survivor_delivery,
+        "job_version": 1,
+    }))
+    .expect("序列化保留 jobs 负载失败");
+    sqlx::query(
+        "INSERT INTO jobs \
+         (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+         VALUES (?, ?, 'push', 'Pending', 0, 1, NOW(), ?)",
+    )
+    .bind(&survivor_payload)
+    .bind(&survivor_job_id)
+    .bind(&survivor_job_id)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入保留 jobs 行失败");
+
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", jobs_target.id), &owner_auth)
+    );
+    assert_status!(deleted, StatusCode::OK);
+    assert!(
+        queries::users::find_by_id(&fixture.pool, jobs_target.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let remaining: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, status FROM jobs WHERE job_type LIKE 'push%' ORDER BY id")
+            .fetch_all(&fixture.pool)
+            .await
+            .expect("查询清理后的 jobs 失败");
+    assert_eq!(
+        remaining,
+        vec![
+            (target_job_ids[5].clone(), "Running".to_string()),
+            (survivor_job_id, "Pending".to_string()),
+        ],
+        "只应清理目标投递的非运行中任务"
+    );
+    for job_id in [
+        &target_job_ids[5],
+        &format!("purge-s-{}", &fixture.prefix[..16]),
+    ] {
+        sqlx::query("DELETE FROM jobs WHERE id = ?")
+            .bind(job_id)
+            .execute(&fixture.pool)
+            .await
+            .expect("清理测试 jobs 行失败");
+    }
+    // 保留已恢复的 jobs 表与 apalis 迁移记录，供后续 readyz/worker 用例复用。
+}
+
+#[actix_web::test]
+async fn delete_user_clears_credentials_and_frees_email_for_registration() {
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let app = app!(fixture.state.clone());
+    let (_owner, owner_token) = make_owner(&fixture, "cred-owner").await;
+    let (target, target_token) = make_user(&fixture, "cred-target").await;
+    let (survivor, _survivor_token) = make_user(&fixture, "cred-survivor").await;
+    let owner_auth = cookies(&owner_token);
+    let target_auth = cookies(&target_token);
+    let now = Utc::now().naive_utc();
+
+    let survivor_account = sqlx::query(
+        "INSERT INTO delivery_accounts (owner_user_id, name, provider, enabled, created_at, updated_at) \
+         VALUES (?, ?, 'qq', TRUE, ?, ?)",
+    )
+    .bind(survivor.id)
+    .bind(format!("{}-surv-account", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入保留投递账号失败")
+    .last_insert_id() as i64;
+    let survivor_recipient = sqlx::query(
+        "INSERT INTO recipients (owner_user_id, name, enabled, created_at, updated_at) \
+         VALUES (?, ?, TRUE, ?, ?)",
+    )
+    .bind(survivor.id)
+    .bind(format!("{}-surv-recipient", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入保留接收人失败")
+    .last_insert_id() as i64;
+
+    sqlx::query(
+        "INSERT INTO auth_identities (user_id, provider, provider_user_id, provider_login, created_at) \
+         VALUES (?, 'github', ?, 'cred-target', ?)",
+    )
+    .bind(target.id)
+    .bind(format!("gh-{}", fixture.prefix))
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入 OAuth 身份失败");
+    let credential_id = format!("cred-{}", fixture.prefix).into_bytes();
+    let public_key = b"public-key".to_vec();
+    sqlx::query(
+        "INSERT INTO webauthn_credentials \
+         (user_id, credential_id, public_key, label, created_at) \
+         VALUES (?, ?, ?, '删除测试', ?)",
+    )
+    .bind(target.id)
+    .bind(&credential_id)
+    .bind(&public_key)
+    .bind(now)
+    .execute(&fixture.pool)
+    .await
+    .expect("插入通行密钥失败");
+    sqlx::query(
+        "INSERT INTO wechat_login_sessions \
+         (owner_user_id, qrcode, status, refresh_count, created_at, updated_at, expires_at) \
+         VALUES (?, ?, 'pending', 0, ?, ?, ?)",
+    )
+    .bind(target.id)
+    .bind(format!("{}-qrcode", fixture.prefix))
+    .bind(now)
+    .bind(now)
+    .bind(now + ChronoDuration::hours(1))
+    .execute(&fixture.pool)
+    .await
+    .expect("插入微信登录会话失败");
+    sqlx::query(
+        "INSERT INTO recipient_bind_sessions \
+         (code_hash, created_by, recipient_id, delivery_account_id, provider, status, \
+          attempts, created_at, updated_at, expires_at) \
+         VALUES (?, ?, ?, ?, 'qq', 'pending', 0, ?, ?, ?)",
+    )
+    .bind(format!("bind-{}", fixture.prefix))
+    .bind(target.id)
+    .bind(survivor_recipient)
+    .bind(survivor_account)
+    .bind(now)
+    .bind(now)
+    .bind(now + ChronoDuration::hours(1))
+    .execute(&fixture.pool)
+    .await
+    .expect("插入绑定会话失败");
+
+    let deleted = send!(
+        app,
+        delete_with(&format!("/api/admin/users/{}", target.id), &owner_auth)
+    );
+    assert_status!(deleted, StatusCode::OK);
+
+    let old_session = send!(app, get_with("/api/channels", &target_auth));
+    let old_session = assert_status!(old_session, StatusCode::UNAUTHORIZED);
+    assert_eq!(old_session.detail(), "未登录");
+
+    for (label, sql) in [
+        (
+            "sessions",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM sessions WHERE user_id = ?",
+        ),
+        (
+            "auth_identities",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM auth_identities WHERE user_id = ?",
+        ),
+        (
+            "webauthn_credentials",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM webauthn_credentials WHERE user_id = ?",
+        ),
+        (
+            "wechat_login_sessions",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM wechat_login_sessions WHERE owner_user_id = ?",
+        ),
+        (
+            "recipient_bind_sessions",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM recipient_bind_sessions WHERE created_by = ?",
+        ),
+    ] {
+        let count: i64 = sqlx::query_scalar(sql)
+            .bind(target.id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("统计用户凭据与会话失败");
+        assert_eq!(count, 0, "{label} 未清理完整");
+    }
+    let survivor_account_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts WHERE id = ?")
+            .bind(survivor_account)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(survivor_account_count, 1, "其他用户的投递账号必须保留");
+    let survivor_recipient_count: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM recipients WHERE id = ?")
+            .bind(survivor_recipient)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(survivor_recipient_count, 1, "其他用户的接收人必须保留");
+
+    // 硬删除释放邮箱与用户名，可通过邀请码重新注册。
+    let previous_register = system_setting_value(&fixture.pool, "register_enabled").await;
+    let enable = send!(
+        app,
+        patch_json_with(
+            "/api/admin/settings",
+            &json!({"register_enabled": true}),
+            &owner_auth
+        )
+    );
+    assert_status!(enable, StatusCode::OK);
+    let invite = send!(
+        app,
+        post_json_with("/api/admin/invites", &json!({"max_uses": 1}), &owner_auth)
+    );
+    let invite = assert_status!(invite, StatusCode::CREATED).json();
+    let code = invite["code"]
+        .as_str()
+        .expect("邀请码响应缺少 code")
+        .to_string();
+    let register = send!(
+        app,
+        post_json_with(
+            "/api/auth/register",
+            &json!({
+                "invite_code": code,
+                "email": target.email,
+                "password": PASSWORD,
+                "name": target.name,
+            }),
+            &[]
+        )
+    );
+    let register = assert_status!(register, StatusCode::OK);
+    let body = register.json();
+    assert_eq!(body["email"], json!(target.email));
+    assert_eq!(body["name"], json!(target.name));
+    assert_eq!(body["role"], json!(ROLE_USER));
+    let new_id: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(&target.email)
+        .fetch_optional(&fixture.pool)
+        .await
+        .expect("查询新注册用户失败");
+    assert!(
+        new_id.is_some_and(|id| id != target.id),
+        "重新注册应创建新账号"
+    );
+    restore_system_setting(
+        &fixture.pool,
+        "register_enabled",
+        previous_register.as_deref(),
+    )
+    .await;
+}
+
 // ----------------------------------------------------------------------- 邀请码
 
 #[actix_web::test]
@@ -7778,6 +8721,14 @@ async fn audit_insert_failure_does_not_block_business_writes() {
         STATUS_ACTIVE,
     )
     .await;
+    let audit_delete_target = make_account(
+        &fixture,
+        "auditfail-delete",
+        Some(PASSWORD),
+        ROLE_USER,
+        STATUS_ACTIVE,
+    )
+    .await;
     let audit_count_before: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM admin_audit_logs WHERE actor_user_id IN (?, ?)",
     )
@@ -7947,6 +8898,13 @@ async fn audit_insert_failure_does_not_block_business_writes() {
             &admin_auth
         )
     );
+    let user_delete = send!(
+        app,
+        delete_with(
+            &format!("/api/admin/users/{}", audit_delete_target.id),
+            &admin_auth
+        )
+    );
 
     trigger_guard.run(&fixture.pool).await;
 
@@ -7966,6 +8924,14 @@ async fn audit_insert_failure_does_not_block_business_writes() {
     );
     let invite_revoke = assert_status!(invite_revoke, StatusCode::OK);
     assert_eq!(invite_revoke.json(), json!({"ok": true}));
+    let user_delete = assert_status!(user_delete, StatusCode::OK);
+    assert_eq!(user_delete.json(), json!({"ok": true}));
+    let deleted_user: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE id = ?")
+        .bind(audit_delete_target.id)
+        .fetch_optional(&fixture.pool)
+        .await
+        .expect("查询被删账号失败");
+    assert!(deleted_user.is_none(), "审计写入失败不应阻断用户删除");
 
     let stored_name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
         .bind(target.id)
