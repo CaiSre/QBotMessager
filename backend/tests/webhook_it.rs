@@ -43,6 +43,7 @@ use qbotmessager::plugins::custom;
 use qbotmessager::renderer::{MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT, render_qq, render_qq_with_limits};
 use qbotmessager::services::delivery::domain::Provider;
 use qbotmessager::services::delivery::job::DeliveryLegJob;
+use qbotmessager::services::delivery::queue_ops::redispatch_ready_legs;
 use qbotmessager::services::delivery::runner::execute_leg;
 use qbotmessager::services::queue::{PushQueue, QueueError, leg_dedupe_key};
 use qbotmessager::services::runtime_settings::RuntimeSettings;
@@ -107,10 +108,17 @@ struct MockFailure {
 }
 
 #[derive(Default)]
+struct TokenGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[derive(Default)]
 struct MockQqState {
     calls: Mutex<Vec<MockCall>>,
     failures: Mutex<HashMap<String, MockFailure>>,
     token_calls: AtomicUsize,
+    token_gate: Mutex<Option<Arc<TokenGate>>>,
 }
 
 impl MockQqState {
@@ -190,6 +198,11 @@ impl Drop for MockQq {
 
 async fn mock_token(state: web::Data<MockQqState>) -> actix_web::HttpResponse {
     state.token_calls.fetch_add(1, Ordering::SeqCst);
+    let gate = state.token_gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
     actix_web::HttpResponse::Ok().json(json!({
         "access_token": "mock-token",
         "expires_in": 7200,
@@ -2470,6 +2483,89 @@ async fn duplicate_delivery_is_acked_by_provider_id() {
     assert_eq!(count, 1);
 
     clear_push_jobs(&fixture.pool).await;
+}
+
+#[actix_web::test]
+async fn sync_fallback_excludes_redispatch_until_lease_expires() {
+    let _guard = TEST_LOCK.lock().await;
+    for cancel in [false, true] {
+        let fixture = setup_with_queue_limits(Some(1), 1).await;
+        clear_push_jobs(&fixture.pool).await;
+        let app = app!(fixture.state.clone());
+        let owner = make_user(&fixture).await;
+        let bot_id = make_bot(&fixture, owner, &["u-sync"], None).await;
+        let (channel_id, token, secret) = make_channel(&fixture, bot_id, "github").await;
+        let body = ping_payload();
+        let signed = signature(&secret.unwrap(), &body);
+        let request = |id: &str| github_request_with_delivery(&token, "ping", id, &body, &signed);
+        let filler = format!("{}-filler", fixture.prefix);
+        assert_status!(send!(app, request(&filler)), StatusCode::OK);
+
+        // 队列满后同步回退，在首次获取 QQ token 时暂停，确保尚未发送任何消息。
+        let gate = Arc::new(TokenGate::default());
+        *fixture.mock.state.token_gate.lock().unwrap() = Some(gate.clone());
+        let delivery = format!("{}-sync", fixture.prefix);
+        let mut sending = Box::pin(call(&app, request(&delivery).to_request()));
+        tokio::select! {
+            reply = &mut sending => panic!("未进入同步回退就收到响应：{}", reply.text()),
+            result = tokio::time::timeout(StdDuration::from_secs(10), gate.entered.notified()) => {
+                result.expect("等待同步回退获取 QQ token 超时");
+            }
+        }
+        let (delivery_id, leg_id): (i64, i64) = sqlx::query_as(
+            "SELECT d.id, l.id FROM deliveries d JOIN delivery_legs l ON l.delivery_id = d.id \
+             WHERE d.channel_id = ? AND d.provider_delivery_id = ?",
+        )
+        .bind(channel_id)
+        .bind(&delivery)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("查询同步发送的 leg 失败");
+        let key = leg_dedupe_key(delivery_id, leg_id);
+
+        // 队列恢复时，维护任务可以扫描其它待补派任务，但不能派发本次同步投递。
+        clear_push_jobs(&fixture.pool).await;
+        fixture.apply_settings(json!({"push_queue_max": 1000, "push_queue_max_per_user": 20}));
+        redispatch_ready_legs(&fixture.state, 1000).await.unwrap();
+        let jobs: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE idempotency_key = ?",
+        )
+        .bind(&key)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(jobs, 0, "同步发送中不得补派");
+        if cancel {
+            drop(sending);
+            gate.release.notify_one();
+            let expired = sqlx::query(
+                "UPDATE sent_guards SET expires_at = UTC_TIMESTAMP() WHERE guard_key = ?",
+            )
+            .bind(format!("dispatch:{leg_id}"))
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+            assert_eq!(expired.rows_affected(), 1, "取消请求后应有待过期租约");
+            redispatch_ready_legs(&fixture.state, 1000).await.unwrap();
+            let job: Vec<u8> = sqlx::query_scalar("SELECT job FROM jobs WHERE idempotency_key = ?")
+                .bind(&key)
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("租约过期后维护任务应接管");
+            let job: DeliveryLegJob = serde_json::from_slice(&job).unwrap();
+            assert!(
+                execute_leg(&fixture.state, &job, true)
+                    .await
+                    .unwrap()
+                    .all_success()
+            );
+        } else {
+            gate.release.notify_one();
+            assert_status!(sending.await, StatusCode::OK);
+        }
+        assert_eq!(fixture.mock.calls().len(), 1, "只能发送一次");
+        clear_push_jobs(&fixture.pool).await;
+    }
 }
 
 #[actix_web::test]

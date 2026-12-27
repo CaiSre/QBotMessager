@@ -59,6 +59,41 @@ where
     .await
 }
 
+/// 与 leg 创建或部分重投的重新开放同事务写入，保证补派扫描从未见到无租约的待处理行。
+/// 仅在新建或已完成的 leg 上调用；替换行生成新 ID，旧请求不能续租新请求的占位。
+pub(crate) async fn reserve_sync_dispatch(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    leg_id: i64,
+    ttl_seconds: u64,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "REPLACE INTO sent_guards (guard_key, expires_at, created_at) \
+         VALUES (CONCAT('dispatch:', ?), TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP()), UTC_TIMESTAMP())",
+    )
+    .bind(leg_id)
+    .bind(ttl_seconds)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.last_insert_id())
+}
+
+/// 过期后补派可能已经接管，不允许旧请求恢复租约。
+pub(crate) async fn renew_sync_dispatch(
+    pool: &sqlx::MySqlPool,
+    lease_id: u64,
+    ttl_seconds: u64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE sent_guards SET expires_at = TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP()) \
+         WHERE id = ? AND expires_at > UTC_TIMESTAMP()",
+    )
+    .bind(ttl_seconds)
+    .bind(lease_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// worker 恢复派发：未完成的 leg 且派发状态为 ready/failed。
 ///
 /// 分别按状态走索引取候选后合并，`last_dispatched_at` 为空的记录优先，其余按
@@ -75,16 +110,20 @@ where
          status, dispatch_state, dispatch_attempts, attempt_count, target_count, \
          delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
          error_code, error_message, last_dispatched_at, started_at, completed_at, \
-         created_at, updated_at FROM delivery_legs \
+         created_at, updated_at FROM delivery_legs l \
          WHERE dispatch_state = 'ready' AND completed_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM sent_guards g \
+                           WHERE g.guard_key = CONCAT('dispatch:', l.id) AND g.expires_at > UTC_TIMESTAMP()) \
          ORDER BY last_dispatched_at, dispatch_attempts, id LIMIT ?) \
          UNION ALL \
          (SELECT id, delivery_id, owner_user_id, provider, delivery_account_id, leg_role, \
          status, dispatch_state, dispatch_attempts, attempt_count, target_count, \
          delivered_targets, unconfirmed_targets, failed_targets, pending_targets, \
          error_code, error_message, last_dispatched_at, started_at, completed_at, \
-         created_at, updated_at FROM delivery_legs \
+         created_at, updated_at FROM delivery_legs l \
          WHERE dispatch_state = 'failed' AND completed_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM sent_guards g \
+                           WHERE g.guard_key = CONCAT('dispatch:', l.id) AND g.expires_at > UTC_TIMESTAMP()) \
          ORDER BY last_dispatched_at, dispatch_attempts, id LIMIT ?) \
          ORDER BY last_dispatched_at, dispatch_attempts, id LIMIT ?",
     )

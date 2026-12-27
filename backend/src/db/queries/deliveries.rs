@@ -264,23 +264,29 @@ pub async fn clear_provider_delivery_hash<'e, E>(executor: E, id: i64) -> Result
 where
     E: Executor<'e, Database = MySql>,
 {
-    let result = sqlx::query("UPDATE deliveries SET provider_delivery_hash = NULL WHERE id = ?")
-        .bind(id)
-        .execute(executor)
-        .await?;
+    // 原任务仍可能补派或已有部分送达时，不允许上游另建 delivery 全量发送。
+    let result = sqlx::query(
+        "UPDATE deliveries SET provider_delivery_hash = NULL \
+         WHERE id = ? AND status = 'failed' AND completed_at IS NOT NULL \
+           AND delivered_targets = 0 AND unconfirmed_targets = 0 AND pending_targets = 0",
+    )
+    .bind(id)
+    .execute(executor)
+    .await?;
     Ok(result.rows_affected())
 }
 
 /// 为同步回退的部分失败重投重新开放失败目标。
 ///
 /// 仅在 delivery 仍处于 `partial` 时执行；已送达 target 保持原状，避免同一
-/// 外部投递 ID 重投时重复发送。返回 `false` 表示投递状态已变化，调用方不得继续。
-pub async fn reset_sync_retry(
+/// 外部投递 ID 重投时重复发送。返回派发租约 ID，`None` 表示投递状态已变化。
+pub(crate) async fn reset_sync_retry(
     pool: &sqlx::MySqlPool,
     delivery_id: i64,
     leg_id: i64,
     now: NaiveDateTime,
-) -> Result<bool, sqlx::Error> {
+    ttl_seconds: u64,
+) -> Result<Option<u64>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM deliveries WHERE id = ? FOR UPDATE")
@@ -289,12 +295,12 @@ pub async fn reset_sync_retry(
             .await?;
     if status.as_deref() != Some("partial") {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok(None);
     }
 
     let leg: Option<(String, String)> = sqlx::query_as(
         "SELECT status, dispatch_state FROM delivery_legs \
-         WHERE id = ? AND delivery_id = ? FOR UPDATE",
+         WHERE id = ? AND delivery_id = ? AND completed_at IS NOT NULL FOR UPDATE",
     )
     .bind(leg_id)
     .bind(delivery_id)
@@ -307,18 +313,16 @@ pub async fn reset_sync_retry(
                 && dispatch_state.as_str() == "failed"
     ) {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok(None);
     }
 
-    // 补派扫描同时要求 dispatch_state = 'failed' 且 completed_at IS NULL。
-    // 保留原 completed_at（缺失时补齐），避免同步补发期间被维护任务再次入队；
-    // 执行完成后 aggregate_delivery 会刷新终态时间。
+    // 只重开已完成的 leg，避免与已进入补派候选集的未完成任务竞争。
+    let lease_id =
+        super::delivery_legs::reserve_sync_dispatch(&mut tx, leg_id, ttl_seconds).await?;
     sqlx::query(
         "UPDATE delivery_legs SET status = 'pending', error_code = NULL, error_message = NULL, \
-         completed_at = COALESCE(completed_at, ?), updated_at = ? \
-         WHERE id = ? AND delivery_id = ?",
+         completed_at = NULL, updated_at = ? WHERE id = ? AND delivery_id = ?",
     )
-    .bind(now)
     .bind(now)
     .bind(leg_id)
     .bind(delivery_id)
@@ -337,7 +341,7 @@ pub async fn reset_sync_retry(
     .await?;
 
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(lease_id))
 }
 
 /// 统计满足过滤条件的 delivery 数。

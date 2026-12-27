@@ -1552,7 +1552,15 @@ async fn execute_leg_blocks_invalid_targets_after_batched_preparation() {
 
 #[tokio::test]
 async fn failover_primary_failure_creates_only_fallback_for_failed_recipient() {
-    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    check_primary_failure_fallback(false).await;
+}
+
+#[tokio::test]
+async fn pending_fallback_is_redispatched_once_when_queue_recovers() {
+    check_primary_failure_fallback(true).await;
+}
+
+async fn disabled_primary_fixture() -> (Arc<AppState>, DeliveryLegJob, i64, i64) {
     let pool = test_pool().await;
     let now = Utc::now().naive_utc();
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -1623,6 +1631,104 @@ async fn failover_primary_failure_creates_only_fallback_for_failed_recipient() {
         now.and_utc().timestamp(),
     )
     .expect("构造主 leg 任务失败");
+    (state, job, wechat_binding, recipient)
+}
+
+#[tokio::test]
+async fn exhausted_job_recovers_guarded_targets_and_only_fails_over_unsent_targets() {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    for guarded in [false, true] {
+        let (state, job, _, _) = disabled_primary_fixture().await;
+        let pool = &state.pool;
+        let target_id = job.target_ids[0];
+        let key = qbotmessager::services::queue::leg_dedupe_key(job.delivery_id, job.leg_id);
+        if guarded {
+            state
+                .sent_guard
+                .mark_leg_target(job.delivery_id, job.leg_id, target_id)
+                .await
+                .unwrap();
+        }
+        // 模拟最后一次执行在写入目标状态前超时，业务计数仍为零。
+        sqlx::query(
+            "INSERT INTO jobs (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key) \
+             VALUES (?, ?, 'push', 'Failed', 3, 1, UTC_TIMESTAMP(), ?)",
+        )
+        .bind(serde_json::to_vec(&job).unwrap())
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .bind(&key)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        if guarded {
+            // 切换到多分片后，旧 push 队列的失败行也必须先恢复业务状态。
+            qbotmessager::services::queue::purge_stale_shard_jobs(pool, 2)
+                .await
+                .unwrap();
+        } else {
+            qbotmessager::services::queue::vacuum_finished(pool, 1)
+                .await
+                .unwrap();
+        }
+        let target = delivery_leg_targets::find_by_id(pool, target_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.attempts, 0);
+        assert!(target.completed_at.is_some());
+        let fallback = queries::delivery_legs::find_by_delivery_provider_role(
+            pool,
+            job.delivery_id,
+            "wechat_ilink",
+            "fallback",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let delivery = queries::deliveries::find_by_id(pool, job.delivery_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if guarded {
+            assert_eq!(target.status, "delivered");
+            assert!(target.error_code.is_none());
+            assert_eq!(fallback.status, "not_needed");
+            assert_eq!(delivery.status, "delivered");
+        } else {
+            assert_eq!(target.status, "failed");
+            assert_eq!(target.error_code.as_deref(), Some("retries_exhausted"));
+            assert_eq!(fallback.dispatch_state, "ready");
+            assert!(fallback.completed_at.is_none());
+            assert_eq!(delivery.pending_targets, 1);
+            queue_ops::redispatch_ready_legs(&state, 200).await.unwrap();
+            let leg = queries::delivery_legs::find_by_id(pool, fallback.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(leg.dispatch_state, "queued");
+        }
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE idempotency_key = ?",
+        )
+        .bind(&key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
+    }
+}
+
+async fn check_primary_failure_fallback(interrupt_queue: bool) {
+    let _guard = DELIVERY_TEST_MUTEX.lock().await;
+    let (mut state, job, wechat_binding, recipient) = disabled_primary_fixture().await;
+    let delivery_id = job.delivery_id;
+    let pool = state.pool.clone();
+    let queue = if interrupt_queue {
+        Arc::get_mut(&mut state).unwrap().queue.take()
+    } else {
+        None
+    };
     let outcome = execute_leg(&state, &job, true)
         .await
         .expect("执行主 leg 失败");
@@ -1630,6 +1736,36 @@ async fn failover_primary_failure_creates_only_fallback_for_failed_recipient() {
     assert_eq!(outcome.delivered, 0);
     assert_eq!(outcome.failed, 0);
     assert_eq!(outcome.pending, 1);
+
+    if interrupt_queue {
+        let (id, status, dispatch, completed): (i64, String, String, Option<NaiveDateTime>) =
+            sqlx::query_as(
+                "SELECT id, status, dispatch_state, completed_at FROM delivery_legs \
+                 WHERE delivery_id = ? AND leg_role = 'fallback'",
+            )
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(dispatch, "failed");
+        assert_eq!(completed, None, "未派发的备用 leg 必须保留补派资格");
+        Arc::get_mut(&mut state).unwrap().queue = queue;
+        for _ in 0..2 {
+            queue_ops::redispatch_ready_legs(&state, 200).await.unwrap();
+        }
+        let jobs: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM jobs WHERE idempotency_key = ?",
+        )
+        .bind(qbotmessager::services::queue::leg_dedupe_key(
+            delivery_id,
+            id,
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(jobs, 1);
+    }
 
     let fallback: (String, String, String, i32) = sqlx::query_as(
         "SELECT provider, leg_role, dispatch_state, target_count FROM delivery_legs \
@@ -3624,9 +3760,14 @@ async fn manual_retry_keeps_target_hash_and_worker_delivers_enqueued_job() {
         now.and_utc().timestamp(),
     )
     .expect("构造来源 leg 任务失败");
-    execute_leg(&state, &source_job, true)
-        .await
-        .expect("执行来源 leg 失败");
+    // 前两次可能在读取上下文时失败，数据库的 leg 尝试次数为零也必须按队列末次收尾。
+    qbotmessager::worker::push_delivery_leg(
+        source_job,
+        apalis::prelude::Data(state.clone()),
+        apalis::prelude::Attempt::new_with_value(qbotmessager::services::queue::JOB_RETRIES + 1),
+    )
+    .await
+    .expect("执行来源 leg 失败");
     let source_target_status: String =
         sqlx::query_scalar("SELECT status FROM delivery_leg_targets WHERE id = ?")
             .bind(source_target_id)
@@ -7394,10 +7535,13 @@ async fn worker_rejects_wrong_job_version_without_touching_database() {
         .expect("构造版本任务失败");
         job.job_version = job_version;
         assert!(!job.is_current());
-        let err =
-            qbotmessager::worker::push_delivery_leg(job, apalis::prelude::Data(state.clone()))
-                .await
-                .expect_err("worker 必须拒绝非当前版本任务");
+        let err = qbotmessager::worker::push_delivery_leg(
+            job,
+            apalis::prelude::Data(state.clone()),
+            apalis::prelude::Attempt::new_with_value(1),
+        )
+        .await
+        .expect_err("worker 必须拒绝非当前版本任务");
         assert!(
             err.to_string().contains("投递任务版本不兼容"),
             "job_version={job_version} 错误信息不符：{err}"
@@ -9090,10 +9234,13 @@ async fn worker_wechat_prepare_sender_database_failure_is_retryable() {
     .expect("构造微信故障任务失败");
 
     let lock_conn = acquire_table_lock("LOCK TABLES wechat_ilink_accounts WRITE").await;
-    let err =
-        qbotmessager::worker::push_delivery_leg(job, apalis::prelude::Data(fault_state.clone()))
-            .await
-            .expect_err("worker 应把 prepare_sender 数据库故障作为可重试错误返回");
+    let err = qbotmessager::worker::push_delivery_leg(
+        job,
+        apalis::prelude::Data(fault_state.clone()),
+        apalis::prelude::Attempt::new_with_value(1),
+    )
+    .await
+    .expect_err("worker 应把 prepare_sender 数据库故障作为可重试错误返回");
     release_table_lock(lock_conn).await;
     let text = err.to_string();
     assert!(

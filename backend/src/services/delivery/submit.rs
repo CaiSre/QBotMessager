@@ -4,6 +4,7 @@
 //! 目标、账号与绑定由本模块从数据库快照解析，避免请求体目标绕过通道配置。
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::Value;
@@ -19,7 +20,7 @@ use crate::services::delivery::queue_ops::{self, DispatchError, LegDispatch};
 use crate::services::delivery::snapshot::{
     LoadedChannel, SnapshotError, build_fallback_snapshot, load_channel,
 };
-use crate::services::queue::{DeliveryClaim, sync_fallback_allowed};
+use crate::services::queue::{DELIVERY_CLAIM_TTL_SECONDS, DeliveryClaim, sync_fallback_allowed};
 use crate::state::AppState;
 
 /// API 层提交的一次 Webhook 投递。
@@ -272,10 +273,81 @@ pub async fn submit_delivery(
         }
         legs.push((leg_id, leg));
     }
+    // 首次入队前就排除维护补派，覆盖 ready → failed → 同步发送的整个窗口。
+    let lease = if submission.sync_fallback
+        && legs.len() == 1
+        && sync_fallback_allowed(state.config.app_mode, plan.mode)
+    {
+        Some(
+            queries::delivery_legs::reserve_sync_dispatch(
+                &mut transaction,
+                legs[0].0,
+                DELIVERY_CLAIM_TTL_SECONDS,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     transaction.commit().await?;
 
+    let dispatch = dispatch_submission(
+        state,
+        delivery_id,
+        loaded.snapshot.owner_user_id,
+        &legs,
+        provider_delivery_id,
+        &submission,
+        lease.is_some(),
+    );
+    match lease {
+        Some(lease_id) => with_dispatch_lease(state, lease_id, dispatch).await,
+        None => dispatch.await,
+    }
+}
+
+/// 在慢请求或限流等待期间续租，进程退出或请求取消后由过期扫描恢复派发。
+/// 已入队和已完成的 leg 不再参与补派，占位由 sent_guards 的定时清理统一回收。
+async fn with_dispatch_lease(
+    state: &AppState,
+    lease_id: u64,
+    dispatch: impl Future<Output = Result<SubmitOutcome, SubmitError>>,
+) -> Result<SubmitOutcome, SubmitError> {
+    let interval = Duration::from_secs(DELIVERY_CLAIM_TTL_SECONDS / 3);
+    let renew = async {
+        loop {
+            tokio::time::sleep(interval).await;
+            let renewal = queries::delivery_legs::renew_sync_dispatch(
+                &state.pool,
+                lease_id,
+                DELIVERY_CLAIM_TTL_SECONDS,
+            );
+            match tokio::time::timeout(interval, renewal).await {
+                Ok(Ok(true)) => continue,
+                Ok(Ok(false)) => tracing::error!(lease_id, "投递派发租约已失效"),
+                Ok(Err(error)) => tracing::error!(lease_id, %error, "投递派发续租失败"),
+                Err(_) => tracing::error!(lease_id, "投递派发续租超时"),
+            }
+            return Err(SubmitError::Database);
+        }
+    };
+    tokio::select! {
+        result = renew => result,
+        result = dispatch => result,
+    }
+}
+
+async fn dispatch_submission(
+    state: &AppState,
+    delivery_id: i64,
+    owner_user_id: i64,
+    legs: &[(i64, &LegPlan)],
+    provider_delivery_id: Option<&str>,
+    submission: &DeliverySubmission,
+    allow_sync: bool,
+) -> Result<SubmitOutcome, SubmitError> {
     let mut dispatched = 0usize;
-    for (leg_id, _) in &legs {
+    for (leg_id, _) in legs {
         match queue_ops::dispatch_leg(state, delivery_id, *leg_id, submission.content.clone()).await
         {
             Ok(LegDispatch::Queued | LegDispatch::Duplicate) => dispatched += 1,
@@ -294,28 +366,31 @@ pub async fn submit_delivery(
         return Ok(SubmitOutcome::Queued { delivery_id });
     }
 
-    if submission.sync_fallback
-        && plan.legs.len() == 1
-        && sync_fallback_allowed(state.config.app_mode, plan.mode)
-    {
-        let Some((leg_id, _)) = legs.first() else {
+    if allow_sync {
+        let Some((leg_id, leg)) = legs.first() else {
             return Ok(SubmitOutcome::QueueUnavailable { delivery_id });
         };
         let job = match build_job_from_leg(
             state,
             delivery_id,
             *leg_id,
-            loaded.snapshot.owner_user_id,
-            plan.legs[0].provider,
-            plan.legs[0].delivery_account_id,
-            submission.content,
+            owner_user_id,
+            leg.provider,
+            leg.delivery_account_id,
+            submission.content.clone(),
         )
         .await
         {
             Ok(job) => job,
             Err(error) => {
-                release_sync_failure(state, delivery_id, None, provider_delivery_hash.is_some())
-                    .await;
+                release_sync_failure(
+                    state,
+                    delivery_id,
+                    None,
+                    Some(*leg_id),
+                    provider_delivery_id.is_some(),
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -340,16 +415,34 @@ pub async fn submit_delivery(
             }
             None => None,
         };
-        return run_sync_job(
-            state,
-            &job,
-            claim.as_ref(),
-            provider_delivery_hash.is_some(),
-        )
-        .await;
+        return run_sync_job(state, &job, claim.as_ref(), provider_delivery_id.is_some()).await;
     }
 
     Ok(SubmitOutcome::QueueUnavailable { delivery_id })
+}
+
+/// 内部错误可能发生在平台已送达、尚未写回 target 结果之间。
+/// 先按发送守卫收敛原任务，防止上游重投另建 delivery 后，旧任务仍被补派。
+async fn finish_sync_error(
+    state: &AppState,
+    delivery_id: i64,
+    leg_id: i64,
+) -> Result<(), sqlx::Error> {
+    let mut tx = state.pool.begin().await?;
+    let Some(delivery) = queries::deliveries::lock_by_id(&mut *tx, delivery_id).await? else {
+        return tx.rollback().await;
+    };
+    let now = Utc::now().naive_utc();
+    queries::delivery_leg_targets::fail_unfinished(
+        &mut tx,
+        leg_id,
+        "sync_failed",
+        "同步回退执行失败",
+        now,
+    )
+    .await?;
+    crate::services::delivery::runner::aggregate_delivery_in_tx(&mut tx, &delivery, now).await?;
+    tx.commit().await
 }
 
 /// 同步回退失败后释放投递占位；全失败时清除平台投递哈希以便上游重新处理。
@@ -357,8 +450,14 @@ async fn release_sync_failure(
     state: &AppState,
     delivery_id: i64,
     claim: Option<&DeliveryClaim>,
+    unfinished_leg: Option<i64>,
     clear_provider_hash: bool,
 ) {
+    if let Some(leg_id) = unfinished_leg
+        && let Err(error) = finish_sync_error(state, delivery_id, leg_id).await
+    {
+        tracing::warn!(%error, delivery_id, leg_id, "同步回退结果写入失败，等待维护补派");
+    }
     if let Some(claim) = claim
         && let Err(error) = state.sent_guard.release_delivery(claim).await
     {
@@ -389,6 +488,12 @@ async fn resume_sync_partial(
         || !matches!(leg.status.as_str(), "failed" | "pending" | "running")
     {
         return Ok(None);
+    }
+    // 派发租约可以超过平台投递占位 TTL；进行中的部分重投不能被提前确认为成功。
+    if leg.completed_at.is_none() {
+        return Err(SubmitError::Unavailable(
+            "投递正在处理中，请稍后重试".to_string(),
+        ));
     }
     let Some(delivery_account_id) = leg.delivery_account_id else {
         return Ok(None);
@@ -441,47 +546,50 @@ async fn resume_sync_partial(
         existing.id,
         leg.id,
         Utc::now().naive_utc(),
+        DELIVERY_CLAIM_TTL_SECONDS,
     )
     .await
     {
         Ok(reset) => reset,
         Err(error) => {
-            release_sync_failure(state, existing.id, Some(&claim), false).await;
+            release_sync_failure(state, existing.id, Some(&claim), None, false).await;
             return Err(error.into());
         }
     };
-    if !reset {
-        release_sync_failure(state, existing.id, Some(&claim), false).await;
+    let Some(lease_id) = reset else {
+        release_sync_failure(state, existing.id, Some(&claim), None, false).await;
         return Ok(Some(SubmitOutcome::Duplicate {
             delivery_id: Some(existing.id),
         }));
-    }
+    };
 
     let content = RenderedLegContent {
         msg_type: existing.content_msg_type,
         content: content_text,
         markdown: existing.content_markdown.clone(),
     };
-    let job = match build_job_from_leg(
-        state,
-        existing.id,
-        leg.id,
-        existing.owner_user_id,
-        provider,
-        delivery_account_id,
-        content,
-    )
-    .await
-    {
-        Ok(job) => job,
-        Err(error) => {
-            release_sync_failure(state, existing.id, Some(&claim), false).await;
-            return Err(error);
-        }
-    };
-    run_sync_job(state, &job, Some(&claim), false)
+    with_dispatch_lease(state, lease_id, async {
+        let job = match build_job_from_leg(
+            state,
+            existing.id,
+            leg.id,
+            existing.owner_user_id,
+            provider,
+            delivery_account_id,
+            content,
+        )
         .await
-        .map(Some)
+        {
+            Ok(job) => job,
+            Err(error) => {
+                release_sync_failure(state, existing.id, Some(&claim), Some(leg.id), false).await;
+                return Err(error);
+            }
+        };
+        run_sync_job(state, &job, Some(&claim), false).await
+    })
+    .await
+    .map(Some)
 }
 
 async fn run_sync_job(
@@ -495,7 +603,7 @@ async fn run_sync_job(
         Ok(outcome) => {
             if outcome.failed != 0 || outcome.pending != 0 {
                 let clear_hash = clear_hash_on_total_failure && outcome.delivered == 0;
-                release_sync_failure(state, delivery_id, claim, clear_hash).await;
+                release_sync_failure(state, delivery_id, claim, None, clear_hash).await;
             }
             Ok(SubmitOutcome::SyncFinished {
                 delivery_id,
@@ -506,7 +614,14 @@ async fn run_sync_job(
         }
         Err(error) => {
             tracing::warn!(error = %error, delivery_id, "同步回退执行失败");
-            release_sync_failure(state, delivery_id, claim, clear_hash_on_total_failure).await;
+            release_sync_failure(
+                state,
+                delivery_id,
+                claim,
+                Some(job.leg_id),
+                clear_hash_on_total_failure,
+            )
+            .await;
             Err(SubmitError::Database)
         }
     }
