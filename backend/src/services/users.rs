@@ -508,6 +508,30 @@ pub async fn list_users_page(
     })
 }
 
+/// 用户修改、删除和所有权转让均按主键升序加锁，避免互相操作时以相反顺序等待。
+/// 请求鉴权与取得行锁之间可能已发生转让、降级或停用，写入权限必须依据锁内快照。
+async fn lock_user_change(
+    tx: &mut Transaction<'_, MySql>,
+    actor_id: i64,
+    target_id: i64,
+) -> Result<(User, User), AppError> {
+    let first = queries::users::find_by_id_for_update(&mut **tx, actor_id.min(target_id)).await?;
+    let second = if actor_id == target_id {
+        first.clone()
+    } else {
+        queries::users::find_by_id_for_update(&mut **tx, actor_id.max(target_id)).await?
+    };
+    let (actor, target) = if actor_id <= target_id {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let actor = actor.ok_or_else(|| AppError::forbidden("仅管理员可操作"))?;
+    require_admin(&actor)?;
+    let target = target.ok_or_else(|| AppError::not_found("用户不存在"))?;
+    Ok((actor, target))
+}
+
 /// 管理端修改账号：角色、状态、用户名；返回更新后的账号。
 ///
 /// 权限与保护规则：任何账号不能修改自己的角色/状态；管理员只能修改普通
@@ -523,10 +547,8 @@ pub async fn admin_update_user(
     require_admin(actor)?;
 
     let mut tx = pool.begin().await?;
-    let Some(mut target) = queries::users::find_by_id_for_update(&mut *tx, target_id).await? else {
-        return Err(AppError::not_found("用户不存在"));
-    };
-    let actor_is_owner = is_owner(actor);
+    let (actor, mut target) = lock_user_change(&mut tx, actor.id, target_id).await?;
+    let actor_is_owner = is_owner(&actor);
 
     if let Some(role) = patch.role {
         // 提交与自身相同的角色同样拒绝：请求包含角色字段即视为尝试修改。
@@ -540,7 +562,7 @@ pub async fn admin_update_user(
             return Err(AppError::bad_request("角色非法"));
         }
         // 管理员提交任何合法角色字段（即使值相同）都需所有者任免。
-        if !actor_is_owner {
+        if !actor_is_owner || is_owner(&target) {
             return Err(AppError::forbidden("仅所有者可任免管理员"));
         }
     }
@@ -551,7 +573,7 @@ pub async fn admin_update_user(
         if status != STATUS_ACTIVE && status != STATUS_DISABLED {
             return Err(AppError::bad_request("状态非法"));
         }
-        if !actor_is_owner && target.role != ROLE_USER {
+        if is_owner(&target) || (!actor_is_owner && target.role != ROLE_USER) {
             return Err(AppError::forbidden("仅所有者可修改管理员账号"));
         }
     }
@@ -629,19 +651,8 @@ pub async fn transfer_ownership(
     require_owner(actor)?;
 
     let mut tx = pool.begin().await?;
-    // 所有转让事务都先锁当前所有者行，天然串行化；随后锁定目标行。
-    let Some(current_owner) = queries::users::find_owner_for_update(&mut *tx).await? else {
-        return Err(AppError::forbidden("仅所有者可操作"));
-    };
-    if current_owner.id != actor.id || current_owner.status != STATUS_ACTIVE {
-        return Err(AppError::forbidden("仅所有者可操作"));
-    }
-    if target_id == current_owner.id {
-        return Err(AppError::bad_request("所有权只能转让给启用的管理员"));
-    }
-    let Some(mut target) = queries::users::find_by_id_for_update(&mut *tx, target_id).await? else {
-        return Err(AppError::not_found("用户不存在"));
-    };
+    let (current_owner, mut target) = lock_user_change(&mut tx, actor.id, target_id).await?;
+    require_owner(&current_owner)?;
     if target.role != ROLE_ADMIN || target.status != STATUS_ACTIVE {
         return Err(AppError::bad_request("所有权只能转让给启用的管理员"));
     }
@@ -685,27 +696,18 @@ pub async fn admin_delete_user(
     require_admin(actor)?;
 
     let mut tx = pool.begin().await?;
-    let Some(target) = queries::users::find_by_id_for_update(&mut *tx, target_id).await? else {
-        return Err(AppError::not_found("用户不存在"));
-    };
+    let (actor, target) = lock_user_change(&mut tx, actor.id, target_id).await?;
     if target.id == actor.id {
         return Err(AppError::bad_request("不能删除自己的账号"));
     }
-    if target.role == ROLE_OWNER {
-        // 唯一 owner 下仅所有者本人可能命中，已在自删分支拦截；防御性拒绝其余情况。
-        return Err(AppError::forbidden("仅所有者可删除管理员账号"));
-    }
-    if !is_owner(actor) && target.role != ROLE_USER {
+    if is_owner(&target) || (!is_owner(&actor) && target.role != ROLE_USER) {
         return Err(AppError::forbidden("仅所有者可删除管理员账号"));
     }
 
     ensure_no_owned_resources(&mut tx, target.id).await?;
-    purge_user_related_rows(&mut tx, &target, actor.id).await?;
-    let deleted = sqlx::query("DELETE FROM users WHERE id = ?")
-        .bind(target.id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    // 清理队列时需根据负载里的 delivery_id 查询仍在库中的投递记录。
+    crate::services::queue::delete_jobs_for_user_deliveries(&mut tx, target.id).await?;
+    let deleted = queries::users::delete_with_references(&mut tx, target.id, actor.id).await?;
     if deleted != 1 {
         return Err(AppError::not_found("用户不存在"));
     }
@@ -736,24 +738,8 @@ async fn ensure_no_owned_resources(
     tx: &mut Transaction<'_, MySql>,
     owner_user_id: i64,
 ) -> Result<(), AppError> {
-    let channels: i64 =
-        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM channels WHERE owner_user_id = ?")
-            .bind(owner_user_id)
-            .fetch_one(&mut **tx)
-            .await?;
-    let accounts: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts WHERE owner_user_id = ?",
-    )
-    .bind(owner_user_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    let recipients: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS SIGNED) FROM recipients WHERE owner_user_id = ?",
-    )
-    .bind(owner_user_id)
-    .fetch_one(&mut **tx)
-    .await?;
-
+    let (channels, accounts, recipients) =
+        queries::users::owned_resource_counts(&mut **tx, owner_user_id).await?;
     let mut blockers = Vec::new();
     if channels > 0 {
         blockers.push(format!("{channels} 个通道"));
@@ -772,57 +758,6 @@ async fn ensure_no_owned_resources(
             blockers.join("、")
         )))
     }
-}
-
-/// 在删除用户行的事务内清理全部非阻塞引用与历史记录。
-///
-/// 指向 `users` 且无级联的外键中，`channels`、`delivery_accounts`、`recipients`
-/// 已由调用方以 409 拦截；这里覆盖其余外键与逻辑引用——`deliveries`（外键级联
-/// legs/targets/notices/outbox 与任务行）、`delivery_legs`、`delivery_notices`、
-/// `sessions`、`auth_identities`、`webauthn_credentials`、`wechat_login_sessions`、
-/// `recipient_bind_sessions`、`admin_audit_logs.actor_user_id`、
-/// `invite_codes.created_by` 与无外键的 `custom_plugins.created_by`。新增指向
-/// `users` 的表时必须同步更新此处。
-async fn purge_user_related_rows(
-    tx: &mut Transaction<'_, MySql>,
-    target: &User,
-    actor_id: i64,
-) -> Result<(), AppError> {
-    // 先清理队列任务：负载里的 delivery_id 需要在 deliveries 删除前仍可查询。
-    crate::services::queue::delete_jobs_for_user_deliveries(tx, target.id).await?;
-    sqlx::query("DELETE FROM deliveries WHERE owner_user_id = ?")
-        .bind(target.id)
-        .execute(&mut **tx)
-        .await?;
-    // 兜底清理纯提醒（delivery_id 为 NULL）与归属不一致的残留 leg。
-    sqlx::query("DELETE FROM delivery_legs WHERE owner_user_id = ?")
-        .bind(target.id)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("DELETE FROM delivery_notices WHERE owner_user_id = ?")
-        .bind(target.id)
-        .execute(&mut **tx)
-        .await?;
-    for sql in [
-        "DELETE FROM sessions WHERE user_id = ?",
-        "DELETE FROM auth_identities WHERE user_id = ?",
-        "DELETE FROM webauthn_credentials WHERE user_id = ?",
-        "DELETE FROM wechat_login_sessions WHERE owner_user_id = ?",
-        "DELETE FROM recipient_bind_sessions WHERE created_by = ?",
-        "DELETE FROM admin_audit_logs WHERE actor_user_id = ?",
-    ] {
-        sqlx::query(sql).bind(target.id).execute(&mut **tx).await?;
-    }
-    sqlx::query("UPDATE invite_codes SET created_by = NULL WHERE created_by = ?")
-        .bind(target.id)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query("UPDATE custom_plugins SET created_by = ? WHERE created_by = ?")
-        .bind(actor_id)
-        .bind(target.id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }
 
 /// 个人资料：修改用户名。

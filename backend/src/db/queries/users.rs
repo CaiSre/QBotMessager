@@ -290,17 +290,59 @@ where
     .await
 }
 
-/// 锁定当前所有者行（任意状态）；须在事务内使用。
-pub async fn find_owner_for_update<'e, E>(executor: E) -> Result<Option<User>, sqlx::Error>
+/// 返回阻止删除用户的通道、投递账号与接收人数量。
+pub async fn owned_resource_counts<'e, E>(
+    executor: E,
+    owner_user_id: i64,
+) -> Result<(i64, i64, i64), sqlx::Error>
 where
     E: Executor<'e, Database = MySql>,
 {
-    sqlx::query_as::<_, User>(
-        "SELECT id, email, name, password_hash, role, status, last_login_at, created_at \
-         FROM users WHERE role = 'owner' ORDER BY id LIMIT 1 FOR UPDATE",
+    sqlx::query_as(
+        "SELECT \
+         (SELECT CAST(COUNT(*) AS SIGNED) FROM channels WHERE owner_user_id = ?), \
+         (SELECT CAST(COUNT(*) AS SIGNED) FROM delivery_accounts WHERE owner_user_id = ?), \
+         (SELECT CAST(COUNT(*) AS SIGNED) FROM recipients WHERE owner_user_id = ?)",
     )
-    .fetch_optional(executor)
+    .bind(owner_user_id)
+    .bind(owner_user_id)
+    .bind(owner_user_id)
+    .fetch_one(executor)
     .await
+}
+
+/// 删除账号及其历史与非级联引用，返回删除的用户行数。
+/// 调用方须在同一事务中锁定用户、排除阻塞资源并先清理队列任务。
+pub async fn delete_with_references(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    target_id: i64,
+    actor_id: i64,
+) -> Result<u64, sqlx::Error> {
+    for sql in [
+        // 投递记录级联清理 legs、targets、notices 和 outbox，再兜底清理纯提醒与残余 leg。
+        "DELETE FROM deliveries WHERE owner_user_id = ?",
+        "DELETE FROM delivery_legs WHERE owner_user_id = ?",
+        "DELETE FROM delivery_notices WHERE owner_user_id = ?",
+        "DELETE FROM sessions WHERE user_id = ?",
+        "DELETE FROM auth_identities WHERE user_id = ?",
+        "DELETE FROM webauthn_credentials WHERE user_id = ?",
+        "DELETE FROM wechat_login_sessions WHERE owner_user_id = ?",
+        "DELETE FROM recipient_bind_sessions WHERE created_by = ?",
+        "DELETE FROM admin_audit_logs WHERE actor_user_id = ?",
+        "UPDATE invite_codes SET created_by = NULL WHERE created_by = ?",
+    ] {
+        sqlx::query(sql).bind(target_id).execute(&mut **tx).await?;
+    }
+    sqlx::query("UPDATE custom_plugins SET created_by = ? WHERE created_by = ?")
+        .bind(actor_id)
+        .bind(target_id)
+        .execute(&mut **tx)
+        .await?;
+    let result = sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(target_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(result.rows_affected())
 }
 
 /// 可接收运维告警的启用 owner/admin 邮箱。

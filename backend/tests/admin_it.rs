@@ -4436,6 +4436,8 @@ async fn settings_env_import_ignores_invalid_migrated_values() {
         "trusted_proxies",
         "push_queue_max",
         "push_queue_max_per_user",
+        "wechat_context_token_send_limit",
+        "wechat_context_token_reminder_at",
         "retention_audit_days",
         "retention_interval_hours",
     ];
@@ -4448,6 +4450,8 @@ async fn settings_env_import_ignores_invalid_migrated_values() {
         ("TRUSTED_PROXIES", "not-a-cidr"),
         ("PUSH_QUEUE_MAX", "10"),
         ("PUSH_QUEUE_MAX_PER_USER", "20"),
+        ("WECHAT_CONTEXT_TOKEN_SEND_LIMIT", "5"),
+        ("WECHAT_CONTEXT_TOKEN_REMINDER_AT", "9"),
         ("RETENTION_AUDIT_DAYS", "36501"),
         ("RETENTION_INTERVAL_HOURS", "0"),
     ];
@@ -4473,6 +4477,8 @@ async fn settings_env_import_ignores_invalid_migrated_values() {
     assert_eq!(runtime.trusted_proxies(), "");
     assert_eq!(runtime.push_queue_max(), 200);
     assert_eq!(runtime.push_queue_max_per_user(), 20);
+    assert_eq!(runtime.wechat_context_token_send_limit(), 10);
+    assert_eq!(runtime.wechat_context_token_reminder_at(), 9);
     assert_eq!(runtime.retention_policy().audit_days, 180);
     assert_eq!(runtime.retention_policy().interval_hours, 24);
     for key in [
@@ -4481,6 +4487,8 @@ async fn settings_env_import_ignores_invalid_migrated_values() {
         "trusted_proxies",
         "push_queue_max",
         "push_queue_max_per_user",
+        "wechat_context_token_send_limit",
+        "wechat_context_token_reminder_at",
         "retention_audit_days",
         "retention_interval_hours",
     ] {
@@ -4509,6 +4517,8 @@ async fn settings_db_invalid_migrated_values_and_queue_pair_fallback() {
         "trusted_proxies",
         "push_queue_max",
         "push_queue_max_per_user",
+        "wechat_context_token_send_limit",
+        "wechat_context_token_reminder_at",
         "retention_audit_days",
     ];
     let snapshot = snapshot_settings(&fixture.pool, &keys).await;
@@ -4519,6 +4529,8 @@ async fn settings_db_invalid_migrated_values_and_queue_pair_fallback() {
         ("trusted_proxies", "nope"),
         ("push_queue_max", "5"),
         ("push_queue_max_per_user", "20"),
+        ("wechat_context_token_send_limit", "5"),
+        ("wechat_context_token_reminder_at", "9"),
         ("retention_audit_days", "-1"),
     ] {
         sqlx::query(
@@ -4544,6 +4556,15 @@ async fn settings_db_invalid_migrated_values_and_queue_pair_fallback() {
     assert_eq!(runtime.trusted_proxies(), "");
     assert_eq!(runtime.push_queue_max(), 200);
     assert_eq!(runtime.push_queue_max_per_user(), 20);
+    assert_eq!(runtime.wechat_context_token_send_limit(), 5);
+    assert_eq!(runtime.wechat_context_token_reminder_at(), 4);
+    assert_eq!(
+        system_setting_value(&fixture.pool, "wechat_context_token_reminder_at")
+            .await
+            .as_deref(),
+        Some("9"),
+        "只读重载不得改写旧库设置"
+    );
     assert_eq!(runtime.retention_policy().audit_days, 180);
     for key in keys {
         assert_eq!(
@@ -4552,6 +4573,19 @@ async fn settings_db_invalid_migrated_values_and_queue_pair_fallback() {
             "{key} 来源应保持 database"
         );
     }
+
+    // 修改单个字段时一并持久化校正值，防止下次 worker 重载又按旧提醒值重新计算。
+    let changes = json!({"wechat_context_token_send_limit": 8});
+    let values = runtime.validate(changes.as_object().unwrap()).unwrap();
+    runtime.persist(&fixture.pool, &values).await.unwrap();
+    runtime.apply(&values);
+    assert_eq!(runtime.wechat_context_token_reminder_at(), 4);
+    runtime
+        .load_readonly(&fixture.pool, &fixture.state.config.qq_allowed_hosts)
+        .await
+        .unwrap();
+    assert_eq!(runtime.wechat_context_token_send_limit(), 8);
+    assert_eq!(runtime.wechat_context_token_reminder_at(), 4);
 
     restore_settings(&fixture.pool, &snapshot).await;
 }
@@ -5259,6 +5293,108 @@ async fn stats_report_explicit_operation_rates_and_fallback_success() {
 }
 
 // --------------------------------------------------------------------------- 所有者保护
+
+/// 固定并发顺序：用户管理请求已鉴权，等取得写锁时所有权转让已经提交。
+#[tokio::test]
+async fn stale_owner_cannot_change_new_owner_or_delete_admin() {
+    use qbotmessager::services::users::{self, AdminUserPatch};
+
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let pool = &fixture.pool;
+    let (next, _) = make_admin(&fixture, "next-owner").await;
+    let (owner, _) = make_owner(&fixture, "previous-owner").await;
+    let (admin, _) = make_admin(&fixture, "protected-admin").await;
+    let stale = queries::users::find_by_id(pool, owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    users::transfer_ownership(pool, &stale, next.id, None)
+        .await
+        .unwrap();
+
+    for (patch, message) in [
+        (
+            AdminUserPatch {
+                role: Some(ROLE_USER),
+                ..Default::default()
+            },
+            "仅所有者可任免管理员",
+        ),
+        (
+            AdminUserPatch {
+                status: Some(STATUS_DISABLED),
+                ..Default::default()
+            },
+            "仅所有者可修改管理员账号",
+        ),
+    ] {
+        let error = users::admin_update_user(pool, &stale, next.id, patch, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.detail(), message);
+    }
+    let error = users::admin_delete_user(pool, &stale, admin.id, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.detail(), "仅所有者可删除管理员账号");
+    assert_eq!(
+        queries::users::find_active_owner(pool)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        next.id
+    );
+    assert!(
+        queries::users::find_by_id(pool, admin.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_transfer_and_disable_preserve_active_owner() {
+    use qbotmessager::services::users::{self, AdminUserPatch};
+
+    let _guard = TEST_LOCK.lock().await;
+    let fixture = setup().await;
+    let pool = &fixture.pool;
+    let (owner, _) = make_owner(&fixture, "transfer-disable-owner").await;
+    let (target, _) = make_admin(&fixture, "transfer-disable-target").await;
+    let actor = queries::users::find_by_id(pool, owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let patch = AdminUserPatch {
+        status: Some(STATUS_DISABLED),
+        ..Default::default()
+    };
+    let (transfer, disable) = tokio::join!(
+        users::transfer_ownership(pool, &actor, target.id, None),
+        users::admin_update_user(pool, &actor, target.id, patch, None)
+    );
+    let expected_owner = match (transfer, disable) {
+        (Ok(_), Err(error)) => {
+            assert_eq!(error.detail(), "仅所有者可修改管理员账号");
+            target.id
+        }
+        (Err(error), Ok(_)) => {
+            assert_eq!(error.detail(), "所有权只能转让给启用的管理员");
+            owner.id
+        }
+        _ => panic!("转让与停用必须恰有一个成功"),
+    };
+    assert_eq!(
+        queries::users::find_active_owner(pool)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        expected_owner
+    );
+}
 
 /// 两个并发转让事务（同一所有者分别转让给 A、B）在所有者行上串行，
 /// 先提交者胜出；后到者基于已提交的新所有者重新评估而拒绝，系统始终只有一位所有者。
