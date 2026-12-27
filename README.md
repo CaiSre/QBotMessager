@@ -1,6 +1,6 @@
 <p align="center">
   <a href="./docs/brand/icon.svg">
-    <img src="./docs/message-flow.svg" width="720" alt="GitHub、监控告警和 Webhook 消息经 QBotMessager 投递到 QQ 或微信">
+    <img src="./docs/message-flow.svg" width="720" alt="QBotMessager 将飞书、钉钉、企业微信格式的 Webhook 消息转换后发到 QQ 私聊、QQ 群或微信，也支持 GitHub、RustFS 和自定义 JSON 插件">
   </a>
 </p>
 
@@ -17,11 +17,12 @@
   <a href="https://www.gnu.org/licenses/agpl-3.0"><img alt="License: AGPL v3" src="https://img.shields.io/badge/License-AGPL_v3-blue"></a>
 </p>
 
-<p align="center">通过 Webhook，把 GitHub 构建结果、服务器告警等通知发到 QQ 私聊、QQ 群或微信。</p>
+<p align="center">把原本发给飞书、钉钉或企业微信机器人的 Webhook 消息，转换后推送到 <strong>QQ 私聊、QQ 群或微信</strong>。</p>
 
 ## 功能特性
 
-- **内置插件**支持钉钉、企业微信、飞书、GitHub 和 RustFS。
+- **Webhook 格式转换**支持文本、Markdown 和部分卡片消息。
+- **GitHub 和 RustFS 插件**可接收构建结果、文件上传等事件通知。
 - 通过**自定义插件**，从脚本发来的 JSON 中提取标题和正文。
 - 支持**多目标推送**，一条通知能发给多人或多个 QQ 群。
 - 配置**主备通道**后，QQ 和微信可以在发送失败时互相补位。
@@ -110,11 +111,13 @@ QQ 私聊和 QQ 群都需要先添加机器人。
 
 ### 创建通道并试发
 
+**钩子类型看发送端用什么格式，投递目标看你想在哪里收消息。** 例如，把原本发给钉钉机器人的告警改发到 QQ 群，钩子类型仍选「钉钉」。
+
 1. 在「Webhook 通道」新建通道，钩子类型选「钉钉」，模式选「单通道」。这里只借用钉钉的消息格式，无需钉钉账号。
 2. 选择刚才的投递账号，再勾选接收人或填写 QQ 群 OpenID。创建后**立即保存 Webhook Token，页面只展示一次**。
 3. 进入「推送调试」，选中该通道，填入 Token，消息类型选「文本 text」，输入「部署完成」，点「发送测试消息」。
 
-也可以把下面的 `<通道 Token>` 换成刚才保存的值，在本机终端发一条消息。
+在监控系统里保留钉钉文本消息模板，将发送地址换成新通道的 Webhook 地址，并在请求头 `X-Webhook-Token` 中填入通道 Token。也可以替换下面的 `<通道 Token>`，在本机模拟这次请求。
 
 ```bash
 curl http://localhost:3000/webhook/dingtalk \
