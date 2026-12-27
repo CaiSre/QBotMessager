@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="720" height="284" viewBox="0 0 720 284" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="242" viewBox="0 0 720 242" role="img" aria-labelledby="title description">
   <title id="title">QBotMessager 消息投递</title>
   <desc id="description">QBotMessager 把飞书、钉钉、企业微信格式的 Webhook 消息转换后推送到 QQ 私聊、QQ 群或微信，也可接收 GitHub 和 RustFS 事件，并通过自定义插件转换 JSON 消息。</desc>
   <style>
@@ -20,6 +20,7 @@
     @media (prefers-reduced-motion: no-preference) {
       /* 每 2 秒演示一条消息，前半程接收，后半程投递。 */
       .pulse { animation: send 8s linear infinite both; }
+      .event-icon { animation: highlight 8s ease-in-out infinite both; }
       .second { animation-delay: -6s; }
       .third { animation-delay: -4s; }
       .fourth { animation-delay: -2s; }
@@ -32,6 +33,10 @@
     @keyframes send {
       0% { stroke-dashoffset: 12; }
       12.5%, 100% { stroke-dashoffset: -110; }
+    }
+    @keyframes highlight {
+      0%, 9% { stroke-width: 3.2; }
+      12.5%, 100% { stroke-width: 2.3; }
     }
     @keyframes blink {
       0%, 45%, 49%, 100% { transform: scaleY(1); }
@@ -47,25 +52,24 @@
       <stop stop-color="#588bff" stop-opacity=".24"/>
       <stop offset="1" stop-color="#588bff" stop-opacity="0"/>
     </radialGradient>
-    <path id="bots" pathLength="100" d="M248 68h8c42 0 36 90 84 90h24"/>
-    <path id="github" pathLength="100" d="M248 128h8c42 0 36 30 84 30h24"/>
-    <path id="rustfs" pathLength="100" d="M248 188h8c42 0 36-30 84-30h24"/>
-    <path id="custom" pathLength="100" d="M248 248h8c42 0 36-90 84-90h24"/>
+    <path id="bots" pathLength="100" d="M248 89h8c42 0 36 69 84 69h24"/>
+    <path id="events" pathLength="100" d="M248 158h116"/>
+    <path id="custom" pathLength="100" d="M248 227h8c42 0 36-69 84-69h24"/>
     <path id="private" pathLength="100" d="M448 158h20c44 0 40-69 84-69h14"/>
     <path id="group" pathLength="100" d="M448 158h118"/>
     <path id="wechat" pathLength="100" d="M448 158h20c44 0 40 69 84 69h14"/>
   </defs>
 
-  <circle cx="406" cy="158" r="115" fill="url(#glow)"/>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="406" cy="137" r="104" fill="url(#glow)"/>
+  <g transform="translate(0 -21)" fill="none" stroke-linecap="round" stroke-linejoin="round">
     <g class="wire" stroke-width="2.5">
-      <use href="#bots"/><use href="#github"/><use href="#rustfs"/><use href="#custom"/>
+      <use href="#bots"/><use href="#events"/><use href="#custom"/>
       <use href="#private"/><use href="#group"/><use href="#wechat"/>
     </g>
     <g stroke-width="5">
       <use href="#bots" class="input pulse"/>
-      <use href="#github" class="input pulse second"/>
-      <use href="#rustfs" class="input pulse third"/>
+      <use href="#events" class="input pulse second"/>
+      <use href="#events" class="input pulse third"/>
       <use href="#custom" class="input pulse fourth"/>
       <use href="#private" class="output pulse first-out"/>
       <use href="#group" class="output pulse second-out"/>
@@ -77,21 +81,25 @@
       <path class="output" d="m544 83 6 6-6 6m0 57 6 6-6 6m0 57 6 6-6 6"/>
     </g>
     <g class="node">
-      <rect x="10" y="44" width="238" height="48" rx="14"/>
-      <rect x="10" y="104" width="238" height="48" rx="14"/>
-      <rect x="10" y="164" width="238" height="48" rx="14"/>
-      <rect x="10" y="224" width="238" height="48" rx="14"/>
+      <rect x="10" y="66" width="238" height="46" rx="14"/>
+      <rect x="10" y="135" width="238" height="46" rx="14"/>
+      <rect x="10" y="204" width="238" height="46" rx="14"/>
       <rect x="566" y="66" width="144" height="46" rx="14"/>
       <rect x="566" y="135" width="144" height="46" rx="14"/>
       <rect x="566" y="204" width="144" height="46" rx="14"/>
     </g>
     <g class="input" stroke-width="2.3">
-      <path d="M28 58h14a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4h-7l-6 5v-5h-1a4 4 0 0 1-4-4v-9a4 4 0 0 1 4-4Zm2 7h10m-10 4h6"/>
-      <circle cx="28" cy="121" r="3"/><circle cx="28" cy="135" r="3"/>
-      <circle cx="42" cy="121" r="3"/><path d="M28 124v8M42 124c0 8-14 3-14 9"/>
-      <ellipse cx="35" cy="181" rx="10" ry="4"/>
-      <path d="M25 181v14c0 5 20 5 20 0v-14m-20 7c0 5 20 5 20 0"/>
-      <path d="m30 242-6 6 6 6m10-12 6 6-6 6m-3-15-4 18"/>
+      <path d="M28 79h14a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4h-7l-6 5v-5h-1a4 4 0 0 1-4-4v-9a4 4 0 0 1 4-4Zm2 7h10m-10 4h6"/>
+      <g class="event-icon second" transform="translate(35 158)">
+        <circle cx="-7" cy="-7" r="3"/><circle cx="-7" cy="7" r="3"/>
+        <circle cx="7" cy="-7" r="3"/><path d="M-7-4v8M7-4c0 8-14 3-14 9"/>
+      </g>
+      <path class="wire" stroke-width="1.5" d="M101 78v22M153 78v22M129 147v22"/>
+      <g class="event-icon third" transform="translate(153 158)">
+        <ellipse cy="-7" rx="10" ry="4"/>
+        <path d="M-10-7V7c0 5 20 5 20 0V-7M-10 0c0 5 20 5 20 0"/>
+      </g>
+      <path d="m30 221-6 6 6 6m10-12 6 6-6 6m-3-15-4 18"/>
     </g>
     <g class="output" stroke-width="2.4">
       <path d="M594 79c-7 0-12 4-12 10 0 3 1 5 4 7l-1 5 6-3h3c7 0 12-4 12-9s-5-10-12-10ZM590 89h8"/>
@@ -106,18 +114,20 @@
     <text class="heading" x="406" y="24">格式转换/消息队列</text>
     <text class="heading" x="638" y="24">投递目标</text>
   </g>
-  <g>
-    <text class="sources" x="58" y="75">飞书 / 钉钉 / 企业微信</text>
-    <text class="sources" x="58" y="135">GitHub</text>
-    <text class="sources" x="58" y="195">RustFS</text>
-    <text class="sources" x="58" y="255">自定义 JSON 插件</text>
+  <g transform="translate(0 -21)">
+    <text class="sources" x="58" y="96">飞书</text>
+    <text class="sources" x="110" y="96">钉钉</text>
+    <text class="sources" x="162" y="96">企业微信</text>
+    <text class="sources" x="55" y="165">GitHub</text>
+    <text class="sources" x="172" y="165">RustFS</text>
+    <text class="sources" x="58" y="234">自定义 JSON 插件</text>
     <text x="619" y="96">QQ 私聊</text>
     <text x="619" y="165">QQ 群</text>
     <text x="619" y="234">微信</text>
   </g>
 
   <!-- GitHub 以独立图片加载 SVG，图标内嵌以免依赖外部资源。 -->
-  <g transform="translate(346 98) scale(1.875)">
+  <g transform="translate(346 77) scale(1.875)">
     <circle cx="31" cy="31" r="30" fill="url(#shell)"/>
     <rect x="10" y="16" width="42" height="29" rx="14.5" fill="#fff"/>
     <path class="eyes" d="M24 27v6m14-6v6" stroke="#1b2451" stroke-width="6.5" stroke-linecap="round"/>
