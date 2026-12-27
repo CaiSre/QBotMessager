@@ -28,6 +28,7 @@ export default function LoginPage() {
   const [fieldErrors, setFieldErrors] = useState<{ account?: string; password?: string }>({});
   const [busy, setBusy] = useState<"password" | "passkey" | null>(null);
   const [oauthBusy, setOauthBusy] = useState<string | null>(null);
+  const loginPending = busy !== null || oauthBusy !== null;
   const [supported, setSupported] = useState(false);
 
   useEffect(() => {
@@ -36,6 +37,7 @@ export default function LoginPage() {
 
   async function submitPassword(event: React.FormEvent) {
     event.preventDefault();
+    if (loginPending) return;
     const next: { account?: string; password?: string } = {};
     if (!account.trim()) next.account = "请填写账户";
     if (!password) next.password = "请填写密码";
@@ -163,7 +165,7 @@ export default function LoginPage() {
                   />
                   <FieldError>{fieldErrors.password}</FieldError>
                 </Field>
-                <Button className="w-full" disabled={busy !== null} type="submit">
+                <Button className="w-full" disabled={loginPending} type="submit">
                   {busy === "password" ? "登录中…" : "登录"}
                 </Button>
               </FieldGroup>
@@ -172,7 +174,7 @@ export default function LoginPage() {
             {supported && meta.data?.passkey_enabled ? (
               <Button
                 className="w-full"
-                disabled={busy !== null}
+                disabled={loginPending}
                 variant="secondary"
                 onClick={() => void loginWithPasskey()}
               >
@@ -205,7 +207,7 @@ export default function LoginPage() {
                   <Button
                     key={provider.key}
                     className="w-full"
-                    disabled={busy !== null || oauthBusy !== null}
+                    disabled={loginPending}
                     variant="outline"
                     onClick={() => void startOAuth(provider.key)}
                   >
