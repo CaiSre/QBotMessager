@@ -30,6 +30,7 @@ import { SelectField, type SelectOption } from "@/components/select-field";
 import {
   DELIVERY_STATUS_LABELS,
   formatDateTime,
+  formatDeliveryProgress,
   truncate,
 } from "@/lib/format";
 import { useApi, useChannels } from "@/lib/hooks";
@@ -40,7 +41,6 @@ import {
   hookTypeLabel,
   type BuiltinHookType,
   type DeliveryPage,
-  type DeliverySummary,
 } from "@/lib/types";
 
 const PAGE_SIZE = 20;
@@ -55,25 +55,8 @@ const BUILTIN_HOOK_TYPES: BuiltinHookType[] = [
 
 const STATUS_OPTIONS: SelectOption[] = [
   { value: "all", label: "全部状态" },
-  { value: "delivered", label: "已送达" },
-  { value: "partial", label: "部分送达" },
-  { value: "failed", label: "失败" },
-  { value: "waiting_token", label: "等待微信上下文" },
-  { value: "expired", label: "已过期" },
-  { value: "pending", label: "等待中" },
-  { value: "running", label: "投递中" },
-  { value: "cancelled", label: "已取消" },
+  ...Object.entries(DELIVERY_STATUS_LABELS).map(([value, label]) => ({ value, label })),
 ];
-
-function countText(delivery: DeliverySummary): string {
-  const delivered = delivery.delivered_count ?? 0;
-  const unconfirmed = delivery.unconfirmed_count ?? 0;
-  const failed = delivery.failed_count ?? 0;
-  const total = delivery.targets_total ?? delivered + unconfirmed + failed;
-  return `target ${delivered + unconfirmed}/${total}${
-    unconfirmed > 0 ? `（未确认 ${unconfirmed}）` : ""
-  }`;
-}
 
 export default function DeliveryLogsPage() {
   const me = useMe();
@@ -119,15 +102,15 @@ export default function DeliveryLogsPage() {
   return (
     <div className="flex flex-col lg:h-[calc(100dvh-4rem)]">
       <PageHeader
-        description="按 delivery 查看逻辑消息状态，并下钻到 provider leg 与单个接收人 target"
+        description="查看消息状态，打开详情追踪各平台和接收目标的投递结果。"
         title="投递记录"
       />
       <ErrorAlert message={error} />
 
       <Card className="mb-4 shrink-0" size="sm">
         <CardContent>
-          <div className="flex flex-row flex-wrap items-end gap-4">
-            <div className="w-44">
+          <div className="grid grid-cols-2 items-end gap-3 sm:flex sm:flex-wrap sm:gap-4">
+            <div className="min-w-0 sm:w-44">
               <SelectField
                 id="delivery-hook-type"
                 label="钩子类型"
@@ -139,7 +122,7 @@ export default function DeliveryLogsPage() {
                 }}
               />
             </div>
-            <div className="w-48">
+            <div className="min-w-0 sm:w-48">
               <SelectField
                 id="delivery-status"
                 label="状态"
@@ -151,12 +134,12 @@ export default function DeliveryLogsPage() {
                 }}
               />
             </div>
-            <div className="min-w-56 flex-1">
+            <div className="col-span-2 min-w-0 flex-1 sm:min-w-56">
               <Field>
                 <FieldLabel htmlFor="delivery-keyword">内容 / 请求 ID 关键字</FieldLabel>
                 <Input
                   id="delivery-keyword"
-                  placeholder="按消息内容片段或 request_id 筛选"
+                  placeholder="输入消息片段或请求 ID"
                   value={keyword}
                   onChange={(event) => setKeyword(event.target.value)}
                   onKeyDown={(event) => {
@@ -165,7 +148,7 @@ export default function DeliveryLogsPage() {
                 />
               </Field>
             </div>
-            <Button variant="secondary" onClick={applyFilters}>
+            <Button className="col-span-2" variant="secondary" onClick={applyFilters}>
               筛选
             </Button>
           </div>
@@ -174,7 +157,7 @@ export default function DeliveryLogsPage() {
 
       <Card className="min-h-[24rem] flex-1">
         <CardHeader className="shrink-0">
-          <CardTitle>Delivery 列表</CardTitle>
+          <CardTitle>消息列表</CardTitle>
           <CardAction>
             <Button
               disabled={deliveries.validating}
@@ -187,7 +170,7 @@ export default function DeliveryLogsPage() {
           </CardAction>
         </CardHeader>
         <CardContent className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-auto max-lg:max-h-[60dvh]">
+          <div className="min-h-0 flex-1 overflow-auto max-lg:max-h-[60dvh]" key={query}>
             <PageState
               empty={Boolean(data && data.items.length === 0)}
               emptyText="没有符合条件的投递记录"
@@ -195,42 +178,23 @@ export default function DeliveryLogsPage() {
               loading={deliveries.loading}
             >
               {data && data.items.length > 0 ? (
-                <Table containerClassName="overflow-visible">
+                <Table stackOnMobile containerClassName="overflow-visible">
                   <TableHeader className="sticky top-0 z-10 bg-card">
                     <TableRow>
+                      <TableHead>状态</TableHead>
+                      <TableHead>消息详情</TableHead>
+                      <TableHead>目标</TableHead>
                       <TableHead>时间</TableHead>
                       {adminOrOwner ? <TableHead>所属用户</TableHead> : null}
                       <TableHead>钩子类型</TableHead>
                       <TableHead>推送来源</TableHead>
                       <TableHead>模式</TableHead>
-                      <TableHead>状态</TableHead>
-                      <TableHead>目标</TableHead>
-                      <TableHead>内容</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {data.items.map((row) => (
                       <TableRow key={row.id}>
-                        <TableCell>{formatDateTime(row.created_at)}</TableCell>
-                        {adminOrOwner ? (
-                          <TableCell>
-                            <span className="text-sm">{row.owner_email ?? "—"}</span>
-                          </TableCell>
-                        ) : null}
-                        <TableCell>{hookTypeLabel(row.hook_type)}</TableCell>
-                        <TableCell>
-                          <span className="text-sm">{row.push_source || "—"}</span>
-                        </TableCell>
-                        <TableCell>
-                          <span className="text-sm">
-                            {row.mode
-                              ? row.mode === "parallel"
-                                ? "历史并行"
-                                : CHANNEL_MODE_LABELS[row.mode]
-                              : "—"}
-                          </span>
-                        </TableCell>
-                        <TableCell>
+                        <TableCell data-label="状态">
                           <div className="flex flex-wrap items-center gap-1">
                             <DeliveryStatusBadge
                               label={DELIVERY_STATUS_LABELS[row.status] ?? row.status}
@@ -241,12 +205,9 @@ export default function DeliveryLogsPage() {
                             ) : null}
                           </div>
                         </TableCell>
-                        <TableCell>
-                          <span className="text-sm">{countText(row)}</span>
-                        </TableCell>
-                        <TableCell>
+                        <TableCell data-label="消息详情">
                           <Button
-                            className="block h-auto max-w-80 justify-start truncate p-0 text-left"
+                            className="block h-auto max-w-full justify-start truncate p-0 text-left underline sm:max-w-64"
                             size="xs"
                             type="button"
                             variant="link"
@@ -255,8 +216,29 @@ export default function DeliveryLogsPage() {
                               setSelectedId(row.id);
                             }}
                           >
-                            {truncate(row.content_preview, 50)}
+                            <span className="sr-only">查看投递详情 #{row.id} </span>
+                            {row.content_preview ? truncate(row.content_preview, 50) : "查看详情"}
                           </Button>
+                        </TableCell>
+                        <TableCell data-label="目标">{formatDeliveryProgress(row)}</TableCell>
+                        <TableCell data-label="时间">{formatDateTime(row.created_at)}</TableCell>
+                        {adminOrOwner ? (
+                          <TableCell data-label="所属用户">
+                            <span className="text-sm">{row.owner_email ?? "—"}</span>
+                          </TableCell>
+                        ) : null}
+                        <TableCell data-label="钩子类型">{hookTypeLabel(row.hook_type)}</TableCell>
+                        <TableCell data-label="推送来源">
+                          <span className="text-sm">{row.push_source || "—"}</span>
+                        </TableCell>
+                        <TableCell data-label="模式">
+                          <span className="text-sm">
+                            {row.mode
+                              ? row.mode === "parallel"
+                                ? "历史并行"
+                                : CHANNEL_MODE_LABELS[row.mode]
+                              : "—"}
+                          </span>
                         </TableCell>
                       </TableRow>
                     ))}

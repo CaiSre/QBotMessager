@@ -50,15 +50,15 @@ export function ListPagination({
   }
 
   return (
-      <div
-        className={`mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3 ${
-          disabled ? "opacity-60" : ""
-        }`}
-      >
+    <div
+      className={`@container mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3 ${
+        disabled ? "opacity-60" : ""
+      }`}
+    >
       <p className="text-sm text-muted-foreground">
         共 {total} 条 · 第 {currentPage} / {totalPages} 页
       </p>
-      <Pagination className="mx-0 w-auto">
+      <Pagination aria-label="分页" className="mx-0 w-auto">
         <PaginationContent>
           <PaginationItem>
             <PaginationPrevious
@@ -75,8 +75,9 @@ export function ListPagination({
           </PaginationItem>
           {pageWindow(currentPage, totalPages).map((item) =>
             typeof item === "number" ? (
-              <PaginationItem key={item}>
+              <PaginationItem className={item === currentPage ? undefined : "hidden @lg:block"} key={item}>
                 <PaginationLink
+                  aria-disabled={disabled || item === currentPage}
                   aria-label={`第 ${item} 页`}
                   href="#"
                   isActive={item === currentPage}
@@ -89,7 +90,7 @@ export function ListPagination({
                 </PaginationLink>
               </PaginationItem>
             ) : (
-              <PaginationItem key={item}>
+              <PaginationItem className="hidden @lg:block" key={item}>
                 <PaginationEllipsis />
               </PaginationItem>
             ),

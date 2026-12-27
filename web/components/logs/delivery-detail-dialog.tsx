@@ -21,6 +21,7 @@ import {
   LEG_STATUS_LABELS,
   TARGET_STATUS_LABELS,
   formatDateTime,
+  formatDeliveryProgress,
   parseUtcDateTime,
 } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
@@ -35,10 +36,15 @@ import {
 } from "@/lib/types";
 
 const ROLE_LABELS: Record<string, string> = {
-  primary: "主 leg",
-  fallback: "备用 leg",
-  single: "单通道 leg",
-  parallel: "历史并行 leg",
+  primary: "主通道",
+  fallback: "备用通道",
+  single: "单通道",
+  parallel: "历史并行通道",
+};
+
+const DISPATCH_LABELS: Record<string, string> = {
+  ready: "等待派发",
+  failed: "派发失败",
 };
 
 const TARGET_ERROR_LABELS: Record<string, string> = {
@@ -104,7 +110,7 @@ function LegTargets({
 }) {
   const targets = targetsForLeg(leg, allTargets);
   if (targets.length === 0) {
-    return <FieldDescription>该 leg 暂无 target 明细。</FieldDescription>;
+    return <FieldDescription>该通道暂无目标明细。</FieldDescription>;
   }
   return (
     <div className="flex flex-col gap-2">
@@ -204,8 +210,8 @@ export function DeliveryDetailDialog({
       );
       setRetryMessage(
         result.idempotent
-          ? `该重试请求已处理过，沿用重试 delivery #${result.id}。`
-          : `已创建重试 delivery #${result.id}；原 delivery 与历史时间线保持不变。`,
+          ? `该请求已处理，沿用重试记录 #${result.id}。`
+          : `已创建重试记录 #${result.id}，原投递记录保持不变。`,
       );
       await onRetried();
     } catch (err) {
@@ -225,11 +231,11 @@ export function DeliveryDetailDialog({
         }
       }}
     >
-      <DialogContent className="grid-cols-[minmax(0,1fr)] max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
+      <DialogContent className="grid-cols-[minmax(0,1fr)] max-h-[90dvh] overflow-y-auto wrap-anywhere sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>投递详情 #{deliveryId}</DialogTitle>
           <DialogDescription>
-            delivery 表示逻辑消息，leg 表示 provider/账号尝试，target 表示单个接收人的最终结果。
+            查看消息内容、各平台的投递过程和每个目标的送达结果。
           </DialogDescription>
         </DialogHeader>
 
@@ -273,21 +279,18 @@ export function DeliveryDetailDialog({
               <dd>{formatDateTime(data.finished_at)}</dd>
               <dt className="text-muted-foreground">目标汇总</dt>
               <dd>
-                共 {data.targets_total ?? allTargets.length} · 送达{" "}
-                {data.delivered_count ?? 0} · 未确认 {data.unconfirmed_count ?? 0} · 失败{" "}
-                {data.failed_count ?? 0}
+                {formatDeliveryProgress(data)} · 失败 {data.failed_count ?? 0}
               </dd>
             </dl>
 
             {data.mode === "failover" ? (
               <FieldDescription>
-                主备以接收人为粒度切换：主 target 失败会保留失败明细，但 fallback
-                成功后 delivery 的最终状态仍显示“已送达”，不会因主 leg 的失败汇总为 partial。
+                每位接收人独立切换通道。备用通道送达后，该接收人计为已送达，时间线仍保留主通道的失败记录。
               </FieldDescription>
             ) : null}
             {data.mode === "parallel" ? (
               <FieldDescription>
-                历史并行 delivery 仅支持只读查看，不支持重试；如需继续投递，请先将原通道迁移为单通道或主备。
+                历史并行记录仅供查看，无法重试。如需继续投递，请先将原通道迁移为单通道或主备。
               </FieldDescription>
             ) : null}
 
@@ -295,9 +298,9 @@ export function DeliveryDetailDialog({
               <p className="font-heading text-base font-medium">投递时间线</p>
               {legs.length === 0 ? (
                 <Alert>
-                  <AlertTitle>暂无 leg 明细</AlertTitle>
+                  <AlertTitle>暂无投递明细</AlertTitle>
                   <AlertDescription>
-                    该记录可能来自旧数据或仍在派发；target 会随 worker 执行逐步写入。
+                    正在派发的消息会逐步显示各目标的投递结果。部分历史记录可能没有明细。
                   </AlertDescription>
                 </Alert>
               ) : (
@@ -336,7 +339,7 @@ export function DeliveryDetailDialog({
                               status={leg.status}
                             />
                             {leg.dispatch_state && leg.dispatch_state !== "queued" ? (
-                              <Badge variant="outline">派发：{leg.dispatch_state}</Badge>
+                              <Badge variant="outline">{DISPATCH_LABELS[leg.dispatch_state] ?? leg.dispatch_state}</Badge>
                             ) : null}
                           </div>
                           {leg.error_code || leg.error_message ? (
@@ -372,7 +375,7 @@ export function DeliveryDetailDialog({
             ) : null}
             {retryable(data) ? (
               <FieldDescription>
-                手动重试只会复制失败或过期 target，并生成新的 request_id 与 target ID。
+                手动重试仅发送给失败或过期的目标，并生成新的请求 ID 和目标 ID。
               </FieldDescription>
             ) : null}
           </div>

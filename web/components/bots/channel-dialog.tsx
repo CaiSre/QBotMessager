@@ -26,6 +26,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { ChevronDown } from "lucide-react";
 import { api, messageOf } from "@/lib/api";
 import {
+  MAX_CHANNEL_TARGETS,
+  buildChannelTargets,
+  channelPatch,
+  readChannelTargets,
+  unavailableRecipients,
+} from "@/lib/channel-form";
+import {
   channelDestination,
   isDeliveryAccountUsable,
   recipientHasBinding,
@@ -36,7 +43,6 @@ import {
   type ChannelDestination,
   type ChannelMode,
   type ChannelSide,
-  type ChannelTarget,
   type DeliveryAccount,
   type DeliveryProvider,
   type PluginInfo,
@@ -45,8 +51,7 @@ import {
 } from "@/lib/types";
 import type { ChannelResultState } from "./channel-result-dialog";
 
-type EditableChannelMode = ChannelMode;
-type ModeSelection = EditableChannelMode | "";
+type ModeSelection = ChannelMode | "";
 
 const MODE_OPTIONS: SelectOption<ModeSelection>[] = [
   { value: "single", label: "单通道" },
@@ -55,12 +60,11 @@ const MODE_OPTIONS: SelectOption<ModeSelection>[] = [
 
 const MODE_DESCRIPTIONS: Record<ModeSelection, string> = {
   "": "旧并行模式已移除，请选择单通道或主备并确认目标后保存。",
-  single: "只生成一个 provider leg；目标来自所选投递账号。",
+  single: "使用一个投递账号发送消息。QQ 账号支持接收人和群，也可以只发到群。",
   failover:
-    "先投递主 provider，失败且具备另一侧绑定的接收人才进入备用 leg；QQ 群不能参与主备。",
+    "主通道投递失败时，使用备用通道向已绑定两个账号的接收人补发。主备模式不支持 QQ 群。",
 };
 
-const GROUP_OPENID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_PENDING_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 function sortAccounts(accounts: DeliveryAccount[]): DeliveryAccount[] {
@@ -68,7 +72,7 @@ function sortAccounts(accounts: DeliveryAccount[]): DeliveryAccount[] {
 }
 
 function recipientPickerTitle(
-  mode: EditableChannelMode,
+  mode: ChannelMode,
   singleProvider: DeliveryProvider | null,
 ): string {
   if (mode === "single") {
@@ -97,9 +101,7 @@ function RecipientPicker({
         <span className="text-sm text-muted-foreground">已选 {selected.length}</span>
       </div>
       {recipients.length === 0 ? (
-        <Alert variant="destructive">
-          <AlertDescription>{emptyText}</AlertDescription>
-        </Alert>
+        <p className="text-sm text-muted-foreground">{emptyText}</p>
       ) : (
         <div className="grid max-h-56 gap-2 overflow-y-auto rounded-2xl border p-2 sm:grid-cols-2">
           {recipients.map((recipient) => {
@@ -190,7 +192,7 @@ export function ChannelDialog({
   const [wechatAccountId, setWechatAccountId] = useState("");
   const [primaryProvider, setPrimaryProvider] = useState<ChannelSide>("qq");
   const [selectedRecipientIds, setSelectedRecipientIds] = useState<number[]>([]);
-  const [singleGroupOpenid, setSingleGroupOpenid] = useState("");
+  const [groups, setGroups] = useState<string[]>([]);
   const [pendingTtl, setPendingTtl] = useState("3600");
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -215,8 +217,7 @@ export function ChannelDialog({
       channel?.destinations?.length === 1 ? channel.destinations[0] : undefined;
     const qqDestination = channelDestination(channel ?? {}, "qq");
     const wechatDestination = channelDestination(channel ?? {}, "wechat_ilink");
-    const targetList = channel?.targets ?? [];
-    const groupTarget = targetList.find((target) => target.target_kind === "qq_group");
+    const targets = readChannelTargets(channel?.targets ?? []);
 
     const initialHookType = channel?.hook_type ?? selectablePlugins[0]?.id ?? "";
     const initialPlugin = selectablePlugins.find((plugin) => plugin.id === initialHookType);
@@ -246,23 +247,12 @@ export function ChannelDialog({
       ),
     );
     setPrimaryProvider(channel?.primary_provider ?? "qq");
-    setSingleGroupOpenid(groupTarget?.group_openid ?? groupTarget?.qq_group_openid ?? "");
+    setGroups(targets.groups);
     setPendingTtl(String(channel?.wechat_pending_ttl_seconds ?? 3600));
     setFieldValues({});
     setValidationError(null);
 
-    setSelectedRecipientIds(
-      Array.from(
-        new Set(
-          targetList
-            .filter(
-              (target) =>
-                target.target_kind === "recipient" && target.recipient_id != null,
-            )
-            .map((target) => target.recipient_id as number),
-        ),
-      ),
-    );
+    setSelectedRecipientIds(targets.recipientIds);
   }, [open, channel, selectablePlugins, qqAccounts, wechatAccounts]);
 
   const selectedPlugin = plugins.find((plugin) => plugin.id === hookType);
@@ -285,8 +275,6 @@ export function ChannelDialog({
     (mode === "single"
       ? singleAccount?.provider === "wechat_ilink"
       : wechatAccount !== null);
-  const singleTargetProvider: ChannelTarget["provider"] =
-    singleSide === "wechat" ? "wechat" : "qq";
   const parsedPendingTtl = Number(pendingTtl);
   const pendingTtlValue =
     includesWechat &&
@@ -318,12 +306,11 @@ export function ChannelDialog({
       : mode === "failover"
         ? bothEligible
         : [];
-  const currentSelected =
-    mode === "single" || mode === "failover" ? selectedRecipientIds : [];
-  const unavailableSelection =
-    currentSelected.some(
-      (id) => !currentEligible.some((recipient) => recipient.id === id),
-    );
+  const unavailable = unavailableRecipients(
+    mode ? selectedRecipientIds : [],
+    currentEligible,
+    recipients,
+  );
 
   const hookTypeItems: SelectOption[] = selectablePlugins.map((plugin) => ({
     value: plugin.id,
@@ -354,7 +341,7 @@ export function ChannelDialog({
 
   function clearTargets() {
     setSelectedRecipientIds([]);
-    setSingleGroupOpenid("");
+    setGroups([]);
     setValidationError(null);
   }
 
@@ -366,47 +353,13 @@ export function ChannelDialog({
     clearTargets();
   }
 
-  function toggleRecipient(
-    setValues: (updater: (current: number[]) => number[]) => void,
-    id: number,
-    checked: boolean,
-  ) {
-    setValues((current) =>
+  function toggleRecipient(id: number, checked: boolean) {
+    setValidationError(null);
+    setSelectedRecipientIds((current) =>
       checked
-        ? current.includes(id)
-          ? current
-          : [...current, id]
+        ? current.includes(id) ? current : [...current, id]
         : current.filter((value) => value !== id),
     );
-  }
-
-  function buildTargets(): ChannelTarget[] {
-    const targets: ChannelTarget[] = [];
-    if (!mode) return targets;
-    if (mode === "single") {
-      const provider: ChannelTarget["provider"] =
-        singleSide === "wechat" ? "wechat" : "qq";
-      for (const recipientId of selectedRecipientIds) {
-        targets.push({
-          provider,
-          target_kind: "recipient",
-          recipient_id: recipientId,
-        });
-      }
-      if (singleSide === "qq" && singleGroupOpenid.trim()) {
-        targets.push({
-          provider: "qq",
-          target_kind: "qq_group",
-          group_openid: singleGroupOpenid.trim(),
-        });
-      }
-      return targets;
-    }
-    return selectedRecipientIds.map((recipientId) => ({
-      provider: "both" as const,
-      target_kind: "recipient" as const,
-      recipient_id: recipientId,
-    }));
   }
 
   function validate(): string | null {
@@ -422,27 +375,11 @@ export function ChannelDialog({
     }
     if (mode === "single") {
       if (!singleAccount) return "请选择投递账号";
-      if (
-        singleSide === "qq" &&
-        singleGroupOpenid.trim() &&
-        !GROUP_OPENID_PATTERN.test(singleGroupOpenid.trim())
-      ) {
-        return "QQ 群 group_openid 只能包含字母、数字、下划线与连字符，且不超过 128 字符";
-      }
-      if (selectedRecipientIds.length === 0 && !(singleSide === "qq" && singleGroupOpenid.trim())) {
-        return "单通道至少需要一个接收人或 QQ 群目标";
-      }
     } else {
       if (!qqAccount) return "请选择 QQ 投递账号";
       if (!wechatAccount) return "请选择微信投递账号";
-      if (selectedRecipientIds.length === 0) {
-        return "主备通道至少需要一个具备 QQ 与微信双边绑定的接收人";
-      }
     }
-    if (unavailableSelection) {
-      return "部分已选目标不再具备当前账号绑定，请重新选择目标";
-    }
-    if (buildTargets().length > 50) return "单条通道最多配置 50 个目标";
+    if (unavailable.length) return "请先移除不可用的接收人，或恢复其绑定后再保存";
     return null;
   }
 
@@ -454,6 +391,13 @@ export function ChannelDialog({
     if (invalid) return;
     if (!mode) return;
     const selectedMode = mode;
+    const provider = mode === "failover" ? "both" : singleSide;
+    if (!provider) return;
+    const targets = buildChannelTargets(provider, selectedRecipientIds, groups);
+    if (typeof targets === "string") {
+      setValidationError(targets);
+      return;
+    }
 
     const destinations: ChannelDestination[] = [];
     if (selectedMode === "single" && singleAccount) {
@@ -472,7 +416,6 @@ export function ChannelDialog({
         });
       }
     }
-    const targets = buildTargets();
     const commonBody = {
       enabled,
       mode: selectedMode,
@@ -487,7 +430,7 @@ export function ChannelDialog({
       if (channel) {
         await api(`/api/channels/${channel.id}`, {
           method: "PATCH",
-          body: commonBody,
+          body: channelPatch(channel, commonBody),
         });
         onOpenChange(false);
         await onSaved();
@@ -533,7 +476,7 @@ export function ChannelDialog({
             {channel ? "编辑 Webhook 通道" : "新增 Webhook 通道"}
           </DialogTitle>
           <DialogDescription>
-            模式、投递账号和目标共同决定每次 Webhook 的投递路径；保存后只影响新 delivery。
+            模式、投递账号和目标共同决定每次 Webhook 的投递路径；保存后只影响新消息。
           </DialogDescription>
         </DialogHeader>
         <form
@@ -638,7 +581,7 @@ export function ChannelDialog({
               {mode === "failover" ? (
                 <SelectField
                   id="channel-primary-provider"
-                  label="主 provider"
+                  label="主通道"
                   options={primaryItems}
                   value={primaryProvider}
                   onChange={setPrimaryProvider}
@@ -724,63 +667,91 @@ export function ChannelDialog({
                 </p>
               </div>
 
-              {mode === "single" ? (
-                <>
-                  <RecipientPicker
-                    emptyText={
-                      singleAccount
-                        ? `没有已绑定该账号的${CHANNEL_SIDE_LABELS[singleTargetProvider === "wechat" ? "wechat" : "qq"]}接收人`
-                        : "请先选择投递账号"
-                    }
-                    recipients={singleEligible}
-                    selected={selectedRecipientIds}
-                    title={recipientPickerTitle("single", singleAccount?.provider ?? null)}
-                    onToggle={(id, checked) =>
-                      toggleRecipient(setSelectedRecipientIds, id, checked)
-                    }
-                  />
-                  {singleSide === "qq" ? (
-                    <Field>
-                      <FieldLabel htmlFor="channel-single-group">
-                        QQ 群 group_openid（可选）
-                      </FieldLabel>
-                      <Input
-                        id="channel-single-group"
-                        placeholder="群 OpenID；只允许字母、数字、下划线与连字符"
-                        value={singleGroupOpenid}
-                        onChange={(event) => setSingleGroupOpenid(event.target.value)}
-                      />
-                    </Field>
-                  ) : null}
-                </>
-              ) : null}
-
-              {mode === "failover" ? (
+              {mode ? (
                 <RecipientPicker
-                  emptyText="没有同时绑定所选 QQ 与微信账号的接收人；请先在接收人页完成双边绑定。"
-                  recipients={bothEligible}
-                  selected={selectedRecipientIds}
-                  title={recipientPickerTitle("failover", null)}
-                  onToggle={(id, checked) =>
-                    toggleRecipient(setSelectedRecipientIds, id, checked)
+                  emptyText={
+                    mode === "failover"
+                      ? "请先为接收人绑定所选的 QQ 和微信账号。"
+                      : singleSide === "qq"
+                        ? "暂无已绑定的 QQ 接收人，可直接在下方填写群 OpenID。"
+                        : singleSide === "wechat"
+                          ? "请先为接收人绑定所选微信账号。"
+                          : "请先选择投递账号"
                   }
+                  recipients={currentEligible}
+                  selected={selectedRecipientIds}
+                  title={recipientPickerTitle(mode, singleAccount?.provider ?? null)}
+                  onToggle={toggleRecipient}
                 />
               ) : null}
-
-              {unavailableSelection ? (
+              {unavailable.length > 0 ? (
                 <Alert variant="destructive">
+                  <AlertTitle>以下接收人不可用，请移除或恢复绑定</AlertTitle>
                   <AlertDescription>
-                    部分已保存目标在当前账号下已无绑定，请重新勾选后再保存。
+                    {unavailable.map(({ id, name, reason }) => (
+                      <div key={id} className="flex items-center justify-between gap-2">
+                        <span className="min-w-0 break-all">{name}（{reason}）</span>
+                        <Button
+                          aria-label={`移除接收人 ${name}`}
+                          size="sm"
+                          type="button"
+                          variant="outline"
+                          onClick={() => toggleRecipient(id, false)}
+                        >
+                          移除
+                        </Button>
+                      </div>
+                    ))}
                   </AlertDescription>
                 </Alert>
               ) : null}
-              {mode === "failover" ? (
-                <Alert>
-                  <AlertTitle>主备约束</AlertTitle>
-                  <AlertDescription>
-                    主 leg 只会在失败后把具备另一侧绑定的接收人交给备用 leg；QQ 群目标不能进入主备通道。
-                  </AlertDescription>
-                </Alert>
+              {mode === "single" && singleSide === "qq" ? (
+                <Field>
+                  <FieldLabel htmlFor="channel-single-group">QQ 群 OpenID（可选）</FieldLabel>
+                  {(groups.length ? groups : [""]).map((value, index, rows) => (
+                    <div key={index} className="flex items-center gap-2">
+                      <Input
+                        aria-label={`第 ${index + 1} 个 QQ 群 OpenID`}
+                        id={index === 0 ? "channel-single-group" : `channel-group-${index}`}
+                        placeholder="输入群 OpenID"
+                        value={value}
+                        onChange={(event) => {
+                          const next = event.target.value;
+                          setValidationError(null);
+                          setGroups(rows.map((item, i) => i === index ? next : item));
+                        }}
+                      />
+                      {groups.length > 0 ? (
+                        <Button
+                          aria-label={`移除第 ${index + 1} 个 QQ 群`}
+                          size="sm"
+                          type="button"
+                          variant="outline"
+                          onClick={() => {
+                            setValidationError(null);
+                            setGroups(groups.filter((_, i) => i !== index));
+                          }}
+                        >
+                          移除
+                        </Button>
+                      ) : null}
+                    </div>
+                  ))}
+                  <FieldDescription>可只填写群 OpenID，无需创建接收人。</FieldDescription>
+                  <Button
+                    className="self-start"
+                    disabled={
+                      groups.length === 0 || groups.some((group) => !group.trim()) ||
+                      groups.length + selectedRecipientIds.length >= MAX_CHANNEL_TARGETS
+                    }
+                    size="sm"
+                    type="button"
+                    variant="outline"
+                    onClick={() => setGroups([...groups, ""])}
+                  >
+                    添加 QQ 群
+                  </Button>
+                </Field>
               ) : null}
             </section>
 
@@ -831,7 +802,7 @@ export function ChannelDialog({
               <Alert>
                 <AlertTitle>微信 iLink 说明</AlertTitle>
                 <AlertDescription>
-                  微信 target 返回成功但无消息 ID 时会记录为黄色“已送达（未确认）”。
+                  微信返回成功但无消息 ID 时会记录为“已送达（未确认）”。
                 </AlertDescription>
               </Alert>
             ) : null}

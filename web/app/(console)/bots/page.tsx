@@ -21,6 +21,7 @@ import { WechatGuideDialog } from "@/components/bots/wechat-guide-dialog";
 import { WechatLoginDialog } from "@/components/bots/wechat-login-dialog";
 import { useConfirm } from "@/hooks/use-confirm";
 import { api, messageOf } from "@/lib/api";
+import { canCreateChannel } from "@/lib/channel-form";
 import {
   useApi,
   useChannels,
@@ -68,9 +69,6 @@ export default function DeliveryCenterPage() {
   const recipientList = recipients.data ?? [];
   const channelList = channels.data ?? [];
   const pluginList = plugins.data ?? [];
-  const availablePlugins = pluginList.filter(
-    (plugin) => plugin.available && plugin.installed && plugin.enabled,
-  );
   const bindingRecipient =
     bindingRecipientId === null
       ? null
@@ -223,10 +221,8 @@ export default function DeliveryCenterPage() {
     setChannelOpen(true);
   }
 
-  const canCreateChannel =
-    accountList.length > 0 &&
-    recipientList.length > 0 &&
-    availablePlugins.length > 0;
+  // 管理员可以查看全站账号，通道只能引用同一所有者的投递账号。
+  const ownerId = editingChannel?.owner_user_id ?? me.id;
 
   return (
     <div>
@@ -307,7 +303,7 @@ export default function DeliveryCenterPage() {
         <TabsContent value="channels">
           <ChannelsCard
             accounts={accountList}
-            canCreate={canCreateChannel}
+            canCreate={canCreateChannel(me.id, accountList, pluginList)}
             channels={channelList}
             loading={channels.loading}
             plugins={pluginList}
@@ -381,7 +377,7 @@ export default function DeliveryCenterPage() {
       />
 
       <ChannelDialog
-        accounts={accountList}
+        accounts={accountList.filter((account) => account.owner_user_id === ownerId)}
         channel={editingChannel}
         error={error}
         onCreated={(result) => {

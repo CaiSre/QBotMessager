@@ -118,9 +118,8 @@ export function ChannelsCard({
           <EmptyHint>加载中…</EmptyHint>
         ) : channels.length === 0 ? (
           <EmptyHint>
-            {canCreate
-              ? "还没有接入通道"
-              : "创建通道前请先准备可用投递账号、接收人和已启用插件"}
+            {canCreate ? "还没有接入通道。" : "请先准备自己的可用投递账号并启用插件。"}
+            QQ 群可直接填写群 OpenID，无需创建接收人。
           </EmptyHint>
         ) : (
           <Table stackOnMobile>

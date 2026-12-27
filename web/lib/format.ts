@@ -1,3 +1,5 @@
+import type { DeliverySummary } from "./types";
+
 // MySQL DATETIME 丢时区，后端返回的是不带偏移的 UTC 时间。
 export function parseUtcDateTime(value: string | null | undefined): Date | null {
   if (!value) return null;
@@ -19,6 +21,14 @@ export function formatPercent(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
+/** 消息汇总已将未确认目标计入送达数，平台运维统计则分开计数。 */
+export function formatDeliveryProgress(delivery: DeliverySummary): string {
+  const delivered = delivery.delivered_count ?? 0;
+  const unconfirmed = delivery.unconfirmed_count ?? 0;
+  const total = delivery.targets_total ?? "—";
+  return `送达 ${delivered}/${total}${unconfirmed ? `（含未确认 ${unconfirmed}）` : ""}`;
+}
+
 export function truncate(value: string | null | undefined, limit = 60): string {
   if (!value) return "—";
   return value.length > limit ? `${value.slice(0, limit)}…` : value;
@@ -30,7 +40,7 @@ export const DELIVERY_STATUS_LABELS: Record<string, string> = {
   delivered: "已送达",
   partial: "部分送达",
   failed: "失败",
-  waiting_token: "等待微信上下文",
+  waiting_token: "等待微信回复",
   expired: "已过期",
   cancelled: "已取消",
 };
