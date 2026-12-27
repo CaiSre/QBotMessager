@@ -2012,7 +2012,7 @@ async fn count_push_job(pool: &MySqlPool, id: &str) -> i64 {
         .expect("统计推送任务失败")
 }
 
-fn topology_push_job(_id: &str) -> DeliveryLegJob {
+fn topology_push_job() -> DeliveryLegJob {
     DeliveryLegJob::new(
         1,
         1,
@@ -2549,17 +2549,19 @@ async fn push_queue_rejects_old_web_after_topology_commit() {
     assert_eq!(topology.shards, 4);
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let job_id = format!("it-fence-{}", &suffix[..19]);
+    let key = format!("it-fence-{}", &suffix[..19]);
     let err = old_queue
-        .enqueue(topology_push_job(&job_id), &job_id, 200, 20)
+        .enqueue(topology_push_job(), &key, 200, 20)
         .await
         .expect_err("旧 Web 进程在拓扑切换后不应继续写入旧队列");
     assert!(matches!(err, QueueError::TopologyChanged), "实际 {err:?}");
-    assert_eq!(
-        count_push_job(&pool, &job_id).await,
-        0,
-        "失败入队不得写入库"
-    );
+    // apalis 自行生成 jobs.id，enqueue 的第二个参数只写入 idempotency_key。
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE idempotency_key = ?")
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("查询旧队列入队结果失败");
+    assert_eq!(count, 0, "失败入队不得写入库");
 
     set_push_topology(&pool, 1).await;
 }
@@ -2575,20 +2577,27 @@ async fn push_queue_topology_fence_serializes_commit_and_enqueue() {
         .expect("旧 Web 队列应连接成功");
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let job_id = format!("it-lock-{}", &suffix[..20]);
+    let key = format!("it-lock-{}", &suffix[..20]);
     let (enqueue, activation) = tokio::join!(
-        old_queue.enqueue(topology_push_job(&job_id), &job_id, 200, 20),
+        old_queue.enqueue(topology_push_job(), &key, 200, 20),
         queue::activate_push_topology(&pool, 4, 30),
     );
+    let removed = sqlx::query("DELETE FROM jobs WHERE idempotency_key = ?")
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .expect("清理并发入队任务失败")
+        .rows_affected();
     match (enqueue, activation) {
         (Ok(true), Err(err)) => {
+            assert_eq!(removed, 1, "入队成功应恰好写入一条任务");
             assert!(
                 matches!(&err, PushTopologyError::StaleJobs { active_jobs: 1 }),
                 "旧任务先写入时拓扑切换应失败，实际 {err:?}"
             );
-            remove_push_job(&pool, &job_id).await;
         }
         (Err(err), Ok(topology)) => {
+            assert_eq!(removed, 0, "拓扑先提交时旧队列不得写入任务");
             assert!(
                 matches!(err, QueueError::TopologyChanged),
                 "拓扑先提交时旧入队应失败，实际 {err:?}"

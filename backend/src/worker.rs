@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apalis::prelude::{
-    BackendExt, Data, Strategy, Task, WorkerBuilder, WorkerBuilderExt, WorkerContext,
+    Attempt, BackendExt, Data, Strategy, Task, WorkerBuilder, WorkerBuilderExt, WorkerContext,
 };
 use apalis_mysql::MySqlStorage;
 use chrono::Utc;
@@ -41,8 +41,8 @@ use crate::services::push::wechat_notice_outcome;
 use crate::services::queue::{
     JOB_RETRIES, RegistrationRecoveryError, activate_push_topology, all_worker_names,
     ensure_no_legacy_active_jobs, job_retry_delay, job_timeout, purge_expired_pending,
-    purge_stale_shard_jobs, queue_name, recover_worker_registration, release_worker_registration,
-    vacuum_finished, worker_name,
+    purge_failed_jobs, purge_stale_shard_jobs, queue_name, recover_worker_registration,
+    release_worker_registration, vacuum_finished, worker_name,
 };
 use crate::services::retention;
 use crate::services::wechat::production::process_due_wechat_retries;
@@ -332,14 +332,12 @@ async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
     };
     let backend = backend.poll_with_strategy(strategy);
 
-    // 顺序即层级：concurrency 最外层、retry 居中、timeout 最内层，
-    // 这样每次尝试各自享有 180 秒上限，且重试不会额外占用并发槽。
+    // 重试不额外占用并发槽，每次尝试在处理器内部独立计时。
     let worker = WorkerBuilder::new(name.clone())
         .backend(backend)
         .data(state.clone())
         .concurrency(WORKER_CONCURRENCY)
         .retry(FixedDelayRetryPolicy::new(JOB_RETRIES, job_retry_delay()))
-        .timeout(job_timeout())
         .build(push_delivery_leg);
 
     tracing::info!(
@@ -374,7 +372,11 @@ async fn run_shard(state: Arc<AppState>, shard: u32) -> Result<(), AppError> {
 }
 
 /// 投递 leg 任务处理器。
-pub async fn push_delivery_leg(job: DeliveryLegJob, state: WorkerData) -> Result<(), WorkerError> {
+pub async fn push_delivery_leg(
+    job: DeliveryLegJob,
+    state: WorkerData,
+    attempt: Attempt,
+) -> Result<(), WorkerError> {
     if !job.is_current() {
         tracing::warn!(
             delivery_id = job.delivery_id,
@@ -389,8 +391,12 @@ pub async fn push_delivery_leg(job: DeliveryLegJob, state: WorkerData) -> Result
         .into());
     }
     let state = state.0.clone();
-    let outcome = execute_leg(&state, &job, false)
+    // 将超时作为处理器错误返回，让 apalis 生命周期记录 Failed。外层超时直接
+    // 丢弃处理器 future 时，最后一次尝试可能只留下 Running 状态。
+    let final_attempt = attempt.current() > JOB_RETRIES;
+    let outcome = tokio::time::timeout(job_timeout(), execute_leg(&state, &job, final_attempt))
         .await
+        .map_err(|_| "执行投递 leg 超时")?
         .map_err(|err| format!("执行投递 leg 失败：{err}"))?;
     if outcome.any_retryable {
         return Err(format!(
@@ -540,6 +546,9 @@ fn spawn_leg_dispatch_recovery(state: Arc<AppState>) -> JoinHandle<()> {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
+            if let Err(error) = purge_failed_jobs(&state.pool, state.config.worker_shards).await {
+                tracing::warn!(%error, "收敛重试耗尽的投递任务失败，等待下一轮");
+            }
             match queue_ops::redispatch_ready_legs(&state, 200).await {
                 Ok(report) if report.failed > 0 => tracing::warn!(
                     dispatched = report.dispatched,

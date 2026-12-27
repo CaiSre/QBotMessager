@@ -16,7 +16,7 @@ use crate::db::queries;
 use crate::db::queries::delivery_leg_targets::FallbackSendClaim;
 use crate::services::delivery::domain::{
     AccountSnapshot, BindingSnapshot, ChannelMode, ChannelSnapshot, ChannelTargetSnapshot,
-    DeliveryState, DeliverySummary, LegRole, Provider, TargetKind, TargetProvider,
+    DeliveryState, DeliverySummary, LegRole, LegStatus, Provider, TargetKind, TargetProvider,
     TargetResultSnapshot, TargetStatus, select_fallback_targets, summarize_delivery,
 };
 use crate::services::delivery::execution::{LegTargetResult, execute_leg_targets};
@@ -25,7 +25,7 @@ use crate::services::delivery::provider::{ProviderFailureKind, ProviderSendOutco
 use crate::services::delivery::snapshot::DeliveryFallbackSnapshot;
 use crate::services::push::{ContentPreview, send_qq_target, send_wechat_target};
 use crate::services::qq::QqTarget;
-use crate::services::queue::{JOB_EXPIRES_SECONDS, JOB_RETRIES};
+use crate::services::queue::JOB_EXPIRES_SECONDS;
 use crate::services::wechat::{
     ApiBase, BotCredentials, BotToken, ClientSettings, PendingStoreError, REPLAY_LEASE_SECONDS,
     UserId, WechatClient, WechatNoticeService, WechatPendingStore,
@@ -77,7 +77,8 @@ impl LegRunOutcome {
 
 /// 执行一条 leg 的一次尝试。
 ///
-/// `final_attempt` 为 true 时不再返回可重试标记，供同步回退与重试耗尽路径使用。
+/// 由执行者传入本次是否为最后一次尝试。业务尝试数不含加载上下文前的故障，
+/// 不能用它推断队列剩余次数。等待主通道补发的备用任务仍须交回维护流程。
 pub async fn execute_leg(
     state: &AppState,
     job: &DeliveryLegJob,
@@ -126,8 +127,6 @@ pub async fn execute_leg(
             return block_leg(state, job, &delivery, &leg, code, message, now).await;
         }
     };
-    let attempt = leg.attempt_count.saturating_add(1);
-    let last_attempt = final_attempt || attempt >= (JOB_RETRIES + 1) as i32;
     queries::delivery_legs::mark_running(&state.pool, leg.id, now).await?;
 
     let target_ids =
@@ -392,7 +391,7 @@ pub async fn execute_leg(
     });
     for result in &report.targets {
         // 规格要求结果写入失败只记错误，不改变 provider 已完成的投递结果。
-        if let Err(error) = persist_target_result(state, result, last_attempt, now).await {
+        if let Err(error) = persist_target_result(state, result, final_attempt, now).await {
             tracing::warn!(
                 error = %error,
                 delivery_id = delivery.id,
@@ -449,14 +448,14 @@ pub async fn execute_leg(
         state.wechat.stop_account(account.id).await;
     }
 
-    let retryable =
-        (report.any_retryable() && !last_attempt) || (fallback_replaying && !final_attempt);
+    // 延后备用发送时必须让旧 job 进入 Failed，否则 Done 行的幂等键会阻止维护重派。
+    let retryable = (report.any_retryable() && !final_attempt) || fallback_replaying;
     if !retryable {
         finalize_primary_fallback(state, &delivery, &leg, &content).await?;
     }
 
     let summary = aggregate_delivery(&state.pool, delivery.id).await?;
-    if fallback_replaying && last_attempt {
+    if fallback_replaying && final_attempt {
         queries::delivery_legs::update_dispatch(
             &state.pool,
             leg.id,
@@ -550,7 +549,13 @@ async fn finalize_primary_fallback(
     leg: &DeliveryLeg,
     content: &crate::services::delivery::job::RenderedLegContent,
 ) -> Result<(), RunError> {
-    let Some(fallback_id) = create_or_keep_fallback_leg(state, delivery, leg).await? else {
+    if delivery.mode != "failover" || leg.leg_role != "primary" {
+        return Ok(());
+    }
+    let mut tx = state.pool.begin().await?;
+    let fallback_id = create_or_keep_fallback_leg(&mut tx, delivery, leg).await?;
+    tx.commit().await?;
+    let Some(fallback_id) = fallback_id else {
         return Ok(());
     };
     if let Err(error) = crate::services::delivery::queue_ops::dispatch_leg(
@@ -574,25 +579,24 @@ async fn finalize_primary_fallback(
 /// 根据主 leg 的最终 target 状态创建备用 leg。
 ///
 /// 全部成功时创建 `not_needed` 行；存在失败且具备备用绑定时只复制这些接收人。
-/// 查询使用已提交的 target 状态，函数本身幂等：唯一索引冲突视为其他执行者
-/// 已经完成创建。
-async fn create_or_keep_fallback_leg(
-    state: &AppState,
+/// 读取同一事务中刚更新的目标，便于队列异常终止时原子地创建待补派任务。
+pub(crate) async fn create_or_keep_fallback_leg(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     delivery: &Delivery,
     leg: &DeliveryLeg,
-) -> Result<Option<i64>, RunError> {
+) -> Result<Option<i64>, sqlx::Error> {
     if delivery.mode != "failover" || leg.leg_role != "primary" {
         return Ok(None);
     }
     let primary_provider = leg
         .provider
         .parse::<Provider>()
-        .map_err(RunError::Internal)?;
+        .map_err(sqlx::Error::Protocol)?;
     let Some(channel_id) = delivery.channel_id else {
         return Ok(None);
     };
     let Some(raw_snapshot) =
-        queries::deliveries::find_fallback_snapshot(&state.pool, delivery.id).await?
+        queries::deliveries::find_fallback_snapshot(&mut **tx, delivery.id).await?
     else {
         tracing::warn!(
             delivery_id = delivery.id,
@@ -629,7 +633,7 @@ async fn create_or_keep_fallback_leg(
         );
         return Ok(None);
     }
-    let channel = match queries::channels::find_runtime_state(&state.pool, channel_id).await? {
+    let channel = match queries::channels::find_runtime_state(&mut **tx, channel_id).await? {
         Some(channel) if channel.enabled && channel.owner_user_id == delivery.owner_user_id => {
             channel
         }
@@ -643,7 +647,7 @@ async fn create_or_keep_fallback_leg(
         }
     };
     let Some(_account) =
-        queries::delivery_accounts::find_by_id(&state.pool, fallback.delivery_account_id).await?
+        queries::delivery_accounts::find_by_id(&mut **tx, fallback.delivery_account_id).await?
     else {
         tracing::warn!(
             delivery_id = delivery.id,
@@ -661,7 +665,7 @@ async fn create_or_keep_fallback_leg(
         return Ok(None);
     }
     if queries::delivery_legs::find_by_delivery_provider_role(
-        &state.pool,
+        &mut **tx,
         delivery.id,
         fallback_provider.as_str(),
         "fallback",
@@ -672,10 +676,9 @@ async fn create_or_keep_fallback_leg(
         return Ok(None);
     }
 
-    let legs = queries::delivery_legs::list_for_delivery(&state.pool, delivery.id).await?;
+    let legs = queries::delivery_legs::list_for_delivery(&mut **tx, delivery.id).await?;
     let leg_by_id: HashMap<i64, &DeliveryLeg> = legs.iter().map(|leg| (leg.id, leg)).collect();
-    let targets =
-        queries::delivery_leg_targets::list_for_delivery(&state.pool, delivery.id).await?;
+    let targets = queries::delivery_leg_targets::list_for_delivery(&mut **tx, delivery.id).await?;
     let results: Vec<TargetResultSnapshot> = targets
         .iter()
         .filter_map(|target| {
@@ -698,7 +701,7 @@ async fn create_or_keep_fallback_leg(
     let mut fallback_target_by_logical = HashMap::new();
     for snapshot_target in &fallback.targets {
         let Some(recipient) =
-            queries::recipients::find_by_id(&state.pool, snapshot_target.recipient_id).await?
+            queries::recipients::find_by_id(&mut **tx, snapshot_target.recipient_id).await?
         else {
             tracing::warn!(
                 delivery_id = delivery.id,
@@ -716,7 +719,7 @@ async fn create_or_keep_fallback_leg(
             continue;
         }
         let Some(binding) = queries::recipient_bindings::find_by_id(
-            &state.pool,
+            &mut **tx,
             snapshot_target.recipient_binding_id,
         )
         .await?
@@ -794,42 +797,13 @@ async fn create_or_keep_fallback_leg(
         return Ok(None);
     }
     let now = Utc::now().naive_utc();
-    let mut transaction = state.pool.begin().await?;
-    if candidates.is_empty() {
-        let status = "not_needed";
-        let inserted = queries::delivery_legs::insert(
-            &mut *transaction,
-            &queries::delivery_legs::NewDeliveryLeg {
-                delivery_id: delivery.id,
-                owner_user_id: delivery.owner_user_id,
-                provider: fallback_provider.as_str(),
-                delivery_account_id: Some(_account.id),
-                leg_role: "fallback",
-                target_count: 0,
-                status,
-                created_at: now,
-            },
-        )
-        .await;
-        match inserted {
-            Ok(_) => {
-                transaction.commit().await?;
-                return Ok(None);
-            }
-            Err(error)
-                if error
-                    .as_database_error()
-                    .is_some_and(|error| error.is_unique_violation()) =>
-            {
-                transaction.rollback().await?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-
+    let status = if candidates.is_empty() {
+        LegStatus::NotNeeded
+    } else {
+        LegStatus::Pending
+    };
     let fallback_id = match queries::delivery_legs::insert(
-        &mut *transaction,
+        &mut **tx,
         &queries::delivery_legs::NewDeliveryLeg {
             delivery_id: delivery.id,
             owner_user_id: delivery.owner_user_id,
@@ -837,7 +811,7 @@ async fn create_or_keep_fallback_leg(
             delivery_account_id: Some(_account.id),
             leg_role: "fallback",
             target_count: candidates.len() as i32,
-            status: "pending",
+            status: status.as_str(),
             created_at: now,
         },
     )
@@ -849,18 +823,17 @@ async fn create_or_keep_fallback_leg(
                 .as_database_error()
                 .is_some_and(|error| error.is_unique_violation()) =>
         {
-            transaction.rollback().await?;
             return Ok(None);
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     };
     for candidate in &candidates {
         let snapshot_target = fallback_target_by_logical
             .get(&candidate.logical_target_id)
             .copied()
-            .ok_or_else(|| RunError::Internal("备用目标在创建时快照中不存在".to_string()))?;
+            .ok_or_else(|| sqlx::Error::Protocol("备用目标在创建时快照中不存在".to_string()))?;
         queries::delivery_leg_targets::insert(
-            &mut *transaction,
+            &mut **tx,
             &queries::delivery_leg_targets::NewDeliveryLegTarget {
                 delivery_id: delivery.id,
                 delivery_leg_id: fallback_id,
@@ -876,8 +849,7 @@ async fn create_or_keep_fallback_leg(
         )
         .await?;
     }
-    transaction.commit().await?;
-    Ok(Some(fallback_id))
+    Ok((status == LegStatus::Pending).then_some(fallback_id))
 }
 
 fn outcome_from_summary(
@@ -1533,18 +1505,18 @@ pub(crate) async fn aggregate_delivery_in_tx(
             .count() as i32;
         let status = if pending > 0 {
             if leg.started_at.is_some() {
-                "running"
+                LegStatus::Running
             } else {
-                "pending"
+                LegStatus::Pending
             }
         } else if failed > 0 || expired > 0 {
-            "failed"
+            LegStatus::Failed
         } else if delivered > 0 || unconfirmed > 0 {
-            "succeeded"
+            LegStatus::Succeeded
         } else if cancelled > 0 {
-            "cancelled"
+            LegStatus::Cancelled
         } else {
-            "skipped"
+            LegStatus::Skipped
         };
         let first_error = leg_targets
             .iter()
@@ -1552,7 +1524,7 @@ pub(crate) async fn aggregate_delivery_in_tx(
         queries::delivery_legs::update_summary(
             &mut **tx,
             leg.id,
-            status,
+            status.as_str(),
             leg_targets.len() as i32,
             delivered,
             unconfirmed,
@@ -1560,7 +1532,7 @@ pub(crate) async fn aggregate_delivery_in_tx(
             pending,
             first_error.and_then(|target| target.error_code.as_deref()),
             first_error.and_then(|target| target.error_message.as_deref()),
-            status.ne("running").then_some(now),
+            status.is_terminal().then_some(now),
             now,
         )
         .await?;

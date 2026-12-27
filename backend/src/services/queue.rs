@@ -41,8 +41,8 @@ pub const MAX_SHARDS: u32 = 64;
 
 /// 入队超过该秒数仍未开始的任务按过期处理并丢弃。
 pub const JOB_EXPIRES_SECONDS: u64 = 900;
-/// 每轮扫描过期排队任务的批次大小。
-const EXPIRED_JOB_PURGE_BATCH: i64 = 200;
+/// 每轮扫描待清理任务的批次大小。
+const JOB_PURGE_BATCH: i64 = 200;
 /// 单个任务的执行上限（秒）。
 pub const JOB_TIMEOUT_SECONDS: u64 = 180;
 /// 额外重试次数（最多尝试 `JOB_RETRIES + 1` 次）。
@@ -458,33 +458,70 @@ pub async fn ensure_no_legacy_active_jobs(pool: &MySqlPool) -> Result<(), QueueE
 /// 清理后 leg 永远停留在 queued；无关联或结构不合法的过期行仍直接删除。
 pub async fn purge_expired_pending(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
     let cutoff = Utc::now().naive_utc() - ChronoDuration::seconds(JOB_EXPIRES_SECONDS as i64);
+    purge_jobs(pool, shards, JobCleanup::Expired(cutoff)).await
+}
+
+/// 超时或数据库故障耗尽重试后，任务处理器可能没机会写入业务终态。
+pub(crate) async fn purge_failed_jobs(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
+    purge_jobs(pool, shards, JobCleanup::Failed).await
+}
+
+#[derive(Clone, Copy)]
+enum JobCleanup {
+    Expired(NaiveDateTime),
+    Failed,
+    StaleShardFailed,
+}
+
+impl JobCleanup {
+    /// 初筛与锁定后复核使用完全相同的条件，避免队列状态变化时误删。
+    fn push_filter(self, query: &mut QueryBuilder<MySql>, names: &[String]) {
+        if matches!(self, Self::StaleShardFailed) {
+            query.push("job_type LIKE 'push%' AND job_type NOT IN (");
+        } else {
+            query.push("job_type IN (");
+        }
+        let mut separated = query.separated(", ");
+        for name in names {
+            separated.push_bind(name.as_str());
+        }
+        match self {
+            Self::Expired(cutoff) => {
+                query
+                    .push(") AND status IN ('Pending', 'Queued') AND run_at < ")
+                    .push_bind(cutoff);
+            }
+            Self::Failed | Self::StaleShardFailed => {
+                query.push(
+                    ") AND (status = 'Killed' OR (status = 'Failed' AND attempts >= max_attempts))",
+                );
+            }
+        }
+    }
+}
+
+async fn purge_jobs(
+    pool: &MySqlPool,
+    shards: u32,
+    cleanup: JobCleanup,
+) -> Result<u64, sqlx::Error> {
     let names = all_queue_names(shards);
     let mut removed = 0u64;
     let mut after_id: Option<String> = None;
 
     loop {
-        let mut query = QueryBuilder::<MySql>::new("SELECT id FROM jobs WHERE job_type IN (");
-        {
-            let mut separated = query.separated(", ");
-            for name in &names {
-                separated.push_bind(name.as_str());
-            }
-        }
-        query
-            .push(") AND status IN ('Pending', 'Queued') AND run_at < ")
-            .push_bind(cutoff);
+        let mut query = QueryBuilder::<MySql>::new("SELECT id FROM jobs WHERE ");
+        cleanup.push_filter(&mut query, &names);
         if let Some(after_id) = after_id.as_deref() {
             query.push(" AND id > ").push_bind(after_id);
         }
-        query
-            .push(" ORDER BY id LIMIT ")
-            .push_bind(EXPIRED_JOB_PURGE_BATCH);
+        query.push(" ORDER BY id LIMIT ").push_bind(JOB_PURGE_BATCH);
         let ids: Vec<String> = query.build_query_scalar().fetch_all(pool).await?;
         if ids.is_empty() {
             break;
         }
         for id in &ids {
-            if purge_expired_job(pool, &names, id, cutoff).await? {
+            if purge_job(pool, &names, id, cleanup).await? {
                 removed += 1;
             }
         }
@@ -494,28 +531,20 @@ pub async fn purge_expired_pending(pool: &MySqlPool, shards: u32) -> Result<u64,
     Ok(removed)
 }
 
-/// 收敛单条过期队列任务，返回是否实际删除了队列行。
-async fn purge_expired_job(
+/// 收敛单条队列任务，返回是否实际删除了队列行。
+async fn purge_job(
     pool: &MySqlPool,
     queue_names: &[String],
     job_id: &str,
-    cutoff: NaiveDateTime,
+    cleanup: JobCleanup,
 ) -> Result<bool, sqlx::Error> {
     let now = Utc::now().naive_utc();
     let mut tx = pool.begin().await?;
 
     let mut lock_query = QueryBuilder::<MySql>::new("SELECT job FROM jobs WHERE id = ");
-    lock_query.push_bind(job_id).push(" AND job_type IN (");
-    {
-        let mut separated = lock_query.separated(", ");
-        for name in queue_names {
-            separated.push_bind(name.as_str());
-        }
-    }
-    lock_query
-        .push(") AND status IN ('Pending', 'Queued') AND run_at < ")
-        .push_bind(cutoff)
-        .push(" FOR UPDATE");
+    lock_query.push_bind(job_id).push(" AND ");
+    cleanup.push_filter(&mut lock_query, queue_names);
+    lock_query.push(" FOR UPDATE");
     let Some(payload) = lock_query
         .build_query_scalar::<Vec<u8>>()
         .fetch_optional(&mut *tx)
@@ -533,8 +562,29 @@ async fn purge_expired_job(
         && leg.delivery_id == job.delivery_id
         && leg.delivery_account_id == Some(job.delivery_account_id)
         && matches!(leg.status.as_str(), "pending" | "running")
+        // 主通道正在补发时备用 leg 会主动转回 ready，保留其补派状态和原因。
+        && (matches!(cleanup, JobCleanup::Expired(_)) || leg.dispatch_state == "queued")
     {
-        queries::delivery_leg_targets::expire_pending(&mut *tx, leg.id, now).await?;
+        match cleanup {
+            JobCleanup::Expired(_) => {
+                queries::delivery_leg_targets::expire_pending(&mut *tx, leg.id, now).await?;
+            }
+            JobCleanup::Failed | JobCleanup::StaleShardFailed => {
+                queries::delivery_leg_targets::fail_unfinished(
+                    &mut tx,
+                    leg.id,
+                    "retries_exhausted",
+                    "投递任务重试次数已耗尽",
+                    now,
+                )
+                .await?;
+                // 新建的备用任务保留 ready，由维护补派，避免在持有 jobs 行锁时递归入队。
+                crate::services::delivery::runner::create_or_keep_fallback_leg(
+                    &mut tx, &delivery, &leg,
+                )
+                .await?;
+            }
+        }
         crate::services::delivery::runner::aggregate_delivery_in_tx(&mut tx, &delivery, now)
             .await?;
     }
@@ -555,6 +605,8 @@ async fn purge_expired_job(
 /// 或 `Running` 任务。启动切换拓扑前由 [`activate_push_topology`] 先拒绝活跃租约
 /// 与未终结任务，只有全部排空后才允许进入这里清理终态残留。
 pub async fn purge_stale_shard_jobs(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
+    // 排空只要求旧队列没有活跃任务，切换前耗尽重试的任务仍需收尾。
+    let failed = purge_jobs(pool, shards, JobCleanup::StaleShardFailed).await?;
     let names = all_queue_names(shards);
     let mut query = QueryBuilder::<MySql>::new(
         "DELETE FROM jobs WHERE job_type LIKE 'push%' AND job_type NOT IN (",
@@ -565,12 +617,9 @@ pub async fn purge_stale_shard_jobs(pool: &MySqlPool, shards: u32) -> Result<u64
             separated.push_bind(name.as_str());
         }
     }
-    query.push(
-        ") AND (status = 'Done' OR status = 'Killed' \
-         OR (status = 'Failed' AND attempts >= max_attempts))",
-    );
+    query.push(") AND status = 'Done'");
     let result = query.build().execute(pool).await?;
-    Ok(result.rows_affected())
+    Ok(failed + result.rows_affected())
 }
 
 /// 删除指定用户全部投递关联的非运行中队列任务行，返回删除数量。
@@ -703,20 +752,16 @@ pub async fn activate_push_topology(
 /// 幂等记录，清理后同一 leg 的重派会重新入队；因此完成态幂等窗口为
 /// `VACUUM_INTERVAL_SECONDS`，窗口内 worker 重试由 `sent_guards` 跳过。
 pub async fn vacuum_finished(pool: &MySqlPool, shards: u32) -> Result<u64, sqlx::Error> {
+    let failed = purge_failed_jobs(pool, shards).await?;
     let names = all_queue_names(shards);
     let mut query = QueryBuilder::<MySql>::new("DELETE FROM jobs WHERE job_type IN (");
-    {
-        let mut separated = query.separated(", ");
-        for name in &names {
-            separated.push_bind(name.as_str());
-        }
+    let mut separated = query.separated(", ");
+    for name in &names {
+        separated.push_bind(name.as_str());
     }
-    query.push(
-        ") AND (status = 'Done' OR status = 'Killed' \
-         OR (status = 'Failed' AND attempts >= max_attempts))",
-    );
+    query.push(") AND status = 'Done'");
     let result = query.build().execute(pool).await?;
-    Ok(result.rows_affected())
+    Ok(failed + result.rows_affected())
 }
 
 /// worker 租约回收错误。

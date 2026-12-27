@@ -34,6 +34,9 @@ pub const DEFAULT_PUSH_QUEUE_MAX: i64 = 200;
 /// 默认推送队列单用户上限。
 pub const DEFAULT_PUSH_QUEUE_MAX_PER_USER: i64 = 20;
 
+const WECHAT_LIMIT: &str = "wechat_context_token_send_limit";
+const WECHAT_REMINDER: &str = "wechat_context_token_reminder_at";
+
 /// 站点与访问。
 pub const GROUP_SITE: &str = "站点与访问";
 /// 网络与反向代理。
@@ -734,7 +737,7 @@ pub static CATALOG: [SettingSpec; 50] = [
         section: "",
     },
     SettingSpec {
-        key: "wechat_context_token_send_limit",
+        key: WECHAT_LIMIT,
         label: "context_token 推送额度",
         group: GROUP_WECHAT,
         kind: SettingKind::Int,
@@ -748,7 +751,7 @@ pub static CATALOG: [SettingSpec; 50] = [
         section: "",
     },
     SettingSpec {
-        key: "wechat_context_token_reminder_at",
+        key: WECHAT_REMINDER,
         label: "额度提醒时机",
         group: GROUP_WECHAT,
         kind: SettingKind::Int,
@@ -987,6 +990,8 @@ pub struct RuntimeSettings {
     secret_key: Option<String>,
     values: BTreeMap<String, SettingValue>,
     sources: BTreeMap<String, SettingSource>,
+    // 旧库中的非法组合只在内存纠正，等管理员下次编辑额度时再成对写回。
+    quota_needs_repair: bool,
 }
 
 impl RuntimeSettings {
@@ -1002,6 +1007,7 @@ impl RuntimeSettings {
             secret_key,
             values,
             sources,
+            quota_needs_repair: false,
         }
     }
 
@@ -1050,7 +1056,7 @@ impl RuntimeSettings {
         let rows: BTreeMap<String, String> = rows.into_iter().collect();
 
         if import_env {
-            // 先收集候选值并完成语义校验，再统一处理跨字段的队列上限组合，
+            // 先收集候选值并完成语义校验，再统一处理跨字段组合，
             // 避免把互不满足大小关系的候选值写入数据库。
             let mut candidates: BTreeMap<String, SettingValue> = BTreeMap::new();
             for item in CATALOG.iter() {
@@ -1106,13 +1112,13 @@ impl RuntimeSettings {
             if candidates.contains_key("push_queue_max")
                 || candidates.contains_key("push_queue_max_per_user")
             {
-                let total = effective_queue_value(
+                let total = effective_int_value(
                     "push_queue_max",
                     &rows,
                     &candidates,
                     DEFAULT_PUSH_QUEUE_MAX,
                 );
-                let per_user = effective_queue_value(
+                let per_user = effective_int_value(
                     "push_queue_max_per_user",
                     &rows,
                     &candidates,
@@ -1122,6 +1128,18 @@ impl RuntimeSettings {
                     tracing::warn!("环境变量中的推送队列上限组合非法，忽略并回退默认值：{message}");
                     candidates.remove("push_queue_max");
                     candidates.remove("push_queue_max_per_user");
+                }
+            }
+
+            if candidates.contains_key(WECHAT_LIMIT) || candidates.contains_key(WECHAT_REMINDER) {
+                let effective =
+                    |key| effective_int_value(key, &rows, &candidates, self.int_value(key));
+                if let Err(message) =
+                    validate_wechat_quota(effective(WECHAT_LIMIT), effective(WECHAT_REMINDER))
+                {
+                    tracing::warn!("环境变量中的微信额度组合非法，忽略：{message}");
+                    candidates.remove(WECHAT_LIMIT);
+                    candidates.remove(WECHAT_REMINDER);
                 }
             }
 
@@ -1235,6 +1253,8 @@ impl RuntimeSettings {
             );
         }
 
+        self.normalize_loaded_quota();
+
         if import_env
             && self
                 .sources
@@ -1276,23 +1296,18 @@ impl RuntimeSettings {
             let value = normalize_semantic_value(item, value).map_err(AppError::bad_request)?;
             values.insert(key.clone(), value);
         }
-        if values.contains_key("wechat_context_token_reminder_at")
-            || values.contains_key("wechat_context_token_send_limit")
-        {
-            let limit = values
-                .get("wechat_context_token_send_limit")
-                .or_else(|| self.values.get("wechat_context_token_send_limit"))
-                .map(SettingValue::as_i64)
-                .unwrap_or(10);
-            let reminder_at = values
-                .get("wechat_context_token_reminder_at")
-                .or_else(|| self.values.get("wechat_context_token_reminder_at"))
-                .map(SettingValue::as_i64)
-                .unwrap_or(9);
-            if reminder_at >= limit {
-                return Err(AppError::bad_request(
-                    "「额度提醒时机」必须小于「context_token 推送额度」",
-                ));
+        if values.contains_key(WECHAT_LIMIT) || values.contains_key(WECHAT_REMINDER) {
+            let effective = |key| {
+                values
+                    .get(key)
+                    .map_or_else(|| self.int_value(key), SettingValue::as_i64)
+            };
+            let limit = effective(WECHAT_LIMIT);
+            let reminder = effective(WECHAT_REMINDER);
+            validate_wechat_quota(limit, reminder).map_err(AppError::bad_request)?;
+            if self.quota_needs_repair {
+                values.insert(WECHAT_LIMIT.into(), SettingValue::Int(limit));
+                values.insert(WECHAT_REMINDER.into(), SettingValue::Int(reminder));
             }
         }
         if values.contains_key("push_queue_max") || values.contains_key("push_queue_max_per_user") {
@@ -1343,6 +1358,9 @@ impl RuntimeSettings {
 
     /// 把已持久化的值写入内存缓存。
     pub fn apply(&mut self, values: &BTreeMap<String, SettingValue>) {
+        if values.contains_key(WECHAT_LIMIT) && values.contains_key(WECHAT_REMINDER) {
+            self.quota_needs_repair = false;
+        }
         for (key, value) in values {
             self.values.insert(key.clone(), value.clone());
             self.sources.insert(key.clone(), SettingSource::Database);
@@ -1700,17 +1718,39 @@ impl RuntimeSettings {
 
     /// 单个 `context_token` 的估算出站额度。
     pub fn wechat_context_token_send_limit(&self) -> i32 {
-        self.int_value("wechat_context_token_send_limit")
-            .clamp(1, 100) as i32
+        self.int_value(WECHAT_LIMIT) as i32
     }
 
     /// 额度提醒所在的成功出站序号。
     pub fn wechat_context_token_reminder_at(&self) -> i32 {
-        let limit = i64::from(self.wechat_context_token_send_limit());
-        (self
-            .int_value("wechat_context_token_reminder_at")
-            .max(1)
-            .min(limit - 1)) as i32
+        self.int_value(WECHAT_REMINDER) as i32
+    }
+
+    /// 旧库可能仅配置较低的额度。保留原来有效的提醒时机，控制台与发送端共享同一值。
+    fn normalize_loaded_quota(&mut self) {
+        let limit = self.int_value(WECHAT_LIMIT);
+        let reminder = self.int_value(WECHAT_REMINDER);
+        self.quota_needs_repair = false;
+        if let Err(message) = validate_wechat_quota(limit, reminder) {
+            self.quota_needs_repair = true;
+            if limit > 1 {
+                self.values
+                    .insert(WECHAT_REMINDER.into(), SettingValue::Int(limit - 1));
+            } else {
+                // 额度为 1 时不存在合法的正数提醒序号。
+                for key in [WECHAT_LIMIT, WECHAT_REMINDER] {
+                    self.values.insert(
+                        key.into(),
+                        spec(key).expect("微信额度设置").default.to_value(),
+                    );
+                }
+            }
+            tracing::warn!(
+                limit,
+                reminder,
+                "微信额度组合非法，已调整运行期设置：{message}"
+            );
+        }
     }
 
     /// 重置为默认值（`load` 的第一步）。
@@ -1918,8 +1958,15 @@ fn is_strict_load_key(key: &str) -> bool {
     matches!(key, "app_name" | "cookie_name" | "trusted_proxies")
 }
 
-/// 计算候选环境变量与库中已有值合并后的队列上限。
-fn effective_queue_value(
+fn validate_wechat_quota(limit: i64, reminder: i64) -> Result<(), &'static str> {
+    if reminder >= limit {
+        return Err("「额度提醒时机」必须小于「context_token 推送额度」");
+    }
+    Ok(())
+}
+
+/// 计算候选环境变量与库中已有值合并后的整数设置。
+fn effective_int_value(
     key: &str,
     rows: &BTreeMap<String, String>,
     candidates: &BTreeMap<String, SettingValue>,
@@ -2183,6 +2230,57 @@ mod tests {
             .expect("合法渠道版本");
         settings.apply(&values);
         assert_eq!(settings.wechat_ilink_channel_version(), "2.5.1");
+    }
+
+    #[test]
+    fn invalid_stored_quota_uses_one_snapshot_and_repairs_on_edit() {
+        let mut settings = RuntimeSettings::new(None);
+        settings
+            .values
+            .insert(WECHAT_LIMIT.into(), SettingValue::Int(5));
+        settings.normalize_loaded_quota();
+        assert_eq!(settings.wechat_context_token_send_limit(), 5);
+        assert_eq!(settings.wechat_context_token_reminder_at(), 4);
+        let reminder = settings
+            .describe_groups()
+            .into_iter()
+            .flat_map(|group| group.items)
+            .find(|item| item.key == WECHAT_REMINDER)
+            .unwrap();
+        assert_eq!(reminder.value, Value::from(4));
+        let unrelated = validate_json(&settings, r#"{"app_name":"demo"}"#).unwrap();
+        assert_eq!(unrelated.len(), 1);
+        settings.apply(&unrelated);
+        let edit = validate_json(&settings, r#"{"wechat_context_token_send_limit": 8}"#).unwrap();
+        assert_eq!(edit[WECHAT_REMINDER], SettingValue::Int(4));
+        settings.apply(&edit);
+        assert_eq!(
+            validate_json(&settings, r#"{"wechat_context_token_send_limit": 9}"#)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn quota_of_one_has_no_valid_reminder() {
+        let mut settings = RuntimeSettings::new(None);
+        assert!(
+            validate_json(
+                &settings,
+                r#"{"wechat_context_token_send_limit": 1, "wechat_context_token_reminder_at": 1}"#,
+            )
+            .is_err()
+        );
+        settings
+            .values
+            .insert(WECHAT_LIMIT.into(), SettingValue::Int(1));
+        settings.normalize_loaded_quota();
+        assert_eq!(settings.wechat_context_token_send_limit(), 10);
+        assert_eq!(settings.wechat_context_token_reminder_at(), 9);
+        let edit = validate_json(&settings, r#"{"wechat_context_token_reminder_at": 1}"#).unwrap();
+        assert_eq!(edit[WECHAT_LIMIT], SettingValue::Int(10));
+        assert_eq!(edit[WECHAT_REMINDER], SettingValue::Int(1));
     }
 
     #[test]

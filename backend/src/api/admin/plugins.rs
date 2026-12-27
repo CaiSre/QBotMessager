@@ -3,6 +3,8 @@
 //! 插件注册表与自定义插件校验由 `plugins` 模块提供；这里负责 HTTP 映射、
 //! 审计与写入后的注册表热加载。
 
+use std::time::Duration;
+
 use actix_web::{HttpRequest, HttpResponse, web};
 use chrono::Utc;
 use serde::Deserialize;
@@ -469,14 +471,44 @@ pub(super) async fn delete_custom_plugin(
     Ok(HttpResponse::Ok().json(json!({"ok": true})))
 }
 
-/// 管理端写入成功后热加载注册表；失败只记日志，不回滚已提交的数据。
+/// 写入已经提交，热加载失败时保留原响应并在后台重新拉取最新注册表。
 async fn reload_custom_after_update(pool: &sqlx::MySqlPool, slug: &str) {
+    static RETRY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     if let Err(err) = plugins::reload_custom(pool).await {
         tracing::error!(
             error = %err,
             slug,
-            "自定义插件已保存，但注册表热加载失败；将在下次重启或后续改动时生效"
+            "自定义插件已保存，注册表热加载失败，将自动重试"
         );
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = pool.close_event() => {}
+                _ = retry_custom_reload(&RETRY, Duration::from_secs(1), || plugins::reload_custom(&pool)) => {}
+            }
+        });
+    }
+}
+
+/// 只合并等待中的重试。查询前释放等待锁，确保查询快照之后提交的改动也能安排重试。
+async fn retry_custom_reload<F: Future<Output = Result<(), AppError>>>(
+    gate: &tokio::sync::Mutex<()>,
+    mut delay: Duration,
+    mut reload: impl FnMut() -> F,
+) {
+    while let Ok(waiting) = gate.try_lock() {
+        tokio::time::sleep(delay).await;
+        drop(waiting);
+        match reload().await {
+            Ok(()) => {
+                tracing::info!("自定义插件注册表已重新加载");
+                return;
+            }
+            Err(err) => {
+                delay = (delay * 2).min(Duration::from_secs(60));
+                tracing::warn!(error = %err, retry_seconds = delay.as_secs(), "自定义插件热加载重试失败");
+            }
+        }
     }
 }
 
@@ -532,7 +564,47 @@ fn validate_custom_body_limit(value: Option<i64>) -> Result<Option<i32>, AppErro
 mod tests {
     use super::*;
     use sqlx::mysql::MySqlPoolOptions;
-    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reload_retries_merge_waiters_and_stop_on_success() {
+        let gate = tokio::sync::Mutex::new(());
+        let mut attempts = 0;
+        let retry = retry_custom_reload(&gate, Duration::from_millis(1), || {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(AppError::database_busy("模拟临时故障"))
+            } else {
+                Ok(())
+            })
+        });
+        let duplicate = retry_custom_reload(&gate, Duration::from_millis(1), || async {
+            panic!("重复等待的热加载应被合并");
+        });
+        tokio::join!(biased; retry, duplicate);
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn reload_does_not_merge_an_update_after_the_query_started() {
+        let gate = tokio::sync::Mutex::new(());
+        let started = tokio::sync::Notify::new();
+        let mut refreshed = false;
+        let first = retry_custom_reload(&gate, Duration::ZERO, || async {
+            started.notify_one();
+            tokio::task::yield_now().await;
+            Ok(())
+        });
+        let later = async {
+            started.notified().await;
+            retry_custom_reload(&gate, Duration::ZERO, || {
+                refreshed = true;
+                std::future::ready(Ok(()))
+            })
+            .await;
+        };
+        tokio::join!(biased; first, later);
+        assert!(refreshed, "已开始的查询可能读不到后来提交的更新");
+    }
 
     #[tokio::test]
     async fn reload_custom_failure_is_logged_without_panicking_or_changing_builtins() {

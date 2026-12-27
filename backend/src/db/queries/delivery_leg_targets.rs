@@ -119,6 +119,39 @@ where
     .await
 }
 
+/// 执行异常终止时收敛剩余目标。平台已确认、结果尚未落库的目标按发送守卫恢复，
+/// 等待微信上下文的目标仍由待补发流程接管。维护操作不计入发送尝试。
+pub(crate) async fn fail_unfinished(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    leg_id: i64,
+    code: &str,
+    message: &str,
+    now: NaiveDateTime,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE delivery_leg_targets t LEFT JOIN sent_guards g \
+           ON g.guard_key = CONCAT(t.delivery_id, ':', t.delivery_leg_id, ':', t.id) \
+          AND g.expires_at > ? \
+         SET t.status = IF(g.id IS NULL, 'failed', 'delivered'), \
+             t.error_code = IF(g.id IS NULL, ?, NULL), \
+             t.error_message = IF(g.id IS NULL, ?, NULL), \
+             t.sent_at = COALESCE(t.sent_at, g.created_at), t.completed_at = ?, t.updated_at = ? \
+         WHERE t.delivery_leg_id = ? AND t.status IN ('pending', 'running') \
+           AND NOT EXISTS (SELECT 1 FROM wechat_pending_outbox p \
+                           WHERE p.delivery_leg_target_id = t.id \
+                             AND p.status IN ('pending', 'replaying'))",
+    )
+    .bind(now)
+    .bind(code)
+    .bind(message)
+    .bind(now)
+    .bind(now)
+    .bind(leg_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// 把 leg 中尚未完成的 target 标记为过期。
 pub async fn expire_pending<'e, E>(
     executor: E,

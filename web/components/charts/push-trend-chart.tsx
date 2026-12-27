@@ -24,7 +24,7 @@ export interface PushTrendPoint {
 
 const chartConfig = {
   push: {
-    label: "已尝试 target",
+    label: "已尝试投递的目标数",
     color: "var(--color-chart-1)",
   },
 } satisfies ChartConfig;
@@ -50,7 +50,7 @@ export function PushTrendChart({
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle>近 7 日已尝试 target</CardTitle>
+        <CardTitle>近 7 日投递趋势</CardTitle>
       </CardHeader>
       <CardContent className="px-2 pt-4 sm:px-6 sm:pt-6">
         {chartData.length === 0 ? (
