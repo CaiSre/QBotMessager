@@ -22,6 +22,8 @@ import { EmptyHint } from "@/components/ui";
 import {
   deliveryAccountIdentifier,
   deliveryAccountState,
+  wechatContextsByAccount,
+  wechatPollerLabel,
 } from "@/lib/delivery";
 import { formatDateTime } from "@/lib/format";
 import {
@@ -29,6 +31,7 @@ import {
   DELIVERY_PROVIDER_LABELS,
   type DeliveryAccount,
   type DeliveryAccountState,
+  type Recipient,
 } from "@/lib/types";
 import { OwnerCell } from "./owner-cell";
 
@@ -45,6 +48,9 @@ const STATE_CLASSES: Record<DeliveryAccountState, string> = {
 
 function AccountStateBadge({ account }: { account: DeliveryAccount }) {
   const state = deliveryAccountState(account);
+  if (account.provider === "wechat_ilink" && state === "active") {
+    return <Badge variant="outline">已登录</Badge>;
+  }
   return (
     <Badge className={STATE_CLASSES[state]} variant={state === "disabled" ? "outline" : "secondary"}>
       {DELIVERY_ACCOUNT_STATE_LABELS[state]}
@@ -54,6 +60,10 @@ function AccountStateBadge({ account }: { account: DeliveryAccount }) {
 
 export function DeliveryAccountsCard({
   accounts,
+  recipients,
+  checkingContexts,
+  refreshing,
+  onRefresh,
   loading,
   adminOrOwner,
   onCreateQQ,
@@ -65,6 +75,10 @@ export function DeliveryAccountsCard({
   onWechatGuide,
 }: {
   accounts: DeliveryAccount[];
+  recipients: Recipient[] | null;
+  checkingContexts: boolean;
+  refreshing: boolean;
+  onRefresh: () => void;
   loading: boolean;
   adminOrOwner: boolean;
   onCreateQQ: () => void;
@@ -75,15 +89,19 @@ export function DeliveryAccountsCard({
   onWechatLogin: (account: DeliveryAccount) => void;
   onWechatGuide: (account: DeliveryAccount) => void;
 }) {
+  const contexts = recipients && wechatContextsByAccount(recipients);
   return (
     <Card>
       <CardHeader className="max-sm:flex max-sm:flex-col max-sm:items-stretch">
         <CardTitle>投递账号</CardTitle>
         <CardDescription>
-          统一维护 QQ 与微信 iLink 凭据。微信登录状态、最近轮询时间会在这里展示。
+          微信上下文按已启用的接收人统计，展开提示可查看受影响的接收人。
         </CardDescription>
         <CardAction className="max-sm:self-stretch">
           <div className="flex flex-wrap gap-2 sm:justify-end">
+            <Button size="sm" variant="outline" disabled={refreshing} onClick={onRefresh}>
+              {refreshing ? "刷新中…" : "刷新状态"}
+            </Button>
             <Button size="sm" variant="outline" onClick={onCreateQQ}>
               新增 QQ 账号
             </Button>
@@ -115,6 +133,7 @@ export function DeliveryAccountsCard({
               {accounts.map((account) => {
                 const wechat = account.provider === "wechat_ilink";
                 const state = deliveryAccountState(account);
+                const context = contexts?.get(account.id);
                 return (
                   <TableRow key={account.id}>
                     <TableCell data-label="名称">{account.name}</TableCell>
@@ -146,12 +165,35 @@ export function DeliveryAccountsCard({
                       <AccountStateBadge account={account} />
                     </TableCell>
                     <TableCell data-label="健康">
-                      {wechat ? (
-                        <div className="flex flex-col gap-1 text-sm sm:max-w-48">
-                          <span>{account.poller_status || "—"}</span>
-                          <span className="text-muted-foreground">
-                            最近成功：{formatDateTime(account.last_success_poll_at ?? account.last_poll_at)}
+                      {wechat && state === "active" ? (
+                        <div className="flex flex-col gap-1 text-sm whitespace-normal sm:max-w-56">
+                          {!contexts ? (
+                            <span>{checkingContexts ? "正在检查上下文…" : "上下文状态获取失败"}</span>
+                          ) : !context ? (
+                            <span>暂无启用的接收人</span>
+                          ) : context.warnings.size ? (
+                            Array.from(context.warnings, ([label, names]) => (
+                              <details key={label}>
+                                <summary className="cursor-pointer font-medium text-amber-800 dark:text-amber-300">
+                                  {label}（{names.length}/{context.total} 人）
+                                </summary>
+                                <p className="wrap-anywhere">{names.join("、")}</p>
+                                <p className="text-muted-foreground">
+                                  请接收人私聊机器人，再点“刷新状态”。
+                                </p>
+                              </details>
+                            ))
+                          ) : (
+                            <span>上下文正常（{context.total} 人）</span>
+                          )}
+                          <span className={account.poller_status === "running" ? "text-muted-foreground" : "font-medium"}>
+                            {wechatPollerLabel(account.poller_status)}
                           </span>
+                          {account.last_success_poll_at ? (
+                            <span className="text-muted-foreground">
+                              最近轮询成功：{formatDateTime(account.last_success_poll_at)}
+                            </span>
+                          ) : null}
                         </div>
                       ) : (
                         <span className="text-sm text-muted-foreground">—</span>

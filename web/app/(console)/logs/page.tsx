@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/table";
 import { DeliveryStatusBadge } from "@/components/delivery-status-badge";
 import { DeliveryDetailDialog } from "@/components/logs/delivery-detail-dialog";
-import { ErrorAlert, PageHeader } from "@/components/ui";
+import { PageHeader } from "@/components/ui";
 import { ListPagination } from "@/components/pagination";
 import { PageState } from "@/components/page-state";
 import { SelectField, type SelectOption } from "@/components/select-field";
@@ -68,7 +68,6 @@ export default function DeliveryLogsPage() {
   const [appliedKeyword, setAppliedKeyword] = useState("");
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   const hookTypeOptions: SelectOption[] = [
     { value: "all", label: "全部钩子类型" },
@@ -105,7 +104,6 @@ export default function DeliveryLogsPage() {
         description="查看消息状态，打开详情追踪各平台和接收目标的投递结果。"
         title="投递记录"
       />
-      <ErrorAlert message={error} />
 
       <Card className="mb-4 shrink-0" size="sm">
         <CardContent>
@@ -211,10 +209,7 @@ export default function DeliveryLogsPage() {
                             size="xs"
                             type="button"
                             variant="link"
-                            onClick={() => {
-                              setError(null);
-                              setSelectedId(row.id);
-                            }}
+                            onClick={() => setSelectedId(row.id)}
                           >
                             <span className="sr-only">查看投递详情 #{row.id} </span>
                             {row.content_preview ? truncate(row.content_preview, 50) : "查看详情"}
@@ -259,9 +254,8 @@ export default function DeliveryLogsPage() {
       </Card>
 
       <DeliveryDetailDialog
+        key={selectedId}
         deliveryId={selectedId}
-        error={error}
-        onError={setError}
         onOpenChange={(open) => {
           if (!open) setSelectedId(null);
         }}

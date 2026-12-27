@@ -6509,6 +6509,34 @@ async fn recipient_bindings_owner_scope_and_delete_protection() {
     assert!(wechat_view["user_id_masked"].as_str().is_some());
     assert_eq!(wechat_view["keepalive_enabled"], json!(false));
 
+    for (captured, pending, expected) in [
+        (now - ChronoDuration::days(2), false, "estimated_expired"),
+        (now - ChronoDuration::days(2), true, "recovery_pending"),
+        (now, true, "recovery_pending"),
+        (now, false, "active"),
+    ] {
+        sqlx::query(
+            "UPDATE recipient_bindings SET context_token_captured_at = ?, \
+             context_recovery_pending = ? WHERE id = ?",
+        )
+        .bind(captured)
+        .bind(pending)
+        .bind(wechat_binding)
+        .execute(&fixture.pool)
+        .await
+        .expect("更新微信上下文恢复状态失败");
+        let response = send!(app, get_with("/api/recipients", &auth));
+        let rows = assert_status!(response, StatusCode::OK).json();
+        let view = rows[0]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|binding| binding["id"] == wechat_binding)
+            .expect("缺少微信绑定");
+        assert_eq!(view["token_state"], expected);
+        assert_eq!(view["status"], expected);
+    }
+
     sqlx::query("UPDATE recipient_bindings SET context_token_stale_at = ? WHERE id = ?")
         .bind(now)
         .bind(wechat_binding)

@@ -42,7 +42,8 @@ export function WechatGuideDialog({
           </Alert>
           <ol className="flex list-decimal flex-col gap-3 pl-5">
             <li>
-              确认账号状态为“正常”。若显示登录失效，回到投递账号列表重新扫码。
+              确认账号状态为“已登录”。若显示登录失效，回到投递账号列表重新扫码。
+              “轮询中”表示机器人正在接收消息。展开“健康”列的上下文提示可查看需要私聊机器人的接收人。
             </li>
             <li>
               到“接收人”页创建逻辑接收人，选择该微信账号生成绑定码，再用目标微信私聊机器人发送绑定码。
@@ -51,7 +52,7 @@ export function WechatGuideDialog({
               到“Webhook 通道”页选择单通道或主备；主备要求 QQ 与微信双边绑定，QQ 群只能用于单通道。
             </li>
             <li>
-              创建通道后保存一次性 Webhook Token，到“推送调试”页选择该通道发送测试消息。
+              创建通道后保存 Webhook Token，到“推送调试”页选择通道并粘贴对应的 Token，再发送测试消息。
             </li>
             <li>
               在“投递记录”详情时间线检查 QQ/微信 leg 与每个接收人的目标状态；微信未确认成功时显示黄色“已送达（未确认）”。

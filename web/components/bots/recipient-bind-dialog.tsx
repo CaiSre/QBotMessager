@@ -32,8 +32,8 @@ import {
   bindingFor,
   bindingMask,
   bindingStatusText,
-  deliveryAccountState,
   isDeliveryAccountUsable,
+  tokenStateLabel,
 } from "@/lib/delivery";
 import { formatDateTime } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
@@ -297,7 +297,7 @@ export function RecipientBindDialog({
   }));
   const accountItems = eligible.map((account) => ({
     value: String(account.id),
-    label: `${account.name} · ${deliveryAccountState(account) === "active" ? "正常" : "不可用"}`,
+    label: account.provider === "wechat_ilink" ? `${account.name} · 已登录` : account.name,
   }));
   const bindings = recipient && Array.isArray(recipient.bindings) ? recipient.bindings : [];
 
@@ -316,6 +316,7 @@ export function RecipientBindDialog({
             <div className="flex flex-col gap-2">
               <p className="text-sm font-medium">当前绑定</p>
               {bindings.map((binding) => {
+                const tokenState = tokenStateLabel(binding);
                 const bindingKey = `${binding.provider}-${binding.delivery_account_id}`;
                 const keepaliveChecked =
                   keepaliveValues[bindingKey] ??
@@ -330,6 +331,11 @@ export function RecipientBindDialog({
                     </Badge>
                     <span>{bindingAccountName(binding, accounts)}</span>
                     <code className="text-muted-foreground">{bindingMask(binding)}</code>
+                    {tokenState ? (
+                      <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                        {tokenState}
+                      </Badge>
+                    ) : null}
                     {binding.provider === "wechat" ? (
                       <div className="ml-auto flex items-center gap-2">
                         <Switch
