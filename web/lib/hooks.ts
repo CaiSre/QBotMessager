@@ -56,12 +56,12 @@ export function useApi<T>(path: string | null, options: UseApiOptions = {}) {
   };
 }
 
-export function useDeliveryAccounts() {
-  return useApi<DeliveryAccount[]>("/api/delivery-accounts");
+export function useDeliveryAccounts(options?: UseApiOptions) {
+  return useApi<DeliveryAccount[]>("/api/delivery-accounts", options);
 }
 
-export function useRecipients() {
-  return useApi<Recipient[]>("/api/recipients");
+export function useRecipients(options?: UseApiOptions) {
+  return useApi<Recipient[]>("/api/recipients", options);
 }
 
 export function useChannels() {

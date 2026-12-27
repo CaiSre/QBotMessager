@@ -39,11 +39,22 @@ import type {
   Recipient,
 } from "@/lib/types";
 
+const HEALTH_REFRESH_MS = 60_000;
+
 export default function DeliveryCenterPage() {
   const me = useMe();
   const adminOrOwner = isAdminOrOwner(me.role);
-  const accounts = useDeliveryAccounts();
-  const recipients = useRecipients();
+  const accounts = useDeliveryAccounts({
+    revalidateOnFocus: true,
+    refreshInterval: HEALTH_REFRESH_MS,
+  });
+  const hasWechat = accounts.data?.some(
+    (account) => account.enabled && account.provider === "wechat_ilink",
+  );
+  const recipients = useRecipients({
+    revalidateOnFocus: true,
+    refreshInterval: hasWechat ? HEALTH_REFRESH_MS : 0,
+  });
   const channels = useChannels();
   const plugins = useApi<PluginInfo[]>("/api/plugins");
 
@@ -264,12 +275,18 @@ export default function DeliveryCenterPage() {
             <Alert>
               <AlertTitle>微信 iLink</AlertTitle>
               <AlertDescription>
-                微信主动发送依赖接收人最近一次私聊产生的
-                <code className="mx-1">context_token</code>。登录失效的账号不会参与投递。
+                轮询中表示机器人正在接收消息。每位接收人都有独立的微信上下文，失效时请该接收人私聊机器人，无需重新扫码。登录失效时才需要重新登录。
               </AlertDescription>
             </Alert>
             <DeliveryAccountsCard
               accounts={accountList}
+              recipients={recipients.error ? null : recipients.data}
+              checkingContexts={recipients.loading}
+              refreshing={accounts.validating || recipients.validating}
+              onRefresh={() => {
+                void accounts.reload();
+                void recipients.reload();
+              }}
               loading={accounts.loading}
               adminOrOwner={adminOrOwner}
               onCreateQQ={() => openCreateAccount("qq")}

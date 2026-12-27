@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -52,6 +52,8 @@ const TARGET_ERROR_LABELS: Record<string, string> = {
   binding_changed: "绑定已变化",
   account_disabled: "投递账号已停用",
   channel_missing: "通道已删除",
+  context_missing: "微信上下文不可用，请接收人私聊机器人",
+  "-14": "微信登录失效，请重新扫码登录",
 };
 
 interface DeliveryRetryResult {
@@ -116,6 +118,8 @@ function LegTargets({
     <div className="flex flex-col gap-2">
       {targets.map((target) => {
         const superseded = isTakeoverTarget(target, showTakeover);
+        const waitingForWechat =
+          leg.provider === "wechat_ilink" && target.status === "pending" && target.error_code === "-2";
         const pendingDate = parseUtcDateTime(target.pending_expires_at);
         const pendingExpiresAt =
           target.status === "pending" &&
@@ -139,7 +143,9 @@ function LegTargets({
                 label={
                   superseded
                     ? "已转投"
-                    : (TARGET_STATUS_LABELS[target.status] ?? target.status)
+                    : waitingForWechat
+                      ? "等待微信回复"
+                      : (TARGET_STATUS_LABELS[target.status] ?? target.status)
                 }
                 status={target.status}
               />
@@ -158,6 +164,10 @@ function LegTargets({
                 </p>
                 <p className="text-muted-foreground">因 QQ 已送达而取消</p>
               </div>
+            ) : waitingForWechat ? (
+              <p className="text-sm text-amber-800 dark:text-amber-300">
+                微信上下文已失效（-2），请该接收人私聊机器人恢复推送。
+              </p>
             ) : target.error_code || target.error_message ? (
               <p className="text-sm text-destructive">{targetError(target)}</p>
             ) : null}
@@ -170,22 +180,19 @@ function LegTargets({
 
 export function DeliveryDetailDialog({
   deliveryId,
-  error,
   onOpenChange,
   onRetried,
-  onError,
 }: {
   deliveryId: number | null;
-  error: string | null;
   onOpenChange: (open: boolean) => void;
   onRetried: () => void | Promise<void>;
-  onError: (message: string | null) => void;
 }) {
   const detail = useApi<DeliveryDetail>(
     deliveryId ? `/api/deliveries/${deliveryId}` : null,
     { keepPreviousData: false },
   );
   const [retrying, setRetrying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [retryMessage, setRetryMessage] = useState<string | null>(null);
   const data = detail.data;
   const legs = data?.legs ?? [];
@@ -193,16 +200,11 @@ export function DeliveryDetailDialog({
   const showTakeover = data?.mode === "failover";
   const content = data?.content ?? data?.rendered_content ?? data?.content_preview;
 
-  useEffect(() => {
-    setRetryMessage(null);
-    setRetrying(false);
-  }, [deliveryId]);
-
   async function retryDelivery() {
     if (!data) return;
     setRetrying(true);
     setRetryMessage(null);
-    onError(null);
+    setError(null);
     try {
       const result = await api<DeliveryRetryResult>(
         `/api/deliveries/${data.id}/retry`,
@@ -215,22 +217,14 @@ export function DeliveryDetailDialog({
       );
       await onRetried();
     } catch (err) {
-      onError(messageOf(err));
+      setError(messageOf(err));
     } finally {
       setRetrying(false);
     }
   }
 
   return (
-    <Dialog
-      open={deliveryId !== null}
-      onOpenChange={(open) => {
-        if (!open) {
-          setRetryMessage(null);
-          onOpenChange(false);
-        }
-      }}
-    >
+    <Dialog open={deliveryId !== null} onOpenChange={onOpenChange}>
       <DialogContent className="grid-cols-[minmax(0,1fr)] max-h-[90dvh] overflow-y-auto wrap-anywhere sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>投递详情 #{deliveryId}</DialogTitle>

@@ -75,7 +75,7 @@ function statusText(session: WechatLoginSession): string {
     case "verify_code_blocked":
       return "验证码错误次数过多，请重新获取二维码。";
     case "binded_redirect":
-      return "该微信已绑定过机器人，但本次扫码没有返回新的可用 token；账号不会标记为正常，请重新扫码或在微信内解除后重试。";
+      return "该微信已绑定过机器人，但本次扫码未取得可用的登录凭据。请重新扫码或在微信内解除绑定后重试。";
     case "need_owner_confirm":
       return "微信机器人所有者已变化，需要二次确认是否将账号归属转移给当前登录用户并完成登录。";
     case "login_expired":

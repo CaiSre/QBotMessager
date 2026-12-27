@@ -1517,16 +1517,23 @@ async fn load_binding_details(
             Some(account) => account.context_token_ttl_seconds,
             None => 86_400,
         };
-        token_state = Some(if binding.context_token.is_none() {
-            "missing"
-        } else if binding.context_token_stale_at.is_some() {
-            "stale"
-        } else {
-            "active"
-        });
         context_expires_at = binding
             .context_token_captured_at
             .map(|captured| captured + ChronoDuration::seconds(i64::from(ttl)));
+        // 平台拒发后要等恢复确认。TTL 只是估算，不能据此停轮询或阻断投递。
+        token_state = Some(
+            if binding.context_token.is_none() || binding.context_token_hash.is_none() {
+                "missing"
+            } else if binding.context_token_stale_at.is_some() {
+                "stale"
+            } else if binding.context_recovery_pending {
+                "recovery_pending"
+            } else if context_expires_at.is_some_and(|expires| expires <= Utc::now().naive_utc()) {
+                "estimated_expired"
+            } else {
+                "active"
+            },
+        );
     }
     Ok(BindingDetails {
         binding,

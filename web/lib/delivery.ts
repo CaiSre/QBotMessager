@@ -14,7 +14,9 @@ export function deliveryAccountState(account: DeliveryAccount): DeliveryAccountS
   const raw = (account.status ?? account.login_status ?? "").toLowerCase();
   if (raw.includes("login_expired") || account.login_expired_at) return "login_expired";
   if (raw.includes("error") || raw.includes("failed")) return "error";
-  if (account.provider === "wechat_ilink" && !account.ilink_bot_id) return "pending_login";
+  if (account.provider === "wechat_ilink" && (raw === "pending_login" || !account.ilink_bot_id)) {
+    return "pending_login";
+  }
   return "active";
 }
 
@@ -82,10 +84,47 @@ export function tokenStateLabel(binding: {
 }): string | null {
   if (binding.provider !== "wechat") return null;
   const state = (binding.token_state ?? binding.status ?? "").toLowerCase();
+  if (state === "recovery_pending") return "待恢复确认";
+  if (state === "estimated_expired") return "预计已过期";
   if (state.includes("stale") || state.includes("expired")) return "上下文失效";
   if (state.includes("missing") || state.includes("pending")) return "待激活";
   if (state.includes("near")) return "临近失效";
   return null;
+}
+
+export function wechatContextsByAccount(recipients: readonly Recipient[]) {
+  const contexts = new Map<number, { total: number; warnings: Map<string, string[]> }>();
+  for (const recipient of recipients) {
+    if (!recipient.enabled) continue;
+    for (const binding of recipient.bindings) {
+      if (binding.provider !== "wechat") continue;
+      const id = binding.delivery_account_id;
+      let context = contexts.get(id);
+      if (!context) {
+        context = { total: 0, warnings: new Map() };
+        contexts.set(id, context);
+      }
+      context.total++;
+      const label = tokenStateLabel(binding);
+      if (!label) continue;
+      const names = context.warnings.get(label) ?? [];
+      names.push(recipient.name);
+      context.warnings.set(label, names);
+    }
+  }
+  return contexts;
+}
+
+export function wechatPollerLabel(status: DeliveryAccount["poller_status"]) {
+  switch (status) {
+    case "running": return "轮询中";
+    case "starting": return "轮询启动中";
+    case "stalled":
+    case "error": return "轮询异常";
+    case "stopped": return "轮询已停止";
+    case "login_expired": return "登录失效";
+    default: return "轮询状态未知";
+  }
 }
 
 export function bindingStatusText(session: RecipientBindingSession): string {

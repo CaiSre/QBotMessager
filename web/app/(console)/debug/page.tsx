@@ -356,20 +356,27 @@ export default function DebugPage() {
   const typeDef =
     MSG_TYPES[hookType].find((item) => item.value === msgType) ?? defaultMsgType(hookType);
 
+  function resetChannelToken() {
+    // 实际投递通道由 Token 决定，同类型的通道也不能沿用旧凭据。
+    initialized.current = true;
+    setToken("");
+    setShowToken(false);
+    invalidateResult();
+    setError(null);
+  }
+
   function changeHookType(next: DebugHookType) {
+    resetChannelToken();
     setHookType(next);
     if (!MSG_TYPES[next].some((item) => item.value === msgType)) {
       setMsgType(defaultMsgType(next).value);
     }
     setChannelId("");
-    invalidateResult();
-    setError(null);
   }
 
   function changeChannel(next: string) {
+    resetChannelToken();
     setChannelId(next);
-    invalidateResult();
-    setError(null);
     const channel = channelList.find((item) => String(item.id) === next);
     if (!channel || !isDebugHookType(channel.hook_type)) return;
     setHookType(channel.hook_type);
@@ -381,8 +388,8 @@ export default function DebugPage() {
   const payload = buildPayload({ hookType, msgType, title, content, url, atAll });
 
   const endpoint = `${origin}/webhook/${hookType}`;
-  const tokenText = token.trim() || "<YOUR_TOKEN>";
-  const authorization = `Bearer ${tokenText}`;
+  const visibleToken = showToken ? token.trim() : "";
+  const authorization = `Bearer ${visibleToken || "<YOUR_TOKEN>"}`;
   const payloadJson = JSON.stringify(payload, null, 2);
 
   const curlCode = [
@@ -420,7 +427,7 @@ export default function DebugPage() {
   };
 
   function validate(): string | null {
-    if (!token.trim()) return "请选择通道或填写 Webhook Token";
+    if (!token.trim()) return "请填写目标通道的 Webhook Token";
     if (typeDef.showContent !== false && !content.trim()) return "请填写消息内容";
     if (hookType === "dingtalk" && msgType === "feedCard") {
       if (!title.trim()) return "feedCard 需要填写标题";
@@ -546,7 +553,7 @@ export default function DebugPage() {
         <CardHeader>
           <CardTitle>选择通道</CardTitle>
           <CardDescription>
-            投递目标完全由通道配置决定；不支持的通道只影响下方模板与发送，随时可以切回
+            切换通道或钩子类型会清空 Webhook Token，请重新粘贴目标通道的令牌。
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -619,7 +626,7 @@ export default function DebugPage() {
           <CardHeader>
             <CardTitle>消息参数</CardTitle>
             <CardDescription>
-              测试消息会真实投递到所选通道配置的 QQ / 微信目标
+              测试消息会真实发送到 Webhook Token 对应的通道，请确认接收目标。
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -664,8 +671,11 @@ export default function DebugPage() {
                   placeholder="粘贴通道令牌"
                   value={token}
                   onChange={(event) => {
+                    // 加载较慢时，已手动填写凭据的用户不应被自动切到首个通道。
+                    initialized.current = true;
                     setToken(event.target.value);
                     invalidateResult();
+                    setError(null);
                   }}
                 />
                 <Button
@@ -757,7 +767,11 @@ export default function DebugPage() {
           <Card>
             <CardHeader>
               <CardTitle>请求代码</CardTitle>
-              <CardDescription>按左侧参数生成，可直接复制到终端执行</CardDescription>
+              <CardDescription>
+                {visibleToken
+                  ? "预览和复制的代码包含明文 Token，请勿分享。"
+                  : "预览和复制的代码使用 <YOUR_TOKEN> 占位。填写 Token 后点击「显示」即可包含明文。"}
+              </CardDescription>
             </CardHeader>
             <CardContent>
               <Tabs value={codeTab} onValueChange={(value) => setCodeTab(String(value))}>
