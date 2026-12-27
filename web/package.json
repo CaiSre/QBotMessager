@@ -3,7 +3,10 @@
   "version": "2.0.0-rc.3",
   "private": true,
   "scripts": {
+    "icons": "cp ../docs/brand/favicon.ico ../docs/brand/icon.svg ../docs/brand/apple-icon.png app/",
+    "predev": "bun run icons",
     "dev": "next dev",
+    "prebuild": "bun run icons",
     "build": "next build",
     "typecheck": "tsc --noEmit",
     "test": "bun test"

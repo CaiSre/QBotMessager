@@ -1,3 +1,9 @@
+<p align="center">
+  <a href="./docs/brand/icon.svg">
+    <img src="./docs/message-flow.svg" width="720" alt="GitHub、监控告警和 Webhook 消息经 QBotMessager 投递到 QQ 或微信">
+  </a>
+</p>
+
 <h1 align="center">QBotMessager</h1>
 
 <p align="center">

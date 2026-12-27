@@ -14,6 +14,7 @@ WORKDIR /build/web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
 
+COPY docs/brand/ /build/docs/brand/
 COPY web/ ./
 ENV NEXT_TELEMETRY_DISABLED=1
 # .next/cache 只用于加速重复构建，不进镜像层

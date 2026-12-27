@@ -2,3 +2,8 @@
 /out/
 # tsc 增量缓存
 tsconfig.tsbuildinfo
+
+# 由 bun run dev / build 从 docs/brand 复制到 Next.js 的图标目录
+/app/favicon.ico
+/app/icon.svg
+/app/apple-icon.png

@@ -335,6 +335,7 @@ def test_detect_code_changes() -> None:
             {
                 "README.md": "# x\n",
                 "docs/guide.yaml": "a: 1\n",
+                "docs/message-flow.svg": "<svg/>\n",
                 "openspec/changes/demo/config.yaml": "x: 1\n",
                 "LICENSE": "MIT\n",
                 ".env.example": "A=1\n",
@@ -345,6 +346,19 @@ def test_detect_code_changes() -> None:
                 "backend": "false",
                 "web": "false",
                 "image": "false",
+                "release_bump": "false",
+                "release_version": "",
+            },
+        ),
+        (
+            "网页图标",
+            {"docs/brand/icon.svg": "<svg/>\n"},
+            "feat: 更新网页图标",
+            {
+                "run_ci": "true",
+                "backend": "false",
+                "web": "true",
+                "image": "true",
                 "release_bump": "false",
                 "release_version": "",
             },

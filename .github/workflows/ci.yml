@@ -116,6 +116,12 @@ jobs:
             fi
 
             case "$file" in
+              docs/brand/*)
+                RUN_CI=true
+                WEB=true
+                IMAGE=true
+                continue
+                ;;
               *.md|openspec/*|docs/*|LICENSE|.env.example)
                 continue
                 ;;
